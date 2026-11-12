@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { NodeConfig, Observation, TaskInput } from "../src/contracts";
 import { observationDigest } from "../src/core";
 import { FleetStore } from "../src/store";
@@ -291,7 +292,7 @@ async function cli(path: string, ...args: string[]) {
 	const child = Bun.spawn(
 		[
 			process.execPath,
-			new URL("../src/cli.ts", import.meta.url).pathname,
+			fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
 			"--db",
 			path,
 			...args,

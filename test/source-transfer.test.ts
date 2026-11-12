@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { posixOnly } from "./source-transfer-platform";
 import { mkdtemp, realpath, mkdir, writeFile, readFile, rm, chmod, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ const receiveSource = (node: NodeConfig, value: unknown, options = {}) => receiv
 const boundedLocal = (command: string, args: string[], value: unknown, timeout?: number) => sendWire(command, args, JSON.stringify(value), timeout);
 const deliverSource = (transport: {command:string; args:string[]}, value: unknown) => deliverWire(transport, JSON.stringify(value));
 
-test("authorized narrow tree roundtrip, explicit snapshot, refusal preserves target and index", async () => {
+posixOnly("authorized narrow tree roundtrip, explicit snapshot, refusal preserves target and index", async () => {
  const root = await realpath(await mkdtemp(join(tmpdir(), "fleet-transfer-test-")));
  try {
   const repo = join(root,"repo"); await mkdir(repo);
@@ -98,7 +99,7 @@ test("authorized narrow tree roundtrip, explicit snapshot, refusal preserves tar
  } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-test("silent child and descendant holding pipes have bounded lifetime and are terminated", async () => {
+posixOnly("silent child and descendant holding pipes have bounded lifetime and are terminated", async () => {
  const root = await realpath(await mkdtemp(join(tmpdir(), "fleet-deadline-")));
  try {
   const pidfile = join(root,"pid");
@@ -120,9 +121,21 @@ test("silent child and descendant holding pipes have bounded lifetime and are te
  } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-test("output cap, invalid deadline, spawn failure and unsupported transport refuse", async () => {
+posixOnly("output cap, invalid deadline, spawn failure and unsupported transport refuse", async () => {
  await expect(boundedLocal(process.execPath,["-e","process.stdout.write('x'.repeat(33*1024*1024)); setInterval(()=>{},1000)"],{},2000)).rejects.toThrow("response_limit");
  await expect(boundedLocal(process.execPath,[],{},0)).rejects.toThrow("invalid_deadline");
  await expect(boundedLocal("/nonexistent-fleet-executable",[],{},100)).rejects.toThrow();
+ await expect(returnResult({command:"ssh",args:[]},{} as any)).rejects.toThrow("remote_transport_unsupported");
+});
+
+test("platform gate: win32 refuses every entry point before parsing or spawning; POSIX passes the gate", async () => {
+ const win32 = process.platform === "win32";
+ const gate = "source_transfer_platform_unsupported";
+ await expect(sendWire("/must-not-spawn", [], "{}", 0)).rejects.toThrow(win32 ? gate : "invalid_deadline");
+ await expect(deliverWire({command:"ssh",args:[]}, "{}")).rejects.toThrow(win32 ? gate : "invalid_identity");
+ await expect(receiveWire({} as any, "{}")).rejects.toThrow(win32 ? gate : "invalid_identity");
+ const staged = await stageSource(win32 ? "C:\\must-not-read" : "/must-not-read", {taskId:"t",attemptId:"a",inputDigest:sha256("i")}, {} as any).then(() => "resolved", (e: Error) => e.message);
+ if (win32) expect(staged).toBe(gate);
+ else { expect(staged).not.toBe("resolved"); expect(staged).not.toContain(gate); }
  await expect(returnResult({command:"ssh",args:[]},{} as any)).rejects.toThrow("remote_transport_unsupported");
 });

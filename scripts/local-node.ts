@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { isAbsolute, resolve, join } from "node:path";
+import { isAbsolute, resolve, posix } from "node:path";
 import { validateNode } from "../src/core";
 
 export function parseLocalNodeArgs(args: string[]) {
@@ -85,7 +85,8 @@ export function buildLocalNode(
 				...agentEnv,
 				"GJC_COORDINATOR_MCP_WORKDIR_ROOTS=" + workspaceRoot,
 				"GJC_COORDINATOR_MCP_STATE_ROOT=" +
-					join(cwd, ".local", "coordinator", nodeId),
+					// The generated node is darwin/linux only; its paths are POSIX regardless of the generating host.
+					posix.join(cwd, ".local", "coordinator", nodeId),
 				"GJC_COORDINATOR_MCP_PROFILE=fleet",
 				"GJC_COORDINATOR_MCP_REPO=" + repoId,
 				"GJC_COORDINATOR_MCP_MUTATIONS=sessions,questions",

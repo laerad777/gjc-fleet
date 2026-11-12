@@ -213,6 +213,24 @@ test("admission charges only tasks a sample cannot contain and rejects non-finit
 	expect(resourceReasons("/srv/w", base, 7, now)).toContain("memory_low");
 });
 
+test("drive-letter workspaces match only their own volume and never a POSIX root disk", async () => {
+	const { resourceReasons, workspaceDisk } = await import("../src/admission");
+	const { headroom } = await import("./admission-fixture");
+	const now = Date.now();
+	const base = { ...headroom(["local"], 1).samples.get("local")!, at: now };
+	// The Windows probe reports Win32_LogicalDisk DeviceID, e.g. "C:".
+	const disk = { path: "C:", total: 1024 ** 4, used: 0 };
+	expect(workspaceDisk("c:\\owned\\work", [disk])).toEqual(disk);
+	expect(workspaceDisk("C:\\owned", [{ ...disk, path: "C:\\" }])?.path).toBe("C:\\");
+	expect(workspaceDisk("D:\\owned", [disk])).toBeUndefined();
+	expect(resourceReasons("C:\\owned", { ...base, disks: [{ ...disk, path: "/" }] }, 0, now)).toContain("workspace_disk_unknown");
+	expect(resourceReasons("C:\\owned", { ...base, disks: [disk] }, 0, now)).toEqual([]);
+	expect(resourceReasons("C:\\owned", { ...base, disks: [{ ...disk, used: disk.total }] }, 0, now)).toContain("disk_low");
+	// The shared fixture admits a local workspace on this host's cwd and temp volumes.
+	expect(resourceReasons(process.cwd(), base, 0, now)).toEqual([]);
+	expect(resourceReasons(tmpdir(), base, 0, now)).toEqual([]);
+});
+
 test("balloon-reclaimed Linux memory is reported apart from real use and half-trusted for admission", async () => {
 	const { linuxMemory } = await import("../src/dashboard");
 	const { resourceReasons } = await import("../src/admission");

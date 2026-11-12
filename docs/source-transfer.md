@@ -21,3 +21,5 @@ The incremental parser rejects duplicate keys (including escaped aliases), inval
 ## Verification
 
 See the top-level RESULT.md and logs/ for input hashes, exact command argv/exits, final focused/package test counts, baseline comparison and cumulative patch SHA256. The focused tests cover both reviewer reproductions: sparse arrays and a 100,000-key object are refused as non-wire inputs, with zero Reflect.ownKeys allocation on the latter. Other tests cover UTF-8 string/byte wire counts, exact inclusive size boundary, duplicate keys, invalid UTF-8, node/depth limits, strict schema refusals, real Git roundtrip, history exclusion, root single-use, timeout cleanup, process-group descendants and output bounds.
+
+On win32 those POSIX-behaviour tests are explicit named skips (`test/source-transfer-platform.ts`), not passes; the "platform gate" test runs on every platform and asserts that win32 refuses every entry point with `source_transfer_platform_unsupported` before parsing or spawning, while darwin/linux pass the gate.

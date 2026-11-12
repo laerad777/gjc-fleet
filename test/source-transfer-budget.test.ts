@@ -1,14 +1,15 @@
 import { test, expect } from "bun:test";
+import { posixOnly } from "./source-transfer-platform";
 import { boundedLocal, receiveSource, deliverSource } from "../src/source-transfer";
 import { parseWire, wireText, WIRE_LIMIT } from "../src/transfer-wire";
 const counter = ["-e", "let n=0;for await(const c of Bun.stdin.stream())n+=c.length;console.log(JSON.stringify({ok:true,value:n}));"];
-test("sparse-array reviewer reproduction is impossible on untrusted byte-only path", async () => {
+posixOnly("sparse-array reviewer reproduction is impossible on untrusted byte-only path", async () => {
  const graph = {padding:new Array(7000000)};
  await expect(boundedLocal("/must-not-spawn", [], graph as any)).rejects.toThrow("invalid_wire_data");
  await expect(receiveSource({} as any, graph as any)).rejects.toThrow("invalid_wire_data");
  await expect(deliverSource({command:"ssh",args:[]}, graph as any)).rejects.toThrow("invalid_wire_data");
 });
-test("non-wire objects refuse without invoking user code", async () => {
+posixOnly("non-wire objects refuse without invoking user code", async () => {
  let invoked = 0;
  const getter = Object.defineProperty({}, "x", {get(){invoked++; return 1;}});
  const proxy = new Proxy({}, {ownKeys(){invoked++; return [];}});
@@ -17,7 +18,7 @@ test("non-wire objects refuse without invoking user code", async () => {
  }
  expect(invoked).toBe(0);
 });
-test("exact serialized wire accounting, UTF-8 and inclusive boundary", async () => {
+posixOnly("exact serialized wire accounting, UTF-8 and inclusive boundary", async () => {
  for (const value of [null,true,false,-0,1e100,[],{}, {a:"\b\t\n\f\r\u0000\"\\é한😀\ud800\udfff"}]) {
   const wire = JSON.stringify(value);
   expect(await boundedLocal(process.execPath,counter,wire)).toBe(Buffer.byteLength(wire));

@@ -1,7 +1,8 @@
 import { test, expect } from "bun:test";
+import { posixOnly } from "./source-transfer-platform";
 import { boundedLocal, receiveSource, deliverSource } from "../src/source-transfer";
 
-test("reviewer wide-object reproduction bounds explicit key-array allocation", async () => {
+posixOnly("reviewer wide-object reproduction bounds explicit key-array allocation", async () => {
  const wide: Record<string, number> = {};
  for (let i = 0; i < 100_000; i++) wide[`k${i}`] = 0;
  const ownKeys = Reflect.ownKeys;
@@ -22,7 +23,7 @@ test("reviewer wide-object reproduction bounds explicit key-array allocation", a
 });
 
 // A for-in-only repair must not silently accept keys JSON would omit.
-test("hidden and symbol properties remain refused without invoking accessors", async () => {
+posixOnly("hidden and symbol properties remain refused without invoking accessors", async () => {
  let invoked = 0;
  const hidden = Object.defineProperty({}, "hidden", { value: 1 });
  const symbol = { [Symbol("hidden")]: 1 };
