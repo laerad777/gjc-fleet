@@ -1381,15 +1381,23 @@ export class FleetStore {
 				demand(["never_started", "create_outcome_unknown_operator_confirmed"].includes(confirmation?.kind), "ARCHIVE_CREATE_UNKNOWN", "No session or create outcome requires explicit operator classification and reason");
 			}
 			for (const session of list?.result?.sessions ?? []) {
-				demand(session && typeof session.sessionId === "string" && session.sessionId.length > 0 &&
-					typeof session.live === "boolean" && session.locator &&
-					typeof session.locator.cwd === "string" && typeof session.locator.worktreeRoot === "string",
+				// Sessions started outside a git worktree legitimately report null/absent path fields;
+				// null/absent means "not provided", any other non-string (or empty) value is malformed.
+				const record = (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value);
+				const optionalPath = (value: unknown) => value === undefined || value === null || (typeof value === "string" && value.length > 0);
+				const locator = session?.locator;
+				demand(record(session) && typeof session.sessionId === "string" && session.sessionId.length > 0 &&
+					typeof session.live === "boolean" && (locator === undefined || locator === null || record(locator)) &&
+					optionalPath(session.cwd) && optionalPath(locator?.cwd) && optionalPath(locator?.worktreeRoot) && optionalPath(locator?.stateRoot),
 					"ARCHIVE_EVIDENCE", "Incomplete session identity or liveness");
-				const paths = [session.cwd, ...Object.values(session.locator)].filter((path): path is string => typeof path === "string");
+				const paths = [session.cwd, ...Object.values(locator ?? {})].filter((path): path is string => typeof path === "string" && path.length > 0);
 				const matches = session.sessionId === task.sessionId || session.taskId === task.id ||
 					(task.attemptId && session.attemptId === task.attemptId) || paths.some((path: string) =>
 						path === workspace?.path || path.includes(task.id) || (!!task.attemptId && path.includes(task.attemptId)));
 				demand(!(matches && session.live), "ARCHIVE_LIVE_SESSION", "Original task or attempt session is still live");
+				// A live session with no locating path could be running inside the task workspace under an
+				// unrecorded id; a differing sessionId does not prove it unrelated.
+				demand(!(session.live && paths.length === 0), "ARCHIVE_EVIDENCE", "Live session without any locating path cannot be proven unrelated");
 			}
 			task.archivedFrom = { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}),
 				...(task.result !== undefined ? { result: task.result } : {}) };
