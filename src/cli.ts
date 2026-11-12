@@ -6,7 +6,7 @@ import { FleetStore } from "./store";
 import { digest } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
-import { submitPlacement } from "./index";
+import { submitPlacement, reconsiderQueue } from "./index";
 
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
 Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--local-node-id ID] [--read-only] COMMAND
@@ -17,6 +17,7 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   node unregister ID            archive and remove disabled inventory only; refuses live/approval tasks
                                 preserves task history and unknown/held effects; no replay, release or remote fence
   submit TASK.json              validate, deduplicate and admit onto a node with measured headroom
+  queue reconsider [LIMIT]      reconsider at most 10 (maximum 100) unattempted queued tasks and start
   start TASK_ID                 prepare exact input, create then send once
   tasks | show TASK_ID           durable local state, no remote mutation
   poll TASK_ID                  public exact-turn observation and questions
@@ -256,6 +257,15 @@ export async function cli(argv: string[]): Promise<number> {
 		const fleet = new Fleet(store, { localNodeId });
 		let value: unknown;
 		switch (command) {
+			case "queue": {
+				if (first !== "reconsider" || args.length > 3) throw new Error("usage_queue_reconsider_LIMIT");
+				const { sampleResourcesOnce } = await import("./dashboard");
+				value = (await reconsiderQueue(fleet, async () => resourcesFile
+					? new Map(Object.entries(await json(resourcesFile)))
+					: sampleResourcesOnce(store.nodes().filter(node => node.enabled && !node.draining)),
+					{ localNodeId, limit: second === undefined ? 10 : Number(second) })).map(summary);
+				break;
+			}
 			case "node":
 				if (first === "add") {
 					store.putNode(await json(second));

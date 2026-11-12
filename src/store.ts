@@ -763,11 +763,19 @@ export class FleetStore {
 		taskId: string,
 		resources?: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy },
 	): TaskRecord {
+		return this.reserveInternal(taskId, resources);
+	}
+	private reserveInternal(
+		taskId: string,
+		resources?: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy },
+		eligible?: (task: TaskRecord) => boolean,
+	): TaskRecord {
 		const start = this.clock();
 		let outcome: "reserved" | "rejected" | "failed" | undefined;
 		try {
 			const result = this.transaction("reserve", taskId, () => {
 				const task = this.requireTask(taskId);
+				if (eligible && !eligible(task)) return task;
 				if (task.attemptId) return task;
 				this.assertDispatchEnabled();
 				const origin = this.enqueueOrigins.get(taskId);
@@ -837,6 +845,17 @@ export class FleetStore {
 			if (outcome) this.duration("admission", outcome, start);
 			else this.durationNoops++;
 		}
+	}
+	/** Atomic eligibility check and reservation; only the winning caller receives the attempt. */
+	reserveQueued(taskId: string, resources: { samples: ReadonlyMap<string, ResourceSample> }): TaskRecord | undefined {
+		let selected = false;
+		const result = this.reserveInternal(taskId, resources, task => {
+			if (task.phase !== "queued" || task.attemptId || task.sessionId || task.held ||
+				this.db.query("SELECT 1 FROM operations WHERE task_id=? LIMIT 1").get(taskId)) return false;
+			selected = true;
+			return true;
+		});
+		return selected ? result : undefined;
 	}
 	beginOperation(taskId: string, kind: string, payload: Json): OperationIntent {
 		return this.operation(taskId, kind, payload, false)!;

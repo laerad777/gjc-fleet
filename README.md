@@ -70,12 +70,15 @@ bun src/cli.ts node drain local
 ```sh
 bun src/cli.ts --local-node-id local submit .local/task.json
 bun src/cli.ts --local-node-id local start TASK_ID
+bun src/cli.ts --local-node-id local queue reconsider 10
 bun src/cli.ts show TASK_ID
 bun src/cli.ts poll TASK_ID
 bun src/cli.ts events TASK_ID
 bun src/cli.ts --local-node-id local result TASK_ID .local/test-argv.json
 bun src/cli.ts stop TASK_ID
 ```
+
+`queue reconsider [LIMIT]` explicitly re-evaluates a snapshot of unattempted queued tasks (default 10, maximum 100). It measures resources again for each candidate, repeats submit's readiness checks and resource admission, and starts only reservations won by this caller. Missing/stale samples fail closed; `--resources` is subject to the same freshness checks. Task IDs, request keys and input digests are retained. Every selection is audited, and the pass stops after a start returns `blocked_unknown`. The library export is `reconsiderQueue(fleet, asyncSampleProvider, { localNodeId, limit })`; callers must supply fresh node samples, not a policy override. Repeated passes never replay existing attempts. Dashboard observation remains read-only: watching or refreshing a page does not authorize starting queued work.
 
 `test-argv.json`은 예를 들어 `["bun","test"]`처럼 직접 승인한 명령 배열입니다. shell 문자열로 실행하지 않습니다. 실행 종료가 입증되기 전에는 결과 테스트를 실행하지 않습니다. 결과에는 실제 argv, 종료 코드, 출력과 해시, 변경 파일 바이트와 해시, 패치가 포함됩니다. `not_run`은 테스트 성공이 아닙니다. 결과를 자동 적용하거나 실행하지 않습니다.
 

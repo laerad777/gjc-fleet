@@ -24,6 +24,33 @@ export async function submitPlacement(
 	return { report, task: fleet.submit(input, { samples, policy: resources.policy }) };
 }
 export { preflightPlacement, probePlacementSource, reservePlacement } from "./placement-preflight";
+/** A bounded snapshot pass. Fresh samples and readiness are checked again for each candidate. */
+export async function reconsiderQueue(
+	fleet: Fleet,
+	sample: () => Promise<ReadonlyMap<string, ResourceSample>>,
+	options: PreflightOptions & { limit?: number } = {},
+) {
+	const limit = options.limit ?? 10;
+	if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("queue_limit_1_to_100");
+	const store = fleet.store;
+	const candidates = store.tasks().filter(task => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held).slice(0, limit);
+	const results = [];
+	for (const candidate of candidates) {
+		const samples = await sample();
+		const report = await preflightPlacement(candidate.input, store.nodes(), store.tasks(), {
+			samples, held: store.heldCharges(), now: Date.now(),
+		}, options);
+		if (digest(Object.fromEntries(store.nodes().map(node => [node.id, digest(node)]))) !== digest(report.nodeDigests))
+			throw new Error("placement_changed_during_preflight");
+		const ready = new Set(report.nodes.filter(node => node.ready).map(node => node.nodeId));
+		const task = store.reserveQueued(candidate.id, { samples: new Map([...samples].filter(([id]) => ready.has(id))) });
+		if (!task) continue;
+		const result = task.attemptId ? await fleet.start(task.id) : task;
+		results.push(result);
+		if (result.phase === "blocked_unknown") break;
+	}
+	return results;
+}
 export type { PreflightOptions, PlacementReport, NodeReadiness, ReadinessCheck, PlacementStore } from "./placement-preflight";
 export { ClawhipControl, controlBinding, validateControlCommand, clawhipControlCli } from "./clawhip-control";
 export type { ControlBinding, ControlCommand, ControlPolicy, ControlExecutor, ControlReceipt } from "./clawhip-control";

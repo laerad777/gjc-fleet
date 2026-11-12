@@ -10,9 +10,70 @@ import { getDashboardState } from "../src/dashboard";
 import { repositoryFixture } from "./fixtures/coordinator";
 import type { NodeConfig } from "../src/contracts";
 import { headroom } from "./admission-fixture";
+import { reconsiderQueue } from "../src/index";
 
 // Controlled Coordinator and real disposable Git/SQLite/subprocesses; not provider or remote-host proof.
 const cleanups: (() => Promise<void>)[] = [];
+test("queue excludes stale and missing samples and stops fan-out on unknown start", async () => {
+ const f = await fixture();
+ const tasks = ["first", "second"].map(key => f.fleet.submit({ ...f.task.input, key }, { samples: new Map() }));
+ const samples = headroom([f.node.id], 10).samples;
+ samples.get(f.node.id)!.disks![0]!.path = f.node.workspaceRoot;
+ samples.get(f.node.id)!.at = 0;
+ await reconsiderQueue(f.fleet, async () => samples, { localNodeId: f.node.id });
+ expect(tasks.every(task => !f.store.task(task.id)!.attemptId)).toBe(true);
+ await reconsiderQueue(f.fleet, async () => new Map(), { localNodeId: f.node.id });
+ expect(tasks.every(task => !f.store.task(task.id)!.attemptId)).toBe(true);
+ // Preflight is explicitly local, but this Fleet lacks local execution authority.
+ const noExecutionRoute = new Fleet(f.store);
+ samples.get(f.node.id)!.at = Date.now();
+ const results = await reconsiderQueue(noExecutionRoute, async () => samples, { localNodeId: f.node.id });
+ expect(results).toHaveLength(1);
+ expect(results[0]!.phase).toBe("blocked_unknown");
+ expect(tasks.filter(task => f.store.task(task.id)!.phase === "queued")).toHaveLength(1);
+ await expect(reconsiderQueue(f.fleet, async () => samples, { limit: 101 })).rejects.toThrow("queue_limit");
+});
+test("queue recovers cpu_busy without replacing identity; concurrent passes reserve once", async () => {
+ const f = await fixture();
+ const fresh = () => {
+  const samples = headroom([f.node.id], 10).samples;
+  samples.get(f.node.id)!.disks![0]!.path = f.node.workspaceRoot;
+  return samples;
+ };
+ const busy = fresh();
+ busy.get(f.node.id)!.cpuPct = 100;
+ const queued = f.fleet.submit({ ...f.task.input, key: "queued-recovery" }, { samples: busy });
+ expect(queued.phase).toBe("queued");
+ const before = f.store.task(f.task.id);
+ await reconsiderQueue(f.fleet, async () => busy, { localNodeId: f.node.id });
+ expect(f.store.task(queued.id)?.attemptId).toBeUndefined();
+ const resourcesFile = join(f.dir, "queue-resources.json");
+ await writeFile(resourcesFile, JSON.stringify(Object.fromEntries(busy)));
+ const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"),
+  "--db", f.db, "--local-node-id", f.node.id, "--resources", resourcesFile, "queue", "reconsider", "1"],
+  { stdout: "pipe", stderr: "pipe" });
+ const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+ expect(stderr).toBe("");
+ expect(exit).toBe(0);
+ expect(JSON.parse(stdout)[0].id).toBe(queued.id);
+ expect(JSON.parse(stdout)[0].phase).toBe("queued");
+ const other = new FleetStore(f.db);
+ try {
+  await Promise.all([f.fleet, new Fleet(other, { localNodeId: f.node.id })].map(fleet =>
+   reconsiderQueue(fleet, async () => fresh(), { localNodeId: f.node.id })));
+ } finally { other.close(); }
+ const recovered = f.store.task(queued.id)!;
+ expect(recovered.attemptId).toBeTruthy();
+ expect(recovered.id).toBe(queued.id);
+ expect(recovered.input.key).toBe(queued.input.key);
+ expect(recovered.inputDigest).toBe(queued.inputDigest);
+ expect(f.store.task(f.task.id)).toEqual(before);
+ const db = new Database(f.db, { readonly: true });
+ try {
+  expect(db.query("SELECT count(*) AS n FROM audit WHERE task_id=? AND kind='reserved'").get(queued.id)).toEqual({ n: 1 });
+  expect((db.query("SELECT count(*) AS n FROM audit WHERE task_id=? AND kind='selection'").get(queued.id) as any).n).toBe(4);
+ } finally { db.close(); }
+});
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture(sdk = false) {
  const repo = await repositoryFixture("fleet-recovery-regression-");
