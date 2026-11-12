@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, realpath, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run } from "../../src/workspace";
@@ -220,7 +220,12 @@ if (import.meta.main) {
 					default:
 						throw new Error("unsupported_controlled_tool");
 				}
-				await writeFile(statePath, JSON.stringify(state));
+				// Atomic replace: concurrent fixture processes (one per RPC connection) read this file while
+				// another writes it. An in-place write lets a reader see a truncated file and fail the call
+				// with a spurious transport error; a per-process temporary file renamed over it never does.
+				const temporary = `${statePath}.${process.pid}.${request.id}.tmp`;
+				await writeFile(temporary, JSON.stringify(state));
+				await rename(temporary, statePath);
 				if (
 					state.hangMs &&
 					((state.hang === "start" && name.endsWith("start_session")) ||

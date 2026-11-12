@@ -6,6 +6,7 @@
 // main's suites, and the real CLI as a separate process. No live service.
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NodeConfig, TaskInput, TaskRecord } from "../src/contracts";
@@ -155,69 +156,90 @@ describe("structured node refusal of a run's prepare", () => {
 		// The read-only placement probe passes (it does not read checkout filters); prepare refuses before send.
 		expect(await w.actions()).toEqual(["placement-preflight", "prepare"]);
 		expect(w.store.getOperation(w.taskId(), "operator-run")!.receipt).toBeUndefined();
-		// The CLI re-invocation reuses the reserved task: no new measurement or reservation (S1 outcome).
+		// The CLI re-invocation reuses the reserved task (no new measurement or reservation) and, exactly like
+		// start, re-checks the retained refusal by preflight only; the cause persists, so it stays retained.
+		expect(w.store.retainedPreparationRefusal(w.taskId())).toBeDefined();
 		const again = await cli(w.db, "run", w.file);
-		expect(again.exit).toBe(3);
-		expect(again.last).toMatchObject({ phase: "blocked_unknown", reused: true, exit: 3, outcome: "blocked_unknown" });
-		expect(await w.actions()).toEqual(["placement-preflight", "prepare"]);
+		expectErrorRow(again, REFUSAL);
+		expect(w.task()).toMatchObject({ phase: "dispatching", held: true, reason: "preparation_refusal_retained:still_refused" });
+		expect(await w.actions()).toEqual(["placement-preflight", "prepare", "preflight"]);
 		expect(w.store.tasks()).toHaveLength(1);
 		expect(w.events("reserved")).toHaveLength(1);
 	}, 60000);
 
-	// STACK.md S1: the reviewed retained-refusal predicate admits exactly one operation row on the attempt,
-	// and a run's `operator-run` claim is a second row. A run-started refusal is therefore never re-evaluated
-	// by preflight; the next start takes main's no-replay path. Pinned here as the safe observed behaviour.
-	test("S1: CLI run re-invocation after a run-started refusal: no preflight, no second prepare or reservation; blocked_unknown (exit 3), archivable", async () => {
+	// Stack-3 (STACK.md S1 fixed): a run's own unreceipted `operator-run` claim is its start lease, not an
+	// effect, so a run-started proven before_send refusal is retained exactly like a start-started one, and a
+	// later run re-checks it by preflight, clears it to a fresh attempt and prepares, exactly as start does.
+	test("run re-invocation after a run-started refusal, cause removed: preflight -> clear -> fresh attempt -> prepare, as start; no second reservation (exit 0)", async () => {
 		const w = await refusalWorld("run-rerun");
 		const refused = await refusedRun(w);
-		expect(w.store.retainedPreparationRefusal(refused.id)).toBeUndefined();
+		const retained = w.store.retainedPreparationRefusal(refused.id)!;
+		expect(retained).toMatchObject({ kind: "prepare", attemptId: refused.attemptId });
+		const oldRun = w.store.getOperation(refused.id, "operator-run")!;
 		const again = await cli(w.db, "run", w.file);
-		expect(again.exit).toBe(3);
+		expect(again.exit).toBe(0);
 		expect(again.stderr).toBe("");
 		expect(again.lines).toHaveLength(1);
-		expect(again.last).toMatchObject({ taskId: refused.id, phase: "blocked_unknown", reused: true, exit: 3, outcome: "blocked_unknown" });
-		expect(w.task()).toMatchObject({ phase: "blocked_unknown", held: true, attemptId: refused.attemptId, reason: "preparation_inflight_or_unknown_no_replay" });
-		expect(await w.actions()).toEqual(["prepare"]);
-		expect(w.events("preparation_reevaluation")).toHaveLength(0);
-		expect(w.events("preparation_refusal_cleared")).toHaveLength(0);
+		const task = w.task();
+		expect(task.attemptId).not.toBe(refused.attemptId);
+		expect(task).toMatchObject({ phase: "active", held: true, sessionId: "controlled-session", turnId: "controlled-turn", workspace: { attemptId: task.attemptId } });
+		expect(task.reason).toBeUndefined();
+		const run = w.store.getOperation(refused.id, "operator-run")!;
+		expect(run).toMatchObject({ attemptId: task.attemptId, receipt: { phase: "active", sessionId: "controlled-session", turnId: "controlled-turn" } });
+		expect((run as any).lease).toBeUndefined();
+		expect(again.last).toMatchObject({ taskId: refused.id, phase: "active", sessionId: "controlled-session", reused: true, operationId: run.id, exit: 0, outcome: "ok" });
+		expect(await w.dispatches()).toEqual([`prepare ${refused.attemptId}`, `preflight ${refused.attemptId}`, `prepare ${task.attemptId}`]);
+		expect(w.events("preparation_refusal_cleared").map((e) => e.data)).toMatchObject([{
+			previousAttemptId: refused.attemptId, attemptId: task.attemptId, operationId: retained.id, code: REFUSAL,
+			certainty: "before_send", preflight: "passed", operatorRun: { previousOperationId: oldRun.id, operationId: run.id },
+		}]);
+		expect(w.events("unknown")).toHaveLength(0);
 		expect(w.events("reserved")).toHaveLength(1);
 		expect(w.charges()).toBe(1);
-		// Stable: a third run (and run --wait) reports the same held outcome and sends nothing.
-		const third = await cli(w.db, "run", w.file, "--wait");
-		expect(third.exit).toBe(3);
-		expect(third.lines).toHaveLength(1);
-		expect(await w.actions()).toEqual(["prepare"]);
-		// Operator release through the normal archive flow; afterwards run reports archived (4), never runs.
-		const archived = await new Fleet(w.store).archive(refused.id, { noSessionConfirmation: { kind: "never_started", reason: "prepare refused before send" } });
-		expect(archived).toMatchObject({ phase: "archived", held: false });
-		expect(w.charges()).toBe(0);
-		const after = await cli(w.db, "run", w.file);
-		expect(after.exit).toBe(4);
-		expect(after.last).toMatchObject({ taskId: refused.id, phase: "archived", exit: 4, outcome: "failed" });
-		expect(await w.actions()).toEqual(["prepare"]);
-		expect(await w.coordinatorCalls()).toBe(0);
+		expect(await w.coordinatorCalls()).toBe(2);
+		// The refused attempt's claims stay as recorded: the refusal receipt is immutable, the old run claim unleased.
+		const raw = (id: string) => JSON.parse(((w.store as any).db.query("SELECT data FROM operations WHERE id=?").get(id) as any).data);
+		expect(raw(retained.id)).toEqual(retained);
+		expect(raw(oldRun.id)).toEqual(oldRun);
+		// Stable: a third run reports the acknowledged start and sends nothing.
+		const third = await cli(w.db, "run", w.file);
+		expect(third.exit).toBe(0);
+		expect(third.last).toMatchObject({ phase: "active", reused: true, operationId: run.id, exit: 0, outcome: "ok" });
+		expect(await w.dispatches()).toHaveLength(3);
+		expect(await w.coordinatorCalls()).toBe(2);
+		expect(w.charges()).toBe(1);
 	}, 90000);
 
-	test("S1: a run-started refusal is not archivable while dispatching (not a retained refusal); nothing released", async () => {
+	test("a run-started refusal is a retained refusal: archivable while dispatching (stack-1 release route), released once; run then reports archived (4) and sends nothing", async () => {
 		const w = await refusalWorld("run-archive-dispatching");
 		const refused = await refusedRun(w);
-		const error = await caught(new Fleet(w.store).archive(refused.id, { noSessionConfirmation: { kind: "never_started", reason: "x" } }));
-		expect(error.code).toBe("ARCHIVE_PHASE");
-		expect(w.task()).toMatchObject({ phase: "dispatching", held: true });
-		expect(w.charges()).toBe(1);
+		const archived = await new Fleet(w.store).archive(refused.id, { noSessionConfirmation: { kind: "never_started", reason: "refused before send" } });
+		expect(archived).toMatchObject({ phase: "archived", held: false, archivedFrom: { phase: "dispatching" } });
+		expect(w.charges()).toBe(0);
+		expect(w.events("released")).toHaveLength(1);
+		const r = await cli(w.db, "run", w.file);
+		expect(r.exit).toBe(4);
+		expect(r.last).toMatchObject({ taskId: refused.id, phase: "archived", exit: 4, outcome: "failed" });
+		expect(await w.actions()).toEqual(["prepare"]);
+		expect(await w.coordinatorCalls()).toBe(0);
+		expect(w.events("released")).toHaveLength(1);
 	}, 60000);
 
-	test("S1: a start-retained refusal followed by CLI run: run's claim ends retention; no preflight, no replay, no second reservation (exit 3)", async () => {
+	test("a start-retained refusal followed by CLI run: run re-checks it exactly as start (preflight -> clear -> fresh attempt -> prepare); no second reservation (exit 0)", async () => {
 		const w = await refusalWorld("start-then-run");
 		await w.breakSource();
 		expect((await caught(new Fleet(w.store).start(w.taskId()))).code).toBe(REFUSAL);
 		await w.fixSource();
+		const refusedAttempt = w.task().attemptId;
 		expect(w.store.retainedPreparationRefusal(w.taskId())).toBeDefined();
 		const r = await cli(w.db, "run", w.file);
-		expect(r.exit).toBe(3);
-		expect(r.last).toMatchObject({ phase: "blocked_unknown", exit: 3, outcome: "blocked_unknown", reused: true });
-		expect(await w.actions()).toEqual(["prepare"]);
-		expect(w.events("preparation_refusal_cleared")).toHaveLength(0);
+		expect(r.exit).toBe(0);
+		expect(r.last).toMatchObject({ phase: "active", exit: 0, outcome: "ok", reused: true });
+		const task = w.task();
+		expect(task.attemptId).not.toBe(refusedAttempt);
+		expect(await w.dispatches()).toEqual([`prepare ${refusedAttempt}`, `preflight ${refusedAttempt}`, `prepare ${task.attemptId}`]);
+		expect(w.events("preparation_refusal_cleared")).toHaveLength(1);
+		expect(w.store.getOperation(task.id, "operator-run")).toMatchObject({ attemptId: task.attemptId, receipt: { phase: "active" } });
 		expect(w.events("reserved")).toHaveLength(1);
 		expect(w.charges()).toBe(1);
 	}, 60000);
@@ -293,6 +315,370 @@ describe("structured node refusal of a run's prepare", () => {
 		expect(await w.actions()).toEqual(["prepare"]);
 		expect(await w.coordinatorCalls()).toBe(0);
 	}, 60000);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Stack-3: `run` and `start` compose with a retained before_send refusal (STACK.md S1 fixed).
+// Deaths are real SIGKILLs: of the CLI while the recording shim holds a node request, or of a child
+// running the real runTask that kills itself right after (or inside) a named store step.
+// ---------------------------------------------------------------------------------------------
+const srcDir = resolve(root, "src");
+/** The refusal world with a shim that can hold (`block-<action>`) or fail (`fail-<action>`) a node request. */
+async function holdingWorld(key: string) {
+	const w = await refusalWorld(key);
+	const file = (name: string) => join(w.dir, name);
+	await writeFile(file("helper.ts"), `import {appendFileSync,existsSync,rmSync,writeFileSync} from 'node:fs';
+const input=await Bun.stdin.text();let action='?';let attempt='?';try{const r=JSON.parse(input);action=String(r.action);attempt=String(r.input?.attemptId??r.identity?.attemptId)}catch{}
+const block=${JSON.stringify(file("block-"))}+action;const held=existsSync(block);const pidFile=block+'.'+process.pid+'.pid';
+if(held)writeFileSync(pidFile,'');
+appendFileSync(${JSON.stringify(file("dispatches"))},action+' '+attempt+'\\n');
+if(held){while(existsSync(block))await Bun.sleep(20);rmSync(pidFile);}
+if(existsSync(${JSON.stringify(file("fail-"))}+action))process.exit(70);
+const child=Bun.spawn([process.execPath,${JSON.stringify(helperTs)},${JSON.stringify(file("config.json"))}],{stdin:new Blob([input]),stdout:'inherit',stderr:'inherit'});process.exitCode=await child.exited;`);
+	// A held shim is SIGKILLed, never released: the held request is never delivered to the real helper.
+	const killHeld = async () => {
+		for (const name of await Array.fromAsync(new Bun.Glob("block-*.pid").scan({ cwd: w.dir }))) {
+			try { process.kill(Number(name.split(".").at(-2)), "SIGKILL"); } catch { /* already gone */ }
+		}
+	};
+	cleanups.push(killHeld);
+	const script = file("run-death.ts");
+	await writeFile(script, `import { Fleet } from ${JSON.stringify(join(srcDir, "fleet.ts"))};
+import { FleetStore } from ${JSON.stringify(join(srcDir, "store.ts"))};
+import { runTask } from ${JSON.stringify(join(srcDir, "operator-commands.ts"))};
+const [db, inputFile, point] = process.argv.slice(2);
+const die = () => process.kill(process.pid, "SIGKILL");
+const P = FleetStore.prototype as any;
+const after = (name: string, when: (...a: any[]) => boolean = () => true) => {
+	const original = P[name];
+	P[name] = function (...a: any[]) { const r = original.apply(this, a); if (when(...a, r)) die(); return r; };
+};
+if (point === "lease") after("leaseOperatorRun", (...a) => a.at(-1) === true);
+else if (point === "renew-uncommitted") {
+	const audit = P.audit;
+	P.audit = function (kind: string, ...a: any[]) { if (kind === "preparation_refusal_cleared") die(); return audit.call(this, kind, ...a); };
+} else if (point === "renew-committed") after("renewRefusedPreparation");
+else if (point === "prepare-claimed") after("claimOperation", (_id, kind) => kind === "prepare");
+else if (point === "workspace") after("setWorkspace");
+else throw new Error("unknown_death_point");
+const store = new FleetStore(db);
+await runTask(new Fleet(store), await Bun.file(inputFile).json(), { sample: async () => { throw new Error("no_measurement"); } });
+console.log("SURVIVED");`);
+	return {
+		...w,
+		block: (action: string) => writeFile(file("block-" + action), ""),
+		fail: (action: string) => writeFile(file("fail-" + action), ""),
+		unfail: (action: string) => rm(file("fail-" + action), { force: true }),
+		killHeld,
+		/** Wait until the shim recorded `count` node requests. */
+		async dispatched(count: number) {
+			for (let i = 0; i < 1500; i++) {
+				if ((await w.dispatches()).length >= count) return;
+				await Bun.sleep(20);
+			}
+			throw new Error("dispatch_not_observed");
+		},
+		/** The real runTask in its own process, SIGKILLed by itself at `point`. */
+		async dieAt(point: string) {
+			const child = Bun.spawn([process.execPath, script, w.db, w.file, point], { cwd: root, stdout: "pipe", stderr: "pipe" });
+			const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+			expect({ signal: child.signalCode, stdout, stderr }).toEqual({ signal: "SIGKILL", stdout: "", stderr: "" });
+		},
+		/** The real CLI run, SIGKILLed once the shim holds its `count`-th node request. */
+		async killCliAt(action: string, count: number) {
+			await this.block(action);
+			const child = Bun.spawn([process.execPath, cliPath, "--db", w.db, "run", w.file], { cwd: root, stdout: "pipe", stderr: "pipe" });
+			await this.dispatched(count);
+			child.kill("SIGKILL");
+			await child.exited;
+			expect(child.signalCode).toBe("SIGKILL");
+			await killHeld();
+			await rm(file("block-" + action), { force: true });
+		},
+	};
+}
+/** Invariants of every re-run: one task, one reservation, one held charge, the refused claim immutable. */
+function expectOneReservation(w: RefusalWorld) {
+	expect(w.store.tasks()).toHaveLength(1);
+	expect(w.events("reserved")).toHaveLength(1);
+	expect(w.charges()).toBe(1);
+}
+function expectStarted(w: RefusalWorld, r: Awaited<ReturnType<typeof cli>>, refusedAttempt: string) {
+	expect(r.exit).toBe(0);
+	expect(r.last).toMatchObject({ phase: "active", sessionId: "controlled-session", reused: true, exit: 0, outcome: "ok" });
+	const task = w.task();
+	expect(task.attemptId).not.toBe(refusedAttempt);
+	expect(task).toMatchObject({ phase: "active", held: true, workspace: { attemptId: task.attemptId } });
+	expect(w.events("preparation_refusal_cleared")).toMatchObject([{ data: { previousAttemptId: refusedAttempt, attemptId: task.attemptId } }]);
+	expect(w.events("unknown")).toHaveLength(0);
+	expectOneReservation(w);
+	return task;
+}
+
+describe("stack-3: run and start compose with a retained before_send refusal", () => {
+	test("cause persists: run re-checks by preflight only and stays refused and retained (exit 1, typed error row, reason still_refused, lease released), identical to start; cleared once fixed", async () => {
+		const w = await refusalWorld("run-still-refused");
+		const refused = await refusedRun(w);
+		await w.breakSource();
+		const again = await cli(w.db, "run", w.file);
+		expectErrorRow(again, REFUSAL);
+		expect(w.task()).toMatchObject({ phase: "dispatching", held: true, attemptId: refused.attemptId, reason: "preparation_refusal_retained:still_refused" });
+		expect(w.store.retainedPreparationRefusal(refused.id)).toBeDefined();
+		expect((w.store.getOperation(refused.id, "operator-run") as any).lease).toBeUndefined();
+		expect(w.events("preparation_reevaluation").map((e) => e.data)).toMatchObject([{ outcome: "still_refused", code: REFUSAL }]);
+		// Plain start on the same run-started refusal: the identical re-check and outcome.
+		expect((await caught(new Fleet(w.store).start(refused.id))).code).toBe(REFUSAL);
+		expect(w.task()).toMatchObject({ phase: "dispatching", held: true, attemptId: refused.attemptId, reason: "preparation_refusal_retained:still_refused" });
+		expect(await w.dispatches()).toEqual([`prepare ${refused.attemptId}`, `preflight ${refused.attemptId}`, `preflight ${refused.attemptId}`]);
+		expect(w.events("preparation_refusal_cleared")).toHaveLength(0);
+		expectOneReservation(w);
+		await w.fixSource();
+		const task = expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "preflight", "preflight", "prepare"]);
+		expect(task.reason).toBeUndefined();
+	}, 90000);
+
+	test("plain start clears a run-started refusal exactly as run does; the following run reports the acknowledged start (exit 0)", async () => {
+		const w = await refusalWorld("run-then-start");
+		const refused = await refusedRun(w);
+		const started = await new Fleet(w.store).start(refused.id);
+		expect(started).toMatchObject({ phase: "active", held: true });
+		expect(started.attemptId).not.toBe(refused.attemptId);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "prepare"]);
+		// start carries the (unleased, unreceipted) run claim to the fresh attempt; the next run reuses it.
+		const r = await cli(w.db, "run", w.file);
+		expectStarted(w, r, refused.attemptId!);
+		expect(r.last.operationId).toBe(w.store.getOperation(refused.id, "operator-run")!.id);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "prepare"]);
+	}, 90000);
+
+	test("preflight cannot run: exit 1 with the typed transport code, retained with reason preparation_refusal_retained:unavailable; nothing claimed; cleared once it can", async () => {
+		const w = await holdingWorld("run-preflight-unavailable");
+		const refused = await refusedRun(w);
+		await w.fail("preflight");
+		const again = await cli(w.db, "run", w.file);
+		expect(again.exit).toBe(1);
+		const code = again.last.error;
+		expect(code).toMatch(/^node_/);
+		expectErrorRow(again, code);
+		expect(w.task()).toMatchObject({ phase: "dispatching", held: true, attemptId: refused.attemptId, reason: "preparation_refusal_retained:unavailable" });
+		expect(w.events("preparation_reevaluation").map((e) => e.data)).toMatchObject([{ outcome: "unavailable", code }]);
+		expect(w.store.retainedPreparationRefusal(refused.id)).toBeDefined();
+		expect(await w.actions()).toEqual(["prepare", "preflight"]);
+		await w.unfail("preflight");
+		expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "preflight", "prepare"]);
+	}, 90000);
+
+	test("visible: show and tasks carry the retained refusal (typed code, attempt, certainty) for run- and start-started refusals; gone once cleared", async () => {
+		const w = await refusalWorld("run-visible");
+		const refused = await refusedRun(w);
+		const prepare = w.store.getOperation(refused.id, "prepare")!;
+		const indicator = { operationId: prepare.id, attemptId: refused.attemptId, code: REFUSAL, certainty: "before_send" };
+		const show = await cli(w.db, "show", refused.id);
+		expect(show.exit).toBe(0);
+		expect(show.last).toMatchObject({ id: refused.id, phase: "dispatching", held: true, preparationRefusal: indicator });
+		const listed = await cli(w.db, "--read-only", "tasks", "--phase", "dispatching");
+		expect(listed.last).toMatchObject([{ id: refused.id, preparationRefusal: indicator }]);
+		expect(await w.actions()).toEqual(["prepare"]);
+		expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect((await cli(w.db, "show", refused.id)).last.preparationRefusal).toBeUndefined();
+		// A start-started refusal is shown the same way.
+		const s = await refusalWorld("start-visible");
+		await s.breakSource();
+		expect((await caught(new Fleet(s.store).start(s.taskId()))).code).toBe(REFUSAL);
+		const shown = await cli(s.db, "show", s.taskId());
+		expect(shown.last.preparationRefusal).toEqual({ operationId: s.store.getOperation(s.taskId(), "prepare")!.id, attemptId: s.task().attemptId, code: REFUSAL, certainty: "before_send" });
+	}, 90000);
+
+	test("not a retained refusal: an operator-run claim with a receipt, or a second effect claim, on the refused attempt; such a task takes main's no-replay path", async () => {
+		const w = await refusalWorld("run-not-retained");
+		const refused = await refusedRun(w);
+		const run = w.store.getOperation(refused.id, "operator-run")!;
+		w.store.recordOperationReceipt(refused.id, "operator-run", run.id, { phase: "dispatching", sessionId: null, turnId: null });
+		expect(w.store.retainedPreparationRefusal(refused.id)).toBeUndefined();
+		const r = await cli(w.db, "run", w.file);
+		// A receipted run claim is reported from the durable, never acknowledged task (taskExit: not_started).
+		expect(r.exit).toBe(9);
+		expect(r.last).toMatchObject({ phase: "dispatching", reused: true, exit: 9, outcome: "not_started" });
+		expect(w.task().attemptId).toBe(refused.attemptId);
+		expect(await w.actions()).toEqual(["prepare"]);
+		const s = await refusalWorld("start-not-retained");
+		await s.breakSource();
+		expect((await caught(new Fleet(s.store).start(s.taskId()))).code).toBe(REFUSAL);
+		await s.fixSource();
+		s.store.claimOperation(s.taskId(), "approval-attach", { forged: true });
+		expect(s.store.retainedPreparationRefusal(s.taskId())).toBeUndefined();
+		const t = await cli(s.db, "run", s.file);
+		expect(t.exit).toBe(3);
+		expect(t.last).toMatchObject({ phase: "blocked_unknown", exit: 3, outcome: "blocked_unknown" });
+		expect(s.task().reason).toBe("preparation_inflight_or_unknown_no_replay");
+		expect(await s.actions()).toEqual(["prepare"]);
+	}, 90000);
+
+	// Kill at each step of the re-run (cause already removed), then one more CLI run.
+	test("kill after the run's lease is taken, before preflight: the next run takes over the dead lease and clears (exit 0)", async () => {
+		const w = await holdingWorld("kill-lease");
+		const refused = await refusedRun(w);
+		await w.dieAt("lease");
+		expect(await w.actions()).toEqual(["prepare"]);
+		expect(w.task()).toMatchObject({ phase: "dispatching", attemptId: refused.attemptId });
+		expect((w.store.getOperation(refused.id, "operator-run") as any).lease.pid).toBeGreaterThan(0);
+		expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "prepare"]);
+		expect(w.events("operator_run_lease").at(-1)!.data).toHaveProperty("replacedOwner");
+	}, 90000);
+
+	test("kill during preflight: nothing changed; the next run re-checks and clears (exit 0)", async () => {
+		const w = await holdingWorld("kill-preflight");
+		const refused = await refusedRun(w);
+		await w.killCliAt("preflight", 2);
+		expect(w.task()).toMatchObject({ phase: "dispatching", attemptId: refused.attemptId });
+		expect(w.store.retainedPreparationRefusal(refused.id)).toBeDefined();
+		expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "preflight", "prepare"]);
+	}, 90000);
+
+	test("kill inside the clearing transaction: rolled back, still retained on the old attempt; the next run re-checks and clears once (exit 0)", async () => {
+		const w = await holdingWorld("kill-renew-inside");
+		const refused = await refusedRun(w);
+		await w.dieAt("renew-uncommitted");
+		expect(w.task()).toMatchObject({ phase: "dispatching", attemptId: refused.attemptId });
+		expect(w.store.retainedPreparationRefusal(refused.id)).toBeDefined();
+		expect(w.events("preparation_refusal_cleared")).toHaveLength(0);
+		expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "preflight", "prepare"]);
+	}, 90000);
+
+	test("kill right after the clear committed: fresh attempt with the carried (dead) lease; the next run takes it over and prepares, no second preflight (exit 0)", async () => {
+		const w = await holdingWorld("kill-renew-committed");
+		const refused = await refusedRun(w);
+		await w.dieAt("renew-committed");
+		const renewed = w.task();
+		expect(renewed).toMatchObject({ phase: "preparing", held: true });
+		expect(renewed.attemptId).not.toBe(refused.attemptId);
+		expect(w.store.getOperation(refused.id, "operator-run")).toMatchObject({ attemptId: renewed.attemptId });
+		expect(w.store.getOperation(refused.id, "prepare")).toBeUndefined();
+		const task = expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect(task.attemptId).toBe(renewed.attemptId);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "prepare"]);
+	}, 90000);
+
+	test("kill right after the fresh prepare claim, before send: unknown, never replayed (exit 3, preparation_inflight_or_unknown_no_replay)", async () => {
+		const w = await holdingWorld("kill-prepare-claimed");
+		const refused = await refusedRun(w);
+		await w.dieAt("prepare-claimed");
+		const renewed = w.task();
+		expect(renewed.attemptId).not.toBe(refused.attemptId);
+		for (const _ of [1, 2]) {
+			const r = await cli(w.db, "run", w.file);
+			expect(r.exit).toBe(3);
+			expect(r.last).toMatchObject({ phase: "blocked_unknown", exit: 3, outcome: "blocked_unknown" });
+		}
+		expect(w.task()).toMatchObject({ phase: "blocked_unknown", held: true, attemptId: renewed.attemptId, reason: "preparation_inflight_or_unknown_no_replay" });
+		expect(await w.actions()).toEqual(["prepare", "preflight"]);
+		expect(await w.coordinatorCalls()).toBe(0);
+		expectOneReservation(w);
+	}, 90000);
+
+	test("kill while the fresh prepare is in flight: unknown, never replayed (exit 3); no preflight or prepare after it", async () => {
+		const w = await holdingWorld("kill-prepare-sent");
+		const refused = await refusedRun(w);
+		await w.killCliAt("prepare", 3);
+		const renewed = w.task();
+		expect(renewed.attemptId).not.toBe(refused.attemptId);
+		for (const _ of [1, 2]) expect((await cli(w.db, "run", w.file)).exit).toBe(3);
+		expect(w.task()).toMatchObject({ phase: "blocked_unknown", held: true, attemptId: renewed.attemptId, reason: "preparation_inflight_or_unknown_no_replay" });
+		expect(await w.dispatches()).toEqual([`prepare ${refused.attemptId}`, `preflight ${refused.attemptId}`, `prepare ${renewed.attemptId}`]);
+		expect(await w.coordinatorCalls()).toBe(0);
+		expectOneReservation(w);
+	}, 90000);
+
+	test("kill after the fresh workspace is recorded: the next run continues on that workspace (no second prepare or workspace) and starts (exit 0)", async () => {
+		const w = await holdingWorld("kill-workspace");
+		const refused = await refusedRun(w);
+		await w.dieAt("workspace");
+		const prepared = w.task();
+		expect(prepared.workspace).toMatchObject({ attemptId: prepared.attemptId });
+		const task = expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect(task.workspace).toEqual(prepared.workspace);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "prepare"]);
+		expect(await w.coordinatorCalls()).toBe(2);
+	}, 90000);
+
+	// Two concurrent `run` processes on one run-started refusal (cause removed).
+	test("two concurrent CLI runs, one held in preflight: the other sees the live lease (exit 7, nothing sent); the holder clears and starts (exit 0)", async () => {
+		const w = await holdingWorld("concurrent-held");
+		const refused = await refusedRun(w);
+		await w.block("preflight");
+		const first = Bun.spawn([process.execPath, cliPath, "--db", w.db, "run", w.file], { cwd: root, stdout: "pipe", stderr: "pipe" });
+		const firstOut = Promise.all([new Response(first.stdout).text(), first.exited]);
+		await w.dispatched(2);
+		const second = await cli(w.db, "run", w.file);
+		expect(second.exit).toBe(7);
+		expect(second.last).toMatchObject({ phase: "dispatching", reused: true, exit: 7, outcome: "in_progress" });
+		expect(await w.actions()).toEqual(["prepare", "preflight"]);
+		await rm(join(w.dir, "block-preflight"));
+		const [stdout, exit] = await firstOut;
+		expect(exit).toBe(0);
+		expect(JSON.parse(stdout.trim())).toMatchObject({ phase: "active", exit: 0, outcome: "ok" });
+		expectStarted(w, await cli(w.db, "run", w.file), refused.attemptId!);
+		expect(await w.actions()).toEqual(["prepare", "preflight", "prepare"]);
+		expect(await w.coordinatorCalls()).toBe(2);
+	}, 90000);
+
+	test("two concurrent CLI runs started together (3 rounds): exits only 0/7, exactly one preflight, one clear, one fresh prepare, one session, one reservation", async () => {
+		for (const round of [1, 2, 3]) {
+			const w = await refusalWorld(`concurrent-race-${round}`);
+			const refused = await refusedRun(w);
+			const [a, b] = await Promise.all([cli(w.db, "run", w.file), cli(w.db, "run", w.file)]);
+			const exits = [a.exit, b.exit].sort();
+			expect([[0, 0], [0, 7]]).toContainEqual(exits);
+			expect(a.stderr + b.stderr).toBe("");
+			expectStarted(w, a.exit === 0 ? a : b, refused.attemptId!);
+			expect(await w.actions()).toEqual(["prepare", "preflight", "prepare"]);
+			expect(await w.coordinatorCalls()).toBe(2);
+		}
+	}, 180000);
+
+	test("a run whose attempt was cleared by another live run between its read and its claim or lease re-binds to the fresh attempt and reports in_progress (7); nothing sent", async () => {
+		for (const step of ["claimOperation", "leaseOperatorRun"] as const) {
+			const w = await refusalWorld(`rebind-${step}`);
+			const refused = await refusedRun(w);
+			const retained = w.store.retainedPreparationRefusal(refused.id)!;
+			const oldRun = w.store.getOperation(refused.id, "operator-run")!;
+			// Another live run (this pid, another owner) holds the lease and clears the attempt at exactly this step.
+			const other = new FleetStore(w.db);
+			cleanups.push(() => other.close());
+			const mine = new FleetStore(w.db);
+			cleanups.push(() => mine.close());
+			const original = (mine as any)[step].bind(mine);
+			let raced = false;
+			(mine as any)[step] = (...args: any[]) => {
+				if (!raced && args[1] === (step === "claimOperation" ? "operator-run" : oldRun.id)) {
+					raced = true;
+					expect(other.leaseOperatorRun(refused.id, oldRun.id, { owner: "other-run", pid: process.pid, host: hostname(), expiresAt: Date.now() + 60000 }, () => false)).toBe(true);
+					other.renewRefusedPreparation(refused.id, retained.id);
+				}
+				return original(...args);
+			};
+			const result = await runTask(new Fleet(mine), w.input, { sample: noSample });
+			expect(raced).toBe(true);
+			expect(result.code).toBe(7);
+			const task = w.task();
+			expect(task.attemptId).not.toBe(refused.attemptId);
+			expect(result.operationId).toBe(w.store.getOperation(refused.id, "operator-run")!.id);
+			expect((w.store.getOperation(refused.id, "operator-run") as any).lease.owner).toBe("other-run");
+			expect(await w.actions()).toEqual(["prepare"]);
+			expectOneReservation(w);
+		}
+	}, 90000);
+
+	test("exit table: row 1 is the single source for a proven before_send refusal of a run (no new row; codes 0..9 unchanged)", () => {
+		expect(exitCodes.map((r) => r.code)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		expect(exitCodes[1].meaning).toContain("proven before_send node refusal of prepare");
+		expect(exitCodes[1].meaning).toContain("preparation_refusal_retained");
+	});
 });
 
 // ---------------------------------------------------------------------------------------------

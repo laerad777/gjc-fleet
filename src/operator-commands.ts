@@ -1,8 +1,8 @@
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
-import type { TaskInput, TaskRecord, Phase, OperationLease } from "./contracts";
+import type { TaskInput, TaskRecord, Phase, OperationIntent, OperationLease } from "./contracts";
 import type { Fleet } from "./fleet";
-import type { FleetStore } from "./store";
+import { operatorRunPayload, type FleetStore } from "./store";
 import type { ResourceSample } from "./admission";
 import { submitPlacement } from "./index";
 import { digest, FleetError } from "./core";
@@ -15,7 +15,7 @@ import { digest, FleetError } from "./core";
  */
 export const exitCodes = [
 	{ code: 0, outcome: "ok", rank: 9, meaning: "started and acknowledged (turn recorded); with --wait or watch: authoritatively settled successful execution (not artifact verification); watch --all-active also exits 0 with an empty summary when no task was active, because only tasks seen active are watched (an already blocked_unknown task is not reported)" },
-	{ code: 1, outcome: "error", rank: null, meaning: "usage, validation or unhandled error (JSON on stderr); once the global options parse, every error of run or watch --all-active (including --read-only refusal) also prints {ok:false,error,exit:1,outcome:\"error\"} as the last stdout line" },
+	{ code: 1, outcome: "error", rank: null, meaning: "usage, validation or unhandled error (JSON on stderr); once the global options parse, every error of run or watch --all-active (including --read-only refusal) also prints {ok:false,error,exit:1,outcome:\"error\"} as the last stdout line; a proven before_send node refusal of prepare is such an error with its typed node_refused code: the attempt stays held as a retained refusal (tasks/show preparationRefusal), and the next run, like start, re-checks it by side-effect-free preflight only (still refused or unavailable: error again, reason preparation_refusal_retained:*) or, once passed, prepares a fresh attempt" },
 	{ code: 2, outcome: "queued", rank: 8, meaning: "queued: no eligible node with measured headroom" },
 	{ code: 3, outcome: "blocked_unknown", rank: 1, meaning: "blocked_unknown: a dispatch or observation outcome is unknown; held, never replayed" },
 	{ code: 4, outcome: "failed", rank: 3, meaning: "failed, cancelled or archived (terminal without success; an archived task is reported, never run or started again)" },
@@ -163,7 +163,9 @@ function leaseLive(held: OperationLease, now = Date.now()): boolean {
  *   Fleet.start, whose prepare/create/prompt claims fence any dispatch whose outcome is unknown as
  *   blocked_unknown, so nothing is ever replayed. While another live run holds the lease this run reports
  *   in_progress (7) and sends nothing; a lease whose holder crashed (dead pid on this host) or expired is
- *   taken over;
+ *   taken over. A retained proven before_send prepare refusal is handled by Fleet.start exactly as for a plain
+ *   start (side-effect-free preflight, then a fresh attempt id on the same reservation); clearing it carries
+ *   this run's claim and lease to the fresh attempt in the same transaction;
  * - acknowledged, unknown, approval, settled or archived: reported as-is with its distinct exit code.
  * Nothing throws after Fleet.start returned: the reported code is always derived from the durable task.
  */
@@ -192,45 +194,72 @@ export async function runTask(fleet: Fleet, input: TaskInput, options: RunOption
 		const current = store.task(id)!;
 		return { task: current, code: code ?? taskExit(current), reused, operationId, placement };
 	};
-	// Anything already acknowledged, unknown, awaiting approval or settled is never started again.
-	if (task.turnId || !["preparing", "dispatching"].includes(task.phase)) return report();
-	const payload = { inputDigest: task.inputDigest, nodeId: task.nodeId!, attemptId: task.attemptId };
-	let operation;
-	try {
-		operation = store.claimOperation(id, "operator-run", payload) ?? store.getOperation(id, "operator-run")!;
-	} catch (error) {
-		if (error instanceof FleetError && error.code === "DISPATCH_DISABLED") return report(operatorExit.not_started);
-		throw error;
-	}
-	// A recorded receipt means an earlier run finished its start; report the durable outcome.
-	if (operation.receipt !== undefined) return report(undefined, operation.id);
 	const lease = { owner: randomUUID(), pid: process.pid, host: hostname() };
-	const take = (replaceable: (held: OperationLease) => boolean) =>
-		store.leaseOperatorRun(id, operation.id, { ...lease, expiresAt: Date.now() + leaseMs }, replaceable);
-	if (!take(held => !leaseLive(held))) return report(store.getOperation(id, "operator-run")?.receipt === undefined ? operatorExit.in_progress : undefined, operation.id);
+	const take = (operationId: string, replaceable: (held: OperationLease) => boolean) =>
+		store.leaseOperatorRun(id, operationId, { ...lease, expiresAt: Date.now() + leaseMs }, replaceable);
+	// Claim and lease the run on the task's current attempt. Clearing a retained refusal (by another run or
+	// start) moves the attempt and carries its run claim; a run that read the old attempt re-binds once to
+	// the fresh one, where the carried lease of a live clearer reports in_progress.
+	let operation: OperationIntent | undefined;
+	for (let bind = 0; !operation; bind++) {
+		const current = store.task(id)!;
+		// Anything already acknowledged, unknown, awaiting approval or settled is never started again.
+		if (current.turnId || !["preparing", "dispatching"].includes(current.phase)) return report();
+		const moved = (error: unknown) => bind === 0 && error instanceof FleetError &&
+			["OPERATION_CONFLICT", "OPERATION_BINDING"].includes(error.code) && store.task(id)!.attemptId !== current.attemptId;
+		let claimed: OperationIntent;
+		try {
+			claimed = store.claimOperation(id, "operator-run", operatorRunPayload(current)) ?? store.getOperation(id, "operator-run")!;
+		} catch (error) {
+			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED") return report(operatorExit.not_started);
+			if (moved(error)) continue;
+			throw error;
+		}
+		// A recorded receipt means an earlier run finished its start; report the durable outcome.
+		if (claimed.receipt !== undefined) return report(undefined, claimed.id);
+		try {
+			if (!take(claimed.id, held => !leaseLive(held))) return report(store.getOperation(id, "operator-run")?.receipt === undefined ? operatorExit.in_progress : undefined, claimed.id);
+		} catch (error) {
+			if (moved(error)) continue;
+			throw error;
+		}
+		operation = claimed;
+	}
+	// This run's claim on the current attempt: the leased one, or the one a clear carried this lease to.
+	const owned = () => {
+		const current = store.getOperation(id, "operator-run");
+		return current?.lease?.owner === lease.owner ? current : undefined;
+	};
 	const renew = setInterval(() => {
-		try { take(() => false); } catch { /* an unrenewed lease only expires; claims still fence */ }
+		try {
+			const current = owned();
+			if (current) take(current.id, () => false);
+		} catch { /* an unrenewed lease only expires; claims still fence */ }
 	}, Math.max(50, Math.floor(leaseMs / 4)));
 	try {
 		try {
 			await fleet.start(id);
 		} catch (error) {
-			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED") return report(operatorExit.not_started, operation.id);
+			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED") return report(operatorExit.not_started);
 			throw error;
 		}
 		const current = store.task(id)!;
-		if (store.getOperation(id, "operator-run")?.receipt === undefined) {
+		const run = store.getOperation(id, "operator-run");
+		if (run && run.receipt === undefined) {
 			try {
-				store.recordOperationReceipt(id, "operator-run", operation.id, { phase: current.phase, sessionId: current.sessionId ?? null, turnId: current.turnId ?? null });
+				store.recordOperationReceipt(id, "operator-run", run.id, { phase: current.phase, sessionId: current.sessionId ?? null, turnId: current.turnId ?? null });
 			} catch (error) {
 				// Only a taken-over expired lease can race here; the first receipt stands and the task decides.
 				if (!(error instanceof FleetError && error.code === "OPERATION_CONFLICT")) throw error;
 			}
 		}
-		return report(undefined, operation.id);
+		return report();
 	} finally {
 		clearInterval(renew);
-		try { store.releaseOperatorRun(id, operation.id, lease.owner); } catch { /* expires; dead pid frees it */ }
+		try {
+			const current = owned();
+			if (current) store.releaseOperatorRun(id, current.id, lease.owner);
+		} catch { /* expires; dead pid frees it */ }
 	}
 }
 

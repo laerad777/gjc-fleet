@@ -2,7 +2,7 @@
 import { resolve } from "node:path";
 import { lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { FleetStore } from "./store";
+import { FleetStore, refusalCode } from "./store";
 import { digest } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
@@ -302,10 +302,17 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			(command === "node" && first === "list")
 		) {
 			let value: unknown;
-			// An operator release is shown as possibly still running until a fresh listing shows it gone.
+			// An operator release is shown as possibly still running until a fresh listing shows it gone; a
+			// held attempt whose prepare the node provably refused before send is shown with its typed refusal.
 			const view = (task: TaskRecord) => {
 				const resourceReturn = store.resourceReturnStatus(task.id);
-				return resourceReturn ? { ...summary(task), resourceReturn } : summary(task);
+				const refused = store.retainedPreparationRefusal(task.id);
+				const refusal = (refused?.receipt as any)?.nodeRefusal;
+				return {
+					...summary(task),
+					...(refused ? { preparationRefusal: { operationId: refused.id, attemptId: refused.attemptId, code: refusalCode(refusal), certainty: refusal.certainty } } : {}),
+					...(resourceReturn ? { resourceReturn } : {}),
+				};
 			};
 			if (command === "tasks") {
 				const filters = parseTaskFilters(args.slice(1));

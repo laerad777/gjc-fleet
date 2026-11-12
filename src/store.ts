@@ -117,7 +117,8 @@ const nodePairs =
 const nodeFailureCode = new RegExp(
 	`^(?:node_refused:(?:${nodePairs})|node_failed:(?:${nodePairs}|executed_reply_failed:reply:[a-f0-9-]{36}|refused:legacy_unspecified))$`,
 );
-function refusalCode(refusal: any): string {
+/** The typed code of a bounded node refusal reply. */
+export function refusalCode(refusal: any): string {
 	return `node_refused:${refusal?.error}:${refusal?.detail}${refusal?.correlationId ? ":" + refusal.correlationId : ""}`;
 }
 const preparationReevaluationOutcomes = new Set(["still_refused", "unavailable"]);
@@ -163,6 +164,10 @@ const observableRefusalCodes = new Set([
 	"ANSWER_PENDING",
 	"DISPATCH_DISABLED",
 ]);
+/** The claim payload of an operator `run` start on the task's current attempt (its owner lease is separate). */
+export function operatorRunPayload(task: TaskRecord): Json {
+	return { inputDigest: task.inputDigest, nodeId: task.nodeId!, attemptId: task.attemptId! };
+}
 /** Exact binding for a verifier added after immutable artifact collection. */
 export function resultTestBinding(task: TaskRecord, argv: string[]): Json {
 	demand(task.resultManifest && task.workspace && task.sessionId && task.turnId, "RESULT_NOT_READY", "Original collected execution required");
@@ -1137,9 +1142,11 @@ export class FleetStore {
 	/**
 	 * The current attempt's prepare claim when it is a retained, proven before_send refusal: the
 	 * task is held in `dispatching` with no workspace, session, turn, cancel or terminal result,
-	 * and the attempt has exactly one operation, an unaltered prepare claim whose only receipt is a
-	 * bounded `before_send` node refusal. Anything else (including unknown, legacy or effectful
-	 * outcomes, archived or released tasks) is not a retained refusal.
+	 * and the attempt has exactly one effect operation, an unaltered prepare claim whose only receipt
+	 * is a bounded `before_send` node refusal. The only other row admitted is the exact, unreceipted
+	 * `operator-run` claim of this attempt: a run's start lease, never sent to a node. Anything else
+	 * (including unknown, legacy or effectful outcomes, archived or released tasks) is not a retained
+	 * refusal.
 	 */
 	retainedPreparationRefusal(taskId: string): OperationIntent | undefined {
 		const task = this.requireTask(taskId);
@@ -1158,8 +1165,11 @@ export class FleetStore {
 				"SELECT data FROM operations WHERE task_id=? AND attempt_id=?",
 			)
 			.all(taskId, task.attemptId);
-		if (rows.length !== 1 || this.getOperation(taskId, "cancel")) return undefined;
-		const intent: OperationIntent = JSON.parse(rows[0]!.data);
+		const effects = rows
+			.map((row) => JSON.parse(row.data) as OperationIntent)
+			.filter((intent) => !this.pendingOperatorRun(task, intent));
+		if (effects.length !== 1 || rows.length > 2 || this.getOperation(taskId, "cancel")) return undefined;
+		const intent = effects[0]!;
 		const refusal = (intent.receipt as any)?.nodeRefusal;
 		return intent.kind === "prepare" &&
 			intent.taskId === taskId &&
@@ -1173,10 +1183,23 @@ export class FleetStore {
 			? intent
 			: undefined;
 	}
+	/** The attempt's own unreceipted operator-run claim, exactly as `run` makes it. */
+	private pendingOperatorRun(task: TaskRecord, intent: OperationIntent): boolean {
+		return intent.kind === "operator-run" &&
+			intent.taskId === task.id &&
+			intent.attemptId === task.attemptId &&
+			intent.key === intent.id &&
+			intent.digest === digest(intent.payload) &&
+			canonicalJson(intent.payload) === canonicalJson(operatorRunPayload(task)) &&
+			intent.receipt === undefined;
+	}
 	/**
 	 * Fresh-attempt transition for a proven before_send preparation refusal, used only after a new
 	 * side-effect-free preflight passed. The helper proved nothing ran, so the reservation is kept
 	 * and a fresh attempt id is admitted; the refused attempt's claim and receipt stay immutable.
+	 * A pending operator-run claim moves with it in the same transaction: the fresh attempt gets the
+	 * same claim for itself, carrying the owner lease, so the run that cleared it keeps fencing
+	 * other runs and no other run can claim the fresh attempt in between.
 	 * Any other claim, workspace, session, unknown or cancelled state is never renewed.
 	 */
 	renewRefusedPreparation(taskId: string, operationId: string): TaskRecord {
@@ -1200,9 +1223,23 @@ export class FleetStore {
 			const code = refusalCode((intent!.receipt as any).nodeRefusal);
 			this.assertDispatchEnabled();
 			const previousAttemptId = task.attemptId!;
+			const previousRun = rows
+				.map((row) => JSON.parse(row.data) as OperationIntent)
+				.find((row) => this.pendingOperatorRun(task, row));
 			task.attemptId = randomUUID();
 			task.phase = "preparing";
 			delete task.reason;
+			let operatorRun: { previousOperationId: string; operationId: string } | undefined;
+			if (previousRun) {
+				const carried = this.insertIntent(task, "operator-run", operatorRunPayload(task));
+				if (previousRun.lease) {
+					carried.lease = previousRun.lease;
+					this.db.query("UPDATE operations SET data=? WHERE id=?").run(canonicalJson(carried as unknown as Json), carried.id);
+					delete previousRun.lease;
+					this.db.query("UPDATE operations SET data=? WHERE id=?").run(canonicalJson(previousRun as unknown as Json), previousRun.id);
+				}
+				operatorRun = { previousOperationId: previousRun.id, operationId: carried.id };
+			}
 			this.audit(
 				"preparation_refusal_cleared",
 				{
@@ -1212,6 +1249,7 @@ export class FleetStore {
 					code,
 					certainty: "before_send",
 					preflight: "passed",
+					...(operatorRun ? { operatorRun } : {}),
 				},
 				taskId,
 				task,
