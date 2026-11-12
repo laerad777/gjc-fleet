@@ -17,7 +17,7 @@
 		"test": "bun test test",
 		"verify": "bun scripts/verify.ts",
 		"license:check": "bun scripts/license-check.ts",
-		"build": "bun build src/index.ts src/cli.ts src/node.ts --target=bun --outdir=.local/build",
+		"build": "bun build src/index.ts src/cli.ts src/node.ts src/source-transfer.ts --target=bun --outdir=.local/build",
 		"fleet": "bun src/cli.ts"
 	}
 }
