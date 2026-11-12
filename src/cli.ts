@@ -1,0 +1,419 @@
+#!/usr/bin/env bun
+import { resolve } from "node:path";
+import { lstatSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { FleetStore } from "./store";
+import { digest } from "./core";
+import type { TaskRecord } from "./contracts";
+import type { ResourceSample } from "./admission";
+
+const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
+Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--read-only] COMMAND
+  node add CONFIG.json          enroll explicit nonsecret node configuration
+  node list                     inventory (not a live readiness assertion)
+  node drain|enable|disable ID   change new admission, never move live tasks
+  node remove ID                drop a node from inventory; refused if any task references it
+  submit TASK.json              validate, deduplicate and admit onto a node with measured headroom
+  start TASK_ID                 prepare exact input, create then send once
+  tasks | show TASK_ID           durable local state, no remote mutation
+  poll TASK_ID                  public exact-turn observation and questions
+  answer TASK_ID ANSWER.json    exact fresh workflow binding, never auto-approve
+  ordinary TASK_ID              retained ordinary candidates, NOT answer authority
+  result TASK_ID [ARGV.json]     retrieve bound bytes; optionally run explicit test
+  events TASK_ID                task-bound audit facts
+  observability                 coherent local gauges, safe logs and coverage (not remote live)
+  backup NEW_DESTINATION        consistent local DB snapshot, never dispatch/restore
+  rollback                      permanently suppress local new admissions/effect claims
+  cancel TASK_ID                exact fresh exclusively owned ephemeral session abort and close
+  stop TASK_ID                  supported close of a proven settled owned session
+  ui [--port PORT] [--host IP] [--no-probe]
+                                serve single-hub web dashboard (default: 127.0.0.1:8080);
+                                --no-probe skips live SSH/GJC node measurement
+  watch TASK_ID [--interval MS] stream live poll observations until terminal
+  input preview REQUEST OUT     stage explicit selected snapshots/object closure
+  input authorize PKG SHA REF OUT  bind explicit authorization to exact digest
+  input import PKG DEST         import only into a new task-owned repository
+No slot limits: submit measures each node once over its registered transport and admits only where
+CPU, memory and workspace disk have headroom; unmeasured or stale nodes are excluded.
+--resources uses recorded samples ({"NODE": {ok, at, cpuPct, memTotal, memUsed, disks}}) instead of measuring.
+--cap is kept for existing databases and is not enforced.
+No automatic retries, merge, push, deployment or service installation.
+Coordinator metadata cancellation is not execution cancellation.
+Rollback still permits observation and backup; already claimed/forwarded effects are not stopped.
+It is not a remote fence or proof that older snapshots/writers are safe.
+--read-only permits only tasks, show, events, observability and node list on an existing compatible DB.
+This is a local snapshot view, NOT live remote settlement or permission to replay work.
+`;
+export async function cli(argv: string[]): Promise<number> {
+	let db = resolve(".local/fleet.sqlite");
+	let cap = 2;
+	let readOnly = false;
+	let resourcesFile: string | undefined;
+	const args: string[] = [];
+	for (let i = 0; i < argv.length; i++) {
+		if (argv[i] === "--db") {
+			if (!argv[i + 1] || argv[i + 1]!.startsWith("--"))
+				throw new Error("db_path_required");
+			db = resolve(argv[++i]!);
+		} else if (argv[i] === "--cap") {
+			if (!argv[i + 1] || argv[i + 1]!.startsWith("--"))
+				throw new Error("cap_value_required");
+			cap = Number(argv[++i]);
+		} else if (argv[i] === "--resources") {
+			if (!argv[i + 1] || argv[i + 1]!.startsWith("--"))
+				throw new Error("resources_file_required");
+			resourcesFile = resolve(argv[++i]!);
+		} else if (argv[i] === "--read-only") {
+			readOnly = true;
+		} else args.push(argv[i]!);
+	}
+	if (!args.length || args[0] === "--help" || args[0] === "help") {
+		process.stdout.write(help);
+		return 0;
+	}
+	const [command, first, second] = args;
+	const metadata =
+		(["tasks", "observability", "ui"].includes(command!) && args.length >= 1) ||
+		(["show", "events", "watch"].includes(command!) && args.length >= 2) ||
+		(command === "node" && first === "list" && args.length === 2);
+	if (readOnly && !metadata) throw new Error("READ_ONLY");
+	async function json(path: string | undefined) {
+		if (!path) throw new Error("json_file_required");
+		const file = Bun.file(path);
+		if (file.size > 32 * 1024 * 1024) throw new Error("json_input_limit");
+		return file.json();
+	}
+	function summary(task: TaskRecord) {
+		const { input, nodeSnapshot, ...state } = task;
+		const { inputPackage, ...withoutPackage } = input;
+		return {
+			...state,
+			...(state.result
+				? {
+						result: {
+							...state.result,
+							evidence: { digest: digest(state.result.evidence) },
+							...(state.result.verificationEvidence
+								? {
+										verificationEvidence: {
+											digest: digest(state.result.verificationEvidence),
+										},
+									}
+								: {}),
+						},
+					}
+				: {}),
+			...(state.resultManifest
+				? {
+						resultManifest: {
+							digest: digest(state.resultManifest),
+							status: (state.resultManifest as any).status,
+							files: (state.resultManifest as any).files?.length,
+							tests: (state.resultManifest as any).tests?.length,
+						},
+					}
+				: {}),
+			...(state.testReceipt
+				? {
+						testReceipt: {
+							digest: digest(state.testReceipt),
+							exit: (state.testReceipt as any).exit,
+						},
+					}
+				: {}),
+			input: {
+				...withoutPackage,
+				prompt: "[omitted; retained in private database]",
+				...(inputPackage
+					? {
+							inputPackage: {
+								digest: inputPackage.digest,
+								baseCommit: inputPackage.baseCommit,
+								paths: inputPackage.changes.map((c) => c.path),
+								objects: inputPackage.objects?.length ?? 0,
+							},
+						}
+					: {}),
+			},
+		};
+	}
+	if (args[0] === "input") {
+		const { previewInput, authorizeInput, importRepository } = await import(
+			"./inputs"
+		);
+		let value: unknown;
+		if (args[1] === "preview") {
+			if (!args[3]) throw new Error("output_path_required");
+			const pkg = await previewInput(await json(args[2]));
+			await writeFile(args[3], JSON.stringify(pkg), {
+				flag: "wx",
+				mode: 0o600,
+			});
+			value = {
+				ok: true,
+				digest: pkg.digest,
+				baseCommit: pkg.baseCommit,
+				paths: pkg.changes.map((c) => c.path),
+				changes: pkg.changes.map((c) => ({
+					path: c.path,
+					operation:
+						c.after === null
+							? "delete"
+							: c.before === null
+								? "create"
+								: "modify",
+					before: c.before,
+					after: c.after
+						? {
+								sha256: c.after.sha256,
+								bytes: c.after.bytes,
+								mode: c.after.mode,
+							}
+						: null,
+				})),
+				objects: pkg.objects?.length ?? 0,
+				transferBytes:
+					(pkg.objects ?? []).reduce((sum, o) => sum + o.size, 0) +
+					pkg.changes.reduce((sum, c) => sum + (c.after?.bytes ?? 0), 0),
+				authorized: false,
+			};
+		} else if (args[1] === "authorize") {
+			if (!args[3] || !args[4] || !args[5])
+				throw new Error("digest_reference_output_required");
+			const pkg = authorizeInput(await json(args[2]), args[3], args[4]);
+			await writeFile(args[5], JSON.stringify(pkg), {
+				flag: "wx",
+				mode: 0o600,
+			});
+			value = { ok: true, digest: pkg.digest, authorized: true };
+		} else if (args[1] === "import") {
+			if (!args[3]) throw new Error("destination_required");
+			value = {
+				ok: true,
+				repository: await importRepository(
+					resolve(args[3]),
+					await json(args[2]),
+				),
+			};
+		} else throw new Error("unknown_input_command");
+		console.log(JSON.stringify(value, null, 2));
+		return 0;
+	}
+	if (args[0] === "backup") {
+		if (args.length !== 2 || !args[1])
+			throw new Error("usage_backup_NEW_DESTINATION");
+		try {
+			if (!lstatSync(db).isFile()) throw new Error("backup_source_required");
+		} catch {
+			throw new Error("backup_source_required");
+		}
+	}
+	const store = new FleetStore(db, cap, {
+		readOnly: readOnly || command === "observability",
+	});
+	try {
+		if (command === "rollback") {
+			if (args.length !== 1) throw new Error("usage_rollback");
+			console.log(JSON.stringify(store.enterRollback(), null, 2));
+			return 0;
+		}
+		// The same local projection serves normal and read-only observation; no
+		// runtime adapter or Fleet is needed for metadata.
+		if (
+			["tasks", "show", "events", "observability"].includes(command!) ||
+			(command === "node" && first === "list")
+		) {
+			let value: unknown;
+			if (command === "tasks") value = store.tasks().map(summary);
+			else if (command === "observability") value = store.observability();
+			else if (command === "events") value = store.events(first!);
+			else if (command === "node") value = store.nodes();
+			else {
+				const task = store.task(first!);
+				if (!task) throw new Error("task_not_found");
+				value = summary(task);
+			}
+			console.log(JSON.stringify(value, null, 2));
+			return 0;
+		}
+		if (args[0] === "backup") {
+			console.log(
+				JSON.stringify({ ok: true, ...store.backup(args[1]!) }, null, 2),
+			);
+			return 0;
+		}
+		const { Fleet } = await import("./fleet");
+		const fleet = new Fleet(store);
+		let value: unknown;
+		switch (command) {
+			case "node":
+				if (first === "add") {
+					store.putNode(await json(second));
+					value = { ok: true };
+				} else if (["drain", "enable", "disable"].includes(first!)) {
+					if (!second) throw new Error("node_id_required");
+					store.setNodeState(
+						second,
+						first === "drain"
+							? { draining: true }
+							: first === "enable"
+								? { enabled: true, draining: false }
+								: { enabled: false },
+					);
+					value = { ok: true };
+				} else if (first === "remove") {
+					if (!second) throw new Error("node_id_required");
+					store.removeNode(second);
+					value = { ok: true };
+				} else throw new Error("unknown_node_command");
+				break;
+			case "submit":
+				{
+					// Admission is bounded by fresh measured headroom on each node, never by slot counts.
+					const input = await json(first);
+					let samples: Map<string, ResourceSample>;
+					if (resourcesFile) samples = new Map(Object.entries(await json(resourcesFile)));
+					else {
+						const { sampleResourcesOnce } = await import("./dashboard");
+						samples = await sampleResourcesOnce(store.nodes().filter((node) => node.enabled && !node.draining));
+					}
+					value = summary(fleet.submit(input, { samples }));
+				}
+				break;
+			case "start":
+				value = summary(await fleet.start(first!));
+				break;
+			case "poll": {
+				const result = await fleet.inspect(first!);
+				const publicTurn = result.publicTurn as any;
+				value = {
+					...result,
+					task: summary(result.task),
+					...(publicTurn?.turn?.prompt
+						? {
+								publicTurn: {
+									...publicTurn,
+									turn: {
+										...publicTurn.turn,
+										prompt: {
+											...publicTurn.turn.prompt,
+											text: "[omitted; retained in private database]",
+										},
+									},
+								},
+							}
+						: {}),
+				};
+				break;
+			}
+			case "answer":
+				value = await fleet.answer(first!, await json(second));
+				break;
+			case "ordinary":
+				value = await fleet.ordinary(first!);
+				break;
+			case "result":
+				value = await fleet.result(
+					first!,
+					second ? await json(second) : undefined,
+				);
+				break;
+			case "cancel": {
+				const result = (await fleet.cancel(first!)) as { task: TaskRecord };
+				value = { ...result, task: summary(result.task) };
+				break;
+			}
+			case "stop":
+				value = await fleet.stop(first!);
+				break;
+			case "ui": {
+				const { startDashboardServer } = await import("./dashboard");
+				let port = 8080;
+				let host = "127.0.0.1";
+				let probeNodes = true;
+				for (let i = 0; i < args.length; i++) {
+					if (args[i] === "--port" && args[i + 1]) port = Number(args[++i]);
+					else if (args[i] === "--host" && args[i + 1]) host = String(args[++i]);
+					else if (args[i] === "--no-probe") probeNodes = false;
+				}
+				const server = startDashboardServer(store, port, host, { probeNodes });
+				console.log(JSON.stringify({ ok: true, url: `http://${host}:${server.port}` }));
+				// Run until a signal, then stop the server so its node resource streams are closed.
+				await new Promise<void>((resolve) => {
+					for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(signal, () => resolve());
+				});
+				server.stop(true);
+				process.exit(0);
+				break;
+			}
+			case "watch": {
+				if (!first) throw new Error("task_id_required");
+				let interval = 2000;
+				for (let i = 0; i < args.length; i++) {
+					if (args[i] === "--interval" && args[i + 1]) interval = Number(args[++i]);
+				}
+				let lastDigest = "";
+				while (true) {
+					const task = store.task(first);
+					if (!task) throw new Error("task_not_found");
+					let publicTurn: any;
+					let questionCount = 0;
+					if (task.attemptId && task.nodeSnapshot && task.phase === "active") {
+						try {
+							const result = await fleet.inspect(first);
+							publicTurn = result.publicTurn;
+							questionCount = (result.questions as any)?.questions?.length ?? 0;
+						} catch {
+							// read-only or offline inspect fallback
+						}
+					}
+					const stateObj = {
+						phase: task.phase,
+						held: task.held,
+						nodeId: task.nodeId ?? null,
+						turnStatus: publicTurn?.turn?.status ?? null,
+						questions: questionCount,
+						resultStatus: task.result?.status ?? null,
+					};
+					const currentDigest = digest(stateObj);
+					if (currentDigest !== lastDigest) {
+						lastDigest = currentDigest;
+						console.log(JSON.stringify({
+							at: new Date().toISOString(),
+							...stateObj,
+						}));
+					}
+					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown"].includes(task.phase);
+					if (terminal) break;
+					await new Promise((r) => setTimeout(r, interval));
+				}
+				return 0;
+			}
+			default:
+				throw new Error("unknown_command_use_help");
+		}
+		console.log(JSON.stringify(value, null, 2));
+		const outcome = value as any;
+		if (
+			outcome?.ok === false ||
+			(command === "result" && outcome?.status === "tests_failed") ||
+			(command === "start" && outcome?.phase === "blocked_unknown") ||
+			(command === "poll" && outcome?.task?.phase === "blocked_unknown") ||
+			(command === "ordinary" &&
+				["refused", "unknown"].includes(outcome?.status))
+		)
+			return 1;
+		return 0;
+	} finally {
+		store.close();
+	}
+}
+if (import.meta.main) {
+	try {
+		process.exitCode = await cli(process.argv.slice(2));
+	} catch (error) {
+		const code = error instanceof Error ? error.message : "operation_failed";
+		console.error(JSON.stringify({ ok: false, error: code }));
+		process.exitCode = 1;
+	}
+}

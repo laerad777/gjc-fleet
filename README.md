@@ -1,0 +1,216 @@
+# GJC Fleet
+
+기존 GJC 실행을 여러 노드에 배정하는 **독립 로컬 모듈**입니다. CLI와 TypeScript API, SQLite 기반 예약·중복 방지, 정확한 Git 입력, 공개 Coordinator 연결, 질문 전달과 결과 수집을 제공합니다. 새 코딩 에이전트나 상주 작업 서버를 만들지 않습니다.
+
+**현재 상태는 부분 구현·검증 단계이며, 전체 Fleet 수용 완료가 아닙니다.** 실제 두 노드 실행, 실제 workflow 승인 소비, Windows 실행, 모든 장애 복구는 아직 인수되지 않았습니다. 구체적 제한은 [ACCEPTANCE.md](ACCEPTANCE.md), 라이선스와 출처는 [NOTICE.md](NOTICE.md), 향후 편입 경계는 [UPSTREAM.md](UPSTREAM.md)를 참조하세요.
+
+## 준비와 설치
+
+- Bun 1.3 이상, Git, 실행 대상 노드의 기존 GJC 공개 CLI가 필요합니다. 실제 검사한 Bun 버전은 검증 기록에 보관합니다.
+- npm 의존성·설치 스크립트가 없습니다. `bun install`이나 전역 설치는 필요하지 않습니다.
+- macOS·Linux는 핸들에 고정한 `openat`, Windows는 kernel32 읽기와 ntdll 핸들 상대 게시를 사용합니다. Windows 실제 native/DACL·backup·전체 suite 증거가 있으나 모든 ACL/적대적 inode CAS·전체 운영 인수는 아닙니다. reader는 read 전에 최종 canonical 파일 경로가 held root+검증된 요청 parts와 정확히 같아야 합니다. root 내부 `.gjc`로 향하는 junction alias도 거절하며 case/8.3 spelling alias에는 보수적으로 실패합니다. controlled 계약과 실제 OS 증거는 구분합니다.
+- 이미 인증된 SSH 연결을 사용할 수 있습니다. 키·신뢰등록·서비스·provider/모델·자격증명은 이 모듈이 변경하지 않습니다.
+
+```sh
+bun src/cli.ts --help
+bun test test
+bun run build
+```
+
+`bun run build`는 `.local/build`에 Bun용 실행 코드를 만듭니다. 의존성 다운로드나 배포는 하지 않습니다. 정적 타입 검사와는 다릅니다.
+
+## 먼저 기존 노드 상태 확인
+
+```sh
+gjc --version
+gjc sdk diagnostics broker --json --timeout-ms 3000
+GJC_SDK_BROKER_AUTOSTART=0 gjc sdk session list --scope all --attach-only --agent-dir /absolute/actual-agent-directory --json
+gjc mcp-serve coordinator --check --json --attach-only
+```
+
+catalog 성공은 모델이나 실제 실행 준비 완료를 뜻하지 않습니다. 진단의 `absent`는 그 호출이 선택한 agent 디렉터리에만 해당하며, `unsupported`는 진단 기능 미지원이지 Broker 부재가 아닙니다. 실제 agent 디렉터리의 공개 session list가 `source:broker`로 성공하면 해당 Broker 도달은 확인되지만 모델 준비·작업 성공은 별도 검증입니다. `bun scripts/live-check.ts --agent-dir /absolute/actual-agent-directory`로 독립적인 조회를 기록할 수 있습니다. SSH는 기존 별칭과 `--ssh-shell posix|cmd`를 명시합니다. 이 모듈은 Broker를 자동 시작하거나 기존 서비스를 재시작하지 않습니다.
+
+## 명시적 로컬 노드 등록
+
+자신이 허용한 저장소와 전용 작업공간만 설정합니다. 소스 저장소에는 정확한 커밋이 이미 있어야 합니다. 모듈 자체의 빈 Git 저장소에 커밋할 필요는 없습니다.
+
+```sh
+mkdir -p .local
+bun scripts/local-node.ts sample /absolute/repository /absolute/fleet-workspaces local --agent-dir /absolute/actual-agent-directory --model-profile approved-profile > .local/node.json
+```
+
+기본 출력은 비활성·준비 미확인입니다. 기존 Broker/모델/공개 계약의 준비를 직접 확인한 노드에만 `--attest-ready`를 붙여 설정을 생성하세요. 이는 운영자의 명시적 준비 선언이지 자동 health-check 성공 증거가 아닙니다. 특정 모델이 필수라면 노드의 `models` 목록과 작업의 `required.model`을 명시합니다. 비밀은 설정에 넣지 말고 노드의 기존 자격증명 경계를 유지하세요.
+
+```sh
+bun src/cli.ts node add .local/node.json
+bun src/cli.ts node list
+bun src/cli.ts node enable local
+bun src/cli.ts node drain local
+```
+
+`enable`은 준비 미확인을 준비 완료로 바꾸지 않습니다. drain/disable은 신규 예약만 막고 기존 실행을 이동·취소하지 않습니다. 기본 전체 동시 실행 한도는 2, 생성 예시의 노드 한도는 1입니다. `--db`와 `--cap`은 모든 명령에 같은 값으로 사용해야 합니다.
+
+작업 JSON 예시(커밋 값은 실제 저장소의 전체 SHA로 입력):
+
+```json
+{
+  "schemaVersion": 1,
+  "key": "my-task-1",
+  "caller": "operator",
+  "repoId": "sample",
+  "baseCommit": "0000000000000000000000000000000000000000",
+  "prompt": "이 작업공간 안에서만 요청된 변경과 테스트를 수행하세요. 설치, 커밋, push, 배포는 하지 마세요.",
+  "required": {"os": "darwin", "operations": ["coordinator.prompt"]},
+  "preferences": ["local"]
+}
+```
+
+위 0 값은 실행 가능한 커밋이 아니라 입력 형식 예시입니다. 실제 커밋이 없으면 작업공간 준비가 거절됩니다. branch/latest나 dirty 디렉터리 전체 복사를 입력으로 사용하지 않습니다.
+
+```sh
+bun src/cli.ts submit .local/task.json
+bun src/cli.ts start TASK_ID
+bun src/cli.ts show TASK_ID
+bun src/cli.ts poll TASK_ID
+bun src/cli.ts events TASK_ID
+bun src/cli.ts result TASK_ID .local/test-argv.json
+bun src/cli.ts stop TASK_ID
+```
+
+`test-argv.json`은 예를 들어 `["bun","test"]`처럼 직접 승인한 명령 배열입니다. shell 문자열로 실행하지 않습니다. 실행 종료가 입증되기 전에는 결과 테스트를 실행하지 않습니다. 결과에는 실제 argv, 종료 코드, 출력과 해시, 변경 파일 바이트와 해시, 패치가 포함됩니다. `not_run`은 테스트 성공이 아닙니다. 결과를 자동 적용하거나 실행하지 않습니다.
+
+`stop`은 종료가 입증된 작업 소유의 임시 세션만 공개 Coordinator API로 닫습니다. 비동기 `cancel`은 새 버전의 배타적 소유 기록과, prompt 전 좁은 공개 SDK list로 확보한 원래 `SessionAuthority` (`sessionId`, `cwd`, 양의 safe integer `endpointGeneration`, 공개 opaque 64-hex `endpointIncarnation`)를 요구합니다. 기존 소유 기록을 사후 보강하지 않습니다. 현재 공개 tuple을 원본과 대조하고 durable intent를 먼저 기록한 뒤 owned terminal-abort를 호출하며, 이후 원본 tuple과 별도 durable close key로 선택된 SDK의 정상 `session.close`를 호출합니다. 원래 turn CAS 부재만으로 이 배타적 세션 경로를 미지원이라 하지 않습니다.
+
+SDK facade의 유효한 `{ok:true,operation:"session.close",result:{sessionId}}`는 검토된 공개 구현에서 원래 host 종료와 endpoint/index retirement를 의미하며, 없는 `closed:true`를 만들어 요구하거나 기록하지 않습니다. 불명·거절 응답 뒤 retry/fallback은 없고 원래 key/target과 held 상태를 보존합니다. CLI cancel 요약에는 prompt/nodeSnapshot이 없습니다. **실제 cancel 인수는 아직 미완료입니다.** 새 두 증거에서는 소유 child 중단과 sentinel/workspace 보존은 확인했지만, 각각 Coordinator `active_turn` 거절과 SDK dispatch 전 `lifecycle_legacy_history_ambiguous` 거절로 모두 `cancel_unknown`/held입니다. 이전 close 응답 불명도 그대로이며, 이를 새 거절로 소급 설명하지 않습니다. metadata만 cancelled로 바꾸거나 광범위한 프로세스 종료를 하지 않습니다. 정확한 증거와 AC7 제한은 ACCEPTANCE.md를 참조하세요.
+
+공개 SDK legacy predicate의 source-only 검토에서는 모든 history가 아니라, spawn anchor로 인정·제외되지 않고 무관한 `terminal_ok`/`terminal_error`로도 입증되지 않은 unkeyed latest row가 fence를 유지합니다. `terminal_uncertain` 또는 기록된 intended/result session ID가 없거나 대상과 일치하면 유지하며, keyed row와 다른 세션 ID의 terminal row는 제외할 수 있습니다. actor/namespace/cwd별 scan partition이나 공개 caller override/proof field는 확인되지 않았습니다. 실제 차단 row는 불명이며 corrupt row나 전체 history 차단으로 추정하지 않습니다. 이는 SDK close 우회법이나 private ledger 조회·attestation·정리 권한이 아닙니다. 세 cancel은 그대로 held입니다.
+
+네 번째 Windows 실행 `87ee8166`은 SDK list 성공 후 실제 새 Coordinator state root로 create를 요청했으나 `broker_compensation_unobserved` wrapper와 반환 session/turn identity 부재만 관측했습니다. 세션 미생성이나 보상 close 실행의 증거는 아니며 Fleet는 prompt를 보내지 않았습니다. Windows는 held unknown, Mac sibling은 예약만 되었고 completed/overlap은 false입니다. 요청 전 SDK 도달, wrapper 오류, 이후 list timeout만 확립되며 branch·phase·cause는 불명입니다. bounded sanitized primary code/stage와 phase를 효과·retry 없이 전달하는 upstream 진단 seam이 필요합니다.
+
+`f838`은 **NO-PROMPT SDK lifecycle만** 실제 검증했습니다. create와 같은 원래 CLI key·정확한 target lookup, fresh 공개 authority 대조 뒤 정상 exact-authority close가 성공했습니다. 실제 note는 endpoint close unreachable 후 durable identity process에 SIGTERM을 보냈다고 기록하고, 독립 row는 live false/terminal true/terminalUncertain false이며 원 PID도 gone입니다. 이는 SDK 전체 unavailable·모델 준비·Fleet AC·Coordinator 원인을 입증하지 않습니다. 다섯 번째 root의 remote Broker 143/process cleanup은 확인했지만 foreground driver/SSH는 1200초 timeout 후 실제 exit 미회수이며 driver 143으로 표시하지 않습니다.
+
+여섯 번째 `2238da64`의 첫 private snapshot은 Windows cmd 길이 제한으로 **어떤 SDK/workspace/create/SEND intent 전** 실패했습니다. stdin 수정 뒤 명시적 ONCE pre-effect continuation은 같은 task/attempt/nonce/createKey/opRef를 유지했으며 SDK retry가 아닙니다. SDK list source:broker 후 단 한 번의 raw create가 `uncertain_after_send`/unknown, 같은 actor/key/exact-target lookup이 pending/`lifecycle_pending`을 반환했습니다. ID/authority는 반환되지 않았고 per-session checkpoint·SEND·모델·abort·close는 없었습니다. cwd에서 ID나 새 key를 추측하지 않고 새 original SDK unknown을 held로 보존합니다. 다섯 lifecycle 성공은 유지하지만 반복 가능한 모델 준비 증거는 아닙니다. 정확한 소유 재검증과 atomic no-overwrite control 뒤 여섯 번째 remote child와 **실제 foreground driver**는 143, 독립 processes empty로 확인됐습니다. 여섯 소유 Broker 모두 독립적으로 gone이나 `ownedSessionsSettled:false`, 모든 이전 unknown/세 cancel held, 다섯 foreground 미회수는 그대로입니다. 서로 다른 Mac/Windows clock의 순서는 추론하지 않습니다.
+
+별도 resource7 `4246be88`에서 원 SDK6 actor/key/exact-target의 read-only lookup은 `terminal_uncertain`(found 아님, SID/authority 없음)이었으며 기존 target/unknown은 그대로입니다. 새 SDK case7은 birth를 효과 전에 저장하고 per-session checkpoint·fresh 원 authority 뒤 SEND를 단 한 번 수행해 실제 ACK, 정확한 native `terminal_ok`/present/end_turn/agent, 독립 atomic idle true와 실제 marker 파일 테스트 exit 0을 얻었습니다. **이제 direct SDK SEND/model 성공의 실제 증거는 있지만**, close 전 추가 global authority read가 10초 timeout이어서 그때 close는 시도하지 않았습니다. 별도 resource8에서 생성 전 정한 원 key/tuple로 처음 수행한 정상 close는 `endpoint_stale`/unknown이었습니다. tuple 대체·retry/fallback 없이 host retirement 미확인/held를 보존하며 native 결과 유효성은 별개입니다. 여덟 resource의 소유 process는 독립 gone/foreground 143(다섯 foreground만 timeout 미회수)이나 session settlement가 아닙니다.
+
+source-only readiness budget은 R 기본10000ms/범위4000..60000, no-worktree CLI2R+1000(기본21000/최대121000)이며 mismatch/원인은 미입증입니다. 새 case7만 immediate/R60000, SDK6는 불변이고 create5465.92975ms는 기본 semantic8초 안이므로 성공을 R60000에 귀속하지 않습니다. `register_session`은 CURRENT namespace 기존 verifier 재등록이지 SDK bootstrap이 아닙니다. genuine workflow/ordinary answer, full Fleet/two-host/cancel 인수, root cause/version parity는 미입증이며 PAGE/RESULT·gate binding 한계와 G001 active0/1/unknown·세 cancel held를 유지합니다.
+
+새 독립 normal SDK case9 `7163e1a4`는 SDK7 retry가 아니며 frozen46463e23/prepared node와 정확한 owner purpose로 실행됐습니다. readiness source:broker1.586초 뒤 R60000 target의 ONE create는 **122282.891375ms** 후 uncertain_after_send/unknown, 같은 원 actor/key/exact-target lookup은1.293초 pending/lifecycle_pending이었습니다. SID/authority/checkpoint/SEND/abort/close 없이 원 key/target 그대로 held입니다. 약121초 derived+SSH를 기다린 결과이므로 짧은21초 timeout이나 SDK7 성공의 higher-budget 효과/root cause로 설명하지 않습니다. 불필요한 extra index list를 생략하는 새 private normal terminal+idle close는 creation이 먼저 실패해 branch에 도달하지 못했고 live 검증·cure 증거가 아닙니다. 현재 아홉 소유 Broker 모두 독립 gone이며 resource9 실제 foreground143(2026-11-10 05:01:08.938–05:04:02.172 +09:00)입니다. 다섯 foreground timeout 미회수·모든 이전 unknown·세 cancel held·genuine SDK gate 미입증은 유지하고9 뒤 추가 resource는 없습니다.
+
+과거46463e23 product snapshot은 Mac141/11skip/0fail, Windows150/2skip/0fail로 reader alias fix를 검증했습니다. owned sentinel junction 재현 후 exact canonical 검사/zero kernel reads/sentinel unchanged를 실제 확인했으며 real runtime/secrets는 사용하지 않았습니다. 더 최신인 이전 full7eddf80b와 그 이후 constructor delta는 아래 별도 범위입니다. 어느 과거 hash도 새 docs/constructor 전체를 덮지 않으며 G001은 active0/1입니다.
+
+SDK 원 tuple close는 fresh list 없이 지원되지만 check/dispatch가 별도이므로 end-to-end atomicity는 미입증이며 endpoint_stale은 effect/signalling 후에도 가능합니다. opaque continuity·host autoexit/keepalive 필요·root cause/version parity는 미입증입니다. 새 managed-native factory source trace는 내부 capability를 통해 notifications BUS branch로 들어가므로 **managed SDK가 반드시 SDK-only answerAsk unavailable branch라는 주장은 틀립니다.** 실제 SDK-only placeholder의 unavailable은 유지하되 다른 branch입니다. durable gate 조건 !realUI&&!registrySource&&remoteEmitter의 supports는 항상 true이고 source listener 등록은 가능하지만, Windows7/9 binary parity/실제 initial UI/source binding·ordinary producer CAS/ack/한 번 소비는 미입증입니다. advanced gate disposition의 waiter.resolve 전 저장도 tool-consumed receipt가 아닙니다. 실험·새 public JSON selector·unknown retry 권한은 없습니다.
+
+## 선택한 변경과 정확한 객체 전송
+
+`input preview`는 명시한 파일만 현재 커밋과 비교해 생성·수정·삭제·실행 모드·바이너리 바이트를 묶습니다. `includeObjects:true`이면 정확한 커밋과 현재 tree/blob만 포함하고 부모 이력·다른 커밋·선택하지 않은 dirty 파일은 보내지 않습니다. 파일 1024개, 전송 및 실제 펼쳐지는 입력은 최대 16MiB로 제한하며, 경로 혼동·비밀 파일·symlink·gitlink·무결성 실패는 거절합니다.
+
+요청 JSON은 `repo`, `repoId`, 실제 전체 `baseCommit`, 선택한 `paths` 배열, `includeObjects`를 명시합니다. 다음 명령은 아직 승인하지 않은 패키지를 0600 파일로 보관하고, 경로·동작·바이트 수·해시·총량을 출력합니다.
+
+```sh
+bun src/cli.ts input preview .local/input-request.json .local/input.pending.json
+bun src/cli.ts input authorize .local/input.pending.json ACTUAL_DIGEST operator:approved .local/input.authorized.json
+```
+
+두 번째 명령의 digest는 실제 preview 출력과 같아야 합니다. 승인된 패키지 JSON 전체를 작업 JSON의 `inputPackage`에 넣으면 node helper가 저장소 ID·커밋·전체 작업 해시와 별도 패키지 해시를 확인한 뒤, 새 작업공간에만 적용합니다. 기존 dirty 파일은 건드리지 않습니다. 객체가 포함되면 노드의 작업 전용 `.inputs` 저장소로 가져오며, `.git/shallow`의 공식 Git 경계로 부모 이력 생략을 명시합니다. 이는 전체 clone이나 history 복사가 아닙니다.
+
+독립적인 객체 준비는 `bun src/cli.ts input import .local/input.authorized.json /absolute/NEW-task-owned-repository`로 할 수 있습니다. 기존 대상은 절대 덮어쓰지 않습니다. 이 명령은 base 객체만 준비하며, 선택 변경은 identity가 결합된 Fleet 작업 준비에서 적용됩니다. 원본 저장소는 읽기만 합니다. 입력 승인·객체 이동은 의존성 설치나 실행 권한 확대가 아닙니다. private pending/authorized 파일에는 실제 소스가 있으므로 공개 배포하지 마세요.
+
+입력 게시는 **새 작업 전용 공간을 단독 소유하고 아직 에이전트를 시작하지 않은 준비 단계**에만 사용합니다. 원래 바이트·파일 종류·링크 수를 확인하고 부모 핸들에 고정해 원자적으로 게시하지만, 악의적인 같은 OS 사용자 동시 작성자에 대한 inode 조건부 교체를 보장하지는 않습니다. Windows의 Git 실행 모드는 index에 보존하며 Unix 권한을 Windows ACL로 꾸며 대체하지 않습니다. 실제 Windows 준비·실행·결과 증거는 여전히 필수입니다.
+
+## 질문
+
+`poll`에서 받은 현재 workflow 질문의 `question_id`, `answer_binding`, `answer_schema`를 사용합니다. 응답 파일:
+
+```json
+{"questionId":"PUBLIC_QUESTION_ID","answerBinding":"PUBLIC_BINDING","answer":{"selected":["opt_0"]}}
+```
+
+```sh
+bun src/cli.ts answer TASK_ID .local/answer.json
+```
+
+답변 직전에 같은 session/turn의 workflow 질문을 다시 조회합니다. 일반 ask의 ID나 화면의 tool-call ID를 추측해 대입하지 않습니다. accepted는 소비 완료나 실행 진행 증거가 아니며 `poll`로 별도 확인해야 합니다.
+
+일반 ask는 `bun src/cli.ts ordinary TASK_ID`로 별도 `sdkTransport`의 공개 `tail --all-events --strict --attach-only`에서 발견한 후보만 보여 줍니다. **발견은 답변 권한이 아닙니다.** 조사한 CLI 계약에는 현재 질문→원 runtime turn 귀속과 조건부 답변 fence가 없어 답변은 명시적으로 차단합니다. `src/ordinary.ts`에 정확한 근거 파일·행과 필요한 공개 계약이 있으며, compatible SDK observer 같은 대안은 해당 버전/ABI와 동일 권한이 검증된 후에만 채택할 수 있습니다. 이 상태를 workflow 승인 성공으로 표시하지 않습니다.
+
+## SSH 노드
+
+`--agent-dir`는 공개 Coordinator와 SDK transport 둘 다에 호출별 `GJC_CODING_AGENT_DIR`로 전달합니다. 공유 설정은 바꾸지 않습니다. 프로필은 `--model-profile NAME`, 노드의 `modelProfiles`, 작업의 `required.modelProfile`로 선언하며 공개 생성의 `mpreset`에 전달합니다. `required.model`의 provider/model pin과 다른 값이고 서로 바꿔 해석하지 않습니다.
+
+`transport`는 명시 설정된 command/args로 Coordinator stdio를 실행합니다. SSH는 인증 운송 수단일 뿐이며 PTY를 요구하지 않습니다. 노드마다 고정된 별도 Coordinator namespace/state root, 좁은 허용 workspace root, `SESSION_COMMAND=gjc`, `REQUIRE_WORKTREE=false`, `--attach-only` 설정을 유지해야 합니다. 재시작 때 다른 namespace로 바꾸면 같은 실행 조회가 아닙니다.
+
+원격 파일 작업은 별도 `workspaceTransport`로 `bun /installed/module/src/node.ts /local/nonsecret-node-config.json`를 실행하는 **단발성** 프로그램을 사용합니다. 이 command/args는 이미 신뢰된 SSH를 통해 전달하도록 운영자가 설정합니다. 예를 들어 SSH args에 host와 원격에서 이미 승인·설치된 프로그램 경로를 넣습니다. 이 모듈은 원격 설치/배포를 하지 않습니다. `src/node.ts`는 stdin의 한 JSON 요청을 처리하고 종료하며, 원격 config의 저장소/작업공간 허용목록을 재검사합니다. 허브가 임의 root를 요청해 허용목록을 넓힐 수 없습니다. 원격 준비/결과 실제 증거가 없는 노드는 운영 준비 완료로 표시하지 마세요.
+
+## 복구와 안전 경계
+
+신규 실행을 영구 차단하는 로컬 rollback은 `bun src/cli.ts --db EXISTING_DB --cap MATCHING_CAP rollback`입니다. API `FleetStore.enterRollback()/dispatchStatus()/assertDispatchEnabled()`는 기존 null-task audit `rollback_dispatch_disabled`를 IMMEDIATE transaction에서 한 번/idempotent로 저장합니다. 새 schema/epoch나 reenable/reset/release 경로는 없고 code/DB/patch를 되돌리지 않습니다. writable CLI는 Fleet/transport/input 전에 수행하며 --read-only는 store 전 거절합니다. submit/admission/reservation 및 prepare/create/prompt/answer/cancel-abort/close/result-test/stop의 **새 claim**을 이미 예약된 작업에도 DISPATCH_DISABLED로 막고 원 IDs/keys/held를 보존합니다. node drain은 새 선택만 막지만 rollback은 예약 후 새 claim도 막습니다. 이미 claim·전달됐을 수 있는 효과는 원 증거로 완료될 수 있어 remote atomic fence/old binary 배제/기존 실행 강제중단은 아닙니다. marker 없는 오래된 restore도 안전하다고 증명되지 않았으며 새 DB로 unknown을 우회하지 않습니다.
+
+rollback 뒤에도 writable DB의 정확한 공개 read·local observation/audit/reconciliation·backup은 허용합니다. 물리적 --read-only는 snapshot view여서 poll bookkeeping을 저장할 수 없습니다. inspect 연결은 실제 gjc_coordinator_read_turn/list_questions만 요구하고 create/send는 요구하지 않습니다. 필수 read 부재/불완전 questions는 held, SID 부재는 unknown 그대로이며 synthetic settlement는 없습니다. 기존 cached receipt는 관측일 뿐 새 효과 권한이 아닙니다.
+
+여기서 schema 불변은 table/column/schemaVersion/migration/epoch/format 변경 없음을 뜻합니다. 새 guard lookup용 `audit_global_kind` partial index(`audit(kind) WHERE task_id IS NULL`)만 기존 writable constructor transaction에 추가하며 readonly는 DDL 전에 반환합니다.10,000 audit 행의 실제 EXPLAIN은 SCAN→indexed SEARCH를 보였지만 latency/speedup benchmark나 remote authority가 아닙니다.118pass/19.34s와 bounded review23 CLEAR는 index 전 범위이며 post-index focused/full Mac·Windows는 parent가 docs freeze 뒤 검증합니다. G001/unknown 보존은 불변입니다.
+
+새 typed telemetry는 기존 audit 경계에서만 실제 TransportError class의 before_send|unknown을 기록합니다. message/publicResponse/가짜 generic 속성으로 certainty를 추론하지 않고 실패 await 직전 known opID만 잡아 성공 직후 지웁니다. bounded type/code/source/actual certainty만 whitelist하고 legacy tool_refused suffix는 신뢰하지 않습니다. 정상 SDK invalid_public_sdk_response 상수는 유지하며 raw error/stack/response/prompt/answer/binding/path/argv·metric ID label·추가 diagnostic DB transaction은 없습니다. generic/역사/unsupported certainty는 unavailable, 원 transportFailure reply/held-key semantics는 불변입니다.
+
+현재 joined rollback/operator/read-only/observability는118pass/0fail/1332assertions/19.34s입니다. 이전0809 full Mac191/11skip/0fail/2050·Windows200/2skip/0fail/2139(202tests/16files,45-file8fbecce…/bc3ee679…binding)는 새 rollback/typed delta 전 역사이며 최신 full Mac/Windows와 readonly architect review는 docs freeze 뒤 parent 소유입니다. controlled endpoint/SQLite test는 새 SDK/orphan 증거가 아닙니다. G0010/1·원 AC/R·모든 unknown/세 cancel held·nine cleanups!=settlement·다섯 foreground 미회수/no Resource10은 불변입니다.
+
+`bun src/cli.ts --db EXISTING_DB --cap MATCHING_CAP observability` 또는 `--read-only ... observability`는 항상 readonly DB의 coherent deferred local SQLite snapshot을 조회합니다. API는 `FleetStore.observability()`입니다. reserved_slots/active_tasks/unknown_tasks/approval_tasks는 겹칠 수 있는 LOCAL snapshot gauges이지 원격 live 수가 아니며 collection label을 포함합니다. SQL counters는 null-task KEY_CONFLICT까지 모든 해당 recorded audit를 세고, 최신100 제한은 안전 투영 logs에만 적용합니다. versioned event-time IDs/digests/receipt refs와 atomic unknown→reconciled link는 새 audit에만 적용하며 old row를 보강하지 않습니다. 알려진 code whitelist만 내보내고 prompt/answer/binding/path/argv/raw response/error text와 metric ID labels는 내보내지 않습니다.
+
+latency/reuse/suppressed counts는 bounded STORE_INSTANCE 메모리 한정, completed finite≥0 monotonic span만 표본이며 restart/no-op unknown origin은 no sample/unavailable이지 historical0이 아닙니다. remote live/question/epoch/codeRevision/transport coverage 부족은 명시하고 local stale/fence/warning을 remote fence/gap/external alert로 포장하지 않습니다. telemetry 실패는 primary error/held/replay를 바꾸지 않습니다. 이전 focused49(35readonly+11observability+3storage)는 역사이며 최신 storage는4개입니다. 이전7eddf80b full도 새 constructor를 덮지 않으며 전체 최신 검증은 pending입니다. P2:388/full G7/G001 완료 주장은 없습니다.
+
+로컬 관측 전용 CLI는 `bun src/cli.ts --read-only --db EXISTING_DB --cap MATCHING_CAP tasks`이며 show/events/node list/observability/inert help만 허용합니다. 다른 명령은 파일 입력·store·Fleet import·transport 전에 READ_ONLY입니다. 기존 privacy projection/identity/held/key를 유지하고 --db/--cap 누락·옵션값 혼동은 거절하되 ./--read-only 파일명은 유효합니다. API `new FleetStore(path, cap, {readOnly:true})`는 SQLite readonly/create:false/strict/query_only와 existing regular single-link schema1/GFLT/cap을 요구하며 mkdir/create/chmod/DDL/journal/audit를 바꾸지 않습니다. mutation/backup은 효과 전에 거절, writable 기본 동작 불변, 이전 binary retrofit 없음, live WAL SHM/read lock은 물리적 불변 보장이 아닙니다.
+
+readonly35 focused 결과는 위 current49 union에 포함됩니다. pre-observability compatible-reader 실제 G7 rehearsal Mac659d/Windows516ed는 fresh copies의6 application-table 사실/main bytes/mode/no-new-sidecars와 원 Windows unknown/verified Mac identity를 보존하고 runnable reservation/drain/restore 뒤 read-only start를 승격·새 intent 전에 거절했습니다. 이는 이전 binary 호환·remote epoch fence/live dispatcher/alerts/현재 원격 수/full G7/G001 인수가 아닙니다. 새 source 전체 Mac/Windows 검증은 parent가 docs freeze 뒤 수행합니다.
+
+운영 DB snapshot은 기존 source DB와 **아직 존재하지 않는** 목적지를 명시합니다. `--cap`은 원 DB의 값과 같아야 합니다. 목적지 부모는 운영자가 소유·통제하는 기존 로컬 디렉터리여야 하며, source와 목적지 경로를 다른 프로세스가 교체하거나 목적지 SQLite companion을 만들지 않도록 하세요.
+
+기존 helper FULL13 masking fix와 별도로 constructor autoabort에서도 native CHECK275가 unconditional ROLLBACK의 ERROR1에 가려짐을 실제 isolated child로 확인했습니다(FULL/I/O 증거 아님). 최신 store constructor catch는 best-effort try의 inTransaction guard 뒤 **같은 primary error**를 재던지며 outer close/schema/다른 경로는 불변입니다. 새 네 번째 실제 storage case는 child-only native INSERT OR ROLLBACK fault로 error identity/CHECK275/inTransactionfalse, prototype 복원·connection close·integrityok/partial tables 없음·version/appId0과 같은 DB 정상 재초기화를 확인했습니다. 이전 constructor max_page_count wrapper 시도는 inconclusive입니다. 현재 storage4pass/0fail/73assertions/10.15s만 새 delta 증거이며 full 최신 Mac/Windows와 architect 재검토는 pending입니다. BUSY만 기존15초/10초 상수, 새 child4초 failsafe/default5초이며 모델 replay·power-loss·constructor FULL을 주장하지 않습니다. 이전 BUSY live-reference fixture 실패/교정은 보존합니다.
+
+```sh
+bun src/cli.ts --db .local/fleet.sqlite --cap 2 backup .local/fleet-backup-001.sqlite
+```
+
+`FleetStore.backup(destination)`과 위 명령은 Bun `Database.serialize()` (`sqlite3_serialize`)를 고정된 SQLite read transaction에서 호출하여 **committed WAL을 포함한 일관된 DB snapshot**을 만듭니다. main DB 파일을 그대로 복사하거나 source WAL을 checkpoint하지 않습니다. task/attempt/session/turn, node snapshot, manifest, held 슬롯, unknown 사유, pending operation ID/key/payload와 audit를 그대로 보존하며 원격 dispatch/replay·슬롯 해제·자동 startup을 하지 않습니다. 전체 이미지가 메모리에 올라가는 동기 API이므로 최대 256 MiB DB로 제한하며 큰 DB는 거절합니다. root runtime dependency는 추가하지 않습니다.
+
+serialize 결과에는 WAL mode가 남으므로 새로 배타적으로 생성한 **목적지만** SQLite read-write로 열어 `PRAGMA journal_mode=DELETE`를 적용하고 반환 mode를 검사한 뒤 닫습니다. 수동 header 수정이나 source mode 변경은 없습니다. 최종 main bytes의 SHA/크기를 반환하며 그 main만 새 파일명으로 정확히 복원해 companion 없이 읽는 증거가 있습니다. 단 normalizer 직후 readonly open 전에도32KiB SHM이 남는 실제 측정이 있어 self-contained main 증거를 SHM cleanup 보장으로 확대하지 않습니다. 정상 writable `FleetStore` open은 복구본을 WAL로 전환하지만 명시적 read-only open은 그렇지 않습니다.
+
+성공 JSON의 `path`는 절대경로, `sha256`은 실제 snapshot 바이트의 SHA-256, `bytes`는 바이트 수입니다. 새 파일만 exclusive `wx`, 요청 mode 0600으로 생성하고 파일 `fsync` 후 닫습니다. POSIX에서는 부모 디렉터리도 flush하고 `directorySynced`를 반환합니다. 지원하지 않는 디렉터리 flush와 Windows에서는 이 값이 false이며, filesystem/hardware의 전원 장애 내구성이나 Windows ACL의 0600 동등성을 보장하지 않습니다. 목적지 또는 `-wal`/`-shm`/`-journal`이 이미 있으면 거절하고 기존 바이트를 건드리지 않습니다. 실패는 bounded 오류(`backup_failed`, `backup_destination_exists`, `backup_size_limit_256_mib`)로 보고하며 실패 중 새로 만든 불완전 파일은 남을 수 있습니다. 오류가 난 파일을 복구본으로 사용하지 말고 새 목적지를 사용하세요. 백업에는 prompt·답변·파일 내용 등 source의 민감 데이터가 포함되므로 보호된 로컬 저장소와 접근 권한을 유지하세요. DB만 포함하며 원격 workspace, Git object, runtime/provider 상태를 별도로 백업한 것으로 간주하지 않습니다.
+
+**복사 성공은 restore 검증 성공이 아닙니다.** 복구 연습은 원본과 별개의 새 복사본 경로를 같은 cap으로 정상 `FleetStore`에서 열고 `tasks()`/`task(id)`/`getOperation(id, kind)`/`events(id)`를 비교하는 것입니다. CLI의 로컬 조회는 `bun src/cli.ts --db .local/fleet-backup-001.sqlite --cap 2 tasks`와 `bun src/cli.ts --db .local/fleet-backup-001.sqlite --cap 2 show ORIGINAL_TASK_ID`입니다. 원 task/attempt/session/turn/manifest와 unknown/held, operation ID/key/digest가 같고 pending operation이 재호출되지 않았는지 확인하세요. 정상 open은 복사본의 schema/cap을 검사하고 SQLite sidecar를 만들 수 있지만 원본을 수정하거나 작업을 시작하지 않습니다. 기존 DB에 덮어쓰기/merge/자동 restore는 제공하지 않으며, 원본과 복사본을 동시에 dispatch하는 두 허브로 운영하지 마세요. 같은 지원 Bun/SQLite 환경에서 검사하며 OS 간 운반, 원격 상태의 연속성, 전체 운영 복구 인수는 별도 검증 대상입니다.
+
+- caller/key와 입력 digest가 같으면 동일 task/attempt입니다. 다른 내용으로 같은 키를 쓰면 충돌입니다.
+- 필수조건을 먼저 검사하고, 선호 노드→부하→고정 ID 순으로 배정합니다. 전체/노드 예약은 같은 SQLite transaction에서 결정합니다.
+- create 전에 입력·intent를 저장하고, 응답을 받은 session ID를 저장한 뒤에만 prompt를 한 번 전달합니다.
+- 응답 유실은 실패나 미전달로 추측하지 않습니다. `blocked_unknown`과 예약을 유지하고 새 노드/키로 재실행하지 않습니다. 재시작은 원래 ID 관측만 합니다.
+- 읽기 실패만으로 생긴 불확실성은 동일 session/turn의 새 공개 관측으로 회복할 수 있습니다. 답변·prompt 등 효과의 불명 상태를 읽기 성공만으로 해제하지 않습니다. 허브의 영속 poll 순번은 뒤늦게 도착한 이전 조회·오류가 최신 상태를 덮지 못하게 할 뿐, 원격 실행 소유권이나 final-dispatch fence를 대신하지 않습니다.
+- Coordinator의 동일 키·같은 인자 재호출은 지원되지만 이 adapter는 불명 효과를 자동 재호출하지 않습니다. 별도 읽기 전용 키 조회가 없으면 그 한계를 보존합니다. SDK `session.lookup`은 생성 전용이며 다른 actor의 Coordinator 요청 조회가 아닙니다.
+- metadata terminal만으로 슬롯을 해제하지 않습니다. 원 runtime의 `agent_end` 출처, 정확한 session/turn, acknowledged·nonqueued runtime ID, live SDK idle, terminal session state를 함께 요구합니다. `report_status`로 작성한 종료는 거절합니다. 이 보수적 판정도 실제 설치 조합의 검증 전에는 분산 exactly-once 보장이 아닙니다.
+- workflow 질문 조회가 불완전하면 종료를 판정하지 않으며, 질문이 남아 있으면 provisional 완료보다 승인을 우선합니다. 승인 대기→실행 관측은 같은 attempt에서 왕복할 수 있고 예약은 유지됩니다. accepted 답변만으로 소비 완료를 표시하지 않습니다.
+- 새 커밋/branch가 없는 기존 허용 저장소의 detached worktree를 사용합니다. 사용자 dirty 파일을 reset/stash/삭제하지 않습니다. hooks, checkout filters, submodules, symlink 입력, 민감 파일과 경로 혼동은 거절합니다.
+- 결과 파일은 `openat`으로 디렉터리 핸들에 고정해 열고 symlink/hardlink/경로 탈출/크기 초과를 거절합니다. digest는 무결성·귀속 증거이지 악의적 노드의 정직성 증명이 아닙니다.
+- DB와 로컬 증거에는 prompt/질문/답변/파일 내용이 있을 수 있습니다. `.local`과 `.gjc`는 배포하지 않으며 파일 권한을 제한합니다. CLI/JSON 결과는 신뢰되지 않은 텍스트로 취급하세요.
+- `tasks`/`show`의 관측·검증 증거와 결과 바이트는 digest/개수로 요약하고 `poll`도 원 prompt를 복제하지 않습니다. 파일·테스트 출력 전체는 명시적 `result` 회수에서 반환합니다. 검증 테스트 실패와 불명·거절된 작업은 해당 명령의 nonzero 종료 코드로 유지합니다.
+- 입력 패키지는 예약 전에 전체 검증하며, 노드 helper는 선언된 OS/아키텍처와 실제 프로세스가 다르면 작업을 거절합니다. 새 POSIX 작업 디렉터리는 checkout 전에 0700으로 생성합니다. Windows ACL이 Unix mode와 동등하다고 추론하지 않습니다.
+- `verify`와 `scripts/live-check.ts`는 매번 별도 UUID 증거 디렉터리를 만들고 실제 경로를 출력합니다. 앞선 snapshot의 manifest/stdout/stderr를 덮어쓰지 않습니다.
+- 단일 허브만 지원합니다. 자동 lease 만료·소유권 이동·상태 삭제·추측 retry·merge/push/deploy는 없습니다.
+- Bun의 `bun:ffi`는 공식 문서상 experimental입니다. Windows x64/Bun 1.4.0에서 실제 kernel32/ntdll 생성·교체·삭제·읽기, hardlink/junction 거절과 전체 작업 ID의 Git 준비를 검증했습니다. `FLEET_NATIVE_TEST_ROOT`에 별도로 승인된 기존 배타적 디렉터리를 명시하고 `bun test test/windows-native.test.ts`로 실행합니다. Windows가 아니거나 root가 없으면 이 검증은 skip이며 성공 증거가 아닙니다. writer의 디렉터리 핸들은 rename 대상 열기를 위해 READ|WRITE 공유만 허용하고 DELETE 공유는 계속 거절합니다. leaf/temp와 reader의 공유 제한은 유지합니다. Windows arm64·적대적 동시 쓰기·ACL 동등성·전체 운영 인수는 별도 경계입니다.
+- Git 명령은 사용자·시스템 Git 설정과 상속된 `GIT_*` 주입을 호출별로 격리합니다. 저장소 자체의 checkout filter는 계속 거절합니다. Windows에서는 명령별 `core.longpaths=true`와 새 배타적 짧은 준비 경로→Git worktree move를 사용하며, 최종 task/attempt 경로는 바꾸지 않습니다. 시스템·사용자 Git 설정을 수정하지 않습니다. 원 runtime 결과 조회의 JSON은 공개 `--json-input-stdin`으로 전달해 SSH/Windows shell의 인용 변환을 피합니다.
+
+최신 **이전 full freeze**7eddf80b는 Mac190pass/11skip/0fail/2040assertions(201tests/16files/39.76s), Windows199pass/2skip/0fail/2129assertions(147.14s/11native)입니다.45-file source40f112092880e232ad7dab23746a9ff4afa3df77c6738d880cb47276b36aaed8 binding은 ACCEPTANCE.md에 있으며 양 OS 실제 readonly observability도 historical main-only backup bytes/held1/unknown1를 보존했습니다. **그 이후 constructor repair/이 문서는 덮지 않습니다.** full 최신 검증은 parent가 freeze 뒤 수행하고 G0010/1·모든 unknown·다섯 foreground 미회수·no Resource10은 불변입니다.
+
+## API
+
+sidecar의 종료 turn ID가 비어 있는 설치 조합에서는 명시된 SDK transport의 `turn.result`로 원 runtime command/turn의 durable terminal receipt를 조회합니다. 다른 ID, unknown 또는 불완전한 receipt는 종료 증거가 아닙니다. 기존 `agent_end`, live idle SDK와 완전한 질문 조회 조건은 유지합니다. 결과 수집은 runtime 소유의 untracked `.gjc/`를 조회·반출하지 않으며, 다른 민감 파일과 tracked runtime 경로의 거절은 유지합니다.
+
+```ts
+import { FleetStore, Fleet } from './src/index';
+const store = new FleetStore('.local/fleet.sqlite', 2);
+try {
+  const fleet = new Fleet(store);
+  // store.putNode(explicitConfig); fleet.submit(input); await fleet.start(taskId);
+  // await fleet.inspect(taskId); await fleet.answer(taskId, boundAnswer);
+  // await fleet.result(taskId, explicitlyApprovedArgv); await fleet.stop(taskId);
+} finally { store.close(); }
+```
+
+`src/contracts.ts`는 schema v1 공개 입력·상태 타입입니다. 저수준 `FleetStore.observe`와 `verifyResult`는 신뢰된 adapter 작성자용이며 원격 사용자가 임의의 종료 증거를 주입하는 HTTP endpoint가 아닙니다.

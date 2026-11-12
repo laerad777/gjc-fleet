@@ -1,0 +1,1073 @@
+import type { NodeConfig, TaskInput, TaskRecord, Json } from "./contracts";
+import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
+import { FleetStore, type FailureContext } from "./store";
+import {
+	canonicalJson,
+	demand,
+	digest,
+	FleetError,
+	observationDigest,
+	nonemptyEvidence,
+	validateTaskInput,
+} from "./core";
+import { StdioRpc, TransportError } from "./rpc";
+import { nodeOperation, oneShot } from "./node";
+import { discoverOrdinary } from "./ordinary";
+import {
+	abortOwnedSession,
+	closeOwnedSession,
+	readSessionAuthority,
+	readExecution,
+	settledExecution,
+} from "./execution";
+import { validateInputPackage } from "./inputs";
+import {
+	sha256,
+	safeRelative,
+	excluded,
+	type WorkspaceIdentity,
+	type ResultManifest,
+} from "./workspace";
+
+export function validateTestEvidence(
+	identity: WorkspaceIdentity,
+	test: any,
+): void {
+	demand(
+		test &&
+			test.cwd === identity.path &&
+			Array.isArray(test.argv) &&
+			test.argv.length > 0 &&
+			test.argv.every((s: any) => typeof s === "string") &&
+			Number.isInteger(test.exit) &&
+			test.exit >= 0 &&
+			test.exit <= 255 &&
+			typeof test.stdout === "string" &&
+			typeof test.stderr === "string" &&
+			sha256(test.stdout) === test.stdoutDigest &&
+			sha256(test.stderr) === test.stderrDigest &&
+			typeof test.startedAt === "string" &&
+			typeof test.endedAt === "string" &&
+			Number.isFinite(Date.parse(test.startedAt)) &&
+			Number.isFinite(Date.parse(test.endedAt)),
+		"TEST_EVIDENCE",
+		"Invalid command evidence",
+	);
+}
+export function validateResult(
+	identity: WorkspaceIdentity,
+	value: any,
+): asserts value is ResultManifest {
+	demand(
+		value?.schemaVersion === 1 &&
+			canonicalJson(value.identity) === canonicalJson(identity),
+		"RESULT_BINDING",
+		"Result must own exact input, attempt and node",
+	);
+	demand(
+		typeof value.patch === "string" &&
+			sha256(value.patch) === value.patchDigest,
+		"RESULT_DIGEST",
+		"Patch digest mismatch",
+	);
+	demand(
+		/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.outputHead),
+		"RESULT_HEAD",
+		"Exact output commit required",
+	);
+	demand(
+		value.producer &&
+			["platform", "arch", "bun"].every(
+				(key) =>
+					typeof value.producer[key] === "string" &&
+					value.producer[key].length > 0,
+			),
+		"RESULT_PRODUCER",
+		"Result reader runtime identity required",
+	);
+	demand(
+		Array.isArray(value.files) &&
+			value.files.length <= 1024 &&
+			Array.isArray(value.tests),
+		"RESULT_SCHEMA",
+		"Bounded file and test lists required",
+	);
+	let total = 0;
+	const seen = new Set<string>();
+	for (const file of value.files) {
+		safeRelative(file.path);
+		demand(
+			!excluded(file.path) && !seen.has(file.path.toLowerCase()),
+			"RESULT_PATH",
+			"Excluded or duplicate result path",
+		);
+		seen.add(file.path.toLowerCase());
+		demand(
+			typeof file.contentBase64 === "string" &&
+				typeof file.deleted === "boolean" &&
+				Number.isInteger(file.mode) &&
+				file.mode >= 0 &&
+				file.mode <= 0o777 &&
+				file.type === (file.deleted ? "deleted" : "regular"),
+			"RESULT_SCHEMA",
+			"File bytes, mode and type required",
+		);
+		const bytes = Buffer.from(file.contentBase64, "base64");
+		total += bytes.length;
+		demand(
+			bytes.toString("base64") === file.contentBase64 &&
+				file.bytes === bytes.length &&
+				sha256(bytes) === file.sha256 &&
+				(!file.deleted || bytes.length === 0) &&
+				bytes.length <= 4 * 1024 * 1024 &&
+				total <= 16 * 1024 * 1024,
+			"RESULT_DIGEST",
+			"File bytes are incomplete or mismatched",
+		);
+	}
+	for (const test of value.tests) validateTestEvidence(identity, test);
+	demand(
+		value.status ===
+			(!value.tests.length
+				? "not_run"
+				: value.tests.every((t: any) => t.exit === 0)
+					? "verified"
+					: "tests_failed"),
+		"RESULT_STATUS",
+		"Result status must match real exits",
+	);
+}
+// TransportError.code is public string data, not itself a safe category.
+const transportCodes = new Set([
+	"transport_exited",
+	"stderr_limit",
+	"stderr_failure",
+	"rpc_error",
+	"invalid_rpc_result",
+	"invalid_transport_output",
+	"invalid_public_sdk_response",
+	"transport_closed",
+	"too_many_requests",
+	"transport_timeout",
+	"transport_write_failed",
+	"invalid_tools",
+	"missing_tool_content",
+	"non_json_tool_content",
+	"tool_refused",
+]);
+function transportCode(error: unknown, fallback: string): string {
+	// A tool refusal carries its bounded reason as "tool_refused:<code>".
+	// Collapsing that to the generic fallback hides the actual refusal.
+	const code = error instanceof TransportError ? error.code : "";
+	return transportCodes.has(code) || /^tool_refused:[a-zA-Z0-9_:.-]{1,128}$/.test(code)
+		? code
+		: fallback;
+}
+function failureEvidence(
+	error: unknown,
+	context?: FailureContext,
+): FailureContext | undefined {
+	if (!context) return undefined;
+	return {
+		...context,
+		errorType:
+			error instanceof TransportError ? "transport_error" : "unclassified",
+		...(error instanceof TransportError ? { certainty: error.certainty } : {}),
+	};
+}
+export class Fleet {
+	private readonly approvalBackends = new Map<string, TaskApprovalBackend>();
+	private readonly approvalChannels = new Map<string, TaskApprovalChannel>();
+	constructor(readonly store: FleetStore, options: FleetOptions = {}) {
+		for (const backend of options.approvalBackends ?? []) {
+			demand(backend.contract === "sdk-ui-waiter-v1" && !this.approvalBackends.has(backend.contract), "APPROVAL_CONTRACT", "Unsupported or duplicate approval backend");
+			this.approvalBackends.set(backend.contract, backend);
+		}
+	}
+	private requireApprovalBackend(input: TaskInput) {
+		if (input.approvalContract !== undefined)
+			demand(this.approvalBackends.has(input.approvalContract), "APPROVAL_BACKEND_UNAVAILABLE", "Explicit approval backend is unavailable");
+	}
+	private approvalContext(task: TaskRecord): ApprovalSessionContext {
+		const authority = this.store.getOperation(task.id, "session-authority")?.payload as any;
+		const create = this.store.getOperation(task.id, "create");
+		demand(task.input.approvalContract === "sdk-ui-waiter-v1" && authority && create && authority.sessionId === task.sessionId && authority.cwd === (task.workspace as any)?.path, "APPROVAL_AUTHORITY", "Original session authority required");
+		return Object.freeze({
+			contract: task.input.approvalContract,
+			taskId: task.id, attemptId: task.attemptId!, nodeId: task.nodeId!, inputDigest: task.inputDigest,
+			sessionId: task.sessionId!, workspacePath: (task.workspace as any).path, createOperationId: create.id,
+			sessionAuthority: Object.freeze({ sessionId: authority.sessionId, cwd: authority.cwd, endpointGeneration: authority.endpointGeneration, endpointIncarnation: authority.endpointIncarnation }),
+		});
+	}
+	private originalChannel(task: TaskRecord): TaskApprovalChannel {
+		const channel = this.approvalChannels.get(task.id);
+		const context = this.approvalContext(task);
+		const claim = this.store.getOperation(task.id, "approval-attach");
+		demand(channel && claim && canonicalJson(claim.payload) === canonicalJson(context) && canonicalJson(channel.context) === canonicalJson(context), "APPROVAL_CHANNEL_LOST", "Original live approval channel required; no reattachment");
+		return channel;
+	}
+	private async discoverApproval(task: TaskRecord): Promise<ApprovalDiscovery> {
+		const channel = this.originalChannel(task);
+		const discovery = await channel.discover();
+		demand(discovery.contract === task.input.approvalContract && discovery.sessionId === task.sessionId && discovery.complete === true && Array.isArray(discovery.questions) && Array.isArray(discovery.consumed), "APPROVAL_DISCOVERY", "Complete original UI discovery required");
+		const seen = new Set<string>();
+		nonemptyEvidence(discovery.evidence);
+		const validAuthority = (authority: NativeWorkflowQuestion["authority"]) => {
+			demand(authority?.kind === "sdk_ui_waiter" && [authority.requestId, authority.connectionId, authority.leaseId, authority.attachmentAuthorityId].every(value => typeof value === "string" && value.trim().length > 0) && authority.endpointGeneration === channel.context.sessionAuthority.endpointGeneration, "APPROVAL_AUTHORITY", "Original native request authority required");
+		};
+		for (const question of discovery.questions) {
+			validAuthority(question.authority);
+			nonemptyEvidence(question.workflow?.evidence);
+			demand(typeof question.questionId === "string" && question.questionId.length > 0 && !seen.has(question.questionId) && question.workflow?.stage === "ralplan" && question.workflow.kind === "approval" && question.workflow.questionId === question.questionId && typeof question.workflow.toolCallId === "string" && question.workflow.toolCallId.length > 0 && ["pending", "sent_unconfirmed"].includes(question.status) && question.answerBinding === digest({ context: channel.context, authority: question.authority, form: question.form, workflow: question.workflow, questionId: question.questionId }), "APPROVAL_BINDING", "Exact local UI CAS binding required");
+			seen.add(question.questionId);
+		}
+		for (const consumed of discovery.consumed) {
+			validAuthority(consumed.authority);
+			nonemptyEvidence(consumed.evidence);
+			demand(typeof consumed.questionId === "string" && consumed.questionId.length > 0 && typeof consumed.toolCallId === "string" && consumed.toolCallId.length > 0, "APPROVAL_CONSUMPTION", "Native tool completion evidence required");
+		}
+		return discovery;
+	}
+	async close(): Promise<void> {
+		// Only retained UI capabilities are released; held attempts and SDK sessions remain owned.
+		const channels = [...this.approvalChannels.values()];
+		this.approvalChannels.clear();
+		const results = await Promise.allSettled(channels.map(channel => channel.close()));
+		const failed = results.find(result => result.status === "rejected");
+		if (failed?.status === "rejected") throw failed.reason;
+	}
+	/** Submit and admit. Pass measured `resources` to bound admission by node headroom (the CLI always does). */
+	submit(input: TaskInput, resources?: Parameters<FleetStore["reserve"]>[1]) {
+		validateTaskInput(input);
+		this.requireApprovalBackend(input);
+		if (input.inputPackage !== undefined)
+			validateInputPackage(input.inputPackage);
+		return this.store.reserve(this.store.submit(input).id, resources);
+	}
+	private task(id: string) {
+		const task = this.store.task(id);
+		demand(
+			task?.attemptId && task.nodeSnapshot,
+			"NO_ATTEMPT",
+			"Task must have an admitted attempt",
+		);
+		return task;
+	}
+	private async node(task: TaskRecord, request: unknown) {
+		const node = task.nodeSnapshot!;
+		if (node.workspaceTransport)
+			return oneShot(
+				node.workspaceTransport.command,
+				node.workspaceTransport.args,
+				request,
+			);
+		demand(
+			node.os === process.platform && node.arch === process.arch,
+			"REMOTE_WORKSPACE_TRANSPORT_REQUIRED",
+			"Remote nodes require explicit authenticated one-shot workspace transport",
+		);
+		return nodeOperation(node, request);
+	}
+	private async connect(node: NodeConfig, required: string[]) {
+		const rpc = new StdioRpc(node.transport.command, node.transport.args);
+		try {
+			await rpc.initialize();
+			const tools = await rpc.tools();
+			for (const name of required)
+				demand(
+					tools.some((t) => t.name === name),
+					"OPERATION_UNAVAILABLE",
+					"Required Coordinator tool unavailable",
+				);
+			return rpc;
+		} catch (error) {
+			rpc.close();
+			throw error;
+		}
+	}
+	async start(id: string): Promise<TaskRecord> {
+		let task = this.task(id);
+		validateTaskInput(task.input);
+		this.requireApprovalBackend(task.input);
+		if (
+			task.phase === "blocked_unknown" ||
+			task.phase === "cancel_unknown" ||
+			task.result?.executionTerminal
+		)
+			return task;
+		let failureContext: FailureContext | undefined;
+		try {
+			this.store.assertDispatchEnabled();
+			if (!task.workspace) {
+				const input = {
+					taskId: id,
+					attemptId: task.attemptId!,
+					nodeId: task.nodeId!,
+					inputDigest: task.inputDigest,
+					repoId: task.input.repoId,
+					baseCommit: task.input.baseCommit,
+					...(task.input.inputPackage
+						? { inputPackage: task.input.inputPackage as any }
+						: {}),
+				};
+				const op = this.store.claimOperation(id, "prepare", input);
+				if (!op)
+					return this.store.markUnknown(
+						id,
+						"preparation_inflight_or_unknown_no_replay",
+					);
+				failureContext = {
+					source: "Fleet.start.prepare",
+					errorType: "unclassified",
+					operationKind: "prepare",
+					operationId: op.id,
+					operationKey: op.key,
+					payloadDigest: op.digest,
+				};
+				const workspace = (await this.node(task, {
+					action: "prepare",
+					input,
+				})) as WorkspaceIdentity;
+				failureContext = undefined;
+				demand(
+					workspace.taskId === id &&
+						workspace.attemptId === task.attemptId &&
+						workspace.nodeId === task.nodeId &&
+						workspace.inputDigest === task.inputDigest &&
+						workspace.baseCommit === task.input.baseCommit &&
+						workspace.inputPackageDigest === task.input.inputPackage?.digest,
+					"WORKSPACE_BINDING",
+					"Prepared input identity mismatch",
+				);
+				task = this.store.setWorkspace(id, workspace as any);
+			}
+			const workspace = task.workspace as unknown as WorkspaceIdentity;
+			this.store.assertDispatchEnabled();
+			failureContext = {
+				source: "Fleet.start.connect",
+				errorType: "unclassified",
+			};
+			const rpc = await this.connect(task.nodeSnapshot!, [
+				...(!task.sessionId ? ["gjc_coordinator_start_session"] : []),
+				...(!task.turnId ? ["gjc_coordinator_send_prompt"] : []),
+			]);
+			failureContext = undefined;
+			try {
+				if (!task.sessionId) {
+					const args = {
+						cwd: workspace.path,
+						allow_mutation: true,
+						...(task.input.required.modelProfile
+							? { mpreset: task.input.required.modelProfile }
+							: {}),
+						...(task.input.required.model
+							? { model: task.input.required.model }
+							: {}),
+					};
+					const op = this.store.claimOperation(id, "create", args);
+					if (!op)
+						return this.store.markUnknown(
+							id,
+							"create_response_unavailable_no_readonly_key_lookup",
+						);
+					failureContext = {
+						source: "Fleet.start.create",
+						errorType: "unclassified",
+						operationKind: "create",
+						operationId: op.id,
+						operationKey: op.key,
+						payloadDigest: op.digest,
+					};
+					const response = await rpc.call("gjc_coordinator_start_session", {
+						...args,
+						idempotency_key: op.key,
+					});
+					failureContext = undefined;
+					demand(
+						response.ok === true &&
+							typeof response.session?.session_id === "string",
+						"CREATE_UNCONFIRMED",
+						"Creation not confirmed",
+					);
+					task = this.store.recordSession(
+						id,
+						response.session.session_id,
+						response.session.cwd === workspace.path,
+						{
+							operationId: op.id,
+							ephemeral: response.session.ephemeral === true,
+							cwd: response.session.cwd,
+						},
+					);
+				}
+				demand(
+					task.sessionValidated === true,
+					"CWD_MISMATCH",
+					"Node creation cwd was not validated; prompt blocked",
+				);
+				if (!task.turnId) {
+					const owner = this.store.getOperation(id, "session-ownership");
+					if (
+						((owner?.payload as any)?.retirementRoute ===
+							"sdk-session-close-v1" || task.input.approvalContract !== undefined) &&
+						!this.store.getOperation(id, "session-authority")
+					) {
+						demand(
+							!this.store.getOperation(id, "prompt"),
+							"AUTHORITY_CONFLICT",
+							"Cannot capture original authority after prompt intent",
+						);
+						failureContext = {
+							source: "Fleet.start.authority",
+							errorType: "unclassified",
+						};
+						const authority = await readSessionAuthority(
+							task.nodeSnapshot!,
+							task.sessionId!,
+							workspace.path,
+						);
+						failureContext = undefined;
+						this.store.recordSessionAuthority(id, authority);
+					}
+					if (task.input.approvalContract) {
+						const context = this.approvalContext(task);
+						if (!this.approvalChannels.has(id)) {
+							demand(!this.store.getOperation(id, "prompt"), "APPROVAL_CHANNEL_LOST", "Cannot attach after original prompt intent");
+							this.store.assertDispatchEnabled();
+							const attach = this.store.claimOperation(id, "approval-attach", context as unknown as Json);
+							if (!attach) return this.store.markUnknown(id, "approval_channel_lost_no_reattach");
+							failureContext = { source: "Fleet.start.approval_attach", errorType: "unclassified", operationKind: "approval-attach", operationId: attach.id, operationKey: attach.key, payloadDigest: attach.digest };
+							const channel = await this.approvalBackends.get(task.input.approvalContract)!.attach(context, attach.key);
+							this.approvalChannels.set(id, channel);
+							this.originalChannel(task);
+							this.store.recordOperationReceipt(id, "approval-attach", attach.id, channel.receipt);
+							failureContext = undefined;
+						} else this.originalChannel(task);
+					}
+					const args = {
+						session_id: task.sessionId!,
+						prompt: task.input.prompt,
+						allow_mutation: true,
+					};
+					const op = this.store.claimOperation(id, "prompt", args);
+					if (!op)
+						return this.store.markUnknown(
+							id,
+							"prompt_response_unavailable_no_readonly_key_lookup",
+						);
+					failureContext = {
+						source: "Fleet.start.prompt",
+						errorType: "unclassified",
+						operationKind: "prompt",
+						operationId: op.id,
+						operationKey: op.key,
+						payloadDigest: op.digest,
+					};
+					const response = await rpc.call("gjc_coordinator_send_prompt", {
+						...args,
+						idempotency_key: op.key,
+					});
+					failureContext = undefined;
+					demand(
+						response.ok === true &&
+							response.session_id === task.sessionId &&
+							typeof response.turn_id === "string",
+						"TURN_UNCONFIRMED",
+						"Prompt acceptance not confirmed",
+					);
+					task = this.store.recordTurn(id, response.turn_id);
+					if (task.input.approvalContract) this.originalChannel(task).bindTurn(task.turnId!);
+					const body = {
+						sessionId: task.sessionId!,
+						turnId: task.turnId!,
+						status: "active" as const,
+						terminal: false,
+						evidence: {
+							delivered: response.delivered === true,
+							accepted: true,
+							consumed: "unproven",
+						},
+					};
+					task = this.store.observe(id, {
+						...body,
+						eventId: op.id + ":accepted",
+						digest: observationDigest(body),
+					});
+				}
+				if (task.input.approvalContract) this.originalChannel(task);
+				return task;
+			} finally {
+				rpc.close();
+			}
+		} catch (error) {
+			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED")
+				throw error;
+			return this.store.markUnknown(
+				id,
+				error instanceof TransportError
+					? transportCode(error, "transport_error")
+					: "node_operation_failed_original_attempt_held",
+				failureEvidence(error, failureContext),
+			);
+		}
+	}
+	async inspect(
+		id: string,
+	): Promise<{ task: TaskRecord; publicTurn?: unknown; questions?: unknown }> {
+		const start = this.store.beginReconcileTiming();
+		let outcome: "applied" | "stale" | "unknown" | "failed" | undefined;
+		try {
+			return await this.inspectSnapshot(id, (value) => {
+				outcome = value;
+			});
+		} catch (error) {
+			if (outcome !== undefined) outcome = "failed";
+			throw error;
+		} finally {
+			if (outcome) this.store.finishReconcileTiming(start, outcome);
+		}
+	}
+	private async inspectSnapshot(
+		id: string,
+		setOutcome: (
+			value: "applied" | "stale" | "unknown" | "failed" | undefined,
+		) => void,
+	): Promise<{ task: TaskRecord; publicTurn?: unknown; questions?: unknown }> {
+		const task = this.task(id);
+		if (!task.sessionId || !task.turnId || task.result?.executionTerminal)
+			return { task };
+		setOutcome("failed");
+		const pollSequence = this.store.beginObservation(id);
+		if (pollSequence === null) {
+			setOutcome(undefined);
+			return { task: this.task(id) };
+		}
+		let rpc: StdioRpc | undefined;
+		let source: FailureContext["source"] | undefined = "Fleet.inspect.connect";
+		try {
+			rpc = await this.connect(task.nodeSnapshot!, [
+				"gjc_coordinator_read_turn",
+				...(task.input.approvalContract ? [] : ["gjc_coordinator_list_questions"]),
+			]);
+			source = "Fleet.inspect.read_turn";
+			const turn = await rpc.call("gjc_coordinator_read_turn", {
+				session_id: task.sessionId,
+				turn_id: task.turnId,
+			});
+			source = undefined;
+			demand(
+				turn.ok === true &&
+					turn.turn?.session_id === task.sessionId &&
+					turn.turn?.turn_id === task.turnId,
+				"OBSERVATION_BINDING",
+				"Exact turn observation required",
+			);
+			source = task.input.approvalContract ? "Fleet.inspect.approval_discovery" : "Fleet.inspect.list_questions";
+			const questions = task.input.approvalContract ? await this.discoverApproval(task) : await rpc.call("gjc_coordinator_list_questions", {
+				session_id: task.sessionId,
+				turn_id: task.turnId,
+				status: "pending",
+			});
+			source = undefined;
+			const status = turn.turn.status;
+			const questionsComplete =
+				task.input.approvalContract ? questions.complete === true :
+				questions.ok === true && questions.reconciliation?.complete === true && Array.isArray(questions.questions);
+			const pendingQuestion =
+				questionsComplete && questions.questions.length > 0;
+			if (!questionsComplete) {
+				const unknown = this.store.markObservationUnknown(
+					id,
+					pollSequence,
+					"observation_unavailable_original_attempt_held",
+				);
+				setOutcome(unknown.pollIssued !== pollSequence ? "stale" : "unknown");
+				return {
+					task: unknown,
+					publicTurn: turn,
+					questions,
+				};
+			}
+			// A metadata terminal is not an execution receipt. Require an acknowledged
+			// nonqueued runtime turn plus a separate live SDK idle observation and exact
+			// terminal sidecar identity. Missing proof keeps both slots held.
+			const state = turn.session_state;
+			let execution: unknown;
+			const delivery = turn.turn.delivery;
+			if (
+				!pendingQuestion &&
+				["completed", "failed"].includes(status) &&
+				task.nodeSnapshot!.sdkTransport &&
+				typeof delivery?.runtime_command_id === "string" &&
+				typeof delivery.runtime_turn_id === "string"
+			) {
+				source = "Fleet.inspect.read_execution";
+				execution = await readExecution(
+					task.nodeSnapshot!,
+					task.sessionId,
+					delivery.runtime_command_id,
+					delivery.runtime_turn_id,
+				);
+				source = undefined;
+			}
+			const exactSettlement =
+				execution !== undefined && settledExecution(execution);
+			const sidecarLabels = [state?.current_turn_id, state?.last_turn_id];
+			const sidecarBinding = sidecarLabels.every(
+				(label) => label === null || label === undefined,
+			)
+				? exactSettlement
+				: sidecarLabels.every(
+						(label) =>
+							label === null || label === undefined || label === task.turnId,
+					);
+			const terminal = Boolean(
+				!pendingQuestion &&
+					["completed", "failed"].includes(status) &&
+					turn.turn.final_response?.source === "agent_end" &&
+					turn.turn.delivery?.prompt_acknowledged === true &&
+					turn.turn.delivery?.queued === false &&
+					typeof turn.turn.delivery?.runtime_turn_id === "string" &&
+					turn.turn.delivery.runtime_turn_id.trim().length > 0 &&
+					turn.advisory_status?.authority === "sdk" &&
+					turn.advisory_status?.live === true &&
+					turn.advisory_status?.is_streaming === false &&
+					state?.session_id === task.sessionId &&
+					sidecarBinding &&
+					(execution === undefined || exactSettlement) &&
+					["completed", "errored"].includes(state.state),
+			);
+			const phase = pendingQuestion
+				? "approval_required"
+				: terminal
+					? status === "failed" || (execution as any)?.status === "failed"
+						? "failed"
+						: "completed_unverified"
+					: ["completed", "failed", "cancelled", "superseded"].includes(status)
+						? "completed_unverified"
+						: "active";
+			const body = {
+				sessionId: task.sessionId,
+				turnId: task.turnId,
+				status: phase as any,
+				terminal,
+				evidence: {
+					publicTurn: turn,
+					questions,
+					...(execution !== undefined ? { execution: execution as any } : {}),
+				},
+			};
+			const observed = this.store.observe(
+				id,
+				{
+					...body,
+					eventId: task.attemptId + ":poll:" + pollSequence,
+					digest: observationDigest(body),
+				},
+				pollSequence,
+			);
+			setOutcome(
+				observed.pollApplied !== pollSequence
+					? "stale"
+					: ["blocked_unknown", "cancel_unknown"].includes(observed.phase)
+						? "unknown"
+						: "applied",
+			);
+			return { task: observed, publicTurn: turn, questions };
+		} catch (error) {
+			setOutcome("failed");
+			const unknown = this.store.markObservationUnknown(
+				id,
+				pollSequence,
+				"observation_unavailable_original_attempt_held",
+				failureEvidence(
+					error,
+					source ? { source, errorType: "unclassified" } : undefined,
+				),
+			);
+			setOutcome(unknown.pollIssued !== pollSequence ? "stale" : "unknown");
+			return {
+				task: unknown,
+			};
+		} finally {
+			rpc?.close();
+		}
+	}
+	async answer(
+		id: string,
+		request: { questionId: string; answerBinding: string; answer: Json; contract?: "sdk-ui-waiter-v1"; sessionId?: string; expectedTurnId?: string },
+	): Promise<unknown> {
+		const task = this.task(id);
+		demand(
+			task.phase === "approval_required" && task.sessionId && task.turnId,
+			"APPROVAL_BLOCKED",
+			"Discover current bound workflow question before answering",
+		);
+		this.store.assertDispatchEnabled();
+		if (task.input.approvalContract) {
+			// expectedTurnId is the caller's Fleet CAS, never a field of the native UI form.
+			demand(request.contract === task.input.approvalContract && request.sessionId === task.sessionId && request.expectedTurnId === task.turnId, "APPROVAL_BINDING", "Selected contract, session and original caller expectedTurnId required");
+			let discovery: ApprovalDiscovery;
+			try { discovery = await this.discoverApproval(task); }
+			catch (error) {
+				this.store.markUnknown(id, "approval_discovery_unknown_original_attempt_held");
+				throw error;
+			}
+			const question = discovery.questions.find(row => row.questionId === request.questionId && row.answerBinding === request.answerBinding && row.status === "pending");
+			demand(question, "APPROVAL_BINDING", "Missing or stale local UI binding");
+			const channel = this.originalChannel(task);
+			channel.validateAnswer(question, request.answer);
+			const payload = { contract: request.contract, sessionId: task.sessionId, expectedTurnId: task.turnId, questionId: question.questionId, answerBinding: question.answerBinding, authority: question.authority, context: channel.context, form: question.form, workflow: question.workflow, answer: request.answer };
+			const op = this.store.claimOperation(id, "answer:" + question.questionId, payload as unknown as Json);
+			if (!op) throw new Error("answer_already_sent_reconcile_consumption");
+			try {
+				const dispatch = await channel.answer(question, request.answer, op.key);
+				demand(dispatch.contract === request.contract && dispatch.questionId === question.questionId && canonicalJson(dispatch.authority) === canonicalJson(question.authority) && dispatch.delivery === "sent_unconfirmed" && dispatch.consumption === "unproven", "APPROVAL_DISPATCH", "UI send is not proof of consumption");
+				return dispatch;
+			} catch (error) {
+				this.store.markUnknown(id, "answer_consumption_unknown_no_replay", { source: "Fleet.answer.submit", errorType: "unclassified", operationKind: "answer", operationId: op.id, operationKey: op.key, payloadDigest: op.digest });
+				throw error;
+			}
+		}
+		const rpc = await this.connect(task.nodeSnapshot!, [
+			"gjc_coordinator_list_questions",
+			"gjc_coordinator_submit_question_answer",
+		]);
+		try {
+			const current = await rpc.call("gjc_coordinator_list_questions", {
+				session_id: task.sessionId,
+				turn_id: task.turnId,
+				status: "pending",
+			});
+			demand(
+				current.ok === true && current.reconciliation?.complete === true,
+				"APPROVAL_TRANSPORT",
+				"Incomplete question discovery is not approval",
+			);
+			const row = current.questions?.find(
+				(q: any) =>
+					q.question_id === request.questionId &&
+					q.answer_binding === request.answerBinding &&
+					q.session_id === task.sessionId &&
+					q.turn_id === task.turnId,
+			);
+			demand(
+				row && row.answer_schema,
+				"APPROVAL_BINDING",
+				"Missing or stale workflow binding; generic ask.answer is never substituted",
+			);
+			const args = {
+				session_id: task.sessionId,
+				turn_id: task.turnId,
+				question_id: request.questionId,
+				answer_binding: request.answerBinding,
+				answer: request.answer,
+				allow_mutation: true,
+			};
+			const op = this.store.claimOperation(
+				id,
+				"answer:" + request.questionId,
+				args,
+			);
+			if (!op) throw new Error("answer_already_sent_reconcile_consumption");
+			try {
+				return await rpc.call("gjc_coordinator_submit_question_answer", {
+					...args,
+					idempotency_key: op.key,
+				});
+			} catch (error) {
+				this.store.markUnknown(id, "answer_consumption_unknown_no_replay", {
+					source: "Fleet.answer.submit",
+					errorType:
+						error instanceof TransportError
+							? "transport_error"
+							: "unclassified",
+					...(error instanceof TransportError
+						? { certainty: error.certainty }
+						: {}),
+					operationKind: "answer",
+					operationId: op.id,
+					operationKey: op.key,
+					payloadDigest: op.digest,
+				});
+				throw new Error("answer_consumption_unknown_no_replay");
+			}
+		} finally {
+			rpc.close();
+		}
+	}
+	async cancel(id: string): Promise<unknown> {
+		const task = this.task(id);
+		if (this.store.getOperation(id, "cancel")) {
+			const retained = task.held
+				? this.store.cancellationUnknown(
+						id,
+						task.reason?.startsWith("cancel_transport_failure:")
+							? task.reason
+							: "cancel_outcome_unknown_no_replay",
+					)
+				: task;
+			return {
+				ok: retained.phase === "cancelled" && !retained.held,
+				task: retained,
+				abort: this.store.getOperation(id, "cancel-abort-reply")?.payload,
+				close: this.store.getOperation(id, "cancel-close-reply")?.payload,
+			};
+		}
+		this.store.assertDispatchEnabled();
+		this.store.cancellationOwnership(id);
+		demand(
+			task.held &&
+				["active", "approval_required"].includes(task.phase) &&
+				!task.result?.executionTerminal,
+			"CANCEL_BLOCKED",
+			"Only a current active exclusively owned session can be cancelled",
+		);
+		const snapshot = await this.inspect(id);
+		const current = snapshot.task;
+		const publicTurn = snapshot.publicTurn as any;
+		demand(
+			current.held &&
+				["active", "approval_required"].includes(current.phase) &&
+				publicTurn?.turn?.session_id === task.sessionId &&
+				publicTurn.turn.turn_id === task.turnId &&
+				publicTurn.advisory_status?.authority === "sdk" &&
+				publicTurn.advisory_status.live === true &&
+				!["completed", "failed", "cancelled", "superseded"].includes(
+					publicTurn.turn.status,
+				) &&
+				publicTurn.session_state?.session_id === task.sessionId &&
+				[
+					publicTurn.session_state.current_turn_id,
+					publicTurn.session_state.last_turn_id,
+				].every(
+					(label) =>
+						label === null || label === undefined || label === task.turnId,
+				),
+			"CANCEL_BLOCKED",
+			"Fresh public execution must still match the active owned session",
+		);
+		const authority = await readSessionAuthority(
+			task.nodeSnapshot!,
+			task.sessionId!,
+			(task.workspace as any).path,
+		);
+		const op = this.store.admitCancellation(id, task, authority);
+		let failureContext: FailureContext | undefined = {
+			source: "Fleet.cancel.abort",
+			errorType: "unclassified",
+			operationKind: "cancel",
+			operationId: op.id,
+			operationKey: op.key,
+			payloadDigest: op.digest,
+		};
+		let stage: "abort" | "close" = "abort";
+		try {
+			const abort = await abortOwnedSession(
+				task.nodeSnapshot!,
+				task.sessionId!,
+				op.key,
+			);
+			failureContext = undefined;
+			this.store.retainCancellationReply(id, "abort", abort as Json);
+			const close = this.store.claimCancellationClose(id, abort as Json);
+			stage = "close";
+			failureContext = {
+				source: "Fleet.cancel.close",
+				errorType: "unclassified",
+				operationKind: "cancel-close",
+				operationId: close.id,
+				operationKey: close.key,
+				payloadDigest: close.digest,
+			};
+			const receipt = await closeOwnedSession(
+				task.nodeSnapshot!,
+				{ ...(close.payload as any), cwd: authority.cwd },
+				close.key,
+			);
+			failureContext = undefined;
+			this.store.retainCancellationReply(id, "close", receipt as Json);
+			const settled = this.store.finishCancellation(id, receipt as Json);
+			return { ok: true, abort, close: receipt, task: settled };
+		} catch (error) {
+			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED")
+				throw error;
+			const refusal =
+				error instanceof TransportError && error.publicResponse !== undefined;
+			if (refusal && !this.store.getOperation(id, `cancel-${stage}-reply`))
+				this.store.retainCancellationReply(
+					id,
+					stage,
+					error.publicResponse as Json,
+				);
+			const noReply = !this.store.getOperation(
+				id,
+				stage === "abort" ? "cancel-abort-reply" : "cancel-close-reply",
+			);
+			const code =
+				error instanceof TransportError &&
+				/^[a-zA-Z0-9_:.-]{1,160}$/.test(error.code)
+					? error.code
+					: "cancellation_operation_failed";
+			const certainty =
+				error instanceof TransportError ? error.certainty : "unknown";
+			const reason = noReply
+				? `cancel_transport_failure:${stage}:${certainty === "before_send" ? "before_send" : "unknown"}:${transportCode(error, "cancellation_operation_failed")}`
+				: "cancel_outcome_unknown_no_replay";
+			return {
+				ok: false,
+				task: this.store.cancellationUnknown(
+					id,
+					reason,
+					failureEvidence(error, failureContext),
+				),
+				...(noReply ? { transportFailure: { stage, code, certainty } } : {}),
+				abort: this.store.getOperation(id, "cancel-abort-reply")?.payload,
+				close: this.store.getOperation(id, "cancel-close-reply")?.payload,
+			};
+		}
+	}
+	async ordinary(id: string) {
+		const task = this.task(id);
+		demand(
+			task.nodeSnapshot?.sdkTransport && task.sessionId && task.turnId,
+			"ORDINARY_TRANSPORT",
+			"Explicit existing SDK CLI transport and exact execution identity required",
+		);
+		const snapshot = await this.inspect(id);
+		const turn = (snapshot.publicTurn as any)?.turn;
+		demand(
+			turn?.session_id === task.sessionId &&
+				turn?.turn_id === task.turnId &&
+				typeof turn.delivery?.runtime_turn_id === "string" &&
+				turn.delivery.runtime_turn_id.length > 0,
+			"ORDINARY_BINDING",
+			"Exact public runtime-turn identity unavailable; ordinary answer authority is not inferred",
+		);
+		return discoverOrdinary(task.nodeSnapshot.sdkTransport, {
+			sessionId: task.sessionId,
+			coordinatorTurnId: task.turnId,
+			runtimeTurnId: turn.delivery.runtime_turn_id,
+		});
+	}
+	async stop(id: string): Promise<unknown> {
+		const task = this.task(id);
+		demand(
+			task.result?.executionTerminal && task.sessionId,
+			"STOP_BLOCKED",
+			"Only a proven settled task-owned ephemeral session can be stopped",
+		);
+		const args = {
+			session_id: task.sessionId,
+			allow_mutation: true,
+			reason: "Fleet task execution settled",
+		};
+		const op = this.store.claimOperation(id, "stop", args);
+		demand(
+			op,
+			"STOP_UNKNOWN",
+			"Stop was already requested; inspect original session, never force-close",
+		);
+		const rpc = await this.connect(task.nodeSnapshot!, [
+			"gjc_coordinator_stop_session",
+		]);
+		try {
+			return await rpc.call("gjc_coordinator_stop_session", args);
+		} finally {
+			rpc.close();
+		}
+	}
+	async result(id: string, testArgv?: string[]): Promise<ResultManifest> {
+		try {
+			return await this.resultValue(id, testArgv);
+		} catch (error) {
+			if (error instanceof FleetError) {
+				try {
+					this.store.recordResultValidationRejected(id, error.code);
+				} catch {
+					this.store.noteTelemetryFailure();
+				}
+			}
+			throw error;
+		}
+	}
+	private async resultValue(
+		id: string,
+		testArgv?: string[],
+	): Promise<ResultManifest> {
+		const task = this.task(id);
+		demand(
+			task.workspace && task.sessionId && task.turnId,
+			"RESULT_NOT_READY",
+			"Executed identity required",
+		);
+		demand(
+			task.result?.executionTerminal,
+			"RESULT_NOT_READY",
+			"Authoritative runtime settlement required before result collection or tests",
+		);
+		const identity = task.workspace as unknown as WorkspaceIdentity;
+		if (task.resultManifest) {
+			validateResult(identity, task.resultManifest);
+			const cached = task.resultManifest as unknown as ResultManifest;
+			demand(
+				!testArgv ||
+					cached.tests.some(
+						(test) => canonicalJson(test.argv) === canonicalJson(testArgv),
+					),
+				"VERIFICATION_CONFLICT",
+				"Cached result does not verify the newly requested command",
+			);
+			this.acceptResult(id, cached);
+			return cached;
+		}
+		const tests: any[] = task.testReceipt ? [task.testReceipt] : [];
+		if (task.testReceipt) validateTestEvidence(identity, task.testReceipt);
+		if (testArgv && task.testReceipt)
+			demand(
+				canonicalJson((task.testReceipt as any).argv) ===
+					canonicalJson(testArgv),
+				"VERIFICATION_CONFLICT",
+				"Requested command differs from the retained test receipt",
+			);
+		if (!task.testReceipt && this.store.getOperation(id, "verify-test"))
+			throw new Error(
+				"TEST_UNKNOWN: original test outcome unavailable; never rerun",
+			);
+		if (testArgv && !task.testReceipt) {
+			const op = this.store.claimOperation(id, "verify-test", {
+				argv: testArgv,
+			});
+			demand(
+				op,
+				"TEST_UNKNOWN",
+				"Test command already admitted; never rerun unknown effects",
+			);
+			const receipt = await this.node(task, {
+				action: "test",
+				identity,
+				argv: testArgv,
+			});
+			validateTestEvidence(identity, receipt);
+			this.store.recordVerification(id, receipt as Json);
+			tests.push(receipt);
+		}
+		const result = await this.node(task, {
+			action: "collect",
+			identity,
+			tests,
+		});
+		validateResult(identity, result);
+		this.store.saveResult(id, result as any);
+		this.acceptResult(id, result);
+		return result;
+	}
+	private acceptResult(id: string, result: ResultManifest): void {
+		if (result.status === "verified")
+			this.store.verifyResult(id, {
+				manifestDigest: digest(result),
+				testCount: result.tests.length,
+				trust: "trusted node command evidence, not remote attestation",
+			});
+	}
+}
