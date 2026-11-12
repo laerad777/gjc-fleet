@@ -160,6 +160,15 @@ export interface OperationIntent {
 	payload: Json;
 	/** Immutable evidence returned for this exact persisted operation claim. */
 	receipt?: Json;
+	/** Mutable owner lease of an operator-run claim; never part of the payload digest or the receipt. */
+	lease?: OperationLease;
+}
+/** A live process that currently owns an operator-run start. Expiry or a dead same-host pid frees it. */
+export interface OperationLease {
+	owner: string;
+	pid: number;
+	host: string;
+	expiresAt: number;
 }
 export interface Observation {
 	eventId: string;

@@ -20,6 +20,7 @@ import type {
 	NodeConfig,
 	Observation,
 	OperationIntent,
+	OperationLease,
 	SessionAuthority,
 	TaskInput,
 	TaskRecord,
@@ -371,7 +372,7 @@ export class FleetStore {
 				if (task[key]) attributes[key] = task[key]!;
 		}
 		const value = data as Record<string, Json>;
-		if (["unknown", "stale_poll_failure", "cancel_unknown"].includes(kind))
+		if (["unknown", "stale_poll_failure", "abandoned_poll", "cancel_unknown"].includes(kind))
 			Object.assign(
 				attributes,
 				this.failureAttributes(value.failure as FailureContext | undefined),
@@ -1255,6 +1256,52 @@ export class FleetStore {
 			}
 		});
 	}
+	/** Atomically take or renew the owner lease of an unreceipted operator-run claim. A lease held by another
+	 * owner is replaced only when `replaceable` says it is no longer live. This never claims or dispatches. */
+	leaseOperatorRun(
+		taskId: string,
+		operationId: string,
+		lease: OperationLease,
+		replaceable: (held: OperationLease) => boolean,
+	): boolean {
+		return this.transaction("leaseOperatorRun", taskId, () => {
+			text(lease.owner);
+			text(lease.host);
+			demand(Number.isSafeInteger(lease.pid) && lease.pid > 0 && Number.isSafeInteger(lease.expiresAt), "INVALID_INPUT", "Lease requires pid and expiry");
+			const { task, intent } = this.operatorRun(taskId, operationId);
+			if (intent.receipt !== undefined || task.phase === "archived") return false;
+			const held = intent.lease;
+			if (held && held.owner !== lease.owner && !replaceable(held)) return false;
+			intent.lease = { owner: lease.owner, pid: lease.pid, host: lease.host, expiresAt: lease.expiresAt };
+			this.db.query("UPDATE operations SET data=? WHERE task_id=? AND attempt_id=? AND kind='operator-run' AND id=?")
+				.run(canonicalJson(intent as unknown as Json), taskId, task.attemptId!, operationId);
+			if (held?.owner !== lease.owner)
+				this.audit("operator_run_lease", { operationId, owner: lease.owner, pid: lease.pid, ...(held ? { replacedOwner: held.owner } : {}) }, taskId);
+			return true;
+		});
+	}
+	/** Drop this owner's operator-run lease; a lease taken over by another owner is left untouched. */
+	releaseOperatorRun(taskId: string, operationId: string, owner: string): void {
+		this.transaction("releaseOperatorRun", taskId, () => {
+			const { task, intent } = this.operatorRun(taskId, operationId);
+			if (intent.lease?.owner !== owner) return;
+			delete intent.lease;
+			this.db.query("UPDATE operations SET data=? WHERE task_id=? AND attempt_id=? AND kind='operator-run' AND id=?")
+				.run(canonicalJson(intent as unknown as Json), taskId, task.attemptId!, operationId);
+		});
+	}
+	private operatorRun(taskId: string, operationId: string): { task: TaskRecord; intent: OperationIntent } {
+		text(operationId);
+		const task = this.requireTask(taskId);
+		const row = this.db.query<DataRow, [string, string, string]>(
+			"SELECT data FROM operations WHERE task_id=? AND attempt_id=? AND kind='operator-run' AND id=?",
+		).get(taskId, task.attemptId ?? "", operationId);
+		demand(row && task.attemptId, "OPERATION_BINDING", "Exact original task, attempt and operator-run claim required");
+		const intent: OperationIntent = JSON.parse(row.data);
+		demand(intent.taskId === taskId && intent.attemptId === task.attemptId && intent.id === operationId && intent.digest === digest(intent.payload),
+			"OPERATION_BINDING", "Stored operation does not match original claim");
+		return { task, intent };
+	}
 	private operation(
 		taskId: string,
 		kind: string,
@@ -1691,6 +1738,9 @@ export class FleetStore {
 			// its operator release route (the refused claim is never replayed).
 			demand(["blocked_unknown", "cancel_unknown", "failed"].includes(task.phase) || this.retainedPreparationRefusal(taskId),
 				"ARCHIVE_PHASE", "Only unknown or failed tasks may be archived");
+			const run = this.getOperation(taskId, "operator-run");
+			demand(!(run && run.receipt === undefined && run.lease && run.lease.expiresAt > Date.now()),
+				"ARCHIVE_IN_PROGRESS", "An operator run still holds this task's start lease");
 			const age = Date.now() - Date.parse(evidence.capturedAt);
 			const list = evidence.sessionList as any;
 			demand(typeof task.nodeId === "string" && task.nodeId.trim().length > 0 && evidence.nodeId === task.nodeId, "ARCHIVE_NODE", "Present equal nodeId required");
@@ -1886,7 +1936,7 @@ export class FleetStore {
 					"POLL_CONFLICT",
 					"Poll must match a locally issued read",
 				);
-				if (pollSequence !== task.pollIssued) {
+				if (pollSequence !== task.pollIssued && pollSequence !== this.latestLiveSequence(task)) {
 					if (this.getOperation(taskId, "cancel"))
 						this.db
 							.query(
@@ -2022,6 +2072,67 @@ export class FleetStore {
 	): TaskRecord {
 		return this.block(taskId, reason, "unknown", sequence, context);
 	}
+	/** A tolerant read failed: record it as abandoned so it never decides ordering. Nothing is marked or
+	 * released for the abandoned read itself; a strict failure that was deferred only to this read is fenced. */
+	abandonObservation(
+		taskId: string,
+		sequence: number,
+		context?: FailureContext,
+	): TaskRecord {
+		return this.transaction("abandonObservation", taskId, () => {
+			const task = this.requireTask(taskId);
+			if (task.phase === "archived") return task;
+			demand(
+				Number.isSafeInteger(sequence) &&
+					sequence > 0 &&
+					sequence <= (task.pollIssued ?? 0),
+				"POLL_CONFLICT",
+				"Abandoned read must match an issued read",
+			);
+			this.audit(
+				"abandoned_poll",
+				{ sequence, attemptId: task.attemptId ?? null, failure: this.failureAttributes(context) },
+				taskId,
+			);
+			const latest = this.latestLiveSequence(task);
+			if (latest <= (task.pollApplied ?? 0)) return task;
+			const deferred = this.pollEvents(task, "stale_poll_failure").find(
+				(data) => data.sequence === latest,
+			);
+			if (!deferred || task.result?.executionTerminal || this.getOperation(taskId, "cancel"))
+				return task;
+			const reason =
+				typeof deferred.reason === "string"
+					? deferred.reason
+					: "observation_unavailable_original_attempt_held";
+			task.pollApplied = latest;
+			task.phase = "blocked_unknown";
+			task.reason = reason;
+			this.audit(
+				"unknown",
+				{ reason, deferredSequence: latest, failure: deferred.failure ?? {} },
+				taskId,
+			);
+			return this.save(task);
+		});
+	}
+	/** Highest issued poll sequence of this attempt that was not abandoned by a failed tolerant read. */
+	private latestLiveSequence(task: TaskRecord): number {
+		let latest = task.pollIssued ?? 0;
+		if (latest === 0) return 0;
+		const abandoned = new Set(
+			this.pollEvents(task, "abandoned_poll").map((data) => data.sequence),
+		);
+		while (latest > 0 && abandoned.has(latest)) latest--;
+		return latest;
+	}
+	private pollEvents(task: TaskRecord, kind: "abandoned_poll" | "stale_poll_failure"): Record<string, Json>[] {
+		return this.db
+			.query<DataRow, [string, string]>("SELECT data FROM audit WHERE task_id=? AND kind=? ORDER BY sequence")
+			.all(task.id, kind)
+			.map((row) => JSON.parse(row.data) as Record<string, Json>)
+			.filter((data) => data.attemptId === (task.attemptId ?? null));
+	}
 	markBlocked(taskId: string, reason: string): TaskRecord {
 		return this.block(taskId, reason, "blocked");
 	}
@@ -2047,11 +2158,14 @@ export class FleetStore {
 						"POLL_CONFLICT",
 						"Poll failure must match an issued read",
 					);
-					if (pollSequence !== task.pollIssued) {
+					if (pollSequence !== task.pollIssued && pollSequence !== this.latestLiveSequence(task)) {
+						// A newer read decides. If it is later abandoned, abandonObservation applies this fence.
 						this.audit(
 							"stale_poll_failure",
 							{
 								sequence: pollSequence,
+								attemptId: task.attemptId ?? null,
+								reason,
 								failure: this.failureAttributes(context),
 							},
 							taskId,
@@ -2404,7 +2518,7 @@ export class FleetStore {
 								: undefined;
 						const attributes: Record<string, Json> = {};
 						if (
-							["unknown", "stale_poll_failure", "cancel_unknown"].includes(
+							["unknown", "stale_poll_failure", "abandoned_poll", "cancel_unknown"].includes(
 								row.kind,
 							)
 						)

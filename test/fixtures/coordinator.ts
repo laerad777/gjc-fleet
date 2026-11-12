@@ -26,6 +26,9 @@ export interface ControlledState {
 	sidecarTurnOmitted?: boolean;
 	/** Verbatim read_turn reply, for replaying recorded production evidence shapes. */
 	readTurn?: Record<string, any>;
+	/** Persist the effect, then delay its acknowledgement by hangMs (a genuinely in-flight call). */
+	hang?: "start" | "send";
+	hangMs?: number;
 }
 
 // Every commit and cleanup belongs to this canonical temporary directory, never upstream.
@@ -218,6 +221,12 @@ if (import.meta.main) {
 						throw new Error("unsupported_controlled_tool");
 				}
 				await writeFile(statePath, JSON.stringify(state));
+				if (
+					state.hangMs &&
+					((state.hang === "start" && name.endsWith("start_session")) ||
+						(state.hang === "send" && name.endsWith("send_prompt")))
+				)
+					await Bun.sleep(state.hangMs);
 				const lost =
 					(state.lose === "start" && name.endsWith("start_session")) ||
 					(state.lose === "send" && name.endsWith("send_prompt")) ||

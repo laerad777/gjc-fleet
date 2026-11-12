@@ -325,8 +325,17 @@ export class Fleet {
 	}
 	private async discoverApproval(task: TaskRecord): Promise<ApprovalDiscovery> {
 		const channel = this.originalChannel(task);
-		const discovery = await channel.discover();
-		demand(discovery.contract === task.input.approvalContract && discovery.sessionId === task.sessionId && discovery.complete === true && Array.isArray(discovery.questions) && Array.isArray(discovery.consumed), "APPROVAL_DISCOVERY", "Complete original UI discovery required");
+		return this.validApprovalDiscovery(task, channel, await channel.discover(), false);
+	}
+	/**
+	 * Local identity/binding validation of one original UI discovery. With `allowIncomplete`, an incomplete
+	 * discovery of the exact original session is returned unvalidated so the caller reports it as a failed read;
+	 * it is never applied.
+	 */
+	private validApprovalDiscovery(task: TaskRecord, channel: TaskApprovalChannel, discovery: ApprovalDiscovery, allowIncomplete: boolean): ApprovalDiscovery {
+		demand(discovery.contract === task.input.approvalContract && discovery.sessionId === task.sessionId, "APPROVAL_DISCOVERY", "Complete original UI discovery required");
+		if (allowIncomplete && discovery.complete !== true) return discovery;
+		demand(discovery.complete === true && Array.isArray(discovery.questions) && Array.isArray(discovery.consumed), "APPROVAL_DISCOVERY", "Complete original UI discovery required");
 		const seen = new Set<string>();
 		nonemptyEvidence(discovery.evidence);
 		const validAuthority = (authority: NativeWorkflowQuestion["authority"]) => {
@@ -684,13 +693,23 @@ export class Fleet {
 			);
 		}
 	}
+	/**
+	 * The single public exact-turn observation path. With `tolerateReadFailure`, only a failed read step
+	 * (connect, read_turn, question/approval discovery, execution receipt) or an incomplete question
+	 * reconciliation throws OBSERVATION_UNAVAILABLE instead of marking the attempt unknown: the task stays as it
+	 * was and held, and the read is abandoned so it never supersedes a concurrent strict poll's failure.
+	 * Identity/binding mismatches and local errors (including the original approval channel, authority and
+	 * discovery binding checks) take the strict path in both modes. Settlement rules are
+	 * identical in both modes.
+	 */
 	async inspect(
 		id: string,
+		options: { tolerateReadFailure?: boolean } = {},
 	): Promise<{ task: TaskRecord; publicTurn?: unknown; questions?: unknown; lateReceipt?: unknown }> {
 		const start = this.store.beginReconcileTiming();
 		let outcome: "applied" | "stale" | "unknown" | "failed" | undefined;
 		try {
-			return await this.inspectSnapshot(id, (value) => {
+			return await this.inspectSnapshot(id, options.tolerateReadFailure === true, (value) => {
 				outcome = value;
 			});
 		} catch (error) {
@@ -702,6 +721,7 @@ export class Fleet {
 	}
 	private async inspectSnapshot(
 		id: string,
+		tolerateReadFailure: boolean,
 		setOutcome: (
 			value: "applied" | "stale" | "unknown" | "failed" | undefined,
 		) => void,
@@ -722,6 +742,9 @@ export class Fleet {
 		const issued = this.task(id);
 		let rpc: StdioRpc | undefined;
 		let source: FailureContext["source"] | undefined = "Fleet.inspect.connect";
+		// A local identity/binding check inside approval discovery keeps the discovery's evidence source but is
+		// never a tolerable read failure.
+		let localCheck = false;
 		try {
 			rpc = await this.connect(task.nodeSnapshot!, [
 				"gjc_coordinator_read_turn",
@@ -741,7 +764,16 @@ export class Fleet {
 				"Exact turn observation required",
 			);
 			source = task.input.approvalContract ? "Fleet.inspect.approval_discovery" : "Fleet.inspect.list_questions";
-			const questions = task.input.approvalContract ? await this.discoverApproval(task) : await rpc.call("gjc_coordinator_list_questions", {
+			let questions: any;
+			if (task.input.approvalContract) {
+				localCheck = true;
+				const channel = this.originalChannel(task);
+				localCheck = false;
+				const discovery = await channel.discover();
+				localCheck = true;
+				questions = this.validApprovalDiscovery(task, channel, discovery, tolerateReadFailure);
+				localCheck = false;
+			} else questions = await rpc.call("gjc_coordinator_list_questions", {
 				session_id: task.sessionId,
 				turn_id: task.turnId,
 				status: "pending",
@@ -754,6 +786,11 @@ export class Fleet {
 			const pendingQuestion =
 				questionsComplete && questions.questions.length > 0;
 			if (!questionsComplete) {
+				if (tolerateReadFailure) {
+					// An incomplete reconciliation is a failed discovery read, not a binding fault.
+					source = task.input.approvalContract ? "Fleet.inspect.approval_discovery" : "Fleet.inspect.list_questions";
+					throw new FleetError("OBSERVATION_UNAVAILABLE", "Incomplete question reconciliation");
+				}
 				const unknown = this.store.markObservationUnknown(
 					id,
 					pollSequence,
@@ -892,6 +929,20 @@ export class Fleet {
 			return { task: observed, publicTurn: turn, questions };
 		} catch (error) {
 			setOutcome("failed");
+			if (tolerateReadFailure && source !== undefined && !localCheck) {
+				const kept = this.store.abandonObservation(
+					id,
+					pollSequence,
+					failureEvidence(error, { source, errorType: "unclassified" }),
+				);
+				// The durable task changed meanwhile (e.g. a strict poll failure deferred to this read is now
+				// applied by abandonObservation): report that state instead of "unavailable".
+				if (kept.phase !== task.phase) {
+					setOutcome("unknown");
+					return { task: kept };
+				}
+				throw new FleetError("OBSERVATION_UNAVAILABLE", "Exact observation unavailable; attempt unchanged and held");
+			}
 			const unknown = this.store.markObservationUnknown(
 				id,
 				pollSequence,

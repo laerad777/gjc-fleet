@@ -341,6 +341,26 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		expect(f.sent).toHaveLength(0);
 		await f.fleet.close();
 	});
+	for (const mode of ["incomplete", "corrupt", "lost"] as const) test(`tolerant inspect: UI ${mode} discovery ${mode === "incomplete" ? "is an unavailable read; nothing marked" : "is a binding fault fenced like strict"}`, async () => {
+		const f = await uiFixture();
+		const task = await f.fleet.start(f.fleet.submit(f.input).id);
+		if (mode === "incomplete") f.setComplete(false);
+		if (mode === "corrupt") f.setCorrupt();
+		if (mode === "lost") await f.fleet.close();
+		if (mode === "incomplete") {
+			await expect(f.fleet.inspect(task.id, { tolerateReadFailure: true })).rejects.toMatchObject({ code: "OBSERVATION_UNAVAILABLE" });
+			expect(f.store.task(task.id)).toMatchObject({ phase: "active", held: true });
+			expect(f.store.events(task.id).map(e => e.kind)).toContain("abandoned_poll");
+		} else {
+			const snapshot = await f.fleet.inspect(task.id, { tolerateReadFailure: true });
+			expect(snapshot.task).toMatchObject({ phase: "blocked_unknown", held: true, reason: "observation_unavailable_original_attempt_held" });
+			expect(f.store.events(task.id).map(e => e.kind)).not.toContain("abandoned_poll");
+		}
+		expect(f.store.events(task.id).filter(e => e.kind === "unknown")).toHaveLength(mode === "incomplete" ? 0 : 1);
+		expect(f.attached).toHaveLength(1);
+		expect(f.sent).toHaveLength(0);
+		await f.fleet.close();
+	});
 	test("registered UI backend never replaces the unselected Coordinator route", async () => {
 		const f = await uiFixture();
 		const { approvalContract, ...input } = f.input;

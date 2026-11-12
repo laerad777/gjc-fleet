@@ -7,6 +7,7 @@ import { digest } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
+import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, operatorExit, parseTaskFilters, runTask, watchTasks } from "./operator-commands";
 
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
 Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--local-node-id ID] [--read-only] COMMAND
@@ -19,7 +20,12 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   submit TASK.json              validate, deduplicate and admit onto a node with measured headroom
   queue reconsider [LIMIT]      reconsider at most 10 (maximum 100) unattempted queued tasks and start
   start TASK_ID                 prepare exact input, create then send once
-  tasks | show TASK_ID           durable local state, no remote mutation
+  run TASK.json [--wait]        freshly measure/admit and start once; a repeat resolves the same task
+                                (continues an unstarted attempt under an owner lease, never replays an
+                                unknown effect; an archived task is reported, never run); exit codes below
+  tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--compact]
+                                durable local state, no remote mutation; JSON unless --compact
+  show TASK_ID                  durable local state, no remote mutation
   poll TASK_ID                  public exact-turn observation and questions; a receipt-less failed
                                 settlement keeps a read-only late-receipt check for 24 h
   answer TASK_ID ANSWER.json    exact fresh workflow binding, never auto-approve
@@ -55,6 +61,9 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 serve single-hub web dashboard (default: 127.0.0.1:8080);
                                 --no-probe skips live SSH/GJC node measurement
   watch TASK_ID [--interval MS] stream live poll observations until terminal
+  watch --all-active [--interval MS] [--max-polls N]
+                                bounded poll of every task seen active; a failed read is reported, not
+                                marked unknown; a task ended by another actor is reported; exit codes below
   input preview REQUEST OUT     stage explicit selected snapshots/object closure
   input authorize PKG SHA REF OUT  bind explicit authorization to exact digest
   input import PKG DEST         import only into a new task-owned repository
@@ -70,8 +79,21 @@ Rollback still permits observation and backup; already claimed/forwarded effects
 It is not a remote fence or proof that older snapshots/writers are safe.
 --read-only permits only tasks, show, events, observability and node list on an existing compatible DB.
 This is a local snapshot view, NOT live remote settlement or permission to replay work.
+${exitCodeHelp()}
 `;
 export async function cli(argv: string[]): Promise<number> {
+	const scope = { operator: false };
+	try {
+		return await runCli(argv, scope);
+	} catch (error) {
+		// The exit table's error row: once the global options parse, every error of run or watch --all-active
+		// (usage, --read-only, store open, input, dispatch) also ends stdout with one JSON result line.
+		if (scope.operator)
+			console.log(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : "operation_failed", exit: operatorExit.error, outcome: exitOutcome(operatorExit.error) }));
+		throw error;
+	}
+}
+async function runCli(argv: string[], scope: { operator: boolean }): Promise<number> {
 	let db = resolve(".local/fleet.sqlite");
 	let cap = 2;
 	let readOnly = false;
@@ -104,6 +126,9 @@ export async function cli(argv: string[]): Promise<number> {
 		return 0;
 	}
 	const [command, first, second] = args;
+	// --all-active may appear anywhere among the watch arguments.
+	const allActive = command === "watch" && args.includes("--all-active");
+	scope.operator = command === "run" || allActive;
 	const metadata =
 		(["tasks", "observability", "ui"].includes(command!) && args.length >= 1) ||
 		(["show", "events", "watch"].includes(command!) && args.length >= 2) ||
@@ -282,8 +307,15 @@ export async function cli(argv: string[]): Promise<number> {
 				const resourceReturn = store.resourceReturnStatus(task.id);
 				return resourceReturn ? { ...summary(task), resourceReturn } : summary(task);
 			};
-			if (command === "tasks") value = store.tasks().map(view);
-			else if (command === "observability") value = store.observability();
+			if (command === "tasks") {
+				const filters = parseTaskFilters(args.slice(1));
+				const tasks = filteredTasks(store, filters);
+				if (filters.compact) {
+					for (const task of tasks) console.log(compactTask(store, task));
+					return 0;
+				}
+				value = tasks.map(view);
+			} else if (command === "observability") value = store.observability();
 			else if (command === "events") value = store.events(first!);
 			else if (command === "node") value = store.nodes();
 			else {
@@ -302,6 +334,34 @@ export async function cli(argv: string[]): Promise<number> {
 		}
 		const { Fleet } = await import("./fleet");
 		const fleet = new Fleet(store, { localNodeId });
+		if (command === "run") {
+			if (!first || args.length > 3 || (args[2] !== undefined && args[2] !== "--wait")) throw new Error("usage_run_TASK_JSON_wait");
+			if (resourcesFile) throw new Error("run_requires_fresh_measurement");
+			const result = await runTask(fleet, await json(first), { localNodeId, sample: async store => {
+				const { sampleResourcesOnce } = await import("./dashboard");
+				const nodes = store.nodes().filter(node => node.enabled && !node.draining);
+				return nodes.length ? sampleResourcesOnce(nodes) : new Map();
+			} });
+			console.log(JSON.stringify({ taskId: result.task.id, nodeId: result.task.nodeId ?? null, sessionId: result.task.sessionId ?? null,
+				phase: result.task.phase, operationId: result.operationId ?? null, reused: result.reused, placement: result.placement,
+				exit: result.code, outcome: exitOutcome(result.code) }));
+			if (args[2] === "--wait" && result.code === operatorExit.ok)
+				return await watchTasks(fleet, { ids: [result.task.id], emit: value => console.log(JSON.stringify(value)) });
+			return result.code;
+		}
+		if (allActive) {
+			if (readOnly) throw new Error("READ_ONLY");
+			let interval = 2000;
+			let maxPolls = 1800;
+			let flag = false;
+			for (let i = 1; i < args.length; i++) {
+				if (args[i] === "--all-active" && !flag) flag = true;
+				else if (args[i] === "--interval" && args[i + 1]) interval = Number(args[++i]);
+				else if (args[i] === "--max-polls" && args[i + 1]) maxPolls = Number(args[++i]);
+				else throw new Error("usage_watch_all_active");
+			}
+			return await watchTasks(fleet, { allActive: true, interval, maxPolls, emit: value => console.log(JSON.stringify(value)) });
+		}
 		let value: unknown;
 		switch (command) {
 			case "queue": {
