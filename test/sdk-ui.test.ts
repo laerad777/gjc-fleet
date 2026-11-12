@@ -5,7 +5,7 @@ import {
 	type SdkUiAttachment,
 	type SdkUiRouter,
 	type SdkUiRouterOptions,
-} from "../src/sdk-ui";
+} from "../src/index";
 
 // Controlled structural doubles only: these tests do not execute the SDK/native library.
 const context: ApprovalSessionContext = {
@@ -324,10 +324,13 @@ describe("sdk-ui-waiter-v1 controlled public Router injection", () => {
 		let failure: unknown;
 		try { await f.backend.attach(context, "attach"); } catch (error) { failure = error; }
 		expect(failure).toBeInstanceOf(AggregateError);
+		expect((failure as AggregateError).cause).toBe((failure as AggregateError).errors[0]);
 		const errors = (failure as AggregateError).errors;
 		expect(String(errors[0])).toContain("ACK mismatch");
 		expect(errors[1]).toBeInstanceOf(AggregateError);
 		expect((errors[1] as AggregateError).errors).toEqual([release, stop]);
+		expect((errors[1] as AggregateError).cause).toBe(release);
+		expect(f.backend.cleanupFailures).toEqual([release, stop]);
 		expect(f.router.stopped).toBe(1);
 	});
 

@@ -93,4 +93,6 @@ export interface TaskApprovalBackend {
 
 export interface FleetOptions {
 	approvalBackends?: readonly TaskApprovalBackend[];
+	/** Operator-asserted host identity; matching platform alone never grants locality. */
+	localNodeId?: string;
 }

@@ -149,6 +149,12 @@ const observableRefusalCodes = new Set([
 	"ANSWER_PENDING",
 	"DISPATCH_DISABLED",
 ]);
+/** Exact binding for a verifier added after immutable artifact collection. */
+export function resultTestBinding(task: TaskRecord, argv: string[]): Json {
+	demand(task.resultManifest && task.workspace && task.sessionId && task.turnId, "RESULT_NOT_READY", "Original collected execution required");
+	demand(Array.isArray(argv) && argv.length > 0 && typeof argv[0] === "string" && argv[0].length > 0 && argv.every(arg => typeof arg === "string" && !arg.includes("\0")), "INVALID_INPUT", "Explicit verifier argv required");
+	return { argv, manifestDigest: digest(task.resultManifest), workspaceDigest: digest(task.workspace), sessionId: task.sessionId, turnId: task.turnId };
+}
 export class FleetStore {
 	private readonly db: Database;
 	private readonly readOnly: boolean;
@@ -577,6 +583,38 @@ export class FleetStore {
 			this.audit("node_removed", { nodeId });
 		});
 	}
+	/** Archive disabled inventory only; never settle, release or replay its tasks. */
+	unregisterNode(nodeId: string): void {
+		this.transaction("unregisterNode", undefined, () => {
+			text(nodeId);
+			const node = this.nodes().find((node) => node.id === nodeId);
+			if (!node) {
+				const archived = this.db
+					.query<{ found: number }, [string]>(
+						"SELECT 1 AS found FROM audit WHERE task_id IS NULL AND kind='node_unregistered' AND json_extract(data,'$.nodeId')=? LIMIT 1",
+					)
+					.get(nodeId);
+				demand(archived, "NOT_FOUND", "Node does not exist and has not been unregistered");
+				return;
+			}
+			demand(!node.enabled, "NODE_ENABLED", "Disable the node before unregistering it");
+			demand(
+				!this.tasks().some(
+					(task) =>
+						(task.nodeId === nodeId || task.nodeSnapshot?.id === nodeId) &&
+						["preparing", "dispatching", "active", "approval_required"].includes(task.phase),
+				),
+				"NODE_HAS_LIVE_TASKS",
+				"Node has preparing, dispatching, active or approval-waiting tasks",
+			);
+			this.db.query("DELETE FROM nodes WHERE id=?").run(nodeId);
+			this.audit("node_unregistered", {
+				nodeId,
+				archivedNode: JSON.parse(canonicalJson(node)),
+				scope: "inventory_only_no_task_release_or_remote_fence",
+			});
+		});
+	}
 	nodes(): NodeConfig[] {
 		return this.db
 			.query<DataRow, []>("SELECT data FROM nodes ORDER BY id")
@@ -810,6 +848,9 @@ export class FleetStore {
 	): OperationIntent | null {
 		return this.operation(taskId, kind, payload, true);
 	}
+	claimResultTest(taskId: string, argv: string[]): OperationIntent | null {
+		return this.claimOperation(taskId, "result-test", resultTestBinding(this.requireTask(taskId), argv));
+	}
 	getOperation(taskId: string, kind: string): OperationIntent | undefined {
 		text(kind);
 		const task = this.requireTask(taskId);
@@ -820,6 +861,42 @@ export class FleetStore {
 			)
 			.get(task.attemptId, kind);
 		return row ? JSON.parse(row.data) : undefined;
+	}
+	/** Retain an already claimed effect's evidence, including late replies after rollback.
+	 * This does not authorize dispatch, settle an execution or release its held attempt. */
+	recordOperationReceipt(
+		taskId: string,
+		kind: string,
+		operationId: string,
+		receipt: Json,
+	): OperationIntent {
+		return this.transaction("recordOperationReceipt", taskId, () => {
+			text(kind);
+			text(operationId);
+			nonemptyEvidence(receipt);
+			const task = this.requireTask(taskId);
+			const row = this.db.query<DataRow, [string, string, string, string]>(
+				"SELECT data FROM operations WHERE task_id=? AND attempt_id=? AND kind=? AND id=?",
+			).get(taskId, task.attemptId ?? "", kind, operationId);
+			demand(row && task.attemptId, "OPERATION_BINDING", "Exact original task, attempt and claim required");
+			const intent: OperationIntent = JSON.parse(row.data);
+			demand(
+				intent.taskId === taskId && intent.attemptId === task.attemptId &&
+				intent.kind === kind && intent.id === operationId && intent.key === intent.id &&
+				intent.digest === digest(intent.payload),
+				"OPERATION_BINDING", "Stored operation does not match original claim",
+			);
+			const encodedReceipt = canonicalJson(receipt);
+			if (intent.receipt !== undefined) {
+				demand(canonicalJson(intent.receipt) === encodedReceipt, "OPERATION_CONFLICT", "Operation receipt is immutable");
+				return intent;
+			}
+			intent.receipt = JSON.parse(encodedReceipt);
+			this.db.query("UPDATE operations SET data=? WHERE task_id=? AND attempt_id=? AND kind=? AND id=?")
+				.run(canonicalJson(intent), taskId, task.attemptId, kind, operationId);
+			this.audit("operation_receipt", { operationId, kind, digest: digest(receipt) }, taskId);
+			return intent;
+		});
 	}
 	private operation(
 		taskId: string,
@@ -852,7 +929,13 @@ export class FleetStore {
 					"CANCEL_PENDING",
 					"Cancellation fences other effect claims",
 				);
-				if (kind === "verify-test" || kind === "stop") {
+				if (kind === "result-test") {
+					const manifest = task.resultManifest as any;
+					demand(claimOnly && task.result?.executionTerminal && !task.held && manifest?.status === "not_run" && Array.isArray(manifest.tests) && manifest.tests.length === 0, "NOT_TERMINAL", "Verification upgrade requires settled immutable unverified artifact");
+					demand(!this.getOperation(taskId, "verify-test") && task.testReceipt === undefined, "TEST_UNKNOWN", "Original verifier already exists; never bypass its outcome");
+					object(payload);
+					demand(canonicalJson(payload) === canonicalJson(resultTestBinding(task, (payload as any).argv)), "VERIFICATION_CONFLICT", "Exact artifact and original execution binding required");
+				} else if (kind === "verify-test" || kind === "stop") {
 					demand(
 						claimOnly &&
 							task.result?.executionTerminal &&

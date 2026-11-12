@@ -120,7 +120,7 @@ process.stdout.write = function (...args) {
 	};
 	const store = open(db);
 	store.putNode(node);
-	const fleet = new Fleet(store);
+	const fleet = new Fleet(store, { localNodeId: node.id });
 	const state = async (): Promise<ControlledState> =>
 		JSON.parse(await readFile(statePath, "utf8"));
 	const update = async (patch: Partial<ControlledState>) =>

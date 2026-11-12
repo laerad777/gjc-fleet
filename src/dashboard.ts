@@ -46,6 +46,8 @@ export interface NodeSessionSummary {
 	state?: SessionState;
 	/** Pending ask/permission request count behind a waiting_* state. */
 	pending?: number;
+	/** Bounded read-only query diagnostics; absent counts remain unknown, not zero. */
+	requestErrors?: Array<{ source: string; code: string }>;
 	lastHeartbeatAt?: number;
 	/** First user prompt of the session, read from its transcript on the node; says what the work is. */
 	title?: string;
@@ -106,6 +108,7 @@ export interface DashboardTask {
 	phase: Phase;
 	nodeId?: string;
 	held: boolean;
+	executionTerminal: boolean;
 	reason?: string;
 	resultStatus?: string;
 	verified?: boolean;
@@ -143,7 +146,7 @@ export interface DashboardNode {
 	modelProfiles: string[];
 	operations: string[];
 	/** Tasks currently holding a slot on this node. */
-	holding: Array<{ id: string; key: string; phase: Phase }>;
+	holding: Array<{ id: string; key: string; phase: Phase; executionTerminal: boolean }>;
 	assignedTotal: number;
 	succeeded: number;
 	troubled: number;
@@ -341,8 +344,8 @@ const HEARTBEAT_STALE_MS = 120_000;
 const STATE_QUERY_LIMIT = 12;
 
 /** Pending ask and permission requests per live session, via the session's own read-only queries. */
-async function sessionRequests(node: NodeConfig, ids: string[]): Promise<Map<string, { asks: number; permissions: number; gates?: number }>> {
-	const out = new Map<string, { asks: number; permissions: number; gates?: number }>();
+async function sessionRequests(node: NodeConfig, ids: string[]): Promise<Map<string, { counts?: { asks: number; permissions: number; gates: number }; errors: Array<{ source: string; code: string }> }>> {
+	const out = new Map<string, { counts?: { asks: number; permissions: number; gates: number }; errors: Array<{ source: string; code: string }> }>();
 	const targets = ids.filter((id) => SESSION_ID.test(id) || /^[0-9a-f-]{36}$/.test(id)).slice(0, STATE_QUERY_LIMIT);
 	if (!targets.length) return out;
 	const calls = targets.flatMap((id) => [
@@ -351,25 +354,37 @@ async function sessionRequests(node: NodeConfig, ids: string[]): Promise<Map<str
 		["sdk", "session", "raw", "query", id, "--query", "workflow.gates.list", "--json"],
 	]);
 	const batch = gjcBatch(node, calls);
-	if (!batch) return out;
-	const result = await run(batch.cmd, 25_000, batch.env);
-	const parts = result.stdout.split(BATCH_SEP).map((part) => part.trim());
-	const count = (text: string | undefined, pick: (json: any) => unknown): number | undefined => {
+	let parts: string[] = [];
+	let batchError: string | undefined;
+	if (!batch) batchError = "query_unavailable";
+	else try {
+		const result = await run(batch.cmd, 25_000, batch.env);
+		parts = result.stdout.split(BATCH_SEP).map((part) => part.trim());
+		if (result.code !== 0) batchError = result.code === null ? "query_timeout" : "query_exit";
+	} catch {
+		batchError = "query_threw";
+	}
+	const count = (text: string | undefined, pick: (json: any) => unknown): { count?: number; code?: string } => {
 		try {
 			const json = JSON.parse(text ?? "");
-			if (json?.ok !== true) return undefined;
+			if (json?.ok !== true) {
+				const code = json?.error?.code;
+				return { code: typeof code === "string" && /^[a-zA-Z0-9_.:-]{1,80}$/.test(code) ? code : "query_failed" };
+			}
+			if (batchError) return { code: batchError };
 			const items = pick(json);
-			return Array.isArray(items) ? items.length : undefined;
+			return Array.isArray(items) ? { count: items.length } : { code: "query_malformed" };
 		} catch {
-			return undefined;
+			return { code: batchError ?? "query_malformed" };
 		}
 	};
 	targets.forEach((id, index) => {
-		const asks = count(parts[index * 3], (json) => json.page?.items);
-		const permissions = count(parts[index * 3 + 1], (json) => json.result?.requests);
-		const gates = count(parts[index * 3 + 2], (json) => json.page?.items);
+		const values = [count(parts[index * 3], (json) => json.page?.items), count(parts[index * 3 + 1], (json) => json.result?.requests), count(parts[index * 3 + 2], (json) => json.page?.items)];
+		const sources = ["ask.requests.list", "permission.requests.list", "workflow.gates.list"];
+		const errors = values.flatMap((value, i) => value.code ? [{ source: sources[i]!, code: value.code }] : []);
+		const [asks, permissions, gates] = values.map((value) => value.count);
 		// All three must parse; otherwise the session's state is unknown rather than guessed.
-		if (asks !== undefined && permissions !== undefined && gates !== undefined) out.set(id, { asks, permissions, gates });
+		out.set(id, { counts: asks !== undefined && permissions !== undefined && gates !== undefined ? { asks, permissions, gates } : undefined, errors });
 	});
 	return out;
 }
@@ -523,18 +538,17 @@ export async function probeNode(node: NodeConfig, cache: ProbeCache = { titles: 
 				lastHeartbeatAt: s.lastHeartbeatAt,
 			}));
 		const live = probe.sessions.filter((s) => s.live).map((s) => s.sessionId);
-		let requests = new Map<string, { asks: number; permissions: number; gates?: number }>();
-		try {
-			requests = await sessionRequests(node, live);
-		} catch {}
+		const requests = await sessionRequests(node, live);
 		const now = Date.now();
 		for (const session of probe.sessions) {
 			const { state, pending } = sessionState(
 				session,
-				requests.get(session.sessionId) ?? (session.live ? undefined : { asks: 0, permissions: 0, gates: 0 }),
+				requests.get(session.sessionId)?.counts ?? (session.live ? undefined : { asks: 0, permissions: 0, gates: 0 }),
 				now,
 			);
 			session.state = state;
+			const errors = requests.get(session.sessionId)?.errors;
+			if (errors?.length) session.requestErrors = errors;
 			if (pending) session.pending = pending;
 		}
 		try {
@@ -616,6 +630,7 @@ function projectTask(task: TaskRecord, events: AuditEvent[]): DashboardTask {
 		phase: task.phase,
 		nodeId: task.nodeId,
 		held: task.held,
+		executionTerminal: task.result?.executionTerminal === true,
 		reason: task.reason,
 		resultStatus: task.result?.status,
 		verified: task.result?.verified,
@@ -697,7 +712,7 @@ export function getDashboardState(
 			admission: admissionView(n),
 			modelProfiles: n.modelProfiles ?? [],
 			operations: n.operations ?? [],
-			holding: mine.filter((t) => t.held).map((t) => ({ id: t.id, key: t.key, phase: t.phase })),
+			holding: mine.filter((t) => t.held).map((t) => ({ id: t.id, key: t.key, phase: t.phase, executionTerminal: t.executionTerminal })),
 			assignedTotal: mine.length,
 			succeeded: mine.filter((t) => t.phase === "succeeded").length,
 			troubled: mine.filter((t) => TROUBLE.includes(t.phase)).length,
@@ -707,7 +722,8 @@ export function getDashboardState(
 		};
 	});
 
-	const terminal = (t: DashboardTask) => !RUNNING.includes(t.phase) && t.phase !== "queued" && t.phase !== "approval_required";
+	const provisional = (t: { phase: Phase; result?: TaskRecord["result"] }) => t.phase === "completed_unverified" && t.result?.executionTerminal !== true;
+	const terminal = (t: DashboardTask) => !(t.phase === "completed_unverified" && !t.executionTerminal) && !RUNNING.includes(t.phase) && t.phase !== "queued" && t.phase !== "approval_required";
 	const count = (phases: Phase[]) => allTasks.filter((t) => phases.includes(t.phase)).length;
 	return {
 		generatedAt: new Date().toISOString(),
@@ -715,7 +731,7 @@ export function getDashboardState(
 		summary: {
 			totalNodes: allNodes.length,
 			healthyNodes: allNodes.filter((n) => n.enabled && n.reachable && n.sdkReady && n.modelReady && !n.draining).length,
-			activeTasks: count(RUNNING),
+			activeTasks: count(RUNNING) + allTasks.filter(provisional).length,
 			queuedTasks: count(["queued"]),
 			succeededTasks: count(["succeeded"]),
 			failedTasks: count(TROUBLE),
@@ -732,7 +748,7 @@ export function getDashboardState(
 			})),
 			outcome: {
 				succeeded: count(["succeeded"]),
-				unverified: count(["completed_unverified"]),
+				unverified: allTasks.filter(t => t.phase === "completed_unverified" && t.result?.executionTerminal === true).length,
 				troubled: count(TROUBLE),
 				cancelled: count(["cancelled"]),
 				approval: count(["approval_required"]),

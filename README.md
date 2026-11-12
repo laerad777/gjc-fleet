@@ -48,7 +48,7 @@ bun src/cli.ts node enable local
 bun src/cli.ts node drain local
 ```
 
-`enable`은 준비 미확인을 준비 완료로 바꾸지 않습니다. drain/disable은 신규 예약만 막고 기존 실행을 이동·취소하지 않습니다. 기본 전체 동시 실행 한도는 2, 생성 예시의 노드 한도는 1입니다. `--db`와 `--cap`은 모든 명령에 같은 값으로 사용해야 합니다.
+`enable`은 준비 미확인을 준비 완료로 바꾸지 않습니다. drain/disable은 신규 예약만 막고 기존 실행을 이동·취소하지 않습니다. 신규 실행 admission은 실측 resource headroom으로 결정하며 전체/노드 concurrency cap은 metadata만 보존하고 강제하지 않습니다. `--db`와 `--cap`은 모든 명령에 같은 값으로 사용해야 합니다.
 
 작업 JSON 예시(커밋 값은 실제 저장소의 전체 SHA로 입력):
 
@@ -68,16 +68,20 @@ bun src/cli.ts node drain local
 위 0 값은 실행 가능한 커밋이 아니라 입력 형식 예시입니다. 실제 커밋이 없으면 작업공간 준비가 거절됩니다. branch/latest나 dirty 디렉터리 전체 복사를 입력으로 사용하지 않습니다.
 
 ```sh
-bun src/cli.ts submit .local/task.json
-bun src/cli.ts start TASK_ID
+bun src/cli.ts --local-node-id local submit .local/task.json
+bun src/cli.ts --local-node-id local start TASK_ID
 bun src/cli.ts show TASK_ID
 bun src/cli.ts poll TASK_ID
 bun src/cli.ts events TASK_ID
-bun src/cli.ts result TASK_ID .local/test-argv.json
+bun src/cli.ts --local-node-id local result TASK_ID .local/test-argv.json
 bun src/cli.ts stop TASK_ID
 ```
 
 `test-argv.json`은 예를 들어 `["bun","test"]`처럼 직접 승인한 명령 배열입니다. shell 문자열로 실행하지 않습니다. 실행 종료가 입증되기 전에는 결과 테스트를 실행하지 않습니다. 결과에는 실제 argv, 종료 코드, 출력과 해시, 변경 파일 바이트와 해시, 패치가 포함됩니다. `not_run`은 테스트 성공이 아닙니다. 결과를 자동 적용하거나 실행하지 않습니다.
+
+검증 명령 없이 이미 수집한 `not_run` 결과도 같은 `result TASK_ID ARGV.json` 또는 `fleet.result(id, argv)`로 명시적으로 검증할 수 있습니다. 원 manifest와 task/attempt는 바꾸지 않고, 원 artifact digest·workspace·session/turn·argv에 묶인 `result-test`를 영속적으로 한 번 claim합니다. 실행 전후 수집 바이트가 원 artifact와 일치해야 별도 검증 receipt를 보존하며, 반환 결과의 tests/status만 그 receipt로 구성합니다. 원 저장 manifest는 계속 불변입니다. 같은 명령의 후속 조회는 receipt를 재사용하고, 다른 명령이나 기존 불명 테스트의 재실행은 거절합니다. 원 작업공간이 사라지거나 바이트가 달라졌으면 이를 검증 성공으로 처리하지 않습니다. 실행 중 응답 손실·바이트 변경으로 receipt가 없으면 claim을 초기화하거나 다른 명령으로 우회하지 않습니다. **보고서 artifact의 `verified`는 명시한 명령의 receipt일 뿐, 독립 리뷰의 CLEAN 판정·모델 작업 성공·배포 승인이 아닙니다.**
+
+`--local-node-id local`은 해당 노드가 이 CLI 프로세스와 같은 호스트라는 운영자의 명시적 선언입니다. OS/아키텍처가 같다는 이유만으로 로컬 실행을 허용하지 않습니다. 로컬 helper를 직접 사용할 때는 submit뿐 아니라 별도 프로세스의 start/result에도 같은 ID를 지정합니다. 원격 노드는 인증된 `workspaceTransport`를 설정하며, 로컬이라고 선언해 원격 경로를 허브에서 실행하지 마세요. 전송 helper는 `src/placement-preflight.ts NODE_CONFIG`의 읽기 전용 probe와 prepare/test/collect 요청을 모두 처리해야 합니다. submit의 준비 진단은 실행·모델 성공 증거가 아니며, 예약하지 못하면 종료 코드 1과 대기 작업을 반환합니다.
 
 `stop`은 종료가 입증된 작업 소유의 임시 세션만 공개 Coordinator API로 닫습니다. 비동기 `cancel`은 새 버전의 배타적 소유 기록과, prompt 전 좁은 공개 SDK list로 확보한 원래 `SessionAuthority` (`sessionId`, `cwd`, 양의 safe integer `endpointGeneration`, 공개 opaque 64-hex `endpointIncarnation`)를 요구합니다. 기존 소유 기록을 사후 보강하지 않습니다. 현재 공개 tuple을 원본과 대조하고 durable intent를 먼저 기록한 뒤 owned terminal-abort를 호출하며, 이후 원본 tuple과 별도 durable close key로 선택된 SDK의 정상 `session.close`를 호출합니다. 원래 turn CAS 부재만으로 이 배타적 세션 경로를 미지원이라 하지 않습니다.
 
@@ -206,7 +210,7 @@ sidecar의 종료 turn ID가 비어 있는 설치 조합에서는 명시된 SDK 
 import { FleetStore, Fleet } from './src/index';
 const store = new FleetStore('.local/fleet.sqlite', 2);
 try {
-  const fleet = new Fleet(store);
+  const fleet = new Fleet(store, { localNodeId: 'local' });
   // store.putNode(explicitConfig); fleet.submit(input); await fleet.start(taskId);
   // await fleet.inspect(taskId); await fleet.answer(taskId, boundAnswer);
   // await fleet.result(taskId, explicitlyApprovedArgv); await fleet.stop(taskId);
@@ -214,3 +218,7 @@ try {
 ```
 
 `src/contracts.ts`는 schema v1 공개 입력·상태 타입입니다. 저수준 `FleetStore.observe`와 `verifyResult`는 신뢰된 adapter 작성자용이며 원격 사용자가 임의의 종료 증거를 주입하는 HTTP endpoint가 아닙니다.
+
+공개 루트는 `SdkUiApprovalBackend`와 `SdkUiAttachment`, `SdkUiDispatchContext`, `SdkUiRouter`, `SdkUiRouterOptions`, `SdkUiApprovalOptions` 타입을 내보냅니다. 애플리케이션이 기존 SDK의 Router factory를 명시적으로 공급하고 `new Fleet(store, { localNodeId: 'local', approvalBackends: [backend] })`로 등록합니다. 작업 입력의 `approvalContract: 'sdk-ui-waiter-v1'` 선택은 digest에 포함되며, 다른 계약과 알 수 없는 필드는 거절합니다. 이는 자동 승인이나 새 SDK 설치 경로가 아닙니다.
+
+`FleetStore.recordOperationReceipt(taskId, kind, operationId, receipt)`는 원래 task/attempt/claim에 귀속된 영속 증거만 보존합니다. 동일 receipt의 재기록만 허용하고 다른 값의 덮어쓰기는 거절합니다. rollback 후 이미 claim한 효과의 늦은 receipt는 보존할 수 있지만 새 효과 실행·슬롯 해제·원격 종료를 승인하지 않습니다. 읽기 전용 Store는 동일 receipt의 재기록도 거절합니다.

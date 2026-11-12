@@ -4,7 +4,7 @@ import { readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NodeConfig, TaskInput } from "../src/contracts";
-import { digest, observationDigest, selectNode } from "../src/core";
+import { digest, observationDigest, selectNode, validateTaskInput } from "../src/core";
 import { Fleet } from "../src/fleet";
 import { headroom } from "./admission-fixture";
 import type { ApprovalDiscovery, ApprovalSessionContext, NativeWorkflowQuestion, TaskApprovalBackend } from "../src/approval";
@@ -73,6 +73,9 @@ async function fixture() {
 			operations: ["write"],
 		},
 	};
+	const helperConfig = join(repo.dir, "workspace-node.json");
+	node.workspaceTransport = { command: process.execPath, args: [fileURLToPath(new URL("../src/placement-preflight.ts", import.meta.url)), helperConfig] };
+	await writeFile(helperConfig, JSON.stringify(node));
 	const state = async (): Promise<ControlledState> =>
 		JSON.parse(await readFile(statePath, "utf8"));
 	async function update(patch: Partial<ControlledState>) {
@@ -83,8 +86,9 @@ async function fixture() {
 	}
 	function setup() {
 		const store = open(db);
-		store.putNode(node);
-		return { store, fleet: new Fleet(store) };
+		const { workspaceTransport, ...localNode } = node;
+		store.putNode(localNode);
+		return { store, fleet: new Fleet(store, { localNodeId: node.id }) };
 	}
 	return { ...repo, db, node, input, state, update, setup };
 }
@@ -229,17 +233,22 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 				};
 			},
 		};
-		const fleet = new Fleet(f.store, { approvalBackends: [backend] });
+		const fleet = new Fleet(f.store, { approvalBackends: [backend], localNodeId: f.node.id });
 		const input = { ...f.input, approvalContract: "sdk-ui-waiter-v1" as const };
 		return { ...f, fleet, input, attached, sent, bound, get question() { return question; }, setComplete(value: boolean) { complete = value; }, setCorrupt() { corrupt = true; }, setConsumed() { consumed = true; }, loseSend() { loseSend = true; }, rejectAnswer() { rejectAnswer = true; }, get closed() { return closed; } };
 	}
 	test("UI selection is explicit, digest-bound and missing backends reject before effects", async () => {
 		const f = await uiFixture();
+		expect(() => validateTaskInput(f.input)).not.toThrow();
+		for (const approvalContract of ["", "coordinator", null, 1, {}, "sdk-ui-waiter-v2"]) {
+			expect(() => validateTaskInput({ ...f.input, approvalContract })).toThrow("Unknown approval contract");
+		}
+		expect(() => validateTaskInput({ ...f.input, unknownApproval: true })).toThrow("Unexpected field");
 		const { approvalContract, ...ordinaryInput } = f.input;
 		expect(digest(f.input)).not.toBe(digest(ordinaryInput));
 		const noBackend = new Fleet(f.store);
 		expect(() => noBackend.submit(f.input)).toThrow("Explicit approval backend");
-		expect(() => f.fleet.submit({ ...f.input, approvalContract: "unknown" } as any)).toThrow("Unsupported approval contract");
+		expect(() => f.fleet.submit({ ...f.input, approvalContract: "unknown" } as any)).toThrow("Unknown approval contract");
 		expect(await f.state()).toEqual({ calls: [] });
 		const reserved = f.fleet.submit(f.input);
 		await expect(noBackend.start(reserved.id)).rejects.toThrow("Explicit approval backend");
@@ -254,9 +263,9 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		expect(f.attached[0]).toEqual({ contract: f.input.approvalContract, taskId: task.id, attemptId: task.attemptId, nodeId: task.nodeId, inputDigest: task.inputDigest, sessionId: task.sessionId, workspacePath: (task.workspace as any).path, createOperationId: f.store.getOperation(task.id, "create")!.id, sessionAuthority: { sessionId: task.sessionId, cwd: (task.workspace as any).path, endpointGeneration: 7, endpointIncarnation: "a".repeat(64) } });
 		expect(f.bound).toEqual([task.turnId!]);
 		const op = f.store.getOperation(task.id, "approval-attach")!;
-		expect((op as any).receipt).toEqual({ registered: true, requestKey: op.key });
+		expect(op.receipt).toEqual({ registered: true, requestKey: op.key });
 		expect(op.digest).toBe(digest(op.payload));
-		expect(() => f.store.recordOperationReceipt(task.id, op.kind, op.id, { changed: true })).toThrow();
+		expect(() => f.store.recordOperationReceipt(task.id, op.kind, op.id, { changed: true })).toThrow("immutable");
 		await f.fleet.start(task.id);
 		expect(f.attached).toHaveLength(1);
 		expect(calls(await f.state(), "send_prompt")).toHaveLength(1);
@@ -269,7 +278,7 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		const f = await ownedFixture();
 		let attaches = 0;
 		const backend: TaskApprovalBackend = { contract: "sdk-ui-waiter-v1", async attach() { attaches++; throw new Error("registration unknown"); } };
-		const fleet = new Fleet(f.store, { approvalBackends: [backend] });
+		const fleet = new Fleet(f.store, { approvalBackends: [backend], localNodeId: f.node.id });
 		const task = await fleet.start(fleet.submit({ ...f.input, approvalContract: backend.contract }).id);
 		expect(task).toMatchObject({ phase: "blocked_unknown", held: true });
 		expect(f.store.getOperation(task.id, "approval-attach")).toBeDefined();
@@ -346,9 +355,9 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		const task = await f.fleet.start(f.fleet.submit(f.input).id);
 		await f.fleet.inspect(task.id);
 		const op = f.store.getOperation(task.id, "approval-attach")!;
-		const receipt = (op as any).receipt;
+		const receipt = op.receipt!;
 		f.store.enterRollback();
-		f.store.recordOperationReceipt(task.id, op.kind, op.id, receipt);
+		expect(f.store.recordOperationReceipt(task.id, op.kind, op.id, receipt)).toEqual(op);
 		expect(f.store.getOperation(task.id, op.kind)).toEqual(op);
 		await expect(f.fleet.answer(task.id, { contract: f.input.approvalContract, sessionId: task.sessionId!, expectedTurnId: task.turnId!, questionId: f.question.questionId, answerBinding: f.question.answerBinding, answer: { decision: "Approve" } })).rejects.toThrow();
 		expect(f.sent).toHaveLength(0);
@@ -358,7 +367,7 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		close(f.store);
 		const readonly = new FleetStore(f.db, 2, { readOnly: true });
 		try {
-			expect(() => readonly.recordOperationReceipt(task.id, op.kind, op.id, receipt)).toThrow();
+			expect(() => readonly.recordOperationReceipt(task.id, op.kind, op.id, receipt)).toThrow("read-only");
 			const readonlyFleet = new Fleet(readonly);
 			await expect(readonlyFleet.answer(task.id, { questionId: "never", answerBinding: "never", answer: {} })).rejects.toThrow();
 		} finally { readonly.close(); }
@@ -960,7 +969,8 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 	});
 	test("explicit verification failure remains a nonzero operator exit with genuine command evidence", async () => {
 		const f = await fixture();
-		const { fleet } = f.setup();
+		const { fleet, store } = f.setup();
+		store.putNode(f.node);
 		const task = await fleet.start(fleet.submit(f.input).id);
 		await f.update({ terminal: true });
 		await fleet.inspect(task.id);
@@ -1233,13 +1243,11 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		await f.update({ terminal: true });
 		await fleet.inspect(task.id);
 		expect((await fleet.result(task.id)).status).toBe("not_run");
-		await expect(
-			fleet.result(task.id, [
-				process.execPath,
-				"--eval",
-				'console.log("must not be silently skipped")',
-			]),
-		).rejects.toThrow("Cached result does not verify");
+		const argv = [process.execPath, "--eval", 'console.log("must not be silently skipped")'];
+		const verified = await fleet.result(task.id, argv);
+		expect(verified.status).toBe("verified");
+		expect(verified.tests[0]?.argv).toEqual(argv);
+		expect(verified.tests[0]?.stdout).toBe("must not be silently skipped\n");
 	});
 	test("stop uses only supported idle owned close and cancel never fakes an execution abort", async () => {
 		const f = await fixture();
@@ -1280,7 +1288,8 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		const submitted = await cli(f.db, "submit", taskFile);
 		expect(submitted.exit).toBe(0);
 		expect(submitted.stderr).toBe("");
-		const task = JSON.parse(submitted.stdout);
+		const { placement, ...task } = JSON.parse(submitted.stdout);
+		expect(placement.nodes[0].ready).toBe(true);
 		expect(task).toMatchObject({
 			nodeId: "alpha",
 			held: true,
@@ -1291,7 +1300,8 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		expect(submitted.stdout).not.toContain(f.input.prompt);
 		const duplicate = await cli(f.db, "submit", taskFile);
 		expect(duplicate.exit).toBe(0);
-		expect(JSON.parse(duplicate.stdout)).toEqual(task);
+		const { placement: duplicatePlacement, ...duplicateTask } = JSON.parse(duplicate.stdout);
+		expect(duplicateTask).toEqual(task);
 		const shown = await cli(f.db, "show", task.id);
 		expect(shown.exit).toBe(0);
 		expect(shown.stderr).toBe("");
@@ -1312,6 +1322,9 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 			id: "beta",
 			workspaceRoot: join(f.dir, "beta-workspaces"),
 		};
+		const betaConfig = join(f.dir, "beta-node.json");
+		beta.workspaceTransport = { command: process.execPath, args: [fileURLToPath(new URL("../src/placement-preflight.ts", import.meta.url)), betaConfig] };
+		await writeFile(betaConfig, JSON.stringify(beta));
 		store.putNode(beta);
 		store.putNode(f.node);
 		expect(selectNode(f.input, [beta, f.node], []).nodeId).toBe("alpha");
@@ -1333,8 +1346,10 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 			files.map((file) => cli(f.db, "submit", file)),
 		);
 		for (const result of outputs) {
-			expect(result.exit).toBe(0);
+			const submitted = JSON.parse(result.stdout);
+			expect(result.exit).toBe(submitted.attemptId ? 0 : 1);
 			expect(result.stderr).toBe("");
+			expect(submitted.placement).toBeDefined();
 		}
 		const tasks = store.tasks();
 		const held = tasks.filter((task) => task.held);

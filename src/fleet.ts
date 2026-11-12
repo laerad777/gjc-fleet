@@ -1,6 +1,6 @@
-import type { NodeConfig, TaskInput, TaskRecord, Json } from "./contracts";
+import type { NodeConfig, TaskInput, TaskRecord, OperationIntent, Json } from "./contracts";
 import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
-import { FleetStore, type FailureContext } from "./store";
+import { FleetStore, resultTestBinding, type FailureContext } from "./store";
 import {
 	canonicalJson,
 	demand,
@@ -175,10 +175,36 @@ function failureEvidence(
 		...(error instanceof TransportError ? { certainty: error.certainty } : {}),
 	};
 }
+/** Validate retained proof without dispatching any operation. */
+function artifactDigest(manifest: ResultManifest): string {
+	const { tests, status, producer, ...artifact } = manifest;
+	return digest(artifact);
+}
+function withResultTest(task: TaskRecord, cached: ResultManifest, operation?: OperationIntent): ResultManifest {
+	if (!operation?.receipt) return cached;
+	const proof = operation.receipt as any;
+	const test = proof.test;
+	validateTestEvidence(cached.identity, test);
+	demand(operation.taskId === task.id && operation.attemptId === task.attemptId && operation.kind === "result-test" && operation.id === operation.key && operation.digest === digest(operation.payload) && canonicalJson(operation.payload) === canonicalJson(resultTestBinding(task, test.argv)) && proof.manifestDigest === digest(cached) && proof.beforeDigest === artifactDigest(cached) && proof.afterDigest === proof.beforeDigest && cached.status === "not_run" && cached.tests.length === 0, "VERIFICATION_CONFLICT", "Retained artifact verification receipt binding mismatch");
+	const result: ResultManifest = { ...cached, tests: [test], status: test.exit === 0 ? "verified" : "tests_failed" };
+	validateResult(cached.identity, result);
+	return result;
+}
+export function retainedResult(task: TaskRecord, testArgv: string[], resultTest?: OperationIntent): ResultManifest {
+	demand(task.workspace && task.sessionId && task.turnId && task.result?.executionTerminal && !task.held && task.resultManifest, "RESULT_NOT_READY", "Durable settled result required");
+	const identity = task.workspace as unknown as WorkspaceIdentity;
+	demand(identity.taskId === task.id && identity.attemptId === task.attemptId && identity.nodeId === task.nodeId && identity.inputDigest === task.inputDigest && identity.baseCommit === task.input.baseCommit, "WORKSPACE_BINDING", "Original workspace required");
+	validateResult(identity, task.resultManifest);
+	const manifest = withResultTest(task, task.resultManifest as unknown as ResultManifest, resultTest);
+	demand(manifest.tests.some(test => canonicalJson(test.argv) === canonicalJson(testArgv)), "VERIFICATION_CONFLICT", "Cached result does not verify the newly requested command");
+	return manifest;
+}
 export class Fleet {
 	private readonly approvalBackends = new Map<string, TaskApprovalBackend>();
 	private readonly approvalChannels = new Map<string, TaskApprovalChannel>();
+	private readonly localNodeId?: string;
 	constructor(readonly store: FleetStore, options: FleetOptions = {}) {
+		this.localNodeId = options.localNodeId;
 		for (const backend of options.approvalBackends ?? []) {
 			demand(backend.contract === "sdk-ui-waiter-v1" && !this.approvalBackends.has(backend.contract), "APPROVAL_CONTRACT", "Unsupported or duplicate approval backend");
 			this.approvalBackends.set(backend.contract, backend);
@@ -253,7 +279,12 @@ export class Fleet {
 		);
 		return task;
 	}
+	private requireWorkspaceRoute(task: TaskRecord): void {
+		const node = task.nodeSnapshot!;
+		demand(node.workspaceTransport || (node.id === this.localNodeId && node.os === process.platform && node.arch === process.arch), "REMOTE_WORKSPACE_TRANSPORT_REQUIRED", "Explicit authenticated workspace route required before effect intent");
+	}
 	private async node(task: TaskRecord, request: unknown) {
+		this.requireWorkspaceRoute(task);
 		const node = task.nodeSnapshot!;
 		if (node.workspaceTransport)
 			return oneShot(
@@ -261,11 +292,6 @@ export class Fleet {
 				node.workspaceTransport.args,
 				request,
 			);
-		demand(
-			node.os === process.platform && node.arch === process.arch,
-			"REMOTE_WORKSPACE_TRANSPORT_REQUIRED",
-			"Remote nodes require explicit authenticated one-shot workspace transport",
-		);
 		return nodeOperation(node, request);
 	}
 	private async connect(node: NodeConfig, required: string[]) {
@@ -299,6 +325,7 @@ export class Fleet {
 		try {
 			this.store.assertDispatchEnabled();
 			if (!task.workspace) {
+				this.requireWorkspaceRoute(task);
 				const input = {
 					taskId: id,
 					attemptId: task.attemptId!,
@@ -599,7 +626,9 @@ export class Fleet {
 				["completed", "failed"].includes(status) &&
 				task.nodeSnapshot!.sdkTransport &&
 				typeof delivery?.runtime_command_id === "string" &&
-				typeof delivery.runtime_turn_id === "string"
+				delivery.runtime_command_id.trim().length > 0 &&
+				typeof delivery.runtime_turn_id === "string" &&
+				delivery.runtime_turn_id.trim().length > 0
 			) {
 				source = "Fleet.inspect.read_execution";
 				execution = await readExecution(
@@ -634,7 +663,7 @@ export class Fleet {
 					turn.advisory_status?.is_streaming === false &&
 					state?.session_id === task.sessionId &&
 					sidecarBinding &&
-					(execution === undefined || exactSettlement) &&
+					(!task.nodeSnapshot!.sdkTransport || exactSettlement) &&
 					["completed", "errored"].includes(state.state),
 			);
 			const phase = pendingQuestion
@@ -979,7 +1008,8 @@ export class Fleet {
 	}
 	async result(id: string, testArgv?: string[]): Promise<ResultManifest> {
 		try {
-			return await this.resultValue(id, testArgv);
+			demand(testArgv === undefined || (Array.isArray(testArgv) && testArgv.length > 0 && typeof testArgv[0] === "string" && testArgv[0].length > 0 && testArgv.every(arg => typeof arg === "string" && !arg.includes("\0"))), "INVALID_INPUT", "Explicit verifier argv required");
+			return await this.resultValue(id, testArgv === undefined ? undefined : [...testArgv]);
 		} catch (error) {
 			if (error instanceof FleetError) {
 				try {
@@ -1009,7 +1039,9 @@ export class Fleet {
 		const identity = task.workspace as unknown as WorkspaceIdentity;
 		if (task.resultManifest) {
 			validateResult(identity, task.resultManifest);
-			const cached = task.resultManifest as unknown as ResultManifest;
+			let cached = withResultTest(task, task.resultManifest as unknown as ResultManifest, this.store.getOperation(id, "result-test"));
+			if (testArgv && cached.status === "not_run")
+				cached = await this.upgradeResult(task, cached, testArgv);
 			demand(
 				!testArgv ||
 					cached.tests.some(
@@ -1035,6 +1067,7 @@ export class Fleet {
 				"TEST_UNKNOWN: original test outcome unavailable; never rerun",
 			);
 		if (testArgv && !task.testReceipt) {
+			this.requireWorkspaceRoute(task);
 			const op = this.store.claimOperation(id, "verify-test", {
 				argv: testArgv,
 			});
@@ -1061,6 +1094,26 @@ export class Fleet {
 		this.store.saveResult(id, result as any);
 		this.acceptResult(id, result);
 		return result;
+	}
+	private async upgradeResult(task: TaskRecord, cached: ResultManifest, argv: string[]): Promise<ResultManifest> {
+		const id = task.id;
+		demand(!this.store.getOperation(id, "verify-test") && task.testReceipt === undefined, "TEST_UNKNOWN", "Original verifier already exists; never bypass its outcome");
+		demand(!this.store.getOperation(id, "result-test"), "TEST_UNKNOWN", "Original result-test outcome unavailable; never rerun");
+		this.requireWorkspaceRoute(task);
+		const operation = this.store.claimResultTest(id, argv);
+		demand(operation, "TEST_UNKNOWN", "Result-test already claimed; never rerun unknown effects");
+		const identity = cached.identity;
+		const before = await this.node(task, { action: "collect", identity, tests: [] });
+		validateResult(identity, before);
+		demand(artifactDigest(before) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: workspace no longer matches collected bytes");
+		const test = await this.node(task, { action: "test", identity, argv });
+		validateTestEvidence(identity, test);
+		demand(canonicalJson((test as any).argv) === canonicalJson(argv), "VERIFICATION_CONFLICT", "Verifier receipt must match explicit argv");
+		const after = await this.node(task, { action: "collect", identity, tests: [] });
+		validateResult(identity, after);
+		demand(artifactDigest(after) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: verifier changed collected artifact bytes");
+		this.store.recordOperationReceipt(id, "result-test", operation.id, { manifestDigest: digest(cached), beforeDigest: artifactDigest(before), afterDigest: artifactDigest(after), test: test as Json });
+		return withResultTest(task, cached, this.store.getOperation(id, "result-test"));
 	}
 	private acceptResult(id: string, result: ResultManifest): void {
 		if (result.status === "verified")

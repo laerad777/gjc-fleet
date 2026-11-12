@@ -1,4 +1,5 @@
 import type { InputPackage } from "./inputs";
+import type { ApprovalContract } from "./approval";
 
 export type Json =
 	| null
@@ -52,6 +53,7 @@ export interface TaskInput {
 		operations?: string[];
 	};
 	preferences?: string[];
+	approvalContract?: ApprovalContract;
 	inputPackage?: InputPackage;
 }
 
@@ -102,6 +104,8 @@ export interface OperationIntent {
 	attemptId: string;
 	kind: string;
 	payload: Json;
+	/** Immutable evidence returned for this exact persisted operation claim. */
+	receipt?: Json;
 }
 export interface Observation {
 	eventId: string;

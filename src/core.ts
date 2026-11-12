@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { SDK_UI_APPROVAL_CONTRACT } from "./approval";
 import { posix, win32 } from "node:path";
 import type {
 	Json,
@@ -137,6 +138,7 @@ export function validateTaskInput(value: unknown): asserts value is TaskInput {
 		"prompt",
 		"required",
 		"preferences",
+		"approvalContract",
 		"inputPackage",
 	]);
 	demand(
@@ -172,6 +174,12 @@ export function validateTaskInput(value: unknown): asserts value is TaskInput {
 		if (field in value.required) text(value.required[field]);
 	if ("operations" in value.required) strings(value.required.operations);
 	if ("preferences" in value) strings(value.preferences);
+	if ("approvalContract" in value)
+		demand(
+			value.approvalContract === SDK_UI_APPROVAL_CONTRACT,
+			"INVALID_INPUT",
+			"Unknown approval contract",
+		);
 	if (value.inputPackage !== undefined) {
 		object(value.inputPackage);
 		object(value.inputPackage.authorization);

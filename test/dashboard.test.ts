@@ -1,5 +1,5 @@
-import { test, expect } from "bun:test";
-import { getDashboardState, parseResourceLine, renderDashboardHtml, startDashboardServer } from "../src/dashboard";
+import { test, expect, spyOn } from "bun:test";
+import { getDashboardState, parseResourceLine, probeNode, renderDashboardHtml, startDashboardServer } from "../src/dashboard";
 import { FleetStore } from "../src/store";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -86,6 +86,49 @@ test("GJC-derived session states distinguish input, permission, work, idle and u
 	expect(sessionState({ ...live, activity: "active" }, { asks: 0, permissions: 0 }, now).state).toBe("working");
 	expect(sessionState({ ...live, lastHeartbeatAt: now - 180000 }, undefined, now).state).toBe("stale");
 	expect(sessionState({ ...live, live: false }, { asks: 1, permissions: 0 }, now).state).toBe("ended");
+});
+
+test("request query failures preserve bounded diagnostics without failing the sessions list", async () => {
+	const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+	const empty = JSON.stringify({ ok: true, page: { items: [] } });
+	const permission = JSON.stringify({ ok: true, result: { requests: [] } });
+	const cases = [
+		{ response: JSON.stringify({ ok: false, error: { code: "quota_exceeded", message: "private quota details" } }), code: "quota_exceeded" },
+		{ response: "not json", code: "query_malformed" },
+		{ response: JSON.stringify({ ok: true, page: {} }), code: "query_malformed" },
+		{ response: JSON.stringify({ ok: false, error: { code: "x".repeat(500), message: "private" } }), code: "query_failed" },
+		{ response: undefined, code: "query_threw" },
+		{ response: empty, code: undefined },
+	];
+	for (const scenario of cases) {
+		const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
+			let stdout: string;
+			if (cmd[0] === "sh") {
+				if (scenario.response === undefined) throw new Error("private spawn error");
+				stdout = [scenario.response, permission, empty].join("\n==FLEET-BATCH-SEP==\n");
+			} else stdout = JSON.stringify({ ok: true, result: { sessions: [{ sessionId: id, live: true, activity: { state: "active" }, lastHeartbeatAt: Date.now() }] } });
+			return { stdout: new Response(stdout).body, stderr: new Response("").body, exited: Promise.resolve(0), exitCode: 0 };
+		}) as any);
+		try {
+			const probe = await probeNode({ id: "controlled", os: "linux", sdkTransport: { command: "gjc", args: [] } } as any, {
+				version: "controlled", versionAt: Date.now(), titles: new Map([[id, null]]),
+			});
+			expect(probe.sessionsOk).toBe(true);
+			expect(probe.totalSessions).toBe(1);
+			expect(probe.liveSessions).toBe(1);
+			const session = probe.sessions![0]!;
+			expect(session.state).toBe(scenario.code ? "unknown" : "working");
+			expect(session.pending).toBeUndefined();
+			if (scenario.code) {
+				expect(session.requestErrors?.[0]).toEqual({ source: "ask.requests.list", code: scenario.code });
+				expect(session.requestErrors!.length).toBeLessThanOrEqual(3);
+				expect(session.requestErrors!.every((error) => error.code.length <= 80)).toBe(true);
+			} else expect(session.requestErrors).toBeUndefined();
+			expect(JSON.stringify(probe)).not.toContain("private");
+		} finally {
+			spawn.mockRestore();
+		}
+	}
 });
 
 test("resource stream lines parse into measurements", () => {

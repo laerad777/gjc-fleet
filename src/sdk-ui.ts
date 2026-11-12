@@ -203,7 +203,7 @@ class SdkUiChannel implements TaskApprovalChannel {
 			this.#schedule();
 		} catch (primary) {
 			try { await this.#clean(); }
-			catch { /* #clean records secondary errors without replacing this primary. */ }
+			catch (cleanup) { throw new AggregateError([primary, cleanup], "UI registration and cleanup failed.", { cause: primary }); }
 			throw primary;
 		}
 	}
@@ -427,11 +427,13 @@ class SdkUiChannel implements TaskApprovalChannel {
 		} catch (error) { errors.push(error); }
 		finally { try { await this.#router?.stop(); } catch (error) { errors.push(error); } }
 		for (const error of errors) this.#onCleanupFailure(error);
+		if (errors.length > 1) throw new AggregateError(errors, "UI lease release and Router stop failed.", { cause: errors[0] });
 		if (errors.length) throw errors[0];
 	}
 	async close(): Promise<void> {
 		const errors = [...this.#failures];
 		try { await this.#clean(); } catch (error) { errors.push(error); }
+		if (errors.length > 1) throw new AggregateError(errors, "UI channel and cleanup failed.", { cause: errors[0] });
 		if (errors.length) throw errors[0];
 	}
 }

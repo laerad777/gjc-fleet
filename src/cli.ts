@@ -6,13 +6,16 @@ import { FleetStore } from "./store";
 import { digest } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
+import { submitPlacement } from "./index";
 
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
-Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--read-only] COMMAND
+Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--local-node-id ID] [--read-only] COMMAND
   node add CONFIG.json          enroll explicit nonsecret node configuration
   node list                     inventory (not a live readiness assertion)
   node drain|enable|disable ID   change new admission, never move live tasks
   node remove ID                drop a node from inventory; refused if any task references it
+  node unregister ID            archive and remove disabled inventory only; refuses live/approval tasks
+                                preserves task history and unknown/held effects; no replay, release or remote fence
   submit TASK.json              validate, deduplicate and admit onto a node with measured headroom
   start TASK_ID                 prepare exact input, create then send once
   tasks | show TASK_ID           durable local state, no remote mutation
@@ -36,6 +39,8 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
 No slot limits: submit measures each node once over its registered transport and admits only where
 CPU, memory and workspace disk have headroom; unmeasured or stale nodes are excluded.
 --resources uses recorded samples ({"NODE": {ok, at, cpuPct, memTotal, memUsed, disks}}) instead of measuring.
+--local-node-id explicitly identifies this host; matching platform alone never grants local probes.
+Submit checks source, workspace and Coordinator readiness before resource admission; not execution proof.
 --cap is kept for existing databases and is not enforced.
 No automatic retries, merge, push, deployment or service installation.
 Coordinator metadata cancellation is not execution cancellation.
@@ -49,6 +54,7 @@ export async function cli(argv: string[]): Promise<number> {
 	let cap = 2;
 	let readOnly = false;
 	let resourcesFile: string | undefined;
+	let localNodeId: string | undefined;
 	const args: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
 		if (argv[i] === "--db") {
@@ -63,6 +69,10 @@ export async function cli(argv: string[]): Promise<number> {
 			if (!argv[i + 1] || argv[i + 1]!.startsWith("--"))
 				throw new Error("resources_file_required");
 			resourcesFile = resolve(argv[++i]!);
+		} else if (argv[i] === "--local-node-id") {
+			if (!argv[i + 1] || argv[i + 1]!.startsWith("--") || !argv[i + 1]!.trim())
+				throw new Error("local_node_id_required");
+			localNodeId = argv[++i]!;
 		} else if (argv[i] === "--read-only") {
 			readOnly = true;
 		} else args.push(argv[i]!);
@@ -243,7 +253,7 @@ export async function cli(argv: string[]): Promise<number> {
 			return 0;
 		}
 		const { Fleet } = await import("./fleet");
-		const fleet = new Fleet(store);
+		const fleet = new Fleet(store, { localNodeId });
 		let value: unknown;
 		switch (command) {
 			case "node":
@@ -265,6 +275,11 @@ export async function cli(argv: string[]): Promise<number> {
 					if (!second) throw new Error("node_id_required");
 					store.removeNode(second);
 					value = { ok: true };
+				} else if (first === "unregister") {
+					if (!second) throw new Error("node_id_required");
+					if (args.length !== 3) throw new Error("usage_node_unregister");
+					store.unregisterNode(second);
+					value = { ok: true };
 				} else throw new Error("unknown_node_command");
 				break;
 			case "submit":
@@ -277,7 +292,10 @@ export async function cli(argv: string[]): Promise<number> {
 						const { sampleResourcesOnce } = await import("./dashboard");
 						samples = await sampleResourcesOnce(store.nodes().filter((node) => node.enabled && !node.draining));
 					}
-					value = summary(fleet.submit(input, { samples }));
+					if (localNodeId && !store.nodes().some(node => node.id === localNodeId))
+						throw new Error("local_node_not_registered");
+					const placed = await submitPlacement(fleet, input, { samples }, { localNodeId });
+					value = { ...summary(placed.task), placement: placed.report };
 				}
 				break;
 			case "start":
@@ -396,6 +414,7 @@ export async function cli(argv: string[]): Promise<number> {
 		const outcome = value as any;
 		if (
 			outcome?.ok === false ||
+			(command === "submit" && !outcome?.attemptId) ||
 			(command === "result" && outcome?.status === "tests_failed") ||
 			(command === "start" && outcome?.phase === "blocked_unknown") ||
 			(command === "poll" && outcome?.task?.phase === "blocked_unknown") ||
