@@ -21,6 +21,14 @@ bun run build
 
 ## 먼저 기존 노드 상태 확인
 
+### 실행 영수증 없는 종료와 늦은 영수증
+
+정확한 세션·턴의 공개 read_turn과 원 runtime command의 `turn.result`가 "끝났지만 receipt가 missing/absent"를 같은 사실로 60초 이상 간격의 연속 적용 poll 두 번에서 보이면(사이에 다른 적용 poll·불명 poll이 있으면 다시 시작) `failed`로 확정하고 예약을 한 번 해제합니다. `result.settlement`는 `failed_without_receipt` 또는 `ended_without_receipt`, receiptState, 제어문자 제거·자격증명 가림·1 KiB 상한의 원인, `settledAt`, `lateObservationUntil`을 담습니다. 완료 턴은 SDK `live:true`인 idle `completed` 세션이거나 `ended_at`이 있는 ended/errored 세션일 때만 확정합니다. 검증·테스트는 거절하며 `result TASK_ID`(ARGV 없음)로 결과를 미검증 증거(`not_run`)로만 회수할 수 있습니다. Clawhip collect는 처음부터 거절합니다.
+
+확정 후 24시간(`LATE_RECEIPT_WINDOW_MS`, 확정 poll의 Fleet 시각 기준) 동안 `poll`은 같은 세션·턴과 확정 당시의 runtime command/turn만 읽기 전용으로 다시 조회합니다. 그 정확한 command에 정상 경로가 인정하는 receipt(terminal_ok 또는 failed)가 나타나면 `late_receipt_contradiction` 감사 이벤트와 `result.lateReceipt`(status, digest, terminalAt, 구조화 outcome, ID, 관측 시각)를 남기고 대시보드·CLI(`show`, `tasks`, `poll`)에 표시합니다. phase는 `failed`로 유지하고 해제된 예약은 다시 잡지 않습니다. 첫 기록, 창 종료, 보관 중 먼저 오는 시점에 관측을 멈추며 보관된 작업은 다시 관측하지 않습니다. 다른 턴·세션·command의 receipt는 기록하지 않습니다.
+
+`bun src/cli.ts --db /absolute/own/fleet.sqlite task accept-late-receipt TASK_ID --reason '확인 근거'`(API `fleet.acceptLateReceipt(id, {reason}, actor)`)는 기록된 늦은 `terminal_ok`만 새 정확 조회로 같은 digest를 재확인한 뒤 `late_receipt_accepted`를 감사하고 `completed_unverified`로 옮깁니다. 성공은 이후 일반 검증기 `result TASK_ID ARGV.json`이 통과할 때만입니다. 늦은 `failed` receipt는 승인할 수 없습니다. 확정된 `failed` 작업은 기존 규칙대로 보관할 수 있고 `archivedFrom.result`에 settlement와 lateReceipt가 남습니다.
+
 ### 불명·실패 작업을 활성 화면에서 보관 이력으로 이동
 
 `bun src/cli.ts --db /absolute/own/fleet.sqlite task archive TASK_ID [--notes /absolute/notes.json]`은 `blocked_unknown`, `cancel_unknown`, `failed`만 `archived`로 전환합니다. 실행을 취소하거나 세션을 종료하지 않습니다. 작업·결과·작업 의도·감사 기록을 삭제하지 않고 `archivedFrom`에 원래 상태·사유·결과를 보존하며, 보유 예약만 해제합니다. 활성 목록과 파이프라인 집계에서는 빠지고 대시보드의 접힌 보관 이력에서 확인할 수 있습니다.

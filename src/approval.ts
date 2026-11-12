@@ -95,4 +95,6 @@ export interface FleetOptions {
 	approvalBackends?: readonly TaskApprovalBackend[];
 	/** Operator-asserted host identity; matching platform alone never grants locality. */
 	localNodeId?: string;
+	/** Fleet-local wall clock (ms) for observation spacing; defaults to Date.now. */
+	clock?: () => number;
 }

@@ -20,7 +20,8 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   queue reconsider [LIMIT]      reconsider at most 10 (maximum 100) unattempted queued tasks and start
   start TASK_ID                 prepare exact input, create then send once
   tasks | show TASK_ID           durable local state, no remote mutation
-  poll TASK_ID                  public exact-turn observation and questions
+  poll TASK_ID                  public exact-turn observation and questions; a receipt-less failed
+                                settlement keeps a read-only late-receipt check for 24 h
   answer TASK_ID ANSWER.json    exact fresh workflow binding, never auto-approve
   ordinary TASK_ID              retained ordinary candidates, NOT answer authority
   result TASK_ID [ARGV.json]     retrieve bound bytes; optionally run explicit test
@@ -33,6 +34,10 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   task archive ID [--notes FILE] [--operator-override KIND --reason TEXT]
                   [--no-session-confirmation KIND --no-session-reason TEXT]
                                 query original node and archive failed/unknown task
+  task accept-late-receipt ID --reason TEXT
+                                re-read and accept a recorded late terminal_ok receipt of a
+                                receipt-less failed settlement; task becomes completed_unverified
+                                and only the normal verifier (result ID ARGV.json) can verify it
   ui [--port PORT] [--host IP] [--no-probe]
                                 serve single-hub web dashboard (default: 127.0.0.1:8080);
                                 --no-probe skips live SSH/GJC node measurement
@@ -270,6 +275,12 @@ export async function cli(argv: string[]): Promise<number> {
 				break;
 			}
 			case "task":
+				if (first === "accept-late-receipt") {
+					// Audited operator acceptance; the normal verifier (`result ID ARGV.json`) still decides.
+					if (!second || args.length !== 5 || args[3] !== "--reason" || !args[4]) throw new Error("usage_task_accept_late_receipt_ID_--reason_TEXT");
+					value = summary(await fleet.acceptLateReceipt(second, { reason: args[4] }));
+					break;
+				}
 				if (first !== "archive" || !second) throw new Error("usage_task_archive_ID");
 				{
 					const options: Record<string, string> = {};

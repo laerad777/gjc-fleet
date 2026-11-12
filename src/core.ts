@@ -9,6 +9,7 @@ import type {
 	Selection,
 	TaskInput,
 	TaskRecord,
+	TaskResult,
 } from "./contracts";
 import { type AdmissionContext, resourceReasons, unmeasuredTasks } from "./admission";
 
@@ -332,6 +333,7 @@ export function validateObservation(
 		"status",
 		"terminal",
 		"evidence",
+		"settlement",
 	]);
 	text(value.eventId);
 	text(value.sessionId);
@@ -368,6 +370,37 @@ export function validateObservation(
 		"Terminal receipt requires a terminal execution status",
 	);
 	if (value.terminal) nonemptyEvidence(value.evidence);
+	if ("settlement" in value) {
+		// A receipt-less settlement is only ever a terminal failure, never success.
+		const settlement = value.settlement as Record<string, unknown>;
+		object(settlement);
+		keys(settlement, ["kind", "receiptState", "cause", "settledAt", "lateObservationUntil"]);
+		const at = (field: unknown) =>
+			typeof field === "string" && Number.isFinite(Date.parse(field));
+		demand(
+			value.terminal === true &&
+				value.status === "failed" &&
+				["failed_without_receipt", "ended_without_receipt"].includes(
+					settlement.kind as string,
+				) &&
+				["missing", "absent"].includes(settlement.receiptState as string) &&
+				typeof settlement.cause === "string" &&
+				settlement.cause.trim().length > 0 &&
+				at(settlement.settledAt) &&
+				at(settlement.lateObservationUntil) &&
+				Date.parse(settlement.lateObservationUntil as string) >=
+					Date.parse(settlement.settledAt as string),
+			"INVALID_INPUT",
+			"Receipt-less settlement must be a terminal failure with its cause",
+		);
+	}
+}
+/**
+ * A receipt-less settlement is never verified or collected for verification, unless
+ * an operator explicitly accepted a genuine late terminal_ok receipt for the same turn.
+ */
+export function receiptlessUnverifiable(result: TaskResult | undefined): boolean {
+	return Boolean(result?.settlement && !result.lateReceipt?.acceptance);
 }
 export function selectNode(
 	input: TaskInput,

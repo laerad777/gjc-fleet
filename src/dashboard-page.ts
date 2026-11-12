@@ -327,9 +327,18 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		approval_required:['warn','승인 대기'],completed_unverified:['warn','실행 종료 · 감독자 검증 대기'],succeeded:['ok','검증 완료 · 배포 별도'],
 		failed:['bad','실패'],blocked_unknown:['warn','상태 불명 · 실패 아님'],cancel_unknown:['warn','취소 상태 불명'],cancelled:['','취소됨']};
 	var RUN={preparing:1,dispatching:1,active:1},UNKNOWN={blocked_unknown:1,cancel_unknown:1};
+	var SETTLE={failed_without_receipt:['bad','실패 · 실행 영수증 없음'],ended_without_receipt:['bad','종료 · 실행 영수증 없음 · 성공 아님']};
+	function settleLabel(t){var s=SETTLE[t.settlement.kind]||['bad',t.settlement.kind];return t.lateReceipt?[s[0],s[1]+' · 늦은 영수증 '+t.lateReceipt.status]:s}
+	function phaseLabel(t){if(t.phase==='archived')return ['mute','보관됨'];if(t.settlement&&t.phase==='failed')return settleLabel(t);if(t.phase==='completed_unverified'&&!t.executionTerminal)return ['warn','종료 미확인 · 실행 슬롯 유지'];return PHASE[t.phase]||['info',t.phase]}
+	function settleRows(t){if(!t.settlement)return '';var s=t.settlement,l=t.lateReceipt,h='<dt>원인</dt><dd>'+esc(s.cause)+'</dd>';
+		if(l){h+='<dt>늦은 영수증</dt><dd>'+esc(l.status)+' · <span class="mono">'+esc(String(l.digest).slice(0,12))+'</span> · '+esc(l.observedAt)+' · 확정 결과 유지</dd>';
+			if(l.acceptance)h+='<dt>영수증 승인</dt><dd>'+esc(l.acceptance.actor)+' · '+esc(l.acceptance.reason)+' · 검증기 대기</dd>';}
+		else if(t.phase==='failed')h+='<dt>늦은 영수증 관측</dt><dd>'+esc(s.lateObservationUntil)+' 까지</dd>';
+		return h}
 	var KIND={submitted:'접수',selection:'노드 선택',reserved:'노드 배정',operation_intent:'실행 의도 기록',workspace_recorded:'작업공간 준비',
 		session_recorded:'세션 생성',turn_recorded:'턴 시작',observation:'상태 관측',result_saved:'결과 회수',verification_receipt:'검증 실행',
-		result_verified:'검증 완료',released:'배정 해제',unknown:'상태 불명',unknown_reconciled:'불명 해소',blocked:'차단',cancel_requested:'취소 요청'};
+		result_verified:'검증 완료',released:'배정 해제',unknown:'상태 불명',unknown_reconciled:'불명 해소',blocked:'차단',cancel_requested:'취소 요청',
+		late_receipt_contradiction:'늦은 실행 영수증 · 확정 결과와 모순',late_receipt_conflict:'늦은 영수증 불일치',late_receipt_accepted:'늦은 영수증 승인 · 검증기 대기'};
 	var KEYKIND={submitted:1,reserved:1,workspace_recorded:1,session_recorded:1,turn_recorded:1,result_saved:1,result_verified:1};
 	var STATE={working:['ok','작업 중'],waiting_answer:['warn','답변 대기'],waiting_permission:['warn','도구 권한 대기'],waiting_workflow:['warn','워크플로 입력 대기'],idle:['info','대기'],stale:['bad','응답 없음'],unknown:['','상태 확인 중'],ended:['','종료']};
 	var STATE_ORDER={waiting_workflow:0,waiting_answer:0,waiting_permission:1,working:2,stale:3,unknown:4,idle:5,ended:6};
@@ -367,8 +376,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		return h;
 	}
 	function taskHtml(t,i){
-		var p=t.phase==='archived'?['mute','보관됨']:(PHASE[t.phase]||['info',t.phase]),t0=t.submittedAt?Date.parse(t.submittedAt):0;
-		if(t.phase==='completed_unverified'&&!t.executionTerminal)p=['warn','종료 미확인 · 실행 슬롯 유지'];
+		var p=phaseLabel(t),t0=t.submittedAt?Date.parse(t.submittedAt):0;
 		var total=t0&&t.lastEventAt?dur(Date.parse(t.lastEventAt)-t0):'';
 		var labels=STAGES.map(function(l,k){var at=t.stages[k];return '<span class="'+(at?'hit':'')+'">'+l+(at&&t0?'<br>+'+dur(Date.parse(at)-t0):'')+'</span>'}).join('');
 		var sel=t.selection,alloc='';
@@ -381,10 +389,10 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		if(t.preferences.length)alloc+='<dt>선호</dt><dd>'+esc(t.preferences.join(' · '))+'</dd>';
 		var ids='<dt>키</dt><dd>'+esc(t.key)+'</dd><dt>작업</dt><dd class="mono">'+esc(t.id)+'</dd><dt>요청자</dt><dd>'+esc(t.caller)+'</dd>'+
 			(t.sessionId?'<dt>세션</dt><dd class="mono">'+esc(t.sessionId)+'</dd>':'')+(t.turnId?'<dt>턴</dt><dd class="mono">'+esc(t.turnId)+'</dd>':'')+
-			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:esc(t.resultStatus)+' · 미검증')+'</dd>':'')+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'');
+			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:t.settlement?esc(settleLabel(t)[1]):esc(t.resultStatus)+' · 미검증')+'</dd>':'')+settleRows(t)+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'');
 		if(t.archivedFrom)ids+='<dt>보관 전 상태</dt><dd>'+esc(t.archivedFrom.phase)+'</dd><dt>원래 사유</dt><dd>'+esc(t.archivedFrom.reason||'없음')+'</dd>';
 		var tl=t.timeline.map(function(e){
-			var cls=KEYKIND[e.kind]?'key':e.kind==='blocked'?'bad':'';
+			var cls=KEYKIND[e.kind]?'key':e.kind==='blocked'||e.kind==='late_receipt_contradiction'||e.kind==='late_receipt_conflict'?'bad':'';
 			return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(e.count>1?' ×'+e.count:'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
 		}).join('');
 		return '<div class="glass tk rise'+(open[t.id]?' open':'')+'" data-id="'+esc(t.id)+'" style="--i:'+Math.min(i,8)+'">'+
@@ -454,7 +462,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		if(!a)adm='<div class="adm"><i></i><span>자원 실측 꺼짐 · 배정 유지 <b>'+n.currentLoad+'</b></span></div>';
 		else adm='<div class="adm '+(a.open?'open':'hold')+'"><i></i><span>'+(a.open?'<b>신규 배정 가능</b>':'<b>신규 배정 보류</b> · '+esc(a.reasons.map(function(r){return REASON[r]||r}).join(', ')))+' · 배정 유지 <b>'+n.currentLoad+'</b></span></div>';
 		var state=!n.enabled?'비활성':n.draining?'배출 중':'';
-		var hold=n.holding.length?'<div class="hold">'+n.holding.map(function(t){var p=t.phase==='completed_unverified'&&!t.executionTerminal?['warn','종료 미확인 · 실행 슬롯 유지']:PHASE[t.phase]||['info',t.phase];return chip(p[0],t.key+' · '+p[1],RUN[t.phase]?'<span class="spin"></span>':'')}).join('')+'</div>':'';
+		var hold=n.holding.length?'<div class="hold">'+n.holding.map(function(t){var p=phaseLabel(t);return chip(p[0],t.key+' · '+p[1],RUN[t.phase]?'<span class="spin"></span>':'')}).join('')+'</div>':'';
 		var ex=[];for(var r in n.exclusions)ex.push(esc(REASON[r]||r)+' ×'+n.exclusions[r]);
 		var p=n.probe,meta='';
 		if(p&&p.ok)meta+='<b>실측</b> '+esc(p.version||'')+(p.sessionsOk?' · 세션 '+p.liveSessions+' 활성 / '+p.totalSessions:p.sessionsError?' · 세션 조회 실패: '+esc(p.sessionsError):'')+'<br>';

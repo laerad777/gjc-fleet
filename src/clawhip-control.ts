@@ -2,7 +2,7 @@
 import { Database } from "bun:sqlite";
 import { closeSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { canonicalJson, digest } from "./core";
+import { canonicalJson, digest, receiptlessUnverifiable } from "./core";
 import type { TaskRecord } from "./contracts";
 import { Fleet, retainedResult } from "./fleet";
 import { FleetStore } from "./store";
@@ -192,6 +192,8 @@ export class ClawhipControl {
 		check(this.row(owner.start_key)?.state === "done", "Unknown start held; observation only");
 		const unresolved = this.db.query("SELECT key FROM commands WHERE json_extract(command,'$.binding.taskId')=? AND json_extract(command,'$.action')!='inspect' AND state IN ('claimed','unknown')").get(task.id);
 		check(!unresolved && !task.held && task.sessionId && task.turnId && task.result?.executionTerminal, "Unsettled execution; observation only");
+		// Deterministic refusal up front: a receipt-less settlement is never verified.
+		check(!receiptlessUnverifiable(task.result), "Execution ended without a runtime receipt; never verified");
 	}
 	/** One bounded invocation, no background loop and no replay, even under a different key.
 	 * Timeout cannot cancel a possibly forwarded Fleet operation: late results are ignored. */

@@ -80,12 +80,51 @@ export interface ArchiveEvidence {
 		reason: string;
 	};
 }
+/**
+ * Terminal settlement of a turn that is provably over but has NO runtime command
+ * receipt. Always paired with status "failed"; never success, never verifiable.
+ */
+export interface ReceiptlessSettlement {
+	kind: "failed_without_receipt" | "ended_without_receipt";
+	/** Runtime receiptState that was observed (missing/absent); never "present". */
+	receiptState: string;
+	/** Operator-facing original failure cause (bounded, control-stripped, redacted). */
+	cause: string;
+	/** Fleet-clock instant of the confirming poll. */
+	settledAt: string;
+	/** Inspect keeps a read-only late-receipt check for the exact turn until this instant. */
+	lateObservationUntil: string;
+}
+/**
+ * A runtime receipt for the SAME session/turn/runtime command that appeared AFTER a
+ * receipt-less settlement. Recorded as a durable contradiction; never rewrites finality.
+ */
+export interface LateReceipt {
+	/** Runtime outcome kind of the late receipt (terminal_ok, failed, ...). */
+	status: string;
+	/** SHA256 of the canonical exact runtime execution record. */
+	digest: string;
+	/** Runtime terminal instant (ms) carried by the receipt. */
+	terminalAt: number;
+	/** Bounded structured outcome codes of the receipt (no free text beyond the cap). */
+	outcome: { [key: string]: Json };
+	sessionId: string;
+	turnId: string;
+	runtimeCommandId: string;
+	runtimeTurnId: string;
+	observedAt: string;
+	settlementKind: ReceiptlessSettlement["kind"];
+	/** Present only after an audited operator acceptance of a terminal_ok late receipt. */
+	acceptance?: { at: string; actor: string; reason: string; evidenceDigest: string };
+}
 export interface TaskResult {
 	status: Phase;
 	evidence: Json;
 	executionTerminal: boolean;
 	verified: boolean;
 	verificationEvidence?: Json;
+	settlement?: ReceiptlessSettlement;
+	lateReceipt?: LateReceipt;
 }
 export interface TaskRecord {
 	id: string;
@@ -131,6 +170,7 @@ export interface Observation {
 	status: Exclude<Phase, "queued" | "archived">;
 	terminal: boolean;
 	evidence: Json;
+	settlement?: ReceiptlessSettlement;
 }
 export interface AuditEvent {
 	sequence: number;

@@ -1,5 +1,5 @@
 import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks } from "./admission";
-import type { AuditEvent, NodeConfig, Phase, TaskRecord } from "./contracts";
+import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskRecord } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
 import type { FleetStore } from "./store";
 
@@ -114,6 +114,10 @@ export interface DashboardTask {
 	archivedAt?: string;
 	resultStatus?: string;
 	verified?: boolean;
+	/** Present when execution ended provably but WITHOUT a runtime receipt: a failure, never success. */
+	settlement?: ReceiptlessSettlement;
+	/** A receipt for the same turn that appeared after settlement: a recorded contradiction. */
+	lateReceipt?: LateReceipt;
 	sessionId?: string;
 	turnId?: string;
 	required: TaskRecord["input"]["required"];
@@ -590,6 +594,9 @@ function eventDetail(event: AuditEvent): string | undefined {
 			return `${data.before} → ${data.after}`;
 		case "blocked":
 			return typeof data.reason === "string" ? data.reason : undefined;
+		case "late_receipt_contradiction":
+		case "late_receipt_accepted":
+			return typeof data.status === "string" ? data.status : undefined;
 		default:
 			return undefined;
 	}
@@ -639,6 +646,8 @@ function projectTask(task: TaskRecord, events: AuditEvent[]): DashboardTask {
 		archivedAt: task.archivedAt,
 		resultStatus: task.result?.status,
 		verified: task.result?.verified,
+		...(task.result?.settlement ? { settlement: task.result.settlement } : {}),
+		...(task.result?.lateReceipt ? { lateReceipt: task.result.lateReceipt } : {}),
 		sessionId: task.sessionId,
 		turnId: task.turnId,
 		required: task.input.required ?? {},

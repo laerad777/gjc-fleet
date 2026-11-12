@@ -16,6 +16,7 @@ import { dirname, resolve } from "node:path";
 import type {
 	AuditEvent,
 	Json,
+	LateReceipt,
 	NodeConfig,
 	Observation,
 	OperationIntent,
@@ -31,6 +32,7 @@ import {
 	nonemptyEvidence,
 	object,
 	positiveCap,
+	receiptlessUnverifiable,
 	selectNode,
 	text,
 	validateNode,
@@ -1591,6 +1593,9 @@ export class FleetStore {
 						evidence: observation.evidence,
 						executionTerminal: true,
 						verified: false,
+						...(observation.settlement
+							? { settlement: observation.settlement }
+							: {}),
 					};
 				return this.save(task);
 			}
@@ -1647,6 +1652,9 @@ export class FleetStore {
 				evidence: observation.evidence,
 				executionTerminal: observation.terminal,
 				verified: false,
+				...(observation.settlement
+					? { settlement: observation.settlement }
+					: {}),
 			};
 			if (observation.terminal) {
 				task.held = false;
@@ -1795,6 +1803,11 @@ export class FleetStore {
 				"NOT_TERMINAL",
 				"Verification receipt requires a settled execution",
 			);
+			demand(
+				!receiptlessUnverifiable(task.result),
+				"RECEIPTLESS_UNVERIFIABLE",
+				"Execution ended without a runtime receipt; it is never verified unless an operator accepts a genuine late receipt",
+			);
 			object(receipt);
 			const intent = this.getOperation(taskId, "verify-test");
 			demand(
@@ -1827,6 +1840,11 @@ export class FleetStore {
 				"NOT_TERMINAL",
 				"Result verification requires an authoritative terminal receipt",
 			);
+			demand(
+				!receiptlessUnverifiable(task.result),
+				"RECEIPTLESS_UNVERIFIABLE",
+				"Execution ended without a runtime receipt; it is never verified unless an operator accepts a genuine late receipt",
+			);
 			nonemptyEvidence(evidence);
 			if (task.result.verified) {
 				demand(
@@ -1841,6 +1859,159 @@ export class FleetStore {
 			task.result.verificationEvidence = evidence;
 			if (task.phase === "completed_unverified") task.phase = "succeeded";
 			this.audit("result_verified", {}, taskId);
+			return this.save(task);
+		});
+	}
+	/**
+	 * Durable record of a genuine runtime receipt for the SAME session/turn/command that
+	 * appeared after a receipt-less settlement. A contradiction only: phase, held,
+	 * executionTerminal and verified never change. Archived tasks are never re-observed.
+	 */
+	recordLateReceipt(
+		taskId: string,
+		late: Omit<LateReceipt, "settlementKind" | "acceptance">,
+	): TaskRecord {
+		return this.transaction("recordLateReceipt", taskId, () => {
+			const task = this.requireTask(taskId);
+			if (task.phase === "archived") return task;
+			const result = task.result;
+			const execution = (result?.evidence as any)?.execution;
+			demand(
+				task.phase === "failed" &&
+					result?.executionTerminal === true &&
+					result.settlement &&
+					!task.held,
+				"LATE_RECEIPT_STATE",
+				"Late receipts are recorded only for receipt-less failed settlements",
+			);
+			for (const field of [late.status, late.digest, late.observedAt]) text(field);
+			demand(
+				["terminal_ok", "failed"].includes(late.status) &&
+					/^[0-9a-f]{64}$/.test(late.digest) &&
+					Number.isFinite(Date.parse(late.observedAt)) &&
+					Number.isFinite(late.terminalAt) &&
+					late.terminalAt > 0 &&
+					late.outcome !== null &&
+					typeof late.outcome === "object" &&
+					late.sessionId === task.sessionId &&
+					late.turnId === task.turnId &&
+					late.runtimeCommandId === execution?.commandId &&
+					late.runtimeTurnId === execution?.turnId,
+				"LATE_RECEIPT_BINDING",
+				"Late receipt must belong to the exact settled session, turn and runtime command",
+			);
+			const recorded = result!.lateReceipt;
+			if (recorded) {
+				if (recorded.digest !== late.digest)
+					this.audit(
+						"late_receipt_conflict",
+						{ recordedDigest: recorded.digest, digest: late.digest, status: late.status },
+						taskId,
+					);
+				return task;
+			}
+			const lateReceipt: LateReceipt = {
+				status: late.status,
+				digest: late.digest,
+				terminalAt: late.terminalAt,
+				outcome: late.outcome,
+				sessionId: late.sessionId,
+				turnId: late.turnId,
+				runtimeCommandId: late.runtimeCommandId,
+				runtimeTurnId: late.runtimeTurnId,
+				observedAt: late.observedAt,
+				settlementKind: result!.settlement!.kind,
+			};
+			result!.lateReceipt = lateReceipt;
+			this.audit(
+				"late_receipt_contradiction",
+				{
+					status: late.status,
+					digest: late.digest,
+					settlementKind: lateReceipt.settlementKind,
+					sessionId: late.sessionId,
+					turnId: late.turnId,
+					runtimeCommandId: late.runtimeCommandId,
+					runtimeTurnId: late.runtimeTurnId,
+					observedAt: late.observedAt,
+					phase: task.phase,
+					finality: "unchanged",
+				},
+				taskId,
+			);
+			return this.save(task);
+		});
+	}
+	/**
+	 * Audited operator acceptance of a recorded late terminal_ok receipt, re-proven by
+	 * the caller on a fresh exact read. Moves the task to completed_unverified so the
+	 * NORMAL verifier decides; never success, never re-reserves the released slot.
+	 */
+	acceptLateReceipt(
+		taskId: string,
+		acceptance: { actor: string; reason: string; digest: string; evidence: Json },
+	): TaskRecord {
+		return this.transaction("acceptLateReceipt", taskId, () => {
+			const task = this.requireTask(taskId);
+			text(acceptance.actor);
+			text(acceptance.reason);
+			nonemptyEvidence(acceptance.evidence);
+			demand(task.phase !== "archived", "ARCHIVED_TASK", "Archived tasks are never re-observed or accepted");
+			const late = task.result?.lateReceipt;
+			if (late?.acceptance) {
+				demand(
+					late.acceptance.actor === acceptance.actor &&
+						late.acceptance.reason === acceptance.reason &&
+						late.acceptance.evidenceDigest === digest(acceptance.evidence),
+					"LATE_RECEIPT_ACCEPTED",
+					"Late receipt was already accepted",
+				);
+				return task;
+			}
+			demand(
+				task.phase === "failed" &&
+					task.result?.executionTerminal === true &&
+					task.result.settlement &&
+					!task.held &&
+					late?.status === "terminal_ok",
+				"LATE_RECEIPT_STATE",
+				"Only a recorded late terminal_ok receipt of a receipt-less failed settlement can be accepted",
+			);
+			demand(
+				late!.digest === acceptance.digest,
+				"LATE_RECEIPT_CHANGED",
+				"Fresh runtime receipt differs from the recorded late receipt",
+			);
+			const priorEvidenceDigest = digest(task.result!.evidence);
+			const at = new Date().toISOString();
+			const evidenceDigest = digest(acceptance.evidence);
+			task.phase = "completed_unverified";
+			task.result = {
+				...task.result!,
+				status: "completed_unverified",
+				evidence: acceptance.evidence,
+				executionTerminal: true,
+				verified: false,
+				lateReceipt: {
+					...late!,
+					acceptance: { at, actor: acceptance.actor, reason: acceptance.reason, evidenceDigest },
+				},
+			};
+			this.audit(
+				"late_receipt_accepted",
+				{
+					status: late!.status,
+					digest: late!.digest,
+					actor: acceptance.actor,
+					reason: acceptance.reason,
+					priorEvidenceDigest,
+					evidenceDigest,
+					before: "failed",
+					after: "completed_unverified",
+					verifier: "required",
+				},
+				taskId,
+			);
 			return this.save(task);
 		});
 	}

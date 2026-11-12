@@ -24,6 +24,8 @@ export interface ControlledState {
 	questions?: "bound" | "absent" | "stale";
 	questionsComplete?: boolean;
 	sidecarTurnOmitted?: boolean;
+	/** Verbatim read_turn reply, for replaying recorded production evidence shapes. */
+	readTurn?: Record<string, any>;
 }
 
 // Every commit and cleanup belongs to this canonical temporary directory, never upstream.
@@ -121,6 +123,10 @@ if (import.meta.main) {
 					case "gjc_coordinator_read_turn": {
 						const sessionId = state.session?.session_id;
 						const fault = state.terminalFault;
+						if (state.readTurn) {
+							value = state.readTurn;
+							break;
+						}
 						value = {
 							ok: true,
 							turn: {

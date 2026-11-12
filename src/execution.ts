@@ -1,5 +1,10 @@
-import type { NodeConfig, SessionAuthority } from "./contracts";
-import { demand } from "./core";
+import type {
+	Json,
+	NodeConfig,
+	ReceiptlessSettlement,
+	SessionAuthority,
+} from "./contracts";
+import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
 
 /** Capture public authority for persistence before any retirement effect. */
@@ -234,6 +239,332 @@ async function publicSdk(
 		clearTimeout(timer!);
 		child.kill();
 	}
+}
+
+/**
+ * Minimum Fleet-clock separation between the two identical observations that
+ * prove a receipt-less turn is over. A single read is never sufficient.
+ */
+export const RECEIPTLESS_CONFIRM_INTERVAL_MS = 60_000;
+/**
+ * After a receipt-less settlement, `inspect` keeps a read-only check of the exact
+ * original command's runtime record for this long (Fleet clock, measured from the
+ * confirming poll). The check stops earlier once a late receipt is recorded or the
+ * task is archived. Outside the window nothing is read; finality never changes.
+ */
+export const LATE_RECEIPT_WINDOW_MS = 24 * 60 * 60_000;
+/** Upper bound of node-supplied cause text retained by Fleet. */
+export const CAUSE_TEXT_LIMIT = 1024;
+
+/** One observation's conclusion that a turn without a receipt is over. */
+export interface ReceiptlessEnd {
+	kind: ReceiptlessSettlement["kind"];
+	receiptState: string;
+	/** Digest of every fact the conclusion rests on; both observations must match. */
+	fingerprint: string;
+	cause: { [key: string]: Json };
+	causeText: string;
+}
+
+/** Durable per-poll record retained as `evidence.receiptless`. */
+export interface ReceiptlessCandidate {
+	kind: ReceiptlessSettlement["kind"];
+	receiptState: string;
+	fingerprint: string;
+	firstObservedAt: number;
+	firstPoll: number;
+	observedAt: number;
+	poll: number;
+	minIntervalMs: number;
+	confirmed: boolean;
+	cause: { [key: string]: Json };
+	causeText: string;
+}
+
+const instant = (value: unknown): value is string =>
+	typeof value === "string" &&
+	value.trim().length > 0 &&
+	Number.isFinite(Date.parse(value));
+const label = (value: unknown): value is string =>
+	typeof value === "string" && value.trim().length > 0;
+const SECRET =
+	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
+const SECRET_ASSIGNMENT =
+	/\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi;
+const BEARER = /\bbearer\s+[A-Za-z0-9._~+/-]+=*/gi;
+/**
+ * Node-supplied free text is untrusted: strip ANSI/control characters, redact
+ * credential-shaped values and cap the length. Codes stay structured elsewhere.
+ */
+export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
+	let text = String(value)
+		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+		.replace(/\u001b\][^\u0007\u001b]*(\u0007|\u001b\\)?/g, "")
+		.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
+		.replace(/[\t\n]+/g, " ")
+		.replace(BEARER, "Bearer [redacted]")
+		.replace(SECRET_ASSIGNMENT, (_m, key, sep) => key + sep + "[redacted]")
+		.replace(SECRET, "[redacted]");
+	if (text.length > limit) {
+		const omitted = text.length - limit;
+		text = text.slice(0, limit) + "…[" + omitted + " chars truncated]";
+	}
+	return text;
+}
+function boundedError(value: unknown): Json {
+	if (value === undefined || value === null) return null;
+	if (typeof value !== "object")
+		return boundedText(value);
+	const error = value as Record<string, unknown>;
+	const out: { [key: string]: Json } = {};
+	for (const key of ["code", "provenance", "phase", "category", "kind", "reason"])
+		if (label(error[key])) out[key] = boundedText(error[key], 128);
+	if (label(error.message)) out.message = boundedText(error.message);
+	return out;
+}
+const fact = (value: unknown): Json =>
+	value === undefined
+		? null
+		: value === null || ["string", "number", "boolean"].includes(typeof value)
+			? (value as Json)
+			: digest(value);
+
+/**
+ * The single definition of "a turn WITHOUT a command receipt is provably over".
+ * Inputs are only the task's exact public read_turn reply and the exact
+ * original-command `turn.result` record (already bound by readExecution).
+ * Returns null whenever anything is missing, ambiguous or still possibly running;
+ * callers then keep today's held behaviour. A non-null result is ONE observation;
+ * `confirmReceiptlessEnd` additionally requires a second identical one.
+ */
+export function receiptlessTurnEnd(
+	binding: { sessionId: string; turnId: string },
+	publicTurn: any,
+	execution: any,
+): ReceiptlessEnd | null {
+	const turn = publicTurn?.turn;
+	const state = publicTurn?.session_state;
+	const advisory = publicTurn?.advisory_status;
+	const delivery = turn?.delivery;
+	if (
+		!(
+			publicTurn?.ok === true &&
+			label(binding.sessionId) &&
+			label(binding.turnId) &&
+			// Exact task session and exact task turn, never a neighbour's.
+			turn?.session_id === binding.sessionId &&
+			turn.turn_id === binding.turnId &&
+			state?.session_id === binding.sessionId &&
+			// Terminal public turn with a completion instant.
+			["completed", "failed"].includes(turn.status) &&
+			instant(turn.completed_at) &&
+			// The prompt was delivered to the runtime and is not waiting in a queue.
+			delivery?.prompt_acknowledged === true &&
+			delivery.queued === false &&
+			label(delivery.runtime_command_id) &&
+			label(delivery.runtime_turn_id) &&
+			// SDK says nothing streams, no turn is current, the agent loop finished, no tools run.
+			advisory?.authority === "sdk" &&
+			advisory.is_streaming === false &&
+			state.current_turn_id === null &&
+			(state.last_turn_id === undefined ||
+				state.last_turn_id === null ||
+				state.last_turn_id === binding.turnId) &&
+			state.activity?.phase === "finished"
+		)
+	)
+		return null;
+	const toolCounts = [state.active_tool_count, state.activity?.active_tool_count].filter(
+		(count) => count !== undefined,
+	);
+	if (toolCounts.length === 0 || !toolCounts.every((count) => count === 0))
+		return null;
+	// The exact original command exists in the runtime but has no receipt. A present
+	// receipt belongs to settledExecution; a pending one may still be written.
+	if (
+		!(
+			execution?.kind === "prompt" &&
+			execution.commandId === delivery.runtime_command_id &&
+			execution.turnId === delivery.runtime_turn_id &&
+			["missing", "absent"].includes(execution.receiptState) &&
+			["failed", "in_flight"].includes(execution.status)
+		)
+	)
+		return null;
+	const failed = turn.status === "failed" || execution.status === "failed";
+	if (execution.status === "failed" && execution.outcome?.kind !== "failed")
+		return null;
+	const ended = ["errored", "ended"].includes(state.state) && instant(state.ended_at);
+	// A failed turn needs a session that has itself ended or errored. A completed turn
+	// needs the same, or a LIVE SDK view of an idle completed session: a stale/cached
+	// view (live false or missing) of a "completed" session never settles.
+	if (failed ? !ended : !(ended || (state.state === "completed" && advisory.live === true)))
+		return null;
+	const kind: ReceiptlessSettlement["kind"] = failed
+		? "failed_without_receipt"
+		: "ended_without_receipt";
+	const outcome = execution.outcome;
+	const cause: { [key: string]: Json } = {
+		turnStatus: turn.status,
+		turnError: boundedError(turn.error),
+		executionStatus: execution.status,
+		receiptState: execution.receiptState,
+		outcome: boundedError(outcome),
+		sessionState: state.state,
+		sessionError: boundedError(state.error),
+	};
+	const parts = [
+		label(outcome?.message) ? outcome.message : undefined,
+		label(outcome?.code)
+			? [outcome.code, outcome.provenance, outcome.phase, outcome.category]
+					.filter(label)
+					.join("/")
+			: undefined,
+		label(state.error?.message) ? "session: " + state.error.message : undefined,
+		label(turn.error?.code) || label(turn.error?.message)
+			? "turn: " + [turn.error.code, turn.error.message].filter(label).join(": ")
+			: undefined,
+	].filter(label);
+	const causeText = boundedText(
+		(failed ? "" : "turn reported " + turn.status + " but runtime ") +
+			(parts.length > 0 ? parts.join("; ") + "; " : "") +
+			"no runtime receipt (receiptState=" +
+			execution.receiptState +
+			", status=" +
+			execution.status +
+			")",
+	);
+	// Only the facts the predicate rests on: a per-read field elsewhere in the reply
+	// (timestamps, ages) must not prevent two identical conclusions from pairing.
+	const fingerprint = digest({
+		kind,
+		sessionId: binding.sessionId,
+		turnId: binding.turnId,
+		turn: {
+			status: turn.status,
+			completedAt: turn.completed_at,
+			error: fact(turn.error),
+			runtimeCommandId: delivery.runtime_command_id,
+			runtimeTurnId: delivery.runtime_turn_id,
+			promptAcknowledged: delivery.prompt_acknowledged,
+			queued: delivery.queued,
+		},
+		advisory: {
+			authority: advisory.authority,
+			isStreaming: advisory.is_streaming,
+			live: fact(advisory.live),
+		},
+		session: {
+			state: state.state,
+			endedAt: fact(state.ended_at),
+			currentTurnId: state.current_turn_id,
+			lastTurnId: fact(state.last_turn_id),
+			activityPhase: state.activity.phase,
+			activeToolCount: fact(state.active_tool_count),
+			activityActiveToolCount: fact(state.activity.active_tool_count),
+			error: fact(state.error),
+		},
+		execution: {
+			status: execution.status,
+			receiptState: execution.receiptState,
+			terminalAt: fact(execution.terminalAt),
+			outcome: fact(outcome),
+		},
+	});
+	return { kind, receiptState: execution.receiptState, fingerprint, cause, causeText };
+}
+
+/**
+ * Pair this observation with the previously persisted one. Confirmed only when the
+ * immediately preceding APPLIED poll (`lastAppliedPoll`, read after this poll was
+ * issued) reached the identical conclusion at least the minimum interval ago on
+ * the Fleet clock. Any change, any applied poll in between (including an unknown or
+ * failed read) or a clock regression restarts the candidate.
+ */
+export function confirmReceiptlessEnd(
+	previous: unknown,
+	current: ReceiptlessEnd,
+	poll: number,
+	now: number,
+	lastAppliedPoll?: number,
+): ReceiptlessCandidate {
+	const prior = previous as Partial<ReceiptlessCandidate> | undefined;
+	const continues =
+		prior?.confirmed === false &&
+		prior.fingerprint === current.fingerprint &&
+		Number.isSafeInteger(prior.firstObservedAt) &&
+		Number.isSafeInteger(prior.firstPoll) &&
+		Number.isSafeInteger(prior.poll) &&
+		prior.poll === lastAppliedPoll &&
+		prior.poll! < poll &&
+		Number.isSafeInteger(prior.observedAt) &&
+		prior.firstObservedAt! <= prior.observedAt! &&
+		prior.observedAt! <= now;
+	const firstObservedAt = continues ? prior!.firstObservedAt! : now;
+	const firstPoll = continues ? prior!.firstPoll! : poll;
+	return {
+		kind: current.kind,
+		receiptState: current.receiptState,
+		fingerprint: current.fingerprint,
+		firstObservedAt,
+		firstPoll,
+		observedAt: now,
+		poll,
+		minIntervalMs: RECEIPTLESS_CONFIRM_INTERVAL_MS,
+		confirmed:
+			continues && firstPoll < poll && now - firstObservedAt >= RECEIPTLESS_CONFIRM_INTERVAL_MS,
+		cause: current.cause,
+		causeText: current.causeText,
+	};
+}
+
+/** Exact binding of a settled receipt-less task's original runtime command. */
+export interface LateReceiptBinding {
+	sessionId: string;
+	turnId: string;
+	runtimeCommandId: string;
+	runtimeTurnId: string;
+}
+/** A genuine runtime receipt for the SAME session/turn/command, seen after settlement. */
+export interface LateReceiptObservation {
+	status: string;
+	digest: string;
+	terminalAt: number;
+	outcome: { [key: string]: Json };
+}
+/**
+ * Read-only conclusion for a settled receipt-less task. Non-null only when the
+ * public turn reply is the exact task session/turn still delivered as the exact
+ * runtime command, and that exact command now carries a receipt that the normal
+ * path (`settledExecution`) would accept. Anything else is not this turn's receipt.
+ */
+export function lateReceiptObservation(
+	binding: LateReceiptBinding,
+	publicTurn: any,
+	execution: any,
+): LateReceiptObservation | null {
+	const turn = publicTurn?.turn;
+	if (
+		!(
+			publicTurn?.ok === true &&
+			turn?.session_id === binding.sessionId &&
+			turn.turn_id === binding.turnId &&
+			publicTurn.session_state?.session_id === binding.sessionId &&
+			turn.delivery?.runtime_command_id === binding.runtimeCommandId &&
+			turn.delivery?.runtime_turn_id === binding.runtimeTurnId &&
+			execution?.kind === "prompt" &&
+			execution.commandId === binding.runtimeCommandId &&
+			execution.turnId === binding.runtimeTurnId &&
+			settledExecution(execution)
+		)
+	)
+		return null;
+	return {
+		status: execution.status,
+		digest: digest(execution),
+		terminalAt: execution.terminalAt,
+		outcome: boundedError(execution.outcome) as { [key: string]: Json },
+	};
 }
 
 export function settledExecution(value: any): boolean {

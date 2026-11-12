@@ -8,6 +8,7 @@ import {
 	FleetError,
 	observationDigest,
 	nonemptyEvidence,
+	receiptlessUnverifiable,
 	validateTaskInput,
 } from "./core";
 import { StdioRpc, TransportError } from "./rpc";
@@ -16,9 +17,15 @@ import { discoverOrdinary } from "./ordinary";
 import {
 	abortOwnedSession,
 	closeOwnedSession,
+	confirmReceiptlessEnd,
+	LATE_RECEIPT_WINDOW_MS,
+	lateReceiptObservation,
+	type LateReceiptBinding,
 	readSessionAuthority,
 	readExecution,
+	receiptlessTurnEnd,
 	settledExecution,
+	type ReceiptlessCandidate,
 } from "./execution";
 import { validateInputPackage } from "./inputs";
 import {
@@ -192,12 +199,30 @@ function withResultTest(task: TaskRecord, cached: ResultManifest, operation?: Op
 }
 export function retainedResult(task: TaskRecord, testArgv: string[], resultTest?: OperationIntent): ResultManifest {
 	demand(task.workspace && task.sessionId && task.turnId && task.result?.executionTerminal && !task.held && task.resultManifest, "RESULT_NOT_READY", "Durable settled result required");
+	demand(!receiptlessUnverifiable(task.result), "RECEIPTLESS_UNVERIFIABLE", "Execution ended without a runtime receipt; never verified");
 	const identity = task.workspace as unknown as WorkspaceIdentity;
 	demand(identity.taskId === task.id && identity.attemptId === task.attemptId && identity.nodeId === task.nodeId && identity.inputDigest === task.inputDigest && identity.baseCommit === task.input.baseCommit, "WORKSPACE_BINDING", "Original workspace required");
 	validateResult(identity, task.resultManifest);
 	const manifest = withResultTest(task, task.resultManifest as unknown as ResultManifest, resultTest);
 	demand(manifest.tests.some(test => canonicalJson(test.argv) === canonicalJson(testArgv)), "VERIFICATION_CONFLICT", "Cached result does not verify the newly requested command");
 	return manifest;
+}
+/** True while a receipt-less failed settlement is still inside its late-receipt window. */
+function lateReceiptWatched(task: TaskRecord, now: number): boolean {
+	const settlement = task.result?.settlement;
+	if (!(task.phase === "failed" && task.result?.executionTerminal && settlement && !task.result.lateReceipt))
+		return false;
+	const from = Date.parse(settlement.settledAt), until = Date.parse(settlement.lateObservationUntil);
+	return Number.isFinite(from) && Number.isFinite(until) && from <= now && now <= until;
+}
+function lateReceiptBinding(task: TaskRecord): LateReceiptBinding {
+	const execution = (task.result?.evidence as any)?.execution;
+	demand(
+		task.sessionId && task.turnId && typeof execution?.commandId === "string" && typeof execution?.turnId === "string",
+		"LATE_RECEIPT_BINDING",
+		"Settled runtime command identity required",
+	);
+	return { sessionId: task.sessionId!, turnId: task.turnId!, runtimeCommandId: execution.commandId, runtimeTurnId: execution.turnId };
 }
 const archiveObservations = new WeakMap<object, { store: FleetStore; taskDigest: string; evidence: any }>();
 /** Consume only: callers cannot mint observations, replay them, or move them between tasks/stores. */
@@ -266,8 +291,10 @@ export class Fleet {
 	private readonly approvalBackends = new Map<string, TaskApprovalBackend>();
 	private readonly approvalChannels = new Map<string, TaskApprovalChannel>();
 	private readonly localNodeId?: string;
+	private readonly clock: () => number;
 	constructor(readonly store: FleetStore, options: FleetOptions = {}) {
 		this.localNodeId = options.localNodeId;
+		this.clock = options.clock ?? Date.now;
 		for (const backend of options.approvalBackends ?? []) {
 			demand(backend.contract === "sdk-ui-waiter-v1" && !this.approvalBackends.has(backend.contract), "APPROVAL_CONTRACT", "Unsupported or duplicate approval backend");
 			this.approvalBackends.set(backend.contract, backend);
@@ -603,7 +630,7 @@ export class Fleet {
 	}
 	async inspect(
 		id: string,
-	): Promise<{ task: TaskRecord; publicTurn?: unknown; questions?: unknown }> {
+	): Promise<{ task: TaskRecord; publicTurn?: unknown; questions?: unknown; lateReceipt?: unknown }> {
 		const start = this.store.beginReconcileTiming();
 		let outcome: "applied" | "stale" | "unknown" | "failed" | undefined;
 		try {
@@ -622,8 +649,10 @@ export class Fleet {
 		setOutcome: (
 			value: "applied" | "stale" | "unknown" | "failed" | undefined,
 		) => void,
-	): Promise<{ task: TaskRecord; publicTurn?: unknown; questions?: unknown }> {
+	): Promise<{ task: TaskRecord; publicTurn?: unknown; questions?: unknown; lateReceipt?: unknown }> {
 		const task = this.task(id);
+		if (task.sessionId && task.turnId && lateReceiptWatched(task, this.clock()))
+			return this.inspectLateReceipt(task);
 		if (!task.sessionId || !task.turnId || task.result?.executionTerminal)
 			return { task };
 		setOutcome("failed");
@@ -632,6 +661,9 @@ export class Fleet {
 			setOutcome(undefined);
 			return { task: this.task(id) };
 		}
+		// Read after this poll was issued: every earlier applied poll is visible here,
+		// and any earlier poll applied later becomes stale.
+		const issued = this.task(id);
 		let rpc: StdioRpc | undefined;
 		let source: FailureContext["source"] | undefined = "Fleet.inspect.connect";
 		try {
@@ -729,8 +761,30 @@ export class Fleet {
 					(!task.nodeSnapshot!.sdkTransport || exactSettlement) &&
 					["completed", "errored"].includes(state.state),
 			);
+			// No receipt: settle only when receiptlessTurnEnd proves the exact turn over on
+			// two distinct polls spaced by the minimum interval. Never success.
+			const receiptlessEnd =
+				!terminal && !pendingQuestion && execution !== undefined
+					? receiptlessTurnEnd(
+							{ sessionId: task.sessionId, turnId: task.turnId },
+							turn,
+							execution,
+						)
+					: null;
+			const receiptless: ReceiptlessCandidate | undefined = receiptlessEnd
+				? confirmReceiptlessEnd(
+						(issued.result?.evidence as any)?.receiptless,
+						receiptlessEnd,
+						pollSequence,
+						this.clock(),
+						issued.pollApplied,
+					)
+				: undefined;
+			const settledWithoutReceipt = receiptless?.confirmed === true;
 			const phase = pendingQuestion
 				? "approval_required"
+				: settledWithoutReceipt
+					? "failed"
 				: terminal
 					? status === "failed" || (execution as any)?.status === "failed"
 						? "failed"
@@ -742,12 +796,26 @@ export class Fleet {
 				sessionId: task.sessionId,
 				turnId: task.turnId,
 				status: phase as any,
-				terminal,
+				terminal: terminal || settledWithoutReceipt,
 				evidence: {
 					publicTurn: turn,
 					questions,
 					...(execution !== undefined ? { execution: execution as any } : {}),
+					...(receiptless ? { receiptless: receiptless as any } : {}),
 				},
+				...(settledWithoutReceipt
+					? {
+							settlement: {
+								kind: receiptless!.kind,
+								receiptState: receiptless!.receiptState,
+								cause: receiptless!.causeText,
+								settledAt: new Date(receiptless!.observedAt).toISOString(),
+								lateObservationUntil: new Date(
+									receiptless!.observedAt + LATE_RECEIPT_WINDOW_MS,
+								).toISOString(),
+							},
+						}
+					: {}),
 			};
 			const observed = this.store.observe(
 				id,
@@ -784,6 +852,82 @@ export class Fleet {
 		} finally {
 			rpc?.close();
 		}
+	}
+	/**
+	 * Read-only late-receipt check of a receipt-less settled task (bounded window, see
+	 * LATE_RECEIPT_WINDOW_MS). Reads only the exact turn and the exact original runtime
+	 * command; records a genuine receipt as a contradiction and never changes finality.
+	 */
+	private async inspectLateReceipt(
+		task: TaskRecord,
+	): Promise<{ task: TaskRecord; publicTurn?: unknown; lateReceipt?: unknown }> {
+		const binding = lateReceiptBinding(task);
+		let rpc: StdioRpc | undefined;
+		let turn: any;
+		try {
+			rpc = await this.connect(task.nodeSnapshot!, ["gjc_coordinator_read_turn"]);
+			turn = await rpc.call("gjc_coordinator_read_turn", {
+				session_id: task.sessionId,
+				turn_id: task.turnId,
+			});
+			const execution = await readExecution(
+				task.nodeSnapshot!,
+				binding.sessionId,
+				binding.runtimeCommandId,
+				binding.runtimeTurnId,
+			);
+			const late = lateReceiptObservation(binding, turn, execution);
+			if (!late)
+				return { task: this.task(task.id), publicTurn: turn, lateReceipt: { checked: true, found: false } };
+			const recorded = this.store.recordLateReceipt(task.id, {
+				...late,
+				sessionId: binding.sessionId,
+				turnId: binding.turnId,
+				runtimeCommandId: binding.runtimeCommandId,
+				runtimeTurnId: binding.runtimeTurnId,
+				observedAt: new Date(this.clock()).toISOString(),
+			});
+			return { task: recorded, publicTurn: turn, lateReceipt: { checked: true, found: true } };
+		} catch {
+			// A failed read-only check (transport, binding, or a task that moved on, e.g.
+			// archived concurrently) changes nothing; store refusals are already audited.
+			return { task: this.task(task.id), ...(turn ? { publicTurn: turn } : {}), lateReceipt: { checked: false } };
+		} finally {
+			rpc?.close();
+		}
+	}
+	/**
+	 * Operator-driven, audited acceptance of a recorded late terminal_ok receipt. The
+	 * receipt is re-proven on a fresh exact read, then the task goes to
+	 * completed_unverified for the NORMAL verifier (`result(id, argv)`). Never success.
+	 */
+	async acceptLateReceipt(id: string, request: { reason: string }, actor = "operator"): Promise<TaskRecord> {
+		const task = this.task(id);
+		demand(task.phase !== "archived", "ARCHIVED_TASK", "Archived tasks are never re-observed or accepted");
+		demand(typeof request?.reason === "string" && request.reason.trim().length > 0, "INVALID_INPUT", "Audited operator reason required");
+		if (task.result?.lateReceipt?.acceptance) return this.store.acceptLateReceipt(id, { actor, reason: request.reason, digest: task.result.lateReceipt.digest, evidence: task.result.evidence });
+		demand(
+			task.phase === "failed" && task.result?.settlement && task.result.lateReceipt?.status === "terminal_ok" && task.sessionId && task.turnId,
+			"LATE_RECEIPT_STATE",
+			"Only a recorded late terminal_ok receipt of a receipt-less failed settlement can be accepted",
+		);
+		const binding = lateReceiptBinding(task);
+		const rpc = await this.connect(task.nodeSnapshot!, ["gjc_coordinator_read_turn"]);
+		let turn: any;
+		try {
+			turn = await rpc.call("gjc_coordinator_read_turn", { session_id: task.sessionId, turn_id: task.turnId });
+		} finally {
+			rpc.close();
+		}
+		const execution = await readExecution(task.nodeSnapshot!, binding.sessionId, binding.runtimeCommandId, binding.runtimeTurnId);
+		const late = lateReceiptObservation(binding, turn, execution);
+		demand(late?.status === "terminal_ok", "LATE_RECEIPT_CHANGED", "Fresh exact read no longer shows a genuine terminal_ok receipt");
+		return this.store.acceptLateReceipt(id, {
+			actor,
+			reason: request.reason,
+			digest: late!.digest,
+			evidence: { publicTurn: turn, execution: execution as Json, acceptedLateReceipt: true },
+		});
 	}
 	async answer(
 		id: string,
@@ -1098,6 +1242,17 @@ export class Fleet {
 			task.result?.executionTerminal,
 			"RESULT_NOT_READY",
 			"Authoritative runtime settlement required before result collection or tests",
+		);
+		// A receipt-less settlement may be collected as evidence (never tested or
+		// verified) unless an operator accepted a genuine late terminal_ok receipt.
+		demand(
+			!receiptlessUnverifiable(task.result) ||
+				(testArgv === undefined &&
+					task.testReceipt === undefined &&
+					!this.store.getOperation(id, "verify-test") &&
+					!this.store.getOperation(id, "result-test")),
+			"RECEIPTLESS_UNVERIFIABLE",
+			"Execution ended without a runtime receipt; results are collected only as unverified evidence, never tested or verified as success",
 		);
 		const identity = task.workspace as unknown as WorkspaceIdentity;
 		if (task.resultManifest) {

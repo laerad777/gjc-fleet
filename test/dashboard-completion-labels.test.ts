@@ -196,6 +196,80 @@ test("unknown states use warning and waiting markers, while confirmed failure st
 	expect((await select(view.element("tasks").innerHTML, ".steps i"))[5].className).toBe("wait");
 });
 
+test("receipt-less settlements render as failure with their cause, never as unconfirmed or verified", async () => {
+	for (const [kind, label] of [
+		["failed_without_receipt", "실패 · 실행 영수증 없음"],
+		["ended_without_receipt", "종료 · 실행 영수증 없음 · 성공 아님"],
+	] as const) {
+		const cause = "model stream stalled <b>x</b>; prompt_failed/agent_failed; turn: unavailable";
+		const settled = task("failed", {
+			executionTerminal: true, held: false, verified: false, resultStatus: "failed",
+			settlement: { kind, receiptState: "missing", cause, settledAt: "2026-11-12T10:01:00.000Z", lateObservationUntil: "2026-11-13T10:01:00.000Z" },
+		});
+		const view = await page(state([settled]));
+		const rendered = view.element("tasks").innerHTML;
+		expect(await select(rendered, ".tk-head .chip")).toEqual([{ text: label, className: "chip bad" }]);
+		const details = (await select(rendered, ".kv dd")).map((item) => item.text);
+		expect(details).toContain(label);
+		expect(details).toContain("model stream stalled &lt;b&gt;x&lt;/b&gt;; prompt_failed/agent_failed; turn: unavailable");
+		expect(rendered).not.toContain("종료 미확인");
+		expect(rendered).not.toContain(verified);
+		expect(rendered).not.toContain(awaiting);
+		expect((await select(rendered, ".fold"))[0].text).toBe("결과 / 상태 확인 작업 1건");
+		const outcomes = await select(view.element("outcome").innerHTML, ".chip");
+		expect(outcomes).toContainEqual({ text: `${verified} 0`, className: "chip mute" });
+	}
+});
+
+const settlement = {
+	kind: "ended_without_receipt" as const, receiptState: "absent", cause: "turn reported completed but runtime no runtime receipt",
+	settledAt: "2026-11-12T10:01:00.000Z", lateObservationUntil: "2026-11-13T10:01:00.000Z",
+};
+const lateReceipt = {
+	status: "terminal_ok", digest: "ab".repeat(32), terminalAt: 1, outcome: { kind: "stopped" },
+	sessionId: "s", turnId: "t", runtimeCommandId: "c", runtimeTurnId: "r",
+	observedAt: "2026-11-12T10:05:00.000Z", settlementKind: "ended_without_receipt" as const,
+};
+
+test("a late receipt after a receipt-less settlement is a visible contradiction; finality label stays failed", async () => {
+	const open = task("failed", { executionTerminal: true, held: false, verified: false, resultStatus: "failed", settlement });
+	let view = await page(state([open]));
+	let details = (await select(view.element("tasks").innerHTML, ".kv dd")).map((item) => item.text);
+	expect(details).toContain("2026-11-13T10:01:00.000Z 까지");
+	const late = task("failed", { executionTerminal: true, held: false, verified: false, resultStatus: "failed", settlement, lateReceipt,
+		timeline: [{ at: "2026-11-12T10:05:00.000Z", kind: "late_receipt_contradiction", detail: "terminal_ok" }] });
+	view = await page(state([late]));
+	const rendered = view.element("tasks").innerHTML;
+	const label = "종료 · 실행 영수증 없음 · 성공 아님 · 늦은 영수증 terminal_ok";
+	expect(await select(rendered, ".tk-head .chip")).toEqual([{ text: label, className: "chip bad" }]);
+	details = (await select(rendered, ".kv dd")).map((item) => item.text);
+	expect(details).toContain(label);
+	expect(details.some((d) => d.startsWith("terminal_ok · " + "ab".repeat(6)) && d.endsWith("확정 결과 유지"))).toBe(true);
+	expect(rendered).toContain("늦은 실행 영수증 · 확정 결과와 모순");
+	expect(rendered).not.toContain(verified);
+	expect(rendered).not.toContain(awaiting);
+});
+
+test("archived wins over the settlement label; an accepted late receipt awaits the normal verifier", async () => {
+	const archived = task("archived", { executionTerminal: true, held: false, verified: false, resultStatus: "failed", settlement, lateReceipt,
+		archivedFrom: { phase: "failed" } as any });
+	const snapshot = state([]);
+	snapshot.archivedTasks = [archived];
+	const view = await page(snapshot);
+	const rendered = view.element("tasks").innerHTML;
+	expect((await select(rendered, ".tk-head .chip"))[0]).toEqual({ text: "보관됨", className: "chip mute" });
+	const details = (await select(rendered, ".kv dd")).map((item) => item.text);
+	expect(details).toContain("종료 · 실행 영수증 없음 · 성공 아님 · 늦은 영수증 terminal_ok");
+	expect(details).not.toContain("2026-11-13T10:01:00.000Z 까지");
+	const accepted = task("completed_unverified", { executionTerminal: true, held: false, verified: false, resultStatus: "completed_unverified", settlement,
+		lateReceipt: { ...lateReceipt, acceptance: { at: "2026-11-12T11:00:00.000Z", actor: "operator", reason: "late receipt checked", evidenceDigest: "cd".repeat(32) } } });
+	const next = await page(state([accepted]));
+	const html = next.element("tasks").innerHTML;
+	expect(await select(html, ".tk-head .chip")).toEqual([{ text: awaiting, className: "chip warn" }]);
+	expect((await select(html, ".kv dd")).map((item) => item.text)).toContain("operator · late receipt checked · 검증기 대기");
+	expect(html).not.toContain(verified);
+});
+
 test("aggregate labels preserve server totals even when task history is truncated", async () => {
 	const snapshot = state([]);
 	snapshot.pipeline.outcome = { succeeded: 18, unverified: 4, troubled: 7, cancelled: 2, approval: 3 };
