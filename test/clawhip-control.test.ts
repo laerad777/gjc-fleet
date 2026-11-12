@@ -139,6 +139,21 @@ describe("thread-scoped Clawhip control — SQLite and injected executor, NOT li
 		expect(f.control.snapshot(f.start.key)?.state).toBe("unknown");
 		expect(f.counts()).toEqual({ starts: 1, inspections: 1, collections: 0 });
 	});
+	test("review L-1: a clawhip control command that ends unknown stores only fixed text in the control DB; the Fleet failure behind it carries the diagnostic", async () => {
+		const f = fixture(); f.enqueue();
+		const columns = sql(f.dbPath, "SELECT name FROM pragma_table_info('commands') ORDER BY cid");
+		// The real Fleet: this node has no workspace route, so Fleet.start records blocked_unknown itself.
+		const result = await f.control.run(f.start.key, f.store, f.fleet, 500);
+		expect(result).toMatchObject({ state: "unknown", status: "unknown_no_replay" });
+		const rows = sql(f.dbPath, "SELECT state, receipt, error FROM commands WHERE key='start-1'");
+		expect(rows).toEqual([{ state: "unknown", receipt: null, error: "Outcome unknown; replay prohibited, observation only" }]);
+		expect(sql(f.dbPath, "SELECT name FROM pragma_table_info('commands') ORDER BY cid")).toEqual(columns);
+		expect(JSON.stringify(sql(f.dbPath, "SELECT * FROM commands"))).not.toContain("failureDiagnostic");
+		expect(f.store.task(f.task.id)).toMatchObject({ phase: "blocked_unknown", held: true });
+		const unknown = f.store.events(f.task.id).findLast((e) => e.kind === "unknown")!;
+		expect((unknown.data as any).failureDiagnostic).toEqual({ version: 1, use: "diagnostic_only_not_evidence", source: "Fleet.start.prepare", phase: "precondition", errorClass: "FleetError", code: "fleet:remote_workspace_transport_required", message: "Fleet check refused the step" });
+		expect(f.counts().starts).toBe(0);
+	});
 	test("Fleet returned blocked_unknown is not mistaken for success", async () => {
 		const f = fixture(); f.enqueue();
 		const result = await f.control.run(f.start.key, f.store, { ...f.executor, async start(id) { return f.store.markUnknown(id, "injected ambiguity"); } }, 500);

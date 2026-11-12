@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { NodeConfig, OperationIntent, SessionAuthority, TaskRecord } from "./contracts";
 import { canonicalJson, demand, digest, FleetError } from "./core";
+import { conditionDiagnostic, type DiagnosticCondition, type DiagnosticStep, type FailureDiagnostic, failureDiagnostic } from "./diagnostic";
 import { closeOwnedSession, listSession } from "./execution";
 import { validateResult } from "./fleet";
 import { TransportError } from "./rpc";
@@ -132,23 +133,28 @@ export async function operatorReleaseResource(store: FleetStore, taskId: string,
 	demand(!store.resourceReturnStatus(task.id), "RETURN_ALREADY_SETTLED", "Return already settled");
 	const authority = store.getOperation(task.id, "session-authority") ? exactAuthority(store, task) : undefined;
 	let listing: OperatorReleaseListing;
+	let diagnostic: FailureDiagnostic | undefined;
 	if (!task.sessionId || !task.nodeSnapshot) listing = { kind: "unavailable", error: "no_recorded_session_or_node" };
 	else {
 		let connection: ReturnConnection | undefined;
 		let value: unknown;
 		let failure: string | undefined;
+		// Diagnostic step only; never read by any decision.
+		let step: DiagnosticStep = { source: "ResourceReturn.connect", phase: "call" };
 		try {
 			connection = await (options.connect ?? connectResourceReturn)(task.nodeSnapshot);
+			step = { source: "ResourceReturn.release_listing", phase: "call" };
 			value = await connection.list(task.sessionId);
 		} catch (error) {
 			const code = (error as { code?: unknown })?.code;
 			failure = typeof code === "string" && code ? code : "listing_failed";
+			diagnostic = diagnose(error, step);
 		} finally {
 			connection?.close();
 		}
 		listing = failure !== undefined ? { kind: "unavailable", error: failure } : releaseListing(value, task.sessionId, authority);
 	}
-	const intent = store.overrideResourceReturn(task.id, approval, listing);
+	const intent = store.overrideResourceReturn(task.id, approval, listing, diagnostic);
 	return { taskId: task.id, state: UNCONFIRMED, observedGone: false, statement: OPERATOR_RELEASE_STATEMENT, override: intent.payload };
 }
 
@@ -176,6 +182,22 @@ function latestClose(store: FleetStore, taskId: string): { ordinal: number; inte
 	return { ordinal, intent };
 }
 const RELEASED_GONE = "observed_gone_after_operator_release";
+/** Operator diagnostic for an error recorded as an unknown/blocked outcome. Never throws and never feeds a decision. */
+function diagnose(error: unknown, step: DiagnosticStep): FailureDiagnostic | undefined {
+	try {
+		return failureDiagnostic(error, step);
+	} catch {
+		return undefined;
+	}
+}
+/** Operator diagnostic for a close answer (not a thrown error) recorded as an unknown/blocked outcome. Same guarantees as diagnose(). */
+function noted(step: DiagnosticStep, condition: DiagnosticCondition): FailureDiagnostic | undefined {
+	try {
+		return conditionDiagnostic(step, condition);
+	} catch {
+		return undefined;
+	}
+}
 
 /** Sequential bounded pass over explicit settled tasks.
  * - Proof of return is a fresh exact listing: absent, or the original incarnation terminal.
@@ -226,10 +248,12 @@ export async function returnResources(store: FleetStore, ids: string[], options:
 		let connection: ReturnConnection | undefined;
 		const connect = async (node: NodeConfig) => (connection ??= await (options.connect ?? connectResourceReturn)(node));
 		/** Set once this node's pass must not send another close. */
-		let stopped: { state: ReturnState; reason: string; audit: string } | undefined;
+		let stopped: { state: ReturnState; reason: string; audit: string; failure?: FailureDiagnostic } | undefined;
 		try {
 			for (const snapshot of tasks) {
 				let touched = false;
+				// Diagnostic step only: advanced before each action, never read by any decision.
+				let step: DiagnosticStep = { source: "ResourceReturn.precondition", phase: "precondition" };
 				try {
 					const task = store.task(snapshot.id)!;
 					const override = store.getOperation(task.id, "resource-return-override");
@@ -262,7 +286,7 @@ export async function returnResources(store: FleetStore, ids: string[], options:
 						continue;
 					}
 					if (stopped) {
-						store.recordResourceReturnUnknown(task.id, stopped.audit);
+						store.recordResourceReturnUnknown(task.id, stopped.audit, stopped.failure);
 						reports.push({ taskId: task.id, state: stopped.state, reason: stopped.reason });
 						continue;
 					}
@@ -279,81 +303,122 @@ export async function returnResources(store: FleetStore, ids: string[], options:
 						store.recordResourceReturnOutcome(task.id, "resource_return_not_ours", reason);
 						reports.push({ taskId: task.id, state: "not_ours", reason });
 					};
-					const unknown = (reason: string) => {
-						store.recordResourceReturnUnknown(task.id, reason);
+					const unknown = (reason: string, failure?: FailureDiagnostic) => {
+						store.recordResourceReturnUnknown(task.id, reason, failure);
 						reports.push({ taskId: task.id, state: "return_unknown", reason });
 					};
-					const blocked = (diagnostic: string) => {
-						store.recordResourceReturnUnknown(task.id, `node_blocked_by_${diagnostic}`);
+					const blocked = (diagnostic: string, failure?: FailureDiagnostic) => {
+						store.recordResourceReturnUnknown(task.id, `node_blocked_by_${diagnostic}`, failure);
 						reports.push({ taskId: task.id, state: "return_blocked_by_node", reason: diagnostic });
 					};
+					step = { source: "ResourceReturn.connect", phase: "call" };
 					const port = await connect(task.nodeSnapshot!);
 					touched = true;
-					const before = observe(await port.list(task.sessionId!), authority);
+					step = { source: "ResourceReturn.list", phase: "call" };
+					const listed = await port.list(task.sessionId!);
+					step = { source: "ResourceReturn.list", phase: "validate" };
+					const before = observe(listed, authority);
+					step = { source: "ResourceReturn.precondition", phase: "precondition" };
 					const prior = latestClose(store, task.id);
 					if (gone(before)) {
-						const after = observe(await port.list(task.sessionId!), authority);
+						step = { source: "ResourceReturn.list", phase: "call" };
+						const relisted = await port.list(task.sessionId!);
+						step = { source: "ResourceReturn.list", phase: "validate" };
+						const after = observe(relisted, authority);
 						demand(after.indexSeq >= before.indexSeq, "RETURN_STALE_LIST", "Listing sequence regressed");
+						step = { source: "ResourceReturn.record", phase: "record" };
 						if (gone(after)) confirm(after, prior.intent); else unknown("listing_changed_between_observations");
 						continue;
 					}
+					step = { source: "ResourceReturn.record", phase: "record" };
 					if (before.kind === "foreign") { notOurs("session_id_reused_by_foreign_incarnation"); continue; }
 					if (before.kind === "unproven") { unknown("host_liveness_unproven"); continue; }
 					// The exact original incarnation is live. A prior endpoint_stale was a pre-effect
 					// refusal while this exact incarnation stayed listed, so it may take a new bounded claim.
 					const priorClass = prior.intent ? (prior.intent.receipt === undefined ? "unanswered" : classify(prior.intent.receipt, authority)) : "none";
-					if (priorClass === "unanswered" || priorClass === "unknown") { unknown("close_outcome_unknown_no_replay"); continue; }
+					// Fleet's own no-replay refusals below carry a condition diagnostic naming the retained close (display only).
+					const retained = (close: OperationIntent | null | undefined): DiagnosticStep => ({ source: "ResourceReturn.close", phase: "precondition", ...(close ? { operationKind: "resource-return-close" as const, operationId: close.id } : {}) });
+					if (priorClass === "unanswered" || priorClass === "unknown") { unknown("close_outcome_unknown_no_replay", noted(retained(prior.intent), "operation_already_claimed")); continue; }
 					if (priorClass === "closed") { unknown("close_acknowledged_awaiting_terminal_listing"); continue; }
+					step = { source: "ResourceReturn.close", phase: "precondition" };
 					const block = store.resourceReturnNodeBlock(nodeId);
-					if (block) { blocked(block.diagnostic); continue; }
-					if (prior.ordinal >= MAX_CLOSE_ATTEMPTS) { unknown("close_attempts_exhausted"); continue; }
+					if (block) { blocked(block.diagnostic, noted(retained(undefined), "resource_return_node_blocked")); continue; }
+					if (prior.ordinal >= MAX_CLOSE_ATTEMPTS) { unknown("close_attempts_exhausted", noted(retained(prior.intent), "close_attempts_exhausted")); continue; }
 					demand(store.renewResourceReturnNode(nodeId, token), "RETURN_LEASE_LOST", "Expired pass may not start a new close");
+					step = { source: "ResourceReturn.close", phase: "claim" };
 					let claim: OperationIntent | null;
 					try {
 						claim = store.claimResourceReturnClose(task.id, prior.ordinal + 1, { ...authority, ifIdle: true });
 					} catch (error) {
 						if (!(error instanceof FleetError) || error.code !== "RETURN_NODE_BLOCKED") throw error;
-						blocked(store.resourceReturnNodeBlock(nodeId)?.diagnostic ?? LEGACY_DIAGNOSTIC);
+						blocked(store.resourceReturnNodeBlock(nodeId)?.diagnostic ?? LEGACY_DIAGNOSTIC, diagnose(error, step));
 						continue;
 					}
-					if (!claim) { unknown("close_outcome_unknown_no_replay"); continue; }
+					if (!claim) {
+						let other: OperationIntent | undefined;
+						try { other = store.getOperation(task.id, `resource-return-close:${prior.ordinal + 1}`); } catch { /* diagnostic only: the claim is then not named */ }
+						unknown("close_outcome_unknown_no_replay", noted({ ...retained(other), phase: "claim" }, "operation_already_claimed"));
+						continue;
+					}
+					step = { source: "ResourceReturn.close", phase: "call", operationKind: "resource-return-close", operationId: claim.id };
 					let response: unknown;
+					/** Diagnostic of a public refusal thrown by the close; undefined when the close returned. */
+					let refusal: FailureDiagnostic | undefined;
 					try {
 						response = await port.fencedClose(authority, claim.key);
 					} catch (error) {
-						if (!(error instanceof TransportError) || error.publicResponse === undefined) { unknown("close_outcome_unknown_no_replay"); continue; }
+						if (!(error instanceof TransportError) || error.publicResponse === undefined) { unknown("close_outcome_unknown_no_replay", diagnose(error, step)); continue; }
 						response = error.publicResponse;
+						refusal = diagnose(error, step);
 					}
+					step = { ...step, phase: "record" };
 					const answered = store.recordOperationReceipt(task.id, claim.kind, claim.id, response as any);
+					step = { ...step, phase: "validate" };
 					const outcome = classify(response, authority);
+					// Diagnostic only, for an answer that ends unknown/blocked: the thrown refusal's own, else the answer class at this step.
+					const validated = step;
+					const answerFailure = (condition: DiagnosticCondition) => refusal ?? noted(validated, condition);
 					if (outcome === "closed") {
 						await Bun.sleep(pace);
-						const post = observe(await port.list(task.sessionId!), authority);
+						step = { source: "ResourceReturn.list", phase: "call" };
+						const listedAfterClose = await port.list(task.sessionId!);
+						step = { source: "ResourceReturn.list", phase: "validate" };
+						const post = observe(listedAfterClose, authority);
+						step = { source: "ResourceReturn.record", phase: "record" };
 						if (gone(post)) confirm(post, answered);
 						else if (post.kind === "foreign") notOurs("session_id_reused_by_foreign_incarnation");
 						else unknown("close_acknowledged_awaiting_terminal_listing");
 					} else if (outcome === "stale") {
 						// endpoint_stale is also emitted for transient pre-send failures: re-list first.
-						const post = observe(await port.list(task.sessionId!), authority);
+						step = { source: "ResourceReturn.list", phase: "call" };
+						const listedAfterStale = await port.list(task.sessionId!);
+						step = { source: "ResourceReturn.list", phase: "validate" };
+						const post = observe(listedAfterStale, authority);
+						step = { source: "ResourceReturn.record", phase: "record" };
 						if (post.kind === "foreign") notOurs("endpoint_stale_incarnation_not_owned");
 						else if (gone(post)) confirm(post, answered);
-						else unknown("endpoint_stale_exact_incarnation_still_listed");
+						else unknown("endpoint_stale_exact_incarnation_still_listed", answerFailure("close_answer_endpoint_stale"));
 					} else if (outcome === "busy") {
+						step = { source: "ResourceReturn.record", phase: "record" };
 						store.recordResourceReturnOutcome(task.id, "resource_return_session_busy", "session_not_idle");
 						reports.push({ taskId: task.id, state: "session_busy", reason: "session_not_idle" });
 					} else if (outcome === "legacy" || outcome === "suspect_legacy") {
 						// Deterministic pre-dispatch refusal: nothing applied. Block the node and stop its pass.
 						const diagnostic = outcome === "legacy" ? LEGACY_DIAGNOSTIC : SUSPECT_LEGACY_DIAGNOSTIC;
-						store.blockResourceReturnNode(nodeId, task.id, claim.id, diagnostic);
+						const failure = answerFailure("close_answer_legacy_refusal");
+						step = { source: "ResourceReturn.record", phase: "record" };
+						store.blockResourceReturnNode(nodeId, task.id, claim.id, diagnostic, failure);
 						reports.push({ taskId: task.id, state: "return_blocked_by_node", reason: diagnostic });
-						stopped = { state: "return_blocked_by_node", reason: diagnostic, audit: `node_pass_stopped_by_${diagnostic}` };
+						stopped = { state: "return_blocked_by_node", reason: diagnostic, audit: `node_pass_stopped_by_${diagnostic}`, failure };
 					} else {
 						// An unclassified public answer: never replayed, and no further close on this node in this pass.
-						unknown("close_outcome_unknown_no_replay");
-						stopped = { state: "return_unknown", reason: "node_pass_stopped_by_unclassified_close_refusal", audit: "node_pass_stopped_by_unclassified_close_refusal" };
+						const failure = answerFailure("close_answer_unclassified");
+						step = { source: "ResourceReturn.record", phase: "record" };
+						unknown("close_outcome_unknown_no_replay", failure);
+						stopped = { state: "return_unknown", reason: "node_pass_stopped_by_unclassified_close_refusal", audit: "node_pass_stopped_by_unclassified_close_refusal", failure };
 					}
-				} catch {
-					store.recordResourceReturnUnknown(snapshot.id, "fresh_authoritative_observation_unavailable_no_replay");
+				} catch (error) {
+					store.recordResourceReturnUnknown(snapshot.id, "fresh_authoritative_observation_unavailable_no_replay", diagnose(error, step));
 					reports.push({ taskId: snapshot.id, state: "return_unknown", reason: "fresh_authoritative_observation_unavailable_no_replay" });
 				} finally {
 					if (touched) await Bun.sleep(pace);

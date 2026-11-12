@@ -1,0 +1,131 @@
+# Failure diagnostics: catch-site table
+
+Review documentation for the deny-by-default `failureDiagnostic` (see `src/diagnostic.ts` and README). It lists every
+place where Fleet turns an error, a refusal or an already-retained claim into a persisted
+unknown / blocked / cancel_unknown / refused / node-blocked / override record, and what it records there.
+
+This table is documentation, not a test input. It is enforced by behaviour:
+
+- `test/catch-site-behaviour.test.ts` drives every **D** row below through the public Fleet / resource-return API.
+  It uses a controlled node, coordinator, UI, SDK CLI stand-in (`test/fixtures/scripted-sdk.ts`) or store fault, or a
+  controlled reply, so that exactly that site converts. It then compares the converting events the run persisted with
+  the expected `<event> <source>/<phase> <errorClass>`.
+- `test/diagnostic-guard.ts` wraps the store's state-converting methods and its audit writer (including the
+  `Store.transaction` refusal writer) for that whole test file. Any conversion without a valid diagnostic is a violation.
+- A sweep in the same file faults every seam call of every scenario under the guard. Any converting event whose
+  (event, source/phase) is not a row of the test table fails as an unlisted site. Any Fleet/Transport error stored as
+  `unclassified` fails as a code missing from the code table.
+- The 958c3122 injected-failure matrix (12858 runs) is also run under the same guard (fix lane e5723b8a, `harness/matrix-guarded.ts`).
+
+Kinds:
+- **D**: records a diagnostic (sources/phases listed).
+- **R**: rethrows; the converting site is elsewhere.
+- **N**: no persisted conversion, or an observation that is not an error or refusal. A record here would change behaviour.
+- **NA**: converts in a store whose schema has no diagnostic field.
+- **G**: guard that keeps diagnostic construction from ever throwing.
+
+## D: sites that record a diagnostic (each driven in `catch-site-behaviour.test.ts`)
+
+### fleet.ts
+
+**`Fleet.start` catch → `markUnknown` → `unknown`.** Every step label is driven:
+- `Fleet.start.prepare`: precondition, claim, call, validate, record
+- `Fleet.start.connect`: precondition, call
+- `Fleet.start.create`: claim, call, validate, record
+- `Fleet.start.authority`: precondition, call, record
+- `Fleet.start.approval_attach`: precondition, claim, call, record, validate (the original-channel check after the prompt)
+- `Fleet.start.prompt`: claim, call, validate, record (including the approval turn binding)
+- `Fleet.start.close/call`
+
+`DISPATCH_DISABLED` and a retained refusal are rethrown (N; base writes nothing here).
+
+**Other D rows in fleet.ts:**
+
+| site | event | source/phase |
+|---|---|---|
+| `Fleet.start` catch: typed before_send node refusal | node_operation_failure | the failing step (driven: Fleet.start.prepare/call) |
+| preflight re-evaluation of a retained refusal: still_refused | node_operation_failure + preparation_reevaluation | Fleet.start.preflight/call |
+| preflight re-evaluation: unavailable | preparation_reevaluation | Fleet.start.preflight/call |
+| condition: preflight reply is not a pass | preparation_reevaluation | Fleet.start.preflight/call (errorClass none) |
+| conditions: effect intent already claimed (prepare, create, approval-attach, prompt) | unknown | Fleet.start.{prepare,create,approval_attach,prompt}/claim (none; names the claim when it can be read) |
+| `Fleet.inspect` catch, strict → `markObservationUnknown` | unknown (stale_poll_failure when a newer read decides) | Fleet.inspect.connect/call, read_turn/call, read_turn/validate, list_questions/call, approval_discovery/call, read_execution/call, observe/record, receiptless/validate, receiptless/record |
+| condition: strict inspect, question reconciliation incomplete | unknown | Fleet.inspect.list_questions/validate (none) |
+| `Fleet.inspect` catch, tolerant → `abandonObservation` | abandoned_poll | Fleet.inspect.connect/call, read_turn/call, list_questions/call |
+| deferred strict failure applied by an abandoned tolerant read | unknown | the deferred strict failure's own diagnostic |
+| UI answer discovery → `markUnknown` | unknown | Fleet.answer.discovery/call |
+| UI answer send → `markUnknown` | unknown | Fleet.answer.submit/call, Fleet.answer.submit/validate |
+| ordinary answer submit → `markUnknown` | unknown | Fleet.answer.submit/call |
+| `Fleet.cancel` catch → `cancellationUnknown` | cancel_unknown | Fleet.cancel.abort/call, abort/record, Fleet.cancel.close/claim, close/call, close/record |
+| condition: repeated cancel | cancel_unknown | Fleet.cancel.abort/claim (none; names the cancel claim when it can be read) |
+| `Fleet.result` catch | result_validation_rejected / node_operation_failure | Fleet.result/validate |
+
+### resource-return.ts
+
+| site | event | source/phase |
+|---|---|---|
+| operator release with a failing listing | resource_return_operator_override | ResourceReturn.connect/call, ResourceReturn.release_listing/call |
+| per-task pass catch | resource_return_unknown | ResourceReturn.precondition/precondition, connect/call, list/call, list/validate, close/precondition, close/claim, close/record, record/record |
+| close claim refused by a block written meanwhile (`RETURN_NODE_BLOCKED`) | resource_return_unknown (node_blocked_by_*) | ResourceReturn.close/claim |
+| fenced close throws, no public answer | resource_return_unknown | ResourceReturn.close/call |
+| fenced close throws a public answer (L-2): legacy / suspect-legacy | resource_return_blocked_by_node + stopped rest of pass (resource_return_unknown) | ResourceReturn.close/call |
+| fenced close throws a public answer (L-2): unclassified, or endpoint_stale with the exact incarnation still listed | resource_return_unknown (+ stopped rest of pass for unclassified) | ResourceReturn.close/call |
+| conditions: returned (not thrown) answers, same classes | as above | ResourceReturn.close/validate (none) |
+| conditions: Fleet's own no-replay refusals | resource_return_unknown | prior close unanswered/unknown, node already blocked, attempts exhausted: ResourceReturn.close/precondition (none). Close claimed by another controller: ResourceReturn.close/claim (none) |
+
+### store.ts
+
+| site | event | source/phase |
+|---|---|---|
+| every `Store.transaction` refusal (incl. unblock, override, claimResourceReturnClose, archive, operator run, reservation, and a store error inside any transaction) | refused | Store.transaction/record |
+
+## N: conversions without a diagnostic by design (the guard allows exactly these)
+
+| site | why |
+|---|---|
+| resource-return.ts `listing_changed_between_observations`, `host_liveness_unproven`, `close_acknowledged_awaiting_terminal_listing` | observations, not an error or refusal |
+| resource-return.ts operator release whose fresh listing succeeded | an operator decision, not a failure |
+| resource-return.ts operator release of a task with no recorded session/node (`no_recorded_session_or_node`) | listing unavailable by precondition, not by a failure |
+
+## NA
+
+| site | why |
+|---|---|
+| clawhip-control.ts: a control command ending `unknown` (`Outcome unknown; replay prohibited, observation only`) | Separate control DB; `commands` has no diagnostic column, so recording one would need a schema change (prohibited) or different stored text (a behaviour change). A Fleet-side diagnostic exists only when the command's Fleet operation itself failed in Fleet. The execution deadline (`Execution deadline; observation only`) and the post-execution checks (`Start identifiers unavailable`, `Receipt unavailable or oversized`) leave **no diagnostic anywhere** (review 9fbbbd8d I-1). |
+
+## R / N / G catch sites that do not convert (review classification; unchanged by this patch)
+
+- **clawhip-control.ts**: R: control DB file check (ENOENT only), control DB open failure. N: cache-only collect re-read (command keeps its unknown state), CLI entry fixed stderr.
+- **cli.ts**:
+  - N: operator run/watch error line on stdout, then rethrow (pre-existing B-I1).
+  - R: fixed-code rethrow.
+  - N: watch display fallback (a strict inspect failure was already recorded by `Fleet.inspect`).
+  - N: top-level stderr line.
+- **dashboard.ts** (18 catches) and **onboarding.ts** (10): N. These are read-only probes, child-process cleanup, readiness report codes, enrollment rollback with rethrow, and CLI stderr. They hold no task state.
+- **fleet.ts**:
+  - R: archive session query.
+  - G: `diagnose`, `claimed` guards.
+  - R: connect close-then-rethrow, close-step labelling, inspect timing.
+  - N: read-only late-receipt check.
+  - G: a failed result refusal record (telemetry only).
+- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others.
+- **operator-commands.ts**:
+  - N: lease liveness probe, lease renew and lease release.
+  - N: run claim refused, start under rollback, receipt race (the refusals themselves are `Store.transaction` refusals).
+  - N: watch after an abandoned tolerant read.
+  - R: lease take.
+- **placement-preflight.ts**: N for the readiness report codes. R for the workspace ancestor walk.
+- **resource-return.ts**:
+  - R: operator-release gone check.
+  - G: `diagnose`, `noted`, and the diagnostic-only lookup of a competing close claim.
+  - N: per-id eligibility (report only) and the listing after an operator release (report only).
+- **store.ts**:
+  - R: DB path/create, migration rollback, open failure, reserve timing, backup checks.
+  - N: telemetry (clock, durations, rollback, refused-audit write, enqueue origin, backup fd close).
+  - G: failure attributes, `diagnosticData`, `refusalDiagnostic`, a failed `result_validation_rejected` record.
+
+## Change in fix lane e5723b8a (src)
+
+The guard found one site that converted without a diagnostic:
+- In `Fleet.claimed` (start claim conditions, repeated cancel), the diagnostic-only read of the retained claim threw. The `unknown` / `cancel_unknown` was then recorded with no diagnostic at all.
+- Now the condition `operation_already_claimed` is still recorded, without the claim id. This matches the resource-return claim race.
+- Nothing else changed: no decision, reason, event kind, exit code or exception.

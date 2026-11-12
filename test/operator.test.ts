@@ -211,6 +211,7 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		let consumed = false;
 		let rejectAnswer = false;
 		let loseSend = false;
+		let discoveryError: Error | undefined;
 		let question: NativeWorkflowQuestion;
 		const backend: TaskApprovalBackend = {
 			contract: "sdk-ui-waiter-v1",
@@ -226,7 +227,7 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 				return {
 					context, receipt: { registered: true, requestKey: key },
 					bindTurn(turn) { bound.push(turn); },
-					async discover(): Promise<ApprovalDiscovery> { return { contract: context.contract, sessionId: context.sessionId, complete, questions: consumed ? [] : [{ ...question, answerBinding: corrupt ? "stale" : question.answerBinding }], consumed: consumed ? [{ questionId: question.questionId, authority, toolCallId: workflow.toolCallId, evidence: { type: "tool_end", toolCallId: workflow.toolCallId } }] : [], evidence: { coverage: "controlled original UI" } }; },
+					async discover(): Promise<ApprovalDiscovery> { if (discoveryError) throw discoveryError; return { contract: context.contract, sessionId: context.sessionId, complete, questions: consumed ? [] : [{ ...question, answerBinding: corrupt ? "stale" : question.answerBinding }], consumed: consumed ? [{ questionId: question.questionId, authority, toolCallId: workflow.toolCallId, evidence: { type: "tool_end", toolCallId: workflow.toolCallId } }] : [], evidence: { coverage: "controlled original UI" } }; },
 					validateAnswer(_question, answer) { if (rejectAnswer || (answer as any)?.decision !== "Approve") throw new Error("invalid native answer"); },
 					async answer(row, answer, operationKey) { sent.push({ row, answer, operationKey }); if (loseSend) throw new Error("original native send unknown"); return { contract: context.contract, questionId: row.questionId, authority: row.authority, delivery: "sent_unconfirmed", consumption: "unproven" }; },
 					async close() { closed++; },
@@ -235,7 +236,7 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		};
 		const fleet = new Fleet(f.store, { approvalBackends: [backend], localNodeId: f.node.id });
 		const input = { ...f.input, approvalContract: "sdk-ui-waiter-v1" as const };
-		return { ...f, fleet, input, attached, sent, bound, get question() { return question; }, setComplete(value: boolean) { complete = value; }, setCorrupt() { corrupt = true; }, setConsumed() { consumed = true; }, loseSend() { loseSend = true; }, rejectAnswer() { rejectAnswer = true; }, get closed() { return closed; } };
+		return { ...f, fleet, input, attached, sent, bound, get question() { return question; }, setComplete(value: boolean) { complete = value; }, setCorrupt() { corrupt = true; }, setConsumed() { consumed = true; }, loseSend() { loseSend = true; }, failDiscovery(error: Error) { discoveryError = error; }, rejectAnswer() { rejectAnswer = true; }, get closed() { return closed; } };
 	}
 	test("UI selection is explicit, digest-bound and missing backends reject before effects", async () => {
 		const f = await uiFixture();
@@ -326,6 +327,35 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		expect(f.store.getOperation(task.id, "answer:" + request.questionId)).toBeDefined();
 		await expect(f.fleet.answer(task.id, request)).rejects.toThrow();
 		expect(f.sent).toHaveLength(1);
+		await f.fleet.close();
+	});
+	test("UI answer discovery failure keeps its error, marks unknown before any claim and records a discovery diagnostic", async () => {
+		const f = await uiFixture();
+		const task = await f.fleet.start(f.fleet.submit(f.input).id);
+		expect((await f.fleet.inspect(task.id)).task.phase).toBe("approval_required");
+		const secret = "discovery failed for alice@build01 C:\\Users\\alice\\.ssh\\id_rsa token=ghp_ABCDEFGHIJKLMNOP";
+		f.failDiscovery(new Error(secret));
+		const request = { contract: f.input.approvalContract, sessionId: task.sessionId!, expectedTurnId: task.turnId!, questionId: f.question.questionId, answerBinding: f.question.answerBinding, answer: { decision: "Approve" } };
+		await expect(f.fleet.answer(task.id, request)).rejects.toThrow(secret);
+		expect(f.store.task(task.id)).toMatchObject({ phase: "blocked_unknown", held: true, reason: "approval_discovery_unknown_original_attempt_held" });
+		expect(f.store.getOperation(task.id, "answer:" + request.questionId)).toBeUndefined();
+		expect(f.sent).toHaveLength(0);
+		const event = f.store.events(task.id).findLast((e) => e.kind === "unknown")!;
+		expect(event.data).toMatchObject({ reason: "approval_discovery_unknown_original_attempt_held" });
+		expect(event.data).not.toHaveProperty("failure");
+		// diagnostic-assertions-begin
+		expect((event.data as any).failureDiagnostic).toEqual({
+			version: 1,
+			use: "diagnostic_only_not_evidence",
+			source: "Fleet.answer.discovery",
+			phase: "call",
+			errorClass: "Error",
+			code: "unclassified",
+			message: "Unclassified failure; no code recorded",
+		});
+		for (const leak of ["alice", "build01", "id_rsa", "ghp_", "discovery failed", String(secret.length)]) expect(JSON.stringify((event.data as any).failureDiagnostic)).not.toContain(leak);
+		for (const leak of ["alice", "build01", "id_rsa", "ghp_", "discovery failed"]) expect(JSON.stringify(event)).not.toContain(leak);
+		// diagnostic-assertions-end
 		await f.fleet.close();
 	});
 	for (const mode of ["incomplete", "corrupt", "lost"] as const) test(`UI ${mode} discovery remains unknown and held`, async () => {
@@ -913,6 +943,56 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 		expect(
 			(await readFile(f.closeLog, "utf8")).trim().split("\n"),
 		).toHaveLength(1);
+	});
+	test("lost close reply records a close-step diagnostic beside the unchanged cancel_unknown reason", async () => {
+		const f = await ownedFixture("stopped", "lost");
+		const task = await f.fleet.start(f.fleet.submit(f.input).id);
+		const result: any = await f.fleet.cancel(task.id);
+		expect(result.task).toMatchObject({
+			phase: "cancel_unknown",
+			held: true,
+			reason: "cancel_transport_failure:close:unknown:invalid_public_sdk_response",
+		});
+		const event = f.store.events(task.id).findLast((e) => e.kind === "cancel_unknown")!;
+		const close = f.store.getOperation(task.id, "cancel-close")!;
+		expect((event.data as any).failureDiagnostic).toEqual({
+			version: 1,
+			use: "diagnostic_only_not_evidence",
+			source: "Fleet.cancel.close",
+			phase: "call",
+			operationKind: "cancel-close",
+			operationId: close.id,
+			errorClass: "TransportError",
+			code: "transport:invalid_public_sdk_response",
+			message: "Public SDK reply was invalid",
+		});
+		expect((event.data as any).failure).toMatchObject({ source: "Fleet.cancel.close", operationKind: "cancel-close" });
+	});
+	test("audit: a repeated cancel re-recording cancel_unknown names the retained cancel claim instead of recording no diagnostic", async () => {
+		const f = await ownedFixture("stopped", "lost");
+		const task = await f.fleet.start(f.fleet.submit(f.input).id);
+		const first: any = await f.fleet.cancel(task.id);
+		const before = f.store.events(task.id).filter((e) => e.kind === "cancel_unknown").length;
+		const again: any = await f.fleet.cancel(task.id);
+		expect(again).toMatchObject({ ok: false, task: { phase: "cancel_unknown", held: true, reason: first.task.reason } });
+		const events = f.store.events(task.id).filter((e) => e.kind === "cancel_unknown");
+		expect(events).toHaveLength(before + 1);
+		const cancel = f.store.getOperation(task.id, "cancel")!;
+		const condition = {
+			version: 1,
+			use: "diagnostic_only_not_evidence",
+			source: "Fleet.cancel.abort",
+			phase: "claim",
+			operationKind: "cancel",
+			operationId: cancel.id,
+			errorClass: "none",
+			code: "condition:operation_already_claimed",
+			message: "Effect intent already claimed; not replayed",
+		};
+		expect(events.at(-1)!.data).toMatchObject({ reason: first.task.reason, failureDiagnostic: condition });
+		// show names the event that set the current reason: the repeat, not an empty diagnostic.
+		expect(f.store.reasonDiagnostic(task.id)?.diagnostic).toEqual(condition as any);
+		expect((await readFile(f.closeLog, "utf8")).trim().split("\n")).toHaveLength(1);
 	});
 	test("SDK close refusal retains public stdout without private stderr", async () => {
 		const f = await ownedFixture("stopped", "refused");

@@ -41,6 +41,7 @@ import {
 	validateTaskInput,
 } from "./core";
 import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "./admission";
+import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic } from "./diagnostic";
 
 type DataRow = { data: string };
 const failureSources = [
@@ -518,7 +519,7 @@ export class FleetStore {
 		}
 		this.duration("reconcile", outcome, start);
 	}
-	recordResultValidationRejected(taskId: string, code: string): void {
+	recordResultValidationRejected(taskId: string, code: string, diagnostic?: FailureDiagnostic): void {
 		demand(!this.readOnly, "READ_ONLY", "Store is read-only");
 		const nodeFailure = nodeFailureCode.test(code);
 		if (!resultValidationCodes.has(code) && !nodeFailure) return;
@@ -526,7 +527,7 @@ export class FleetStore {
 			this.transaction("resultValidation", taskId, () => {
 				this.audit(
 					nodeFailure ? "node_operation_failure" : "result_validation_rejected",
-					{ code, certainty: nodeFailure ? (code.startsWith("node_refused:") ? "before_send" : "unknown") : "local_validation" },
+					{ code, certainty: nodeFailure ? (code.startsWith("node_refused:") ? "before_send" : "unknown") : "local_validation", ...this.diagnosticData(diagnostic) },
 					taskId,
 				);
 			});
@@ -552,7 +553,8 @@ export class FleetStore {
 			} catch {
 				this.telemetryFailures++;
 			}
-			// Refusals contain only a stable code, never rejected prompts, payloads or credentials.
+			// Refusals contain only stable codes and a deny-by-default diagnostic (error class, allowlisted
+			// code, fixed text), never rejected prompts, payloads, credentials or anything derived from error text.
 			try {
 				this.db.exec("BEGIN IMMEDIATE");
 				this.audit(
@@ -562,6 +564,7 @@ export class FleetStore {
 						code: error instanceof FleetError ? error.code : "STORE_ERROR",
 						certainty: "local_transaction_rolled_back",
 						...failureContext?.(),
+						...this.diagnosticData(this.refusalDiagnostic(error)),
 					},
 					typeof taskId === "string" ? taskId : undefined,
 				);
@@ -949,16 +952,16 @@ export class FleetStore {
 			this.db.query("DELETE FROM resource_return_leases WHERE node_id=? AND token=?").run(nodeId, token);
 		});
 	}
-	recordResourceReturnUnknown(taskId: string, reason: string): void {
-		this.recordResourceReturnOutcome(taskId, "resource_return_unknown", reason);
+	recordResourceReturnUnknown(taskId: string, reason: string, diagnostic?: FailureDiagnostic): void {
+		this.recordResourceReturnOutcome(taskId, "resource_return_unknown", reason, null, diagnostic);
 	}
 	/** Audit-only outcome of one return attempt; never releases or settles anything. */
-	recordResourceReturnOutcome(taskId: string, kind: "resource_return_unknown" | "resource_return_not_ours" | "resource_return_session_busy", reason: string, detail: Json = null): void {
+	recordResourceReturnOutcome(taskId: string, kind: "resource_return_unknown" | "resource_return_not_ours" | "resource_return_session_busy", reason: string, detail: Json = null, diagnostic?: FailureDiagnostic): void {
 		this.transaction("recordResourceReturnOutcome", taskId, () => {
 			demand(["resource_return_unknown", "resource_return_not_ours", "resource_return_session_busy"].includes(kind), "INVALID_INPUT", "Unknown return outcome");
 			text(reason);
 			const task = this.requireTask(taskId);
-			this.audit(kind, { attemptId: task.attemptId ?? null, sessionId: task.sessionId ?? null, reason, physicalState: kind === "resource_return_not_ours" ? "not_owned_incarnation" : "unknown", replay: false, detail }, taskId);
+			this.audit(kind, { attemptId: task.attemptId ?? null, sessionId: task.sessionId ?? null, reason, physicalState: kind === "resource_return_not_ours" ? "not_owned_incarnation" : "unknown", replay: false, detail, ...this.diagnosticData(diagnostic) }, taskId);
 		});
 	}
 	/** Durable intent for one exact-incarnation idle-only close, claimed BEFORE dispatch.
@@ -993,13 +996,14 @@ export class FleetStore {
 	}
 	/** A node whose broker deterministically refuses targeted closes before dispatch.
 	 * Persisted so later passes do not hammer it; read-only reconciliation continues. */
-	blockResourceReturnNode(nodeId: string, taskId: string, operationId: string, diagnostic: string): void {
+	blockResourceReturnNode(nodeId: string, taskId: string, operationId: string, diagnostic: string, failure?: FailureDiagnostic): void {
 		this.transaction("blockResourceReturnNode", taskId, () => {
 			text(nodeId); text(diagnostic);
 			if (this.resourceReturnNodeBlock(nodeId)) return;
 			const block = { diagnostic, taskId, operationId, at: new Date().toISOString() };
 			this.db.query("INSERT INTO resource_return_node_blocks VALUES (?,?)").run(nodeId, canonicalJson(block));
-			this.audit("resource_return_blocked_by_node", { nodeId, ...block, applied: false }, taskId);
+			// The operator diagnostic goes on the audit event only; the persisted block is unchanged.
+			this.audit("resource_return_blocked_by_node", { nodeId, ...block, applied: false, ...this.diagnosticData(failure) }, taskId);
 		});
 	}
 	/** Audited operator action after the node's lifecycle ledger is repaired. */
@@ -1021,7 +1025,7 @@ export class FleetStore {
 	 * (possibly running a turn), or shows the exact incarnation live and idle while no
 	 * fenced close was ever tried (use return first). The session stays reported as
 	 * possibly running on the node until a later fresh listing shows it gone. */
-	overrideResourceReturn(taskId: string, approval: { operator: string; reason: string }, listing: OperatorReleaseListing): OperationIntent {
+	overrideResourceReturn(taskId: string, approval: { operator: string; reason: string }, listing: OperatorReleaseListing, diagnostic?: FailureDiagnostic): OperationIntent {
 		return this.transaction("overrideResourceReturn", taskId, () => {
 			text(approval?.operator); text(approval?.reason);
 			demand(approval.operator.length <= 200 && approval.reason.length <= 2000, "INVALID_INPUT", "Bounded operator and reason required");
@@ -1046,7 +1050,7 @@ export class FleetStore {
 			const stop = this.getOperation(taskId, "stop");
 			const payload = { operator: approval.operator, reason: approval.reason, attemptId: task.attemptId, nodeId: task.nodeId ?? null, sessionId: task.sessionId ?? null, stopOperationId: stop?.id ?? null, stopReceipt: stop?.receipt ?? null, closes, freshListing: listing as unknown as Json, observedGone: false, physicalState: "possibly_running_on_node", at: new Date().toISOString() };
 			const intent = this.insertIntent(task, "resource-return-override", payload);
-			this.audit("resource_return_operator_override", payload, taskId);
+			this.audit("resource_return_operator_override", { ...payload, ...this.diagnosticData(diagnostic) }, taskId);
 			task.held = false;
 			this.audit("released", { attemptId: task.attemptId, reason: "resource_return_operator_override" }, taskId);
 			this.save(task);
@@ -1266,6 +1270,7 @@ export class FleetStore {
 		operationId: string,
 		outcome: "still_refused" | "unavailable",
 		code: string,
+		diagnostic?: FailureDiagnostic,
 	): void {
 		text(operationId);
 		demand(
@@ -1278,7 +1283,7 @@ export class FleetStore {
 		this.transaction("preparationReevaluation", taskId, () => {
 			this.audit(
 				"preparation_reevaluation",
-				{ operationId, outcome, code },
+				{ operationId, outcome, code, ...this.diagnosticData(diagnostic) },
 				taskId,
 			);
 			const task = this.requireTask(taskId);
@@ -1742,6 +1747,7 @@ export class FleetStore {
 		taskId: string,
 		reason: string,
 		context?: FailureContext,
+		diagnostic?: FailureDiagnostic,
 	): TaskRecord {
 		return this.transaction("cancellationUnknown", taskId, () => {
 			const task = this.requireTask(taskId);
@@ -1755,7 +1761,7 @@ export class FleetStore {
 			task.reason = reason;
 			this.audit(
 				"cancel_unknown",
-				{ reason, failure: this.failureAttributes(context) },
+				{ reason, failure: this.failureAttributes(context), ...this.diagnosticData(diagnostic) },
 				taskId,
 			);
 			return this.save(task);
@@ -2095,20 +2101,55 @@ export class FleetStore {
 			return {};
 		}
 	}
+	/** Operator diagnostic only: validated, rebuilt and stored beside the event; never read by decisions. */
+	private diagnosticData(diagnostic?: FailureDiagnostic): Record<string, Json> {
+		if (diagnostic === undefined) return {};
+		try {
+			const safe = normalizeDiagnostic(diagnostic);
+			if (safe) return { failureDiagnostic: safe as unknown as Json };
+		} catch {}
+		this.noteTelemetryFailure();
+		return {};
+	}
+	private refusalDiagnostic(error: unknown): FailureDiagnostic | undefined {
+		try {
+			return failureDiagnostic(error, { source: "Store.transaction", phase: "record" });
+		} catch {
+			return undefined;
+		}
+	}
+	/**
+	 * Diagnostic of the event that set the task's current reason (latest unknown/blocked/cancel_unknown
+	 * event carrying that reason), for read-only display. Not evidence for any decision.
+	 */
+	reasonDiagnostic(taskId: string): { event: string; sequence: number; diagnostic: FailureDiagnostic } | undefined {
+		text(taskId);
+		const reason = this.task(taskId)?.reason;
+		if (typeof reason !== "string") return undefined;
+		const row = this.db
+			.query<{ sequence: number; kind: string; data: string }, [string, string]>(
+				"SELECT sequence, kind, data FROM audit WHERE task_id=? AND kind IN ('unknown','blocked','cancel_unknown') AND json_extract(data,'$.reason')=? ORDER BY sequence DESC LIMIT 1",
+			)
+			.get(taskId, reason);
+		const diagnostic = row ? normalizeDiagnostic(JSON.parse(row.data).failureDiagnostic) : undefined;
+		return row && diagnostic ? { event: row.kind, sequence: row.sequence, diagnostic } : undefined;
+	}
 	markUnknown(
 		taskId: string,
 		reason: string,
 		context?: FailureContext,
+		diagnostic?: FailureDiagnostic,
 	): TaskRecord {
-		return this.block(taskId, reason, "unknown", undefined, context);
+		return this.block(taskId, reason, "unknown", undefined, context, diagnostic);
 	}
 	markObservationUnknown(
 		taskId: string,
 		sequence: number,
 		reason: string,
 		context?: FailureContext,
+		diagnostic?: FailureDiagnostic,
 	): TaskRecord {
-		return this.block(taskId, reason, "unknown", sequence, context);
+		return this.block(taskId, reason, "unknown", sequence, context, diagnostic);
 	}
 	/** A tolerant read failed: record it as abandoned so it never decides ordering. Nothing is marked or
 	 * released for the abandoned read itself; a strict failure that was deferred only to this read is fenced. */
@@ -2116,6 +2157,7 @@ export class FleetStore {
 		taskId: string,
 		sequence: number,
 		context?: FailureContext,
+		diagnostic?: FailureDiagnostic,
 	): TaskRecord {
 		return this.transaction("abandonObservation", taskId, () => {
 			const task = this.requireTask(taskId);
@@ -2129,7 +2171,7 @@ export class FleetStore {
 			);
 			this.audit(
 				"abandoned_poll",
-				{ sequence, attemptId: task.attemptId ?? null, failure: this.failureAttributes(context) },
+				{ sequence, attemptId: task.attemptId ?? null, failure: this.failureAttributes(context), ...this.diagnosticData(diagnostic) },
 				taskId,
 			);
 			const latest = this.latestLiveSequence(task);
@@ -2148,7 +2190,8 @@ export class FleetStore {
 			task.reason = reason;
 			this.audit(
 				"unknown",
-				{ reason, deferredSequence: latest, failure: deferred.failure ?? {} },
+				// The deferred strict failure's own diagnostic (display only, re-normalized), not this read's.
+				{ reason, deferredSequence: latest, failure: deferred.failure ?? {}, ...this.diagnosticData(normalizeDiagnostic(deferred.failureDiagnostic)) },
 				taskId,
 			);
 			return this.save(task);
@@ -2171,8 +2214,8 @@ export class FleetStore {
 			.map((row) => JSON.parse(row.data) as Record<string, Json>)
 			.filter((data) => data.attemptId === (task.attemptId ?? null));
 	}
-	markBlocked(taskId: string, reason: string): TaskRecord {
-		return this.block(taskId, reason, "blocked");
+	markBlocked(taskId: string, reason: string, diagnostic?: FailureDiagnostic): TaskRecord {
+		return this.block(taskId, reason, "blocked", undefined, undefined, diagnostic);
 	}
 	private block(
 		taskId: string,
@@ -2180,6 +2223,7 @@ export class FleetStore {
 		kind: "unknown" | "blocked",
 		pollSequence?: number,
 		context?: FailureContext,
+		diagnostic?: FailureDiagnostic,
 	): TaskRecord {
 		return this.transaction(
 			kind === "unknown" ? "markUnknown" : "markBlocked",
@@ -2205,6 +2249,7 @@ export class FleetStore {
 								attemptId: task.attemptId ?? null,
 								reason,
 								failure: this.failureAttributes(context),
+								...this.diagnosticData(diagnostic),
 							},
 							taskId,
 						);
@@ -2226,6 +2271,7 @@ export class FleetStore {
 					{
 						reason,
 						...(context ? { failure: this.failureAttributes(context) } : {}),
+						...this.diagnosticData(diagnostic),
 					},
 					taskId,
 				);

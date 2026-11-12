@@ -1,6 +1,7 @@
 import type { ArchiveEvidence, NodeConfig, TaskInput, TaskRecord, OperationIntent, Json } from "./contracts";
 import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
 import { FleetStore, resultTestBinding, type FailureContext } from "./store";
+import { conditionDiagnostic, type DiagnosticStep, type FailureDiagnostic, failureDiagnostic } from "./diagnostic";
 import {
 	canonicalJson,
 	demand,
@@ -370,6 +371,28 @@ export class Fleet {
 			validateInputPackage(input.inputPackage);
 		return this.store.reserve(this.store.submit(input).id, resources);
 	}
+	/** Operator diagnostic for a recorded failure. Never throws and never feeds a decision. */
+	private diagnose(error: unknown, step: DiagnosticStep): FailureDiagnostic | undefined {
+		try {
+			return failureDiagnostic(error, step);
+		} catch {
+			return undefined;
+		}
+	}
+	/** Diagnostic for an unknown state caused by an already retained claim, naming that claim when it can be read. */
+	private claimed(id: string, step: DiagnosticStep, kind: NonNullable<DiagnosticStep["operationKind"]>): FailureDiagnostic | undefined {
+		let existing: OperationIntent | undefined;
+		try {
+			existing = this.store.getOperation(id, kind);
+		} catch {
+			// Diagnostic only: the claim is then not named, but the condition is still recorded.
+		}
+		try {
+			return conditionDiagnostic(existing ? { ...step, operationKind: kind, operationId: existing.id } : step, "operation_already_claimed");
+		} catch {
+			return undefined;
+		}
+	}
 	private task(id: string) {
 		const task = this.store.task(id);
 		demand(
@@ -422,6 +445,8 @@ export class Fleet {
 	): Promise<FleetError | undefined> {
 		let code = "preflight_reply_invalid";
 		let outcome: "still_refused" | "unavailable" = "unavailable";
+		const step: DiagnosticStep = { source: "Fleet.start.preflight", phase: "call", operationKind: "prepare", operationId: refused.id };
+		let diagnostic = conditionDiagnostic(step, "preflight_reply_invalid") as FailureDiagnostic | undefined;
 		try {
 			const value = await this.node(task, {
 				action: "preflight",
@@ -432,6 +457,7 @@ export class Fleet {
 		} catch (error) {
 			const observed = transportCode(error, "node_transport_failed");
 			code = /^node_/.test(observed) ? observed : "node_transport_failed";
+			diagnostic = this.diagnose(error, step);
 			// A helper without `preflight` refuses the unknown action as invalid_request. Unless the retained
 			// refusal was itself invalid_request, that is a protocol mismatch (unavailable), not the old cause.
 			const protocolMismatch =
@@ -440,10 +466,10 @@ export class Fleet {
 				(refused.receipt as any)?.nodeRefusal?.error !== "invalid_request";
 			if (error instanceof NodeReplyError && error.certainty === "before_send" && !protocolMismatch) {
 				outcome = "still_refused";
-				this.store.recordResultValidationRejected(task.id, code);
+				this.store.recordResultValidationRejected(task.id, code, diagnostic);
 			}
 		}
-		this.store.recordPreparationReevaluation(task.id, refused.id, outcome, code);
+		this.store.recordPreparationReevaluation(task.id, refused.id, outcome, code, diagnostic);
 		return new FleetError(code, code);
 	}
 	async start(id: string): Promise<TaskRecord> {
@@ -458,6 +484,9 @@ export class Fleet {
 			return task;
 		let failureContext: FailureContext | undefined;
 		let retainedRefusal: FleetError | undefined;
+		// Diagnostic step only: advanced before each action and never cleared, so the step that
+		// failed is recorded even after failureContext is cleared for a completed call.
+		let step: DiagnosticStep = { source: "Fleet.start.prepare", phase: "precondition" };
 		try {
 			this.store.assertDispatchEnabled();
 			if (!task.workspace) {
@@ -484,12 +513,16 @@ export class Fleet {
 						? { inputPackage: task.input.inputPackage as any }
 						: {}),
 				};
+				step = { source: "Fleet.start.prepare", phase: "claim" };
 				const op = this.store.claimOperation(id, "prepare", input);
 				if (!op)
 					return this.store.markUnknown(
 						id,
 						"preparation_inflight_or_unknown_no_replay",
+						undefined,
+						this.claimed(id, step, "prepare"),
 					);
+				step = { source: "Fleet.start.prepare", phase: "call", operationKind: "prepare", operationId: op.id };
 				failureContext = {
 					source: "Fleet.start.prepare",
 					errorType: "unclassified",
@@ -503,6 +536,7 @@ export class Fleet {
 					input,
 				})) as WorkspaceIdentity;
 				failureContext = undefined;
+				step = { ...step, phase: "validate" };
 				demand(
 					workspace.taskId === id &&
 						workspace.attemptId === task.attemptId &&
@@ -513,10 +547,13 @@ export class Fleet {
 					"WORKSPACE_BINDING",
 					"Prepared input identity mismatch",
 				);
+				step = { ...step, phase: "record" };
 				task = this.store.setWorkspace(id, workspace as any);
 			}
 			const workspace = task.workspace as unknown as WorkspaceIdentity;
+			step = { source: "Fleet.start.connect", phase: "precondition" };
 			this.store.assertDispatchEnabled();
+			step = { source: "Fleet.start.connect", phase: "call" };
 			failureContext = {
 				source: "Fleet.start.connect",
 				errorType: "unclassified",
@@ -538,12 +575,16 @@ export class Fleet {
 							? { model: task.input.required.model }
 							: {}),
 					};
+					step = { source: "Fleet.start.create", phase: "claim" };
 					const op = this.store.claimOperation(id, "create", args);
 					if (!op)
 						return this.store.markUnknown(
 							id,
 							"create_response_unavailable_no_readonly_key_lookup",
+							undefined,
+							this.claimed(id, step, "create"),
 						);
+					step = { source: "Fleet.start.create", phase: "call", operationKind: "create", operationId: op.id };
 					failureContext = {
 						source: "Fleet.start.create",
 						errorType: "unclassified",
@@ -557,12 +598,14 @@ export class Fleet {
 						idempotency_key: op.key,
 					});
 					failureContext = undefined;
+					step = { ...step, phase: "validate" };
 					demand(
 						response.ok === true &&
 							typeof response.session?.session_id === "string",
 						"CREATE_UNCONFIRMED",
 						"Creation not confirmed",
 					);
+					step = { ...step, phase: "record" };
 					task = this.store.recordSession(
 						id,
 						response.session.session_id,
@@ -574,12 +617,14 @@ export class Fleet {
 						},
 					);
 				}
+				step = { source: "Fleet.start.create", phase: "validate" };
 				demand(
 					task.sessionValidated === true,
 					"CWD_MISMATCH",
 					"Node creation cwd was not validated; prompt blocked",
 				);
 				if (!task.turnId) {
+					step = { source: "Fleet.start.authority", phase: "precondition" };
 					const owner = this.store.getOperation(id, "session-ownership");
 					if (
 						((owner?.payload as any)?.retirementRoute ===
@@ -591,6 +636,7 @@ export class Fleet {
 							"AUTHORITY_CONFLICT",
 							"Cannot capture original authority after prompt intent",
 						);
+						step = { source: "Fleet.start.authority", phase: "call" };
 						failureContext = {
 							source: "Fleet.start.authority",
 							errorType: "unclassified",
@@ -601,34 +647,46 @@ export class Fleet {
 							workspace.path,
 						);
 						failureContext = undefined;
+						step = { source: "Fleet.start.authority", phase: "record" };
 						this.store.recordSessionAuthority(id, authority);
 					}
 					if (task.input.approvalContract) {
+						step = { source: "Fleet.start.approval_attach", phase: "precondition" };
 						const context = this.approvalContext(task);
 						if (!this.approvalChannels.has(id)) {
 							demand(!this.store.getOperation(id, "prompt"), "APPROVAL_CHANNEL_LOST", "Cannot attach after original prompt intent");
 							this.store.assertDispatchEnabled();
+							step = { source: "Fleet.start.approval_attach", phase: "claim" };
 							const attach = this.store.claimOperation(id, "approval-attach", context as unknown as Json);
-							if (!attach) return this.store.markUnknown(id, "approval_channel_lost_no_reattach");
+							if (!attach) return this.store.markUnknown(id, "approval_channel_lost_no_reattach", undefined, this.claimed(id, step, "approval-attach"));
+							step = { source: "Fleet.start.approval_attach", phase: "call", operationKind: "approval-attach", operationId: attach.id };
 							failureContext = { source: "Fleet.start.approval_attach", errorType: "unclassified", operationKind: "approval-attach", operationId: attach.id, operationKey: attach.key, payloadDigest: attach.digest };
 							const channel = await this.approvalBackends.get(task.input.approvalContract)!.attach(context, attach.key);
+							step = { ...step, phase: "record" };
 							this.approvalChannels.set(id, channel);
 							this.originalChannel(task);
 							this.store.recordOperationReceipt(id, "approval-attach", attach.id, channel.receipt);
 							failureContext = undefined;
-						} else this.originalChannel(task);
+						} else {
+							step = { source: "Fleet.start.approval_attach", phase: "validate" };
+							this.originalChannel(task);
+						}
 					}
 					const args = {
 						session_id: task.sessionId!,
 						prompt: task.input.prompt,
 						allow_mutation: true,
 					};
+					step = { source: "Fleet.start.prompt", phase: "claim" };
 					const op = this.store.claimOperation(id, "prompt", args);
 					if (!op)
 						return this.store.markUnknown(
 							id,
 							"prompt_response_unavailable_no_readonly_key_lookup",
+							undefined,
+							this.claimed(id, step, "prompt"),
 						);
+					step = { source: "Fleet.start.prompt", phase: "call", operationKind: "prompt", operationId: op.id };
 					failureContext = {
 						source: "Fleet.start.prompt",
 						errorType: "unclassified",
@@ -642,6 +700,7 @@ export class Fleet {
 						idempotency_key: op.key,
 					});
 					failureContext = undefined;
+					step = { ...step, phase: "validate" };
 					demand(
 						response.ok === true &&
 							response.session_id === task.sessionId &&
@@ -649,6 +708,7 @@ export class Fleet {
 						"TURN_UNCONFIRMED",
 						"Prompt acceptance not confirmed",
 					);
+					step = { ...step, phase: "record" };
 					task = this.store.recordTurn(id, response.turn_id);
 					if (task.input.approvalContract) this.originalChannel(task).bindTurn(task.turnId!);
 					const body = {
@@ -668,10 +728,19 @@ export class Fleet {
 						digest: observationDigest(body),
 					});
 				}
-				if (task.input.approvalContract) this.originalChannel(task);
+				if (task.input.approvalContract) {
+					step = { source: "Fleet.start.approval_attach", phase: "validate" };
+					this.originalChannel(task);
+				}
 				return task;
 			} finally {
-				rpc.close();
+				try {
+					rpc.close();
+				} catch (closeError) {
+					// Diagnostic step only: a failing close is not a failure of the last step.
+					step = { source: "Fleet.start.close", phase: "call" };
+					throw closeError;
+				}
 			}
 		} catch (error) {
 			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED")
@@ -681,7 +750,7 @@ export class Fleet {
 			if (error instanceof NodeReplyError && error.certainty === "before_send") {
 				if (failureContext?.operationKind === "prepare" && failureContext.operationId)
 					this.store.recordOperationReceipt(id, "prepare", failureContext.operationId, { nodeRefusal: error.reply } as any);
-				this.store.recordResultValidationRejected(id, error.code);
+				this.store.recordResultValidationRejected(id, error.code, this.diagnose(error, step));
 				throw new FleetError(error.code, error.code);
 			}
 			return this.store.markUnknown(
@@ -690,6 +759,7 @@ export class Fleet {
 					? transportCode(error, "transport_error")
 					: "node_operation_failed_original_attempt_held",
 				failureEvidence(error, failureContext),
+				this.diagnose(error, step),
 			);
 		}
 	}
@@ -745,17 +815,21 @@ export class Fleet {
 		// A local identity/binding check inside approval discovery keeps the discovery's evidence source but is
 		// never a tolerable read failure.
 		let localCheck = false;
+		// Diagnostic step only; unlike `source` it is never cleared before the failure is recorded.
+		let step: DiagnosticStep = { source: "Fleet.inspect.connect", phase: "call" };
 		try {
 			rpc = await this.connect(task.nodeSnapshot!, [
 				"gjc_coordinator_read_turn",
 				...(task.input.approvalContract ? [] : ["gjc_coordinator_list_questions"]),
 			]);
 			source = "Fleet.inspect.read_turn";
+			step = { source: "Fleet.inspect.read_turn", phase: "call" };
 			const turn = await rpc.call("gjc_coordinator_read_turn", {
 				session_id: task.sessionId,
 				turn_id: task.turnId,
 			});
 			source = undefined;
+			step = { ...step, phase: "validate" };
 			demand(
 				turn.ok === true &&
 					turn.turn?.session_id === task.sessionId &&
@@ -764,6 +838,7 @@ export class Fleet {
 				"Exact turn observation required",
 			);
 			source = task.input.approvalContract ? "Fleet.inspect.approval_discovery" : "Fleet.inspect.list_questions";
+			step = { source: task.input.approvalContract ? "Fleet.inspect.approval_discovery" : "Fleet.inspect.list_questions", phase: "call" };
 			let questions: any;
 			if (task.input.approvalContract) {
 				localCheck = true;
@@ -779,6 +854,7 @@ export class Fleet {
 				status: "pending",
 			});
 			source = undefined;
+			step = { ...step, phase: "validate" };
 			const status = turn.turn.status;
 			const questionsComplete =
 				task.input.approvalContract ? questions.complete === true :
@@ -795,6 +871,8 @@ export class Fleet {
 					id,
 					pollSequence,
 					"observation_unavailable_original_attempt_held",
+					undefined,
+					conditionDiagnostic(step, "questions_incomplete"),
 				);
 				setOutcome(unknown.pollIssued !== pollSequence ? "stale" : "unknown");
 				return {
@@ -819,6 +897,7 @@ export class Fleet {
 				delivery.runtime_turn_id.trim().length > 0
 			) {
 				source = "Fleet.inspect.read_execution";
+				step = { source: "Fleet.inspect.read_execution", phase: "call" };
 				execution = await readExecution(
 					task.nodeSnapshot!,
 					task.sessionId,
@@ -827,6 +906,7 @@ export class Fleet {
 				);
 				source = undefined;
 			}
+			step = { source: "Fleet.inspect.observe", phase: "validate" };
 			const exactSettlement =
 				execution !== undefined && settledExecution(execution);
 			const sidecarLabels = [state?.current_turn_id, state?.last_turn_id];
@@ -856,6 +936,7 @@ export class Fleet {
 			);
 			// No receipt: settle only when receiptlessTurnEnd proves the exact turn over on
 			// two distinct polls spaced by the minimum interval. Never success.
+			step = { source: "Fleet.inspect.receiptless", phase: "validate" };
 			const receiptlessEnd =
 				!terminal && !pendingQuestion && execution !== undefined
 					? receiptlessTurnEnd(
@@ -874,6 +955,7 @@ export class Fleet {
 					)
 				: undefined;
 			const settledWithoutReceipt = receiptless?.confirmed === true;
+			step = { source: settledWithoutReceipt ? "Fleet.inspect.receiptless" : "Fleet.inspect.observe", phase: "validate" };
 			const phase = pendingQuestion
 				? "approval_required"
 				: settledWithoutReceipt
@@ -910,6 +992,7 @@ export class Fleet {
 						}
 					: {}),
 			};
+			step = { ...step, phase: "record" };
 			const observed = this.store.observe(
 				id,
 				{
@@ -934,6 +1017,7 @@ export class Fleet {
 					id,
 					pollSequence,
 					failureEvidence(error, { source, errorType: "unclassified" }),
+					this.diagnose(error, step),
 				);
 				// The durable task changed meanwhile (e.g. a strict poll failure deferred to this read is now
 				// applied by abandonObservation): report that state instead of "unavailable".
@@ -951,6 +1035,7 @@ export class Fleet {
 					error,
 					source ? { source, errorType: "unclassified" } : undefined,
 				),
+				this.diagnose(error, step),
 			);
 			setOutcome(unknown.pollIssued !== pollSequence ? "stale" : "unknown");
 			return {
@@ -1053,7 +1138,7 @@ export class Fleet {
 			let discovery: ApprovalDiscovery;
 			try { discovery = await this.discoverApproval(task); }
 			catch (error) {
-				this.store.markUnknown(id, "approval_discovery_unknown_original_attempt_held");
+				this.store.markUnknown(id, "approval_discovery_unknown_original_attempt_held", undefined, this.diagnose(error, { source: "Fleet.answer.discovery", phase: "call" }));
 				throw error;
 			}
 			const question = discovery.questions.find(row => row.questionId === request.questionId && row.answerBinding === request.answerBinding && row.status === "pending");
@@ -1063,12 +1148,14 @@ export class Fleet {
 			const payload = { contract: request.contract, sessionId: task.sessionId, expectedTurnId: task.turnId, questionId: question.questionId, answerBinding: question.answerBinding, authority: question.authority, context: channel.context, form: question.form, workflow: question.workflow, answer: request.answer };
 			const op = this.store.claimOperation(id, "answer:" + question.questionId, payload as unknown as Json);
 			if (!op) throw new Error("answer_already_sent_reconcile_consumption");
+			let step: DiagnosticStep = { source: "Fleet.answer.submit", phase: "call", operationKind: "answer", operationId: op.id };
 			try {
 				const dispatch = await channel.answer(question, request.answer, op.key);
+				step = { ...step, phase: "validate" };
 				demand(dispatch.contract === request.contract && dispatch.questionId === question.questionId && canonicalJson(dispatch.authority) === canonicalJson(question.authority) && dispatch.delivery === "sent_unconfirmed" && dispatch.consumption === "unproven", "APPROVAL_DISPATCH", "UI send is not proof of consumption");
 				return dispatch;
 			} catch (error) {
-				this.store.markUnknown(id, "answer_consumption_unknown_no_replay", { source: "Fleet.answer.submit", errorType: "unclassified", operationKind: "answer", operationId: op.id, operationKey: op.key, payloadDigest: op.digest });
+				this.store.markUnknown(id, "answer_consumption_unknown_no_replay", { source: "Fleet.answer.submit", errorType: "unclassified", operationKind: "answer", operationId: op.id, operationKey: op.key, payloadDigest: op.digest }, this.diagnose(error, step));
 				throw error;
 			}
 		}
@@ -1132,7 +1219,7 @@ export class Fleet {
 					operationId: op.id,
 					operationKey: op.key,
 					payloadDigest: op.digest,
-				});
+				}, this.diagnose(error, { source: "Fleet.answer.submit", phase: "call", operationKind: "answer", operationId: op.id }));
 				throw new Error("answer_consumption_unknown_no_replay");
 			}
 		} finally {
@@ -1148,6 +1235,8 @@ export class Fleet {
 						task.reason?.startsWith("cancel_transport_failure:")
 							? task.reason
 							: "cancel_outcome_unknown_no_replay",
+						undefined,
+						this.claimed(id, { source: "Fleet.cancel.abort", phase: "claim" }, "cancel"),
 					)
 				: task;
 			return {
@@ -1205,6 +1294,8 @@ export class Fleet {
 			payloadDigest: op.digest,
 		};
 		let stage: "abort" | "close" = "abort";
+		// Diagnostic step only; never cleared before the failure is recorded.
+		let step: DiagnosticStep = { source: "Fleet.cancel.abort", phase: "call", operationKind: "cancel", operationId: op.id };
 		try {
 			const abort = await abortOwnedSession(
 				task.nodeSnapshot!,
@@ -1212,9 +1303,12 @@ export class Fleet {
 				op.key,
 			);
 			failureContext = undefined;
+			step = { ...step, phase: "record" };
 			this.store.retainCancellationReply(id, "abort", abort as Json);
+			step = { source: "Fleet.cancel.close", phase: "claim" };
 			const close = this.store.claimCancellationClose(id, abort as Json);
 			stage = "close";
+			step = { source: "Fleet.cancel.close", phase: "call", operationKind: "cancel-close", operationId: close.id };
 			failureContext = {
 				source: "Fleet.cancel.close",
 				errorType: "unclassified",
@@ -1229,6 +1323,7 @@ export class Fleet {
 				close.key,
 			);
 			failureContext = undefined;
+			step = { ...step, phase: "record" };
 			this.store.retainCancellationReply(id, "close", receipt as Json);
 			const settled = this.store.finishCancellation(id, receipt as Json);
 			return { ok: true, abort, close: receipt, task: settled };
@@ -1263,6 +1358,7 @@ export class Fleet {
 					id,
 					reason,
 					failureEvidence(error, failureContext),
+					this.diagnose(error, step),
 				),
 				...(noReply ? { transportFailure: { stage, code, certainty } } : {}),
 				abort: this.store.getOperation(id, "cancel-abort-reply")?.payload,
@@ -1327,7 +1423,7 @@ export class Fleet {
 		} catch (error) {
 			if (error instanceof FleetError || error instanceof NodeReplyError) {
 				try {
-					this.store.recordResultValidationRejected(id, error.code);
+					this.store.recordResultValidationRejected(id, error.code, this.diagnose(error, { source: "Fleet.result", phase: "validate" }));
 				} catch {
 					this.store.noteTelemetryFailure();
 				}

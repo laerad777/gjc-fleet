@@ -328,7 +328,9 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			else {
 				const task = store.task(first!);
 				if (!task) throw new Error("task_not_found");
-				value = view(task);
+				// Diagnostic of the event that set the current reason, display only; never an input to any decision.
+				const cause = store.reasonDiagnostic(task.id);
+				value = { ...view(task), ...(cause ? { failureDiagnostic: { event: cause.event, sequence: cause.sequence, ...cause.diagnostic } } : {}) };
 			}
 			console.log(JSON.stringify(value, null, 2));
 			return 0;
