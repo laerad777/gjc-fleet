@@ -145,7 +145,7 @@ export class ClawhipControl {
 			return current;
 		}).immediate();
 	}
-	stage(value: unknown, store: Pick<FleetStore, "task">): ControlReceipt {
+	stage(value: unknown, store: Pick<FleetStore, "task" | "deferTerminalRelease">): ControlReceipt {
 		validateControlCommand(value, this.policy.thread);
 		// Snapshot before any await or persistence; callers cannot mutate the staged authority.
 		const command: ControlCommand = JSON.parse(canonicalJson(value));
@@ -164,7 +164,7 @@ export class ClawhipControl {
 				this.db.query("INSERT INTO owners VALUES(?,?,?)").run(task.id, canonicalJson(command.binding), command.key);
 			} else {
 				check(same(this.binding(task.id, store), command.binding), "Original binding required");
-				if (command.action === "collect") this.collectable(task);
+				if (command.action === "collect") this.collectable(task, store.deferTerminalRelease === true);
 			}
 			this.db.query("INSERT INTO commands(key,ref,command,state) VALUES(?,?,?,'staged')").run(command.key, ref, canonicalJson(command));
 			return decode(this.row(command.key)!);
@@ -187,17 +187,19 @@ export class ClawhipControl {
 		return { type: "fleet.control.accepted", payload: { command_ref: ref, message: ref } };
 	}
 	snapshot(key: string): ControlReceipt | null { const row = this.row(key); return row ? decode(row) : null; }
-	private collectable(task: TaskRecord): void {
+	/** In deferTerminalRelease mode a settled attempt keeps its reservation until resource
+	 * return, so held alone does not mean unsettled there; executionTerminal is the proof. */
+	private collectable(task: TaskRecord, deferTerminalRelease: boolean): void {
 		const owner = this.owner(task.id);
 		check(this.row(owner.start_key)?.state === "done", "Unknown start held; observation only");
 		const unresolved = this.db.query("SELECT key FROM commands WHERE json_extract(command,'$.binding.taskId')=? AND json_extract(command,'$.action')!='inspect' AND state IN ('claimed','unknown')").get(task.id);
-		check(!unresolved && !task.held && task.sessionId && task.turnId && task.result?.executionTerminal, "Unsettled execution; observation only");
+		check(!unresolved && (!task.held || deferTerminalRelease) && task.sessionId && task.turnId && task.result?.executionTerminal, "Unsettled execution; observation only");
 		// Deterministic refusal up front: a receipt-less settlement is never verified.
 		check(!receiptlessUnverifiable(task.result), "Execution ended without a runtime receipt; never verified");
 	}
 	/** One bounded invocation, no background loop and no replay, even under a different key.
 	 * Timeout cannot cancel a possibly forwarded Fleet operation: late results are ignored. */
-	async run(key: string, store: Pick<FleetStore, "task" | "getOperation">, executor: ControlExecutor, timeoutMs = 30000): Promise<ControlReceipt> {
+	async run(key: string, store: Pick<FleetStore, "task" | "getOperation" | "deferTerminalRelease">, executor: ControlExecutor, timeoutMs = 30000): Promise<ControlReceipt> {
 		check(Number.isSafeInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= 120000, "Invalid execution timeout");
 		const prior = this.row(key);
 		if (prior && ["claimed", "unknown"].includes(prior.state)) {
@@ -210,7 +212,7 @@ export class ClawhipControl {
 				check(this.row(this.owner(task.id).start_key)?.state === "done", "Unknown start held; observation only");
 				try {
 					// Use Fleet's cache-only reader, never an executor callback that could replay effects.
-					const receipt = retainedResult(task, command.testArgv!, store.getOperation(task.id, "result-test"));
+					const receipt = retainedResult(task, command.testArgv!, store.getOperation(task.id, "result-test"), store.deferTerminalRelease);
 					const encoded = JSON.stringify(receipt);
 					check(Buffer.byteLength(encoded) <= 1024 * 1024, "Receipt oversized");
 					this.db.query("UPDATE commands SET receipt=? WHERE key=? AND state IN ('claimed','unknown')").run(encoded, key);
@@ -229,7 +231,7 @@ export class ClawhipControl {
 			check(same(this.binding(task.id, store), command.binding), "Stale command binding");
 			if (command.action === "start") {
 				check(this.owner(task.id).start_key === key && !task.sessionId && !task.turnId && !task.workspace && task.phase === "preparing", "Start no longer safe");
-			} else if (command.action === "collect") this.collectable(task);
+			} else if (command.action === "collect") this.collectable(task, store.deferTerminalRelease === true);
 			const busy = this.db.query("SELECT key FROM commands WHERE json_extract(command,'$.binding.taskId')=? AND json_extract(command,'$.action')!='inspect' AND state='claimed'").get(task.id);
 			// An interrupted/active mutation permits observation only, never another mutation.
 			check(!busy || command.action === "inspect", "Original operation unresolved");

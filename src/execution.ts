@@ -7,13 +7,12 @@ import type {
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
 
-/** Capture public authority for persistence before any retirement effect. */
-export async function readSessionAuthority(
+/** Fresh, exact, unpaginated public session.list for one session id; read-only, attach-only. */
+export async function listSession(
 	node: NodeConfig,
 	sessionId: string,
-	cwd: string,
-): Promise<SessionAuthority> {
-	const response: any = await publicSdk(
+): Promise<unknown> {
+	return publicSdk(
 		node,
 		[
 			"sdk",
@@ -31,6 +30,15 @@ export async function readSessionAuthority(
 		],
 		{ resolveSessionId: sessionId },
 	);
+}
+
+/** Capture public authority for persistence before any retirement effect. */
+export async function readSessionAuthority(
+	node: NodeConfig,
+	sessionId: string,
+	cwd: string,
+): Promise<SessionAuthority> {
+	const response: any = await listSession(node, sessionId);
 	const result = response?.result;
 	demand(
 		response?.type === "broker_response" &&
@@ -67,11 +75,15 @@ export async function readSessionAuthority(
 	};
 }
 
-/** Normal lifecycle close consumes only the previously persisted exact authority. */
+/** Normal lifecycle close consumes only the previously persisted exact authority.
+ * The broker rejects a generation/incarnation mismatch with endpoint_stale before any
+ * effect. ifIdle additionally asks the host to refuse with busy unless it can atomically
+ * fence an idle host (used for settled-session resource return). */
 export async function closeOwnedSession(
 	node: NodeConfig,
 	authority: SessionAuthority,
 	key: string,
+	options: { ifIdle?: boolean } = {},
 ): Promise<unknown> {
 	demand(
 		typeof authority?.sessionId === "string" &&
@@ -106,6 +118,7 @@ export async function closeOwnedSession(
 			sessionId: authority.sessionId,
 			endpointGeneration: authority.endpointGeneration,
 			endpointIncarnation: authority.endpointIncarnation,
+			...(options.ifIdle === true ? { ifIdle: true } : {}),
 		},
 		30000,
 	);

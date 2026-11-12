@@ -30,7 +30,20 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   backup NEW_DESTINATION        consistent local DB snapshot, never dispatch/restore
   rollback                      permanently suppress local new admissions/effect claims
   cancel TASK_ID                exact fresh exclusively owned ephemeral session abort and close
-  stop TASK_ID                  supported close of a proven settled owned session
+  stop TASK_ID                  legacy single-shot coordinator stop (session id only; prefer return)
+  return TASK_ID...             settled-session resource return: fresh exact listing, then at most one
+                                durable idle-only close fenced by the recorded generation/incarnation;
+                                never replays an unanswered close; endpoint_stale is re-listed and is
+                                not_ours only for another incarnation; exit 0 only if all returned
+  return-override TASK_ID JSON  audited operator release of an unprovable held reservation
+                                ({"operator","reason"} required); takes one fresh listing, sends no close,
+                                releases at most once; refused if the listing shows the session gone,
+                                live and not idle (possibly running a turn), or exact, live and idle
+                                with no close tried. Reported released_by_operator_unconfirmed (exit 3),
+                                never returned: the session was NOT observed gone and stays shown as
+                                possibly running until a later fresh listing (return) shows it gone
+  return-unblock NODE_ID JSON   audited operator clear of a node block after its GJC lifecycle
+                                ledger is repaired ({"operator","reason"})
   task archive ID [--notes FILE] [--operator-override KIND --reason TEXT]
                   [--no-session-confirmation KIND --no-session-reason TEXT]
                                 query original node and archive failed/unknown task
@@ -231,6 +244,27 @@ export async function cli(argv: string[]): Promise<number> {
 		readOnly: readOnly || command === "observability",
 	});
 	try {
+		if (command === "return-override" || command === "return-unblock") {
+			if (args.length !== 3 || !first) throw new Error(`usage_${command.replace("-", "_")}`);
+			const approval = await json(second);
+			if (command === "return-override") {
+				const { operatorReleaseResource } = await import("./resource-return");
+				const released = await operatorReleaseResource(store, first, approval);
+				console.log(JSON.stringify({ ok: true, ...released }, null, 2));
+				// Distinct non-zero exit: released, but the session was NOT observed gone.
+				return 3;
+			}
+			store.clearResourceReturnNodeBlock(first, approval);
+			console.log(JSON.stringify({ ok: true, nodeId: first, unblocked: true }, null, 2));
+			return 0;
+		}
+		if (command === "return") {
+			if (args.length < 2) throw new Error("usage_return_TASK_ID");
+			const { returnResources } = await import("./resource-return");
+			const reports = await returnResources(store, args.slice(1));
+			console.log(JSON.stringify(reports, null, 2));
+			return reports.every((report) => report.state === "returned") ? 0 : 1;
+		}
 		if (command === "rollback") {
 			if (args.length !== 1) throw new Error("usage_rollback");
 			console.log(JSON.stringify(store.enterRollback(), null, 2));
@@ -243,14 +277,19 @@ export async function cli(argv: string[]): Promise<number> {
 			(command === "node" && first === "list")
 		) {
 			let value: unknown;
-			if (command === "tasks") value = store.tasks().map(summary);
+			// An operator release is shown as possibly still running until a fresh listing shows it gone.
+			const view = (task: TaskRecord) => {
+				const resourceReturn = store.resourceReturnStatus(task.id);
+				return resourceReturn ? { ...summary(task), resourceReturn } : summary(task);
+			};
+			if (command === "tasks") value = store.tasks().map(view);
 			else if (command === "observability") value = store.observability();
 			else if (command === "events") value = store.events(first!);
 			else if (command === "node") value = store.nodes();
 			else {
 				const task = store.task(first!);
 				if (!task) throw new Error("task_not_found");
-				value = summary(task);
+				value = view(task);
 			}
 			console.log(JSON.stringify(value, null, 2));
 			return 0;

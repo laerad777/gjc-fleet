@@ -349,6 +349,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 	function dur(ms){if(!(ms>=0))return '';var s=Math.round(ms/1000);if(s<60)return s+'초';var m=Math.floor(s/60);if(m<60)return m+'분 '+(s%60)+'초';return Math.floor(m/60)+'시간 '+(m%60)+'분'}
 	function ago(ms){if(!ms)return '';var s=Math.max(0,Math.round((Date.now()-ms)/1000));if(s<60)return s+'초 전';var m=Math.floor(s/60);if(m<60)return m+'분 전';var h=Math.floor(m/60);if(h<48)return h+'시간 전';return Math.floor(h/24)+'일 전'}
 	function chipEl(id,cls,label){var el=$(id);el.className='chip '+cls;el.lastElementChild.textContent=label}
+	var RELEASED_UNCONFIRMED='운영자 해제 · 세션 종료 미확인 (노드에서 실행 중일 수 있음)';
 	function chip(cls,label,lead){return '<span class="chip '+cls+'">'+(lead||'<b></b>')+'<span>'+esc(label)+'</span></span>'}
 	function put(id,key,html){var s=JSON.stringify(key);if(sig[id]===s)return false;var el=$(id);if(sig[id]!==undefined)el.classList.add('settled');sig[id]=s;el.innerHTML=html;return true}
 
@@ -388,7 +389,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		alloc+='<dt>필수 조건</dt><dd>'+(req.length?esc(req.join(' · ')):'없음')+'</dd>';
 		if(t.preferences.length)alloc+='<dt>선호</dt><dd>'+esc(t.preferences.join(' · '))+'</dd>';
 		var ids='<dt>키</dt><dd>'+esc(t.key)+'</dd><dt>작업</dt><dd class="mono">'+esc(t.id)+'</dd><dt>요청자</dt><dd>'+esc(t.caller)+'</dd>'+
-			(t.sessionId?'<dt>세션</dt><dd class="mono">'+esc(t.sessionId)+'</dd>':'')+(t.turnId?'<dt>턴</dt><dd class="mono">'+esc(t.turnId)+'</dd>':'')+
+			(t.sessionId?'<dt>세션</dt><dd class="mono">'+esc(t.sessionId)+'</dd>':'')+(t.resourceReturn?'<dt>자원 반환</dt><dd>'+(t.resourceReturn.state==='returned'?'반환됨 · 최신 조회에서 세션 종료 확인':esc(RELEASED_UNCONFIRMED+' · 해제자 '+t.resourceReturn.operator+' · 사유 '+t.resourceReturn.reason))+'</dd>':'')+(t.turnId?'<dt>턴</dt><dd class="mono">'+esc(t.turnId)+'</dd>':'')+
 			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:t.settlement?esc(settleLabel(t)[1]):esc(t.resultStatus)+' · 미검증')+'</dd>':'')+settleRows(t)+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'');
 		if(t.archivedFrom)ids+='<dt>보관 전 상태</dt><dd>'+esc(t.archivedFrom.phase)+'</dd><dt>원래 사유</dt><dd>'+esc(t.archivedFrom.reason||'없음')+'</dd>';
 		var tl=t.timeline.map(function(e){
@@ -397,7 +398,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		}).join('');
 		return '<div class="glass tk rise'+(open[t.id]?' open':'')+'" data-id="'+esc(t.id)+'" style="--i:'+Math.min(i,8)+'">'+
 			'<div class="tk-head"><div class="tk-key">'+esc(t.title||t.key)+'</div>'+chip(p[0],p[1],RUN[t.phase]?'<span class="spin"></span>':'')+'<span class="caret"></span></div>'+
-			'<div class="tk-sub"><b>'+(t.nodeId?esc(t.nodeId):'미배정')+'</b>'+(t.held?' · 배정 유지':'')+(t.submittedAt?' · '+hms(t.submittedAt)+' 접수':'')+(total?' · '+total:'')+'</div>'+
+			'<div class="tk-sub"><b>'+(t.nodeId?esc(t.nodeId):'미배정')+'</b>'+(t.held?' · 배정 유지':'')+(t.resourceReturn&&t.resourceReturn.state==='released_by_operator_unconfirmed'?' · '+RELEASED_UNCONFIRMED:'')+(t.submittedAt?' · '+hms(t.submittedAt)+' 접수':'')+(total?' · '+total:'')+'</div>'+
 			'<div class="steps">'+stepsHtml(t)+'</div>'+
 			'<div class="more"><div><div class="steplabels">'+labels+'</div>'+
 			'<div class="blk"><h3>분배</h3><dl class="kv">'+alloc+'</dl></div>'+
@@ -463,6 +464,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		else adm='<div class="adm '+(a.open?'open':'hold')+'"><i></i><span>'+(a.open?'<b>신규 배정 가능</b>':'<b>신규 배정 보류</b> · '+esc(a.reasons.map(function(r){return REASON[r]||r}).join(', ')))+' · 배정 유지 <b>'+n.currentLoad+'</b></span></div>';
 		var state=!n.enabled?'비활성':n.draining?'배출 중':'';
 		var hold=n.holding.length?'<div class="hold">'+n.holding.map(function(t){var p=phaseLabel(t);return chip(p[0],t.key+' · '+p[1],RUN[t.phase]?'<span class="spin"></span>':'')}).join('')+'</div>':'';
+		var unconfirmed=(n.possiblyRunning||[]).length?'<div class="hold">'+n.possiblyRunning.map(function(t){return chip('warn',t.key+' · '+RELEASED_UNCONFIRMED)}).join('')+'</div>':'';
 		var ex=[];for(var r in n.exclusions)ex.push(esc(REASON[r]||r)+' ×'+n.exclusions[r]);
 		var p=n.probe,meta='';
 		if(p&&p.ok)meta+='<b>실측</b> '+esc(p.version||'')+(p.sessionsOk?' · 세션 '+p.liveSessions+' 활성 / '+p.totalSessions:p.sessionsError?' · 세션 조회 실패: '+esc(p.sessionsError):'')+'<br>';
@@ -471,7 +473,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 			(n.modelProfiles.length?'<br><b>프로필</b> '+esc(n.modelProfiles.join(', ')):'')+(ex.length?'<br><b>배정 제외</b> '+ex.join(' · '):'');
 		return '<div class="glass nd rise" style="--i:'+i+'">'+
 			'<div class="nd-top"><div class="os">'+esc(OS[n.os]||n.os)+'</div><div style="min-width:0"><div class="node-id">'+esc(n.id)+'</div><div class="node-sub">'+esc(n.os)+' · '+esc(n.arch)+'</div></div>'+probeChip(n)+'</div>'+
-			adm+hold+'<div data-res="'+esc(n.id)+'">'+resHtml(n)+'</div>'+
+			adm+hold+unconfirmed+'<div data-res="'+esc(n.id)+'">'+resHtml(n)+'</div>'+
 			'<div class="stats"><div><b>'+n.assignedTotal+'</b><small>누적 배정</small></div><div><b>'+n.succeeded+'</b><small>'+PHASE.succeeded[1]+'</small></div><div><b>'+n.troubled+'</b><small>실패 / 상태 불명</small></div></div>'+
 			'<div class="meta">'+meta+'</div></div>';
 	}

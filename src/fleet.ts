@@ -197,8 +197,8 @@ function withResultTest(task: TaskRecord, cached: ResultManifest, operation?: Op
 	validateResult(cached.identity, result);
 	return result;
 }
-export function retainedResult(task: TaskRecord, testArgv: string[], resultTest?: OperationIntent): ResultManifest {
-	demand(task.workspace && task.sessionId && task.turnId && task.result?.executionTerminal && !task.held && task.resultManifest, "RESULT_NOT_READY", "Durable settled result required");
+export function retainedResult(task: TaskRecord, testArgv: string[], resultTest?: OperationIntent, deferTerminalRelease = false): ResultManifest {
+	demand(task.workspace && task.sessionId && task.turnId && task.result?.executionTerminal && (!task.held || deferTerminalRelease) && task.resultManifest, "RESULT_NOT_READY", "Durable settled result required");
 	demand(!receiptlessUnverifiable(task.result), "RECEIPTLESS_UNVERIFIABLE", "Execution ended without a runtime receipt; never verified");
 	const identity = task.workspace as unknown as WorkspaceIdentity;
 	demand(identity.taskId === task.id && identity.attemptId === task.attemptId && identity.nodeId === task.nodeId && identity.inputDigest === task.inputDigest && identity.baseCommit === task.input.baseCommit, "WORKSPACE_BINDING", "Original workspace required");

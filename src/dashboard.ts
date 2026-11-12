@@ -1,7 +1,7 @@
 import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks } from "./admission";
 import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskRecord } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
-import type { FleetStore } from "./store";
+import type { FleetStore, ResourceReturnStatus } from "./store";
 
 declare const Bun: any;
 
@@ -120,6 +120,9 @@ export interface DashboardTask {
 	lateReceipt?: LateReceipt;
 	sessionId?: string;
 	turnId?: string;
+	/** Settled-session resource return: returned only after a fresh listing showed the
+	 * session gone; an operator release without that is shown as possibly still running. */
+	resourceReturn?: ResourceReturnStatus;
 	required: TaskRecord["input"]["required"];
 	preferences: string[];
 	/** ISO time each pipeline stage was first reached, null when not reached. */
@@ -153,6 +156,9 @@ export interface DashboardNode {
 	operations: string[];
 	/** Tasks currently holding a slot on this node. */
 	holding: Array<{ id: string; key: string; phase: Phase; executionTerminal: boolean }>;
+	/** Reservations released by an operator whose session no fresh listing has shown gone:
+	 * no longer holding capacity, but possibly still running on this node. */
+	possiblyRunning: Array<{ id: string; key: string; sessionId: string | null; operator: string; reason: string; at: string | null }>;
 	assignedTotal: number;
 	succeeded: number;
 	troubled: number;
@@ -602,7 +608,7 @@ function eventDetail(event: AuditEvent): string | undefined {
 	}
 }
 
-function projectTask(task: TaskRecord, events: AuditEvent[]): DashboardTask {
+function projectTask(task: TaskRecord, events: AuditEvent[], resourceReturn: ResourceReturnStatus | undefined): DashboardTask {
 	const stages: Array<string | null> = PIPELINE_STAGES.map(() => null);
 	let stageIndex = -1;
 	let selection: DashboardTask["selection"];
@@ -650,6 +656,7 @@ function projectTask(task: TaskRecord, events: AuditEvent[]): DashboardTask {
 		...(task.result?.lateReceipt ? { lateReceipt: task.result.lateReceipt } : {}),
 		sessionId: task.sessionId,
 		turnId: task.turnId,
+		...(resourceReturn ? { resourceReturn } : {}),
 		required: task.input.required ?? {},
 		preferences: task.input.preferences ?? [],
 		stages,
@@ -669,7 +676,7 @@ export function getDashboardState(
 ): DashboardState {
 	const allTasks = store.tasks();
 	const allNodes = store.nodes();
-	const projected = allTasks.map((task) => projectTask(task, store.events(task.id)));
+	const projected = allTasks.map((task) => projectTask(task, store.events(task.id), store.resourceReturnStatus(task.id)));
 	projected.sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""));
 	const visible = projected.filter((task) => task.phase !== "archived");
 	const archived = projected.filter((task) => task.phase === "archived");
@@ -729,6 +736,11 @@ export function getDashboardState(
 			modelProfiles: n.modelProfiles ?? [],
 			operations: n.operations ?? [],
 			holding: mine.filter((t) => t.held).map((t) => ({ id: t.id, key: t.key, phase: t.phase, executionTerminal: t.executionTerminal })),
+			possiblyRunning: mine.flatMap((t) =>
+				t.resourceReturn?.state === "released_by_operator_unconfirmed"
+					? [{ id: t.id, key: t.key, sessionId: t.resourceReturn.sessionId, operator: t.resourceReturn.operator, reason: t.resourceReturn.reason, at: t.resourceReturn.at }]
+					: [],
+			),
 			assignedTotal: mine.length,
 			succeeded: mine.filter((t) => t.phase === "succeeded").length,
 			troubled: mine.filter((t) => TROUBLE.includes(t.phase)).length,

@@ -158,6 +158,17 @@ export function resultTestBinding(task: TaskRecord, argv: string[]): Json {
 	demand(Array.isArray(argv) && argv.length > 0 && typeof argv[0] === "string" && argv[0].length > 0 && argv.every(arg => typeof arg === "string" && !arg.includes("\0")), "INVALID_INPUT", "Explicit verifier argv required");
 	return { argv, manifestDigest: digest(task.resultManifest), workspaceDigest: digest(task.workspace), sessionId: task.sessionId, turnId: task.turnId };
 }
+/** The fresh listing an operator release was decided on (never a gone session). */
+export type OperatorReleaseListing =
+	| { kind: "exact_live"; indexSeq: number; activity: string | null }
+	| { kind: "exact_unproven"; indexSeq: number; live: boolean | null; terminal: boolean | null; activity: string | null }
+	| { kind: "foreign_incarnation"; indexSeq: number }
+	| { kind: "unverifiable_without_authority"; indexSeq: number; live: boolean | null; activity: string | null }
+	| { kind: "unavailable"; error: string };
+export const OPERATOR_RELEASE_STATEMENT = "Released by operator: the session was NOT observed gone and may still be running on the node. It stays reported as possibly running until a later fresh listing shows it gone.";
+export type ResourceReturnStatus =
+	| { state: "returned"; observedGone: true; observed: string; afterOperatorRelease: boolean }
+	| { state: "released_by_operator_unconfirmed"; observedGone: false; possiblyRunningOnNode: true; statement: string; operator: string; reason: string; nodeId: string | null; sessionId: string | null; at: string | null };
 export class FleetStore {
 	private readonly db: Database;
 	private readonly readOnly: boolean;
@@ -179,10 +190,11 @@ export class FleetStore {
 	private idempotentReuses = 0;
 	private operationClaimsSuppressed = 0;
 	readonly globalCap: number;
+	readonly deferTerminalRelease: boolean;
 	constructor(
 		dbPath: string,
 		globalCap = 2,
-		options: { readOnly?: boolean } = {},
+		options: { readOnly?: boolean; deferTerminalRelease?: boolean } = {},
 	) {
 		text(dbPath);
 		positiveCap(globalCap);
@@ -195,6 +207,8 @@ export class FleetStore {
 			"readOnly must be boolean",
 		);
 		this.readOnly = options.readOnly === true;
+		demand(options.deferTerminalRelease === undefined || typeof options.deferTerminalRelease === "boolean", "INVALID_INPUT", "deferTerminalRelease must be boolean");
+		this.deferTerminalRelease = options.deferTerminalRelease === true;
 		this.globalCap = globalCap;
 		demand(
 			dbPath !== ":memory:",
@@ -292,6 +306,8 @@ export class FleetStore {
           CREATE TRIGGER IF NOT EXISTS archived_phase_fence BEFORE UPDATE OF data ON tasks
           WHEN json_extract(OLD.data,'$.phase')='archived' AND json_extract(NEW.data,'$.phase') IS NOT 'archived'
           BEGIN SELECT RAISE(ABORT,'Archived phase is immutable'); END;
+          CREATE TABLE IF NOT EXISTS resource_return_leases (node_id TEXT PRIMARY KEY, token TEXT NOT NULL, expires INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS resource_return_node_blocks (node_id TEXT PRIMARY KEY, data TEXT NOT NULL);
         `);
 				this.db
 					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)")
@@ -883,6 +899,182 @@ export class FleetStore {
 	claimResultTest(taskId: string, argv: string[]): OperationIntent | null {
 		return this.claimOperation(taskId, "result-test", resultTestBinding(this.requireTask(taskId), argv));
 	}
+	private hasTable(name: string): boolean {
+		return Boolean(this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+	}
+	/** Pure read; an older read-only database without the table simply has no lease (null). */
+	resourceReturnNode(nodeId: string): { token: string; expires: number } | null {
+		if (!this.hasTable("resource_return_leases")) return null;
+		return this.db.query("SELECT token, expires FROM resource_return_leases WHERE node_id=?").get(nodeId) as { token: string; expires: number } | null;
+	}
+	/** Pacing lease only. It is wall-clock based and is NOT the mutation fence: a
+	 * settled-session close is excluded by its durable per-attempt claim
+	 * (claimResourceReturnClose, UNIQUE(attempt_id,kind)) and by the broker's exact
+	 * generation/incarnation check. An expired lease is taken over by token CAS without
+	 * consulting unrelated tasks, so no legacy row can block a node forever. */
+	claimResourceReturnNode(nodeId: string, token: string): boolean {
+		return this.transaction("claimResourceReturnNode", undefined, () => {
+			text(nodeId); text(token);
+			const now = Date.now();
+			const prior = this.resourceReturnNode(nodeId);
+			if (prior) {
+				if (prior.expires > now) return false;
+				return this.db.query("UPDATE resource_return_leases SET token=?,expires=? WHERE node_id=? AND token=? AND expires<=?").run(token, now + 120000, nodeId, prior.token, now).changes === 1;
+			}
+			return this.db.query("INSERT OR IGNORE INTO resource_return_leases VALUES (?,?,?)").run(nodeId, token, now + 120000).changes === 1;
+		});
+	}
+	renewResourceReturnNode(nodeId: string, token: string): boolean {
+		return this.transaction("renewResourceReturnNode", undefined, () => this.db.query("UPDATE resource_return_leases SET expires=? WHERE node_id=? AND token=? AND expires>?").run(Date.now() + 120000, nodeId, token, Date.now()).changes === 1);
+	}
+	releaseResourceReturnNode(nodeId: string, token: string): void {
+		this.transaction("releaseResourceReturnNode", undefined, () => {
+			this.db.query("DELETE FROM resource_return_leases WHERE node_id=? AND token=?").run(nodeId, token);
+		});
+	}
+	recordResourceReturnUnknown(taskId: string, reason: string): void {
+		this.recordResourceReturnOutcome(taskId, "resource_return_unknown", reason);
+	}
+	/** Audit-only outcome of one return attempt; never releases or settles anything. */
+	recordResourceReturnOutcome(taskId: string, kind: "resource_return_unknown" | "resource_return_not_ours" | "resource_return_session_busy", reason: string, detail: Json = null): void {
+		this.transaction("recordResourceReturnOutcome", taskId, () => {
+			demand(["resource_return_unknown", "resource_return_not_ours", "resource_return_session_busy"].includes(kind), "INVALID_INPUT", "Unknown return outcome");
+			text(reason);
+			const task = this.requireTask(taskId);
+			this.audit(kind, { attemptId: task.attemptId ?? null, sessionId: task.sessionId ?? null, reason, physicalState: kind === "resource_return_not_ours" ? "not_owned_incarnation" : "unknown", replay: false, detail }, taskId);
+		});
+	}
+	/** Durable intent for one exact-incarnation idle-only close, claimed BEFORE dispatch.
+	 * UNIQUE(attempt_id,kind) makes this the mutation fence: of any number of controllers
+	 * (regardless of clocks or leases) exactly one can claim ordinal N. Ordinal N+1 may be
+	 * claimed only after ordinal N retained a public pre-effect refusal receipt. */
+	claimResourceReturnClose(taskId: string, ordinal: number, payload: { sessionId: string; cwd: string; endpointGeneration: number; endpointIncarnation: string; ifIdle: true }): OperationIntent | null {
+		return this.transaction("claimResourceReturnClose", taskId, () => {
+			this.assertDispatchEnabled();
+			const task = this.requireTask(taskId);
+			demand(Number.isSafeInteger(ordinal) && ordinal >= 1 && ordinal <= 5, "RETURN_BOUNDS", "Bounded close ordinal required");
+			demand(task.result?.executionTerminal && task.resultManifest && task.sessionId === payload.sessionId, "RETURN_NOT_SETTLED", "Settled collected attempt required before close");
+			demand(!this.getOperation(taskId, "cancel"), "CANCEL_PENDING", "Cancellation owns retirement");
+			demand(!this.getOperation(taskId, "resource-return-confirmed") && !this.getOperation(taskId, "resource-return-override"), "RETURN_ALREADY_SETTLED", "Return already settled");
+			const original = this.authority(task).payload as any;
+			demand(payload.ifIdle === true && original.sessionId === payload.sessionId && original.cwd === payload.cwd && original.endpointGeneration === payload.endpointGeneration && original.endpointIncarnation === payload.endpointIncarnation && Object.keys(payload).length === 5, "AUTHORITY_CONFLICT", "Close must carry exactly the original recorded authority");
+			if (ordinal > 1) demand(this.getOperation(taskId, `resource-return-close:${ordinal - 1}`)?.receipt !== undefined, "RETURN_REPLAY", "A new close requires the previous close's retained public refusal");
+			// Checked in the same transaction as the claim, so a block written by another
+			// process before this claim commits always prevents the close.
+			demand(!task.nodeId || !this.resourceReturnNodeBlock(task.nodeId), "RETURN_NODE_BLOCKED", "Node is blocked for resource-return closes until an audited unblock");
+			const kind = `resource-return-close:${ordinal}`;
+			if (this.getOperation(taskId, kind)) return null;
+			const intent = this.insertIntent(task, kind, payload);
+			this.audit("resource_return_close_intent", { operationId: intent.id, kind, endpointGeneration: payload.endpointGeneration, endpointIncarnation: payload.endpointIncarnation, ifIdle: true }, taskId);
+			return intent;
+		});
+	}
+	resourceReturnNodeBlock(nodeId: string): { diagnostic: string; taskId: string; operationId: string; at: string } | undefined {
+		if (!this.hasTable("resource_return_node_blocks")) return undefined;
+		const row = this.db.query<{ data: string }, [string]>("SELECT data FROM resource_return_node_blocks WHERE node_id=?").get(nodeId);
+		return row ? JSON.parse(row.data) : undefined;
+	}
+	/** A node whose broker deterministically refuses targeted closes before dispatch.
+	 * Persisted so later passes do not hammer it; read-only reconciliation continues. */
+	blockResourceReturnNode(nodeId: string, taskId: string, operationId: string, diagnostic: string): void {
+		this.transaction("blockResourceReturnNode", taskId, () => {
+			text(nodeId); text(diagnostic);
+			if (this.resourceReturnNodeBlock(nodeId)) return;
+			const block = { diagnostic, taskId, operationId, at: new Date().toISOString() };
+			this.db.query("INSERT INTO resource_return_node_blocks VALUES (?,?)").run(nodeId, canonicalJson(block));
+			this.audit("resource_return_blocked_by_node", { nodeId, ...block, applied: false }, taskId);
+		});
+	}
+	/** Audited operator action after the node's lifecycle ledger is repaired. */
+	clearResourceReturnNodeBlock(nodeId: string, approval: { operator: string; reason: string }): void {
+		this.transaction("clearResourceReturnNodeBlock", undefined, () => {
+			text(nodeId); text(approval?.operator); text(approval?.reason);
+			const block = this.resourceReturnNodeBlock(nodeId);
+			demand(block, "RETURN_NOT_BLOCKED", "Node has no resource-return block");
+			this.db.query("DELETE FROM resource_return_node_blocks WHERE node_id=?").run(nodeId);
+			this.audit("resource_return_node_unblocked", { nodeId, operator: approval.operator, reason: approval.reason, block });
+		});
+	}
+	/** Explicit audited operator release of a held reservation whose return cannot be
+	 * proven (missing authority, reused id, lost close outcome, blocked node, unreachable
+	 * node). It is NOT a return: it sends nothing, records that the session was NOT
+	 * observed gone, and releases at most once. The caller supplies the fresh listing it
+	 * took immediately before (same trust model as confirmResourceReturn). Refused when
+	 * that listing shows the session gone (use return), shows it live and not idle
+	 * (possibly running a turn), or shows the exact incarnation live and idle while no
+	 * fenced close was ever tried (use return first). The session stays reported as
+	 * possibly running on the node until a later fresh listing shows it gone. */
+	overrideResourceReturn(taskId: string, approval: { operator: string; reason: string }, listing: OperatorReleaseListing): OperationIntent {
+		return this.transaction("overrideResourceReturn", taskId, () => {
+			text(approval?.operator); text(approval?.reason);
+			demand(approval.operator.length <= 200 && approval.reason.length <= 2000, "INVALID_INPUT", "Bounded operator and reason required");
+			const task = this.requireTask(taskId);
+			demand(!this.getOperation(taskId, "resource-return-confirmed") && !this.getOperation(taskId, "resource-return-override"), "RETURN_ALREADY_SETTLED", "Return already settled");
+			demand(task.attemptId && task.result?.executionTerminal, "RETURN_NOT_SETTLED", "Only a settled attempt's reservation can be overridden");
+			demand(!this.getOperation(taskId, "cancel"), "CANCEL_PENDING", "Cancellation owns retirement");
+			demand(task.held, "RETURN_NOT_HELD", "Reservation is not held");
+			const hasAuthority = Boolean(this.getOperation(taskId, "session-authority"));
+			const kinds: Record<OperatorReleaseListing["kind"], boolean> = { exact_live: hasAuthority, exact_unproven: hasAuthority, foreign_incarnation: hasAuthority, unverifiable_without_authority: !hasAuthority, unavailable: true };
+			demand(listing && kinds[listing.kind] === true && (listing.kind === "unavailable" ? typeof listing.error === "string" : Number.isSafeInteger(listing.indexSeq) && listing.indexSeq >= 0), "OVERRIDE_LISTING_REQUIRED", "A fresh listing of the session (or its failure) taken for this override is required");
+			const live = listing.kind === "exact_live" || ((listing.kind === "exact_unproven" || listing.kind === "unverifiable_without_authority") && listing.live === true);
+			const activity = "activity" in listing ? listing.activity : null;
+			demand(!live || activity === "idle", "OVERRIDE_SESSION_RUNNING", "Fresh listing shows the session live and not idle (possibly running a turn); override refused");
+			const closes: Json[] = [];
+			for (let n = 1; n <= 5; n++) {
+				const close = this.getOperation(taskId, `resource-return-close:${n}`);
+				if (!close) break;
+				closes.push({ id: close.id, receipt: close.receipt ?? null });
+			}
+			demand(listing.kind !== "exact_live" || closes.length > 0, "OVERRIDE_RETURN_FIRST", "Fresh listing shows the exact session live and idle and no fenced close was tried; run return instead");
+			const stop = this.getOperation(taskId, "stop");
+			const payload = { operator: approval.operator, reason: approval.reason, attemptId: task.attemptId, nodeId: task.nodeId ?? null, sessionId: task.sessionId ?? null, stopOperationId: stop?.id ?? null, stopReceipt: stop?.receipt ?? null, closes, freshListing: listing as unknown as Json, observedGone: false, physicalState: "possibly_running_on_node", at: new Date().toISOString() };
+			const intent = this.insertIntent(task, "resource-return-override", payload);
+			this.audit("resource_return_operator_override", payload, taskId);
+			task.held = false;
+			this.audit("released", { attemptId: task.attemptId, reason: "resource_return_operator_override" }, taskId);
+			this.save(task);
+			return intent;
+		});
+	}
+	/** Called only with a fresh absence or exact-incarnation terminal observation from the
+	 * controller. After an operator release the observation is still recorded (that is when
+	 * the session stops being reported as possibly running) but nothing is released again. */
+	confirmResourceReturn(taskId: string, attemptId: string, sessionId: string, evidence: Json): void {
+		this.transaction("confirmResourceReturn", taskId, () => {
+			const task = this.requireTask(taskId);
+			const released = this.getOperation(taskId, "resource-return-override");
+			demand(task.attemptId === attemptId && task.sessionId === sessionId && task.result?.executionTerminal && (task.resultManifest || released), "RETURN_BINDING", "Exact settled collected attempt required");
+			const proof = evidence as any;
+			demand(proof?.attemptId === attemptId && proof.sessionId === sessionId && proof.manifestDigest === (task.resultManifest ? digest(task.resultManifest) : null) && ["absent", "terminal"].includes(proof.observed) && Number.isSafeInteger(proof.indexSeq) && proof.indexSeq >= 0, "RETURN_BINDING", "Exact fresh absence and custody binding required");
+			if (!released) this.cancellationOwnership(taskId);
+			if (this.getOperation(taskId, "resource-return-confirmed")) return;
+			if (released) {
+				const floor = (released.payload as any)?.freshListing?.indexSeq;
+				demand(!Number.isSafeInteger(floor) || proof.indexSeq > floor, "RETURN_STALE_LIST", "Observation not newer than the override's own listing");
+				const observed = { ...proof, afterOperatorRelease: true, overrideOperationId: released.id };
+				this.insertIntent(task, "resource-return-confirmed", observed);
+				this.audit("resource_return_confirmed", { attemptId, sessionId, evidence: observed, afterOperatorRelease: true, released: false }, taskId);
+				return;
+			}
+			this.insertIntent(task, "resource-return-confirmed", evidence);
+			this.audit("resource_return_confirmed", { attemptId, sessionId, evidence }, taskId);
+			if (task.held) {
+				task.held = false;
+				this.audit("released", { attemptId, reason: "resource_return_confirmed" }, taskId);
+				this.save(task);
+			}
+		});
+	}
+	/** Pure read for CLI and dashboard: returned only after a fresh listing showed the
+	 * session gone; an operator release without that observation is reported separately. */
+	resourceReturnStatus(taskId: string): ResourceReturnStatus | undefined {
+		const confirmed = this.getOperation(taskId, "resource-return-confirmed");
+		const released = this.getOperation(taskId, "resource-return-override");
+		if (confirmed) return { state: "returned", observedGone: true, observed: String((confirmed.payload as any)?.observed), afterOperatorRelease: Boolean(released) };
+		if (!released) return undefined;
+		const p = released.payload as any;
+		return { state: "released_by_operator_unconfirmed", observedGone: false, possiblyRunningOnNode: true, statement: OPERATOR_RELEASE_STATEMENT, operator: String(p.operator), reason: String(p.reason), nodeId: p.nodeId ?? this.task(taskId)?.nodeId ?? null, sessionId: p.sessionId ?? null, at: p.at ?? null };
+	}
 	getOperation(taskId: string, kind: string): OperationIntent | undefined {
 		text(kind);
 		const task = this.requireTask(taskId);
@@ -963,7 +1155,7 @@ export class FleetStore {
 				);
 				if (kind === "result-test") {
 					const manifest = task.resultManifest as any;
-					demand(claimOnly && task.result?.executionTerminal && !task.held && manifest?.status === "not_run" && Array.isArray(manifest.tests) && manifest.tests.length === 0, "NOT_TERMINAL", "Verification upgrade requires settled immutable unverified artifact");
+					demand(claimOnly && task.result?.executionTerminal && (!task.held || this.deferTerminalRelease) && manifest?.status === "not_run" && Array.isArray(manifest.tests) && manifest.tests.length === 0, "NOT_TERMINAL", "Verification upgrade requires settled immutable unverified artifact");
 					demand(!this.getOperation(taskId, "verify-test") && task.testReceipt === undefined, "TEST_UNKNOWN", "Original verifier already exists; never bypass its outcome");
 					object(payload);
 					demand(canonicalJson(payload) === canonicalJson(resultTestBinding(task, (payload as any).argv)), "VERIFICATION_CONFLICT", "Exact artifact and original execution binding required");
@@ -1664,7 +1856,7 @@ export class FleetStore {
 					? { settlement: observation.settlement }
 					: {}),
 			};
-			if (observation.terminal) {
+			if (observation.terminal && !this.deferTerminalRelease) {
 				task.held = false;
 				delete task.reason;
 				this.audit("released", { attemptId: task.attemptId }, taskId);
@@ -1888,7 +2080,7 @@ export class FleetStore {
 				task.phase === "failed" &&
 					result?.executionTerminal === true &&
 					result.settlement &&
-					!task.held,
+					(!task.held || this.deferTerminalRelease),
 				"LATE_RECEIPT_STATE",
 				"Late receipts are recorded only for receipt-less failed settlements",
 			);
@@ -1980,7 +2172,7 @@ export class FleetStore {
 				task.phase === "failed" &&
 					task.result?.executionTerminal === true &&
 					task.result.settlement &&
-					!task.held &&
+					(!task.held || this.deferTerminalRelease) &&
 					late?.status === "terminal_ok",
 				"LATE_RECEIPT_STATE",
 				"Only a recorded late terminal_ok receipt of a receipt-less failed settlement can be accepted",
