@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { NodeConfig, TaskInput, TaskRecord, Selection } from "./contracts";
 import type { AdmissionContext, ResourceSample, AdmissionPolicy } from "./admission";
 import { digest, selectNode, validateNode, validateTaskInput } from "./core";
-import { nodeOperation } from "./node";
+import { nodeOperation, answer, oneShot, type OperationProgress } from "./node";
 import { validateInputPackage } from "./inputs";
 import { StdioRpc } from "./rpc";
 import { isolatedGitEnvironment, run } from "./workspace";
@@ -114,37 +114,14 @@ async function workspaceProbe(node: NodeConfig, input: ReadinessInput, timeoutMs
 	const transport = node.workspaceTransport!;
 	const nonce = randomUUID();
 	const request = { action: "placement-preflight", nonce, nodeDigest: digest(node), input };
-	const child = Bun.spawn([transport.command, ...transport.args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-	let timedOut = false;
-	const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeoutMs);
-	const read = async (stream: ReadableStream<Uint8Array>) => {
-		const reader = stream.getReader();
-		const chunks: Uint8Array[] = [];
-		let size = 0;
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) return Buffer.concat(chunks).toString();
-			size += value.length;
-			if (size > 1024 * 1024) { child.kill(); throw new Error("probe_output_limit"); }
-			chunks.push(value);
-		}
-	};
-	try {
-		child.stdin.write(JSON.stringify(request));
-		child.stdin.end();
-		const [stdout, , exit] = await Promise.all([read(child.stdout), read(child.stderr), child.exited]);
-		if (timedOut || exit !== 0) throw new Error("workspace_probe_failed");
-		const response = JSON.parse(stdout);
-		if (response.ok !== true || response.value?.nonce !== nonce || response.value?.nodeDigest !== request.nodeDigest || response.value?.inputDigest !== digest(request.input) || response.value?.repoId !== input.repoId || response.value?.baseCommit !== input.baseCommit) throw new Error("workspace_probe_identity_mismatch");
-		for (const key of ["source", "workspace"]) {
-			const check = response.value[key];
-			if (!check || typeof check.ok !== "boolean" || typeof check.code !== "string" || !/^[a-z_]{1,128}$/.test(check.code) || typeof check.action !== "string" || check.action.length > 1024) throw new Error("invalid_workspace_probe");
-		}
-		return { source: response.value.source as ReadinessCheck, workspace: response.value.workspace as ReadinessCheck };
-	} finally {
-		clearTimeout(timer);
-		child.kill();
+	// Shared one-shot transport: its deadline fires on time even if descendants hold the pipes.
+	const value = await oneShot(transport.command, transport.args, request, timeoutMs);
+	if (value?.nonce !== nonce || value?.nodeDigest !== request.nodeDigest || value?.inputDigest !== digest(request.input) || value?.repoId !== input.repoId || value?.baseCommit !== input.baseCommit) throw new Error("workspace_probe_identity_mismatch");
+	for (const key of ["source", "workspace"]) {
+		const check = value[key];
+		if (!check || typeof check.ok !== "boolean" || typeof check.code !== "string" || !/^[a-z_]{1,128}$/.test(check.code) || typeof check.action !== "string" || check.action.length > 1024) throw new Error("invalid_workspace_probe");
 	}
+	return { source: value.source as ReadinessCheck, workspace: value.workspace as ReadinessCheck };
 }
 
 /** Live tools/list verifies Coordinator reachability/capabilities ONLY. No create, prompt or model call. */
@@ -256,7 +233,8 @@ export async function reservePlacement(store: PlacementStore, id: string, resour
 
 // Drop-in one-shot workspace helper: existing prepare/test/collect retain their real implementation.
 if (import.meta.main) {
-	try {
+	const progress: OperationProgress = { executed: false };
+	const { line, exitCode } = await answer(progress, async () => {
 		const config = process.argv[2];
 		if (!config) throw new Error("node_config_required");
 		const node: NodeConfig = await Bun.file(resolve(config)).json();
@@ -279,10 +257,10 @@ if (import.meta.main) {
 				if (typeof metadata.packageDigest !== "string" || !/^[a-f0-9]{64}$/.test(metadata.packageDigest) || !summary || Object.keys(summary).some(key => !["changedFiles", "objectCount", "authorizedObjectsAvailable"].includes(key)) || !Number.isSafeInteger(summary.changedFiles) || summary.changedFiles < 0 || summary.changedFiles > 1024 || !Number.isSafeInteger(summary.objectCount) || summary.objectCount < 0 || typeof summary.authorizedObjectsAvailable !== "boolean" || (summary.authorizedObjectsAvailable ? summary.objectCount < 1 : summary.objectCount !== 0)) throw new Error("probe_metadata_required");
 			}
 			value = { ...await probePlacementSource(node, request.input), nonce: request.nonce, nodeDigest: digest(node), inputDigest: digest(request.input), repoId: request.input.repoId, baseCommit: request.input.baseCommit };
-		} else value = await nodeOperation(node, request);
-		console.log(JSON.stringify({ ok: true, value }));
-	} catch {
-		console.log(JSON.stringify({ ok: false, error: "placement_operation_refused" }));
-		process.exitCode = 1;
-	}
+		} else value = await nodeOperation(node, request, progress);
+		// The placement probe is read-only; forwarded operations mark progress when they begin.
+		return JSON.stringify({ ok: true, value });
+	});
+	console.log(line);
+	process.exitCode = exitCode;
 }

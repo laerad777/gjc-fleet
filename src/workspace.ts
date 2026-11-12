@@ -54,28 +54,33 @@ export async function run(
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	const read = async (stream: ReadableStream<Uint8Array>) => {
-		const reader = stream.getReader();
+	const readers = [child.stdout.getReader(), child.stderr.getReader()];
+	const read = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
 		let size = 0;
 		const chunks: Uint8Array[] = [];
 		for (;;) {
 			const { done, value } = await reader.read();
 			if (done) break;
 			size += value.length;
-			if (size > maxBytes) {
-				child.kill();
-				throw new Error("command_output_limit");
-			}
+			if (size > maxBytes) throw new Error("command_output_limit");
 			chunks.push(value);
 		}
 		return Buffer.concat(chunks).toString("utf8");
 	};
-	const [stdout, stderr, exit] = await Promise.all([
-		read(child.stdout),
-		read(child.stderr),
-		child.exited,
-	]);
-	return { argv, exit, stdout, stderr };
+	try {
+		const [stdout, stderr, exit] = await Promise.all([
+			read(readers[0]!),
+			read(readers[1]!),
+			child.exited,
+		]);
+		return { argv, exit, stdout, stderr };
+	} catch (error) {
+		child.kill("SIGKILL");
+		// A locked reader over a pipe that still holds unread bytes keeps Bun's event loop alive on
+		// POSIX, so the calling process would never exit. Release both pipe ends explicitly.
+		for (const reader of readers) reader.cancel().catch(() => {});
+		throw error;
+	}
 }
 /** Per-invocation Git isolation; never edits system, user, or repository config. */
 export function isolatedGitEnvironment(
@@ -136,7 +141,7 @@ export interface WorkspaceIdentity {
 	baseCommit: string;
 	path: string;
 }
-export async function prepareWorkspace(input: {
+export interface PreparationInput {
 	taskId: string;
 	attemptId: string;
 	nodeId: string;
@@ -145,7 +150,26 @@ export async function prepareWorkspace(input: {
 	repo: string;
 	baseCommit: string;
 	workspaceRoot: string;
-}): Promise<WorkspaceIdentity> {
+}
+const checked = Symbol("checkedPreparation");
+/** A preparation that passed checkPreparation; `repo` is canonical. */
+export type CheckedPreparation = PreparationInput & { readonly [checked]: true };
+export async function prepareWorkspace(
+	input: PreparationInput,
+): Promise<WorkspaceIdentity> {
+	return materializeWorkspace(await checkPreparation(input));
+}
+/**
+ * Every check prepareWorkspace makes before its first effect, and nothing else. It reads only the
+ * request, the repository configuration and the committed tree of `baseCommit`: never the
+ * working tree, so ignored or untracked content of the source checkout (installed dependencies,
+ * symlinks, nested or linked checkouts) cannot change its outcome, exactly as it cannot change
+ * what preparation materializes. Read-only: Git runs with optional locks, hooks, fsmonitor and
+ * lazy fetch disabled and no directory is created.
+ */
+export async function checkPreparation(
+	input: PreparationInput,
+): Promise<CheckedPreparation> {
 	for (const id of [input.taskId, input.attemptId, input.nodeId])
 		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error("invalid_identity");
 	if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.baseCommit))
@@ -202,9 +226,19 @@ export async function prepareWorkspace(input: {
 				throw new Error("case_collision");
 			names.set(lower, prefix);
 		}
+		// A committed gitlink (submodule) is a nested repository preparation cannot materialize.
+		if (row.startsWith("160000 ")) throw new Error("nested_repository");
 		if (!row.startsWith("100644 ") && !row.startsWith("100755 "))
 			throw new Error("unsupported_tree_entry:" + name);
 	}
+	return { ...input, repo, [checked]: true };
+}
+/** The effectful half of prepareWorkspace; only accepts the result of checkPreparation. */
+export async function materializeWorkspace(
+	input: CheckedPreparation,
+): Promise<WorkspaceIdentity> {
+	if (input[checked] !== true) throw new Error("unchecked_preparation");
+	const repo = input.repo;
 	await mkdir(input.workspaceRoot, { recursive: true, mode: 0o700 });
 	const root = await realpath(input.workspaceRoot);
 	if (root !== resolve(input.workspaceRoot))

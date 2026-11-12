@@ -336,13 +336,13 @@ describe("real task-owned Git workspaces (not live GJC proof)", () => {
 				{ ...node, os: process.platform === "win32" ? "linux" : "win32" },
 				{ action: "collect", identity },
 			),
-		).rejects.toThrow("Configured node platform");
+		).rejects.toThrow("node_refused:identity_mismatch:identity");
 		await expect(
 			nodeOperation(
 				{ ...node, arch: process.arch === "arm64" ? "x64" : "arm64" },
 				{ action: "collect", identity },
 			),
-		).rejects.toThrow("Configured node platform");
+		).rejects.toThrow("node_refused:identity_mismatch:identity");
 		await writeFile(join(identity.path, "tracked.txt"), "changed tracked\n");
 		await writeFile(join(identity.path, "untracked.bin"), binary);
 		await unlink(join(identity.path, "deleted.txt"));

@@ -110,6 +110,16 @@ type DurationOutcome =
 	| "applied"
 	| "stale"
 	| "unknown";
+// Bounded node diagnostic vocabulary. node_refused = proven before_send; node_failed = unknown.
+const nodePairs =
+	"unsafe_path:unsafe_entry|nested_repository:git_entry|identity_mismatch:identity|root_denied:allowlist|workspace_missing:workspace|output_limit:bytes|timeout:deadline|git_failed:git_exit|invalid_request:request|internal:exception:[a-f0-9-]{36}";
+const nodeFailureCode = new RegExp(
+	`^(?:node_refused:(?:${nodePairs})|node_failed:(?:${nodePairs}|executed_reply_failed:reply:[a-f0-9-]{36}|refused:legacy_unspecified))$`,
+);
+function refusalCode(refusal: any): string {
+	return `node_refused:${refusal?.error}:${refusal?.detail}${refusal?.correlationId ? ":" + refusal.correlationId : ""}`;
+}
+const preparationReevaluationOutcomes = new Set(["still_refused", "unavailable"]);
 const resultValidationCodes = new Set([
 	"RESULT_BINDING",
 	"RESULT_DIGEST",
@@ -504,12 +514,13 @@ export class FleetStore {
 	}
 	recordResultValidationRejected(taskId: string, code: string): void {
 		demand(!this.readOnly, "READ_ONLY", "Store is read-only");
-		if (!resultValidationCodes.has(code)) return;
+		const nodeFailure = nodeFailureCode.test(code);
+		if (!resultValidationCodes.has(code) && !nodeFailure) return;
 		try {
 			this.transaction("resultValidation", taskId, () => {
 				this.audit(
-					"result_validation_rejected",
-					{ code, certainty: "local_validation" },
+					nodeFailure ? "node_operation_failure" : "result_validation_rejected",
+					{ code, certainty: nodeFailure ? (code.startsWith("node_refused:") ? "before_send" : "unknown") : "local_validation" },
 					taskId,
 				);
 			});
@@ -1122,6 +1133,128 @@ export class FleetStore {
 			return intent;
 		});
 	}
+	/**
+	 * The current attempt's prepare claim when it is a retained, proven before_send refusal: the
+	 * task is held in `dispatching` with no workspace, session, turn, cancel or terminal result,
+	 * and the attempt has exactly one operation, an unaltered prepare claim whose only receipt is a
+	 * bounded `before_send` node refusal. Anything else (including unknown, legacy or effectful
+	 * outcomes, archived or released tasks) is not a retained refusal.
+	 */
+	retainedPreparationRefusal(taskId: string): OperationIntent | undefined {
+		const task = this.requireTask(taskId);
+		if (
+			!task.attemptId ||
+			!task.held ||
+			task.phase !== "dispatching" ||
+			task.workspace ||
+			task.sessionId ||
+			task.turnId ||
+			task.result?.executionTerminal
+		)
+			return undefined;
+		const rows = this.db
+			.query<DataRow, [string, string]>(
+				"SELECT data FROM operations WHERE task_id=? AND attempt_id=?",
+			)
+			.all(taskId, task.attemptId);
+		if (rows.length !== 1 || this.getOperation(taskId, "cancel")) return undefined;
+		const intent: OperationIntent = JSON.parse(rows[0]!.data);
+		const refusal = (intent.receipt as any)?.nodeRefusal;
+		return intent.kind === "prepare" &&
+			intent.taskId === taskId &&
+			intent.attemptId === task.attemptId &&
+			intent.key === intent.id &&
+			intent.digest === digest(intent.payload) &&
+			Object.keys((intent.receipt ?? {}) as object).length === 1 &&
+			refusal?.ok === false &&
+			refusal.certainty === "before_send" &&
+			nodeFailureCode.test(refusalCode(refusal))
+			? intent
+			: undefined;
+	}
+	/**
+	 * Fresh-attempt transition for a proven before_send preparation refusal, used only after a new
+	 * side-effect-free preflight passed. The helper proved nothing ran, so the reservation is kept
+	 * and a fresh attempt id is admitted; the refused attempt's claim and receipt stay immutable.
+	 * Any other claim, workspace, session, unknown or cancelled state is never renewed.
+	 */
+	renewRefusedPreparation(taskId: string, operationId: string): TaskRecord {
+		return this.transaction("renewRefusedPreparation", taskId, () => {
+			text(operationId);
+			const task = this.requireTask(taskId);
+			this.mutableAttempt(task);
+			const rows = this.db
+				.query<DataRow, [string, string]>(
+					"SELECT data FROM operations WHERE task_id=? AND attempt_id=?",
+				)
+				.all(taskId, task.attemptId!);
+			// A concurrent start already renewed this attempt; the caller re-reads and claims normally.
+			if (!rows.some((row) => JSON.parse(row.data).id === operationId)) return task;
+			const intent = this.retainedPreparationRefusal(taskId);
+			demand(
+				intent?.id === operationId,
+				"PREPARATION_NOT_RENEWABLE",
+				"Only a lone, proven before_send preparation refusal can be renewed",
+			);
+			const code = refusalCode((intent!.receipt as any).nodeRefusal);
+			this.assertDispatchEnabled();
+			const previousAttemptId = task.attemptId!;
+			task.attemptId = randomUUID();
+			task.phase = "preparing";
+			delete task.reason;
+			this.audit(
+				"preparation_refusal_cleared",
+				{
+					previousAttemptId,
+					attemptId: task.attemptId,
+					operationId,
+					code,
+					certainty: "before_send",
+					preflight: "passed",
+				},
+				taskId,
+				task,
+			);
+			return this.save(task);
+		});
+	}
+	/**
+	 * Audit a re-evaluation that did not clear a retained refusal and record on the task why its held
+	 * attempt waits (`preparation_refusal_retained:<outcome>`); nothing is claimed or released.
+	 */
+	recordPreparationReevaluation(
+		taskId: string,
+		operationId: string,
+		outcome: "still_refused" | "unavailable",
+		code: string,
+	): void {
+		text(operationId);
+		demand(
+			preparationReevaluationOutcomes.has(outcome) &&
+				(nodeFailureCode.test(code) ||
+					["node_timeout", "node_transport_failed", "node_output_limit", "preflight_reply_invalid"].includes(code)),
+			"INVALID_INPUT",
+			"Bounded re-evaluation outcome required",
+		);
+		this.transaction("preparationReevaluation", taskId, () => {
+			this.audit(
+				"preparation_reevaluation",
+				{ operationId, outcome, code },
+				taskId,
+			);
+			const task = this.requireTask(taskId);
+			// Never overwrite another reason (for example cancel_requested) or touch a released task.
+			// Only the refused claim that was re-evaluated, still retained on the current attempt:
+			// a re-evaluation that lands after a concurrent renewal must not stamp the fresh attempt.
+			if (
+				this.retainedPreparationRefusal(taskId)?.id === operationId &&
+				(task.reason === undefined || task.reason.startsWith("preparation_refusal_retained:"))
+			) {
+				task.reason = `preparation_refusal_retained:${outcome}`;
+				this.save(task);
+			}
+		});
+	}
 	private operation(
 		taskId: string,
 		kind: string,
@@ -1554,7 +1687,9 @@ export class FleetStore {
 					"ARCHIVE_CONFLICT", "Archive identity differs from retained evidence or actor");
 				return task;
 			}
-			demand(["blocked_unknown", "cancel_unknown", "failed"].includes(task.phase),
+			// A retained before_send preparation refusal proved nothing ran on the node; archiving is
+			// its operator release route (the refused claim is never replayed).
+			demand(["blocked_unknown", "cancel_unknown", "failed"].includes(task.phase) || this.retainedPreparationRefusal(taskId),
 				"ARCHIVE_PHASE", "Only unknown or failed tasks may be archived");
 			const age = Date.now() - Date.parse(evidence.capturedAt);
 			const list = evidence.sessionList as any;

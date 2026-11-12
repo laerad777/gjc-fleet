@@ -2,7 +2,7 @@ export { FleetStore } from "./store";
 import { Fleet } from "./fleet";
 import type { TaskInput } from "./contracts";
 import type { AdmissionPolicy, ResourceSample } from "./admission";
-import { digest } from "./core";
+import { digest, FleetError } from "./core";
 import { preflightPlacement, type PreflightOptions } from "./placement-preflight";
 
 /** Public asynchronous admission: readiness never substitutes for resource reservation. */
@@ -45,7 +45,18 @@ export async function reconsiderQueue(
 		const ready = new Set(report.nodes.filter(node => node.ready).map(node => node.nodeId));
 		const task = store.reserveQueued(candidate.id, { samples: new Map([...samples].filter(([id]) => ready.has(id))) });
 		if (!task) continue;
-		const result = task.attemptId ? await fleet.start(task.id) : task;
+		let result = task;
+		if (task.attemptId) {
+			try {
+				result = await fleet.start(task.id);
+			} catch (error) {
+				// A proven before_send preparation refusal keeps this attempt held and retained; report it
+				// with the tasks already started in this pass and stop, as for blocked_unknown.
+				if (!(error instanceof FleetError && error.code.startsWith("node_refused:"))) throw error;
+				results.push(store.task(task.id)!);
+				break;
+			}
+		}
 		results.push(result);
 		if (result.phase === "blocked_unknown") break;
 	}

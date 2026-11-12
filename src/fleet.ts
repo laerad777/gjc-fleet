@@ -12,7 +12,7 @@ import {
 	validateTaskInput,
 } from "./core";
 import { StdioRpc, TransportError } from "./rpc";
-import { nodeOperation, oneShot } from "./node";
+import { nodeOperation, oneShot, NodeReplyError, PREFLIGHT_PASSED } from "./node";
 import { discoverOrdinary } from "./ordinary";
 import {
 	abortOwnedSession,
@@ -166,6 +166,7 @@ function transportCode(error: unknown, fallback: string): string {
 	// A tool refusal carries its bounded reason as "tool_refused:<code>".
 	// Collapsing that to the generic fallback hides the actual refusal.
 	const code = error instanceof TransportError ? error.code : "";
+	if (error instanceof NodeReplyError || ["node_timeout", "node_transport_failed", "node_output_limit"].includes(code)) return code;
 	return transportCodes.has(code) || /^tool_refused:[a-zA-Z0-9_:.-]{1,128}$/.test(code)
 		? code
 		: fallback;
@@ -401,6 +402,41 @@ export class Fleet {
 			throw error;
 		}
 	}
+	/**
+	 * Side-effect-free re-check of a retained before_send preparation refusal. Returns the error to
+	 * surface while the cause persists or cannot be re-checked (audited; the attempt stays held and
+	 * nothing is claimed), or undefined once the preflight passed.
+	 */
+	private async reevaluatePreparation(
+		task: TaskRecord,
+		refused: OperationIntent,
+	): Promise<FleetError | undefined> {
+		let code = "preflight_reply_invalid";
+		let outcome: "still_refused" | "unavailable" = "unavailable";
+		try {
+			const value = await this.node(task, {
+				action: "preflight",
+				input: refused.payload,
+			});
+			if (canonicalJson(value) === canonicalJson(PREFLIGHT_PASSED))
+				return undefined;
+		} catch (error) {
+			const observed = transportCode(error, "node_transport_failed");
+			code = /^node_/.test(observed) ? observed : "node_transport_failed";
+			// A helper without `preflight` refuses the unknown action as invalid_request. Unless the retained
+			// refusal was itself invalid_request, that is a protocol mismatch (unavailable), not the old cause.
+			const protocolMismatch =
+				error instanceof NodeReplyError &&
+				error.reply.error === "invalid_request" &&
+				(refused.receipt as any)?.nodeRefusal?.error !== "invalid_request";
+			if (error instanceof NodeReplyError && error.certainty === "before_send" && !protocolMismatch) {
+				outcome = "still_refused";
+				this.store.recordResultValidationRejected(task.id, code);
+			}
+		}
+		this.store.recordPreparationReevaluation(task.id, refused.id, outcome, code);
+		return new FleetError(code, code);
+	}
 	async start(id: string): Promise<TaskRecord> {
 		let task = this.task(id);
 		validateTaskInput(task.input);
@@ -412,10 +448,22 @@ export class Fleet {
 		)
 			return task;
 		let failureContext: FailureContext | undefined;
+		let retainedRefusal: FleetError | undefined;
 		try {
 			this.store.assertDispatchEnabled();
 			if (!task.workspace) {
 				this.requireWorkspaceRoute(task);
+				// Only a held, still-retained proven before_send refusal of the current attempt is
+				// re-evaluated. Archived, released, unknown or otherwise changed tasks take the base
+				// path, which never dispatches for them; no preflight reaches their node.
+				const refused = this.store.retainedPreparationRefusal(id);
+				if (refused) {
+					// The helper proved this preparation ran nothing. Re-run only its side-effect-free
+					// preflight; the refused claim itself is never replayed.
+					const outcome = await this.reevaluatePreparation(task, refused);
+					if (outcome) throw (retainedRefusal = outcome);
+					task = this.store.renewRefusedPreparation(id, refused.id);
+				}
 				const input = {
 					taskId: id,
 					attemptId: task.attemptId!,
@@ -619,6 +667,14 @@ export class Fleet {
 		} catch (error) {
 			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED")
 				throw error;
+			// Nothing effectful was dispatched while re-evaluating; the original attempt stays held.
+			if (error === retainedRefusal) throw error;
+			if (error instanceof NodeReplyError && error.certainty === "before_send") {
+				if (failureContext?.operationKind === "prepare" && failureContext.operationId)
+					this.store.recordOperationReceipt(id, "prepare", failureContext.operationId, { nodeRefusal: error.reply } as any);
+				this.store.recordResultValidationRejected(id, error.code);
+				throw new FleetError(error.code, error.code);
+			}
 			return this.store.markUnknown(
 				id,
 				error instanceof TransportError
@@ -1218,7 +1274,7 @@ export class Fleet {
 			demand(testArgv === undefined || (Array.isArray(testArgv) && testArgv.length > 0 && typeof testArgv[0] === "string" && testArgv[0].length > 0 && testArgv.every(arg => typeof arg === "string" && !arg.includes("\0"))), "INVALID_INPUT", "Explicit verifier argv required");
 			return await this.resultValue(id, testArgv === undefined ? undefined : [...testArgv]);
 		} catch (error) {
-			if (error instanceof FleetError) {
+			if (error instanceof FleetError || error instanceof NodeReplyError) {
 				try {
 					this.store.recordResultValidationRejected(id, error.code);
 				} catch {

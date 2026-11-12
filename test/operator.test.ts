@@ -1225,8 +1225,9 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 			'import {appendFileSync} from "node:fs";appendFileSync("counter.txt","once\\n");console.log("retained test response")',
 		];
 		await expect(fleet.result(task.id, argv)).rejects.toThrow(
-			"excluded_result",
+			"node_failed:unsafe_path:unsafe_entry",
 		);
+		expect(JSON.stringify(store.events(task.id).filter(event => event.kind === "node_operation_failure"))).toContain("node_failed:unsafe_path:unsafe_entry");
 		expect((store.task(task.id)?.testReceipt as any).stdout).toBe(
 			"retained test response\n",
 		);
