@@ -110,6 +110,8 @@ export interface DashboardTask {
 	held: boolean;
 	executionTerminal: boolean;
 	reason?: string;
+	archivedFrom?: TaskRecord["archivedFrom"];
+	archivedAt?: string;
 	resultStatus?: string;
 	verified?: boolean;
 	sessionId?: string;
@@ -180,6 +182,7 @@ export interface DashboardState {
 	gjcRuntime: GjcRuntimeStatus;
 	nodes: DashboardNode[];
 	tasks: DashboardTask[];
+	archivedTasks: DashboardTask[];
 }
 
 /** One SSH connection per destination at a time; parallel logins to one host get refused. */
@@ -632,6 +635,8 @@ function projectTask(task: TaskRecord, events: AuditEvent[]): DashboardTask {
 		held: task.held,
 		executionTerminal: task.result?.executionTerminal === true,
 		reason: task.reason,
+		archivedFrom: task.archivedFrom,
+		archivedAt: task.archivedAt,
 		resultStatus: task.result?.status,
 		verified: task.result?.verified,
 		sessionId: task.sessionId,
@@ -657,6 +662,8 @@ export function getDashboardState(
 	const allNodes = store.nodes();
 	const projected = allTasks.map((task) => projectTask(task, store.events(task.id)));
 	projected.sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""));
+	const visible = projected.filter((task) => task.phase !== "archived");
+	const archived = projected.filter((task) => task.phase === "archived");
 
 	const sessionOwner = new Map<string, DashboardTask>();
 	for (const task of projected) if (task.sessionId) sessionOwner.set(task.sessionId, task);
@@ -743,8 +750,8 @@ export function getDashboardState(
 			stages: PIPELINE_STAGES.map((stage, index) => ({
 				key: stage.key,
 				label: stage.label,
-				inFlight: projected.filter((t) => !terminal(t) && t.stageIndex === index).length,
-				reached: projected.filter((t) => t.stages[index] !== null).length,
+				inFlight: visible.filter((t) => !terminal(t) && t.stageIndex === index).length,
+				reached: visible.filter((t) => t.stages[index] !== null).length,
 			})),
 			outcome: {
 				succeeded: count(["succeeded"]),
@@ -756,7 +763,8 @@ export function getDashboardState(
 		},
 		gjcRuntime: gjcStatus ?? { installed: false, lastCheckedAt: new Date().toISOString() },
 		nodes,
-		tasks: projected.slice(0, TASK_LIMIT),
+		tasks: visible.slice(0, TASK_LIMIT),
+		archivedTasks: archived,
 	};
 }
 

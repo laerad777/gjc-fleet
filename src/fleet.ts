@@ -1,4 +1,4 @@
-import type { NodeConfig, TaskInput, TaskRecord, OperationIntent, Json } from "./contracts";
+import type { ArchiveEvidence, NodeConfig, TaskInput, TaskRecord, OperationIntent, Json } from "./contracts";
 import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
 import { FleetStore, resultTestBinding, type FailureContext } from "./store";
 import {
@@ -199,7 +199,70 @@ export function retainedResult(task: TaskRecord, testArgv: string[], resultTest?
 	demand(manifest.tests.some(test => canonicalJson(test.argv) === canonicalJson(testArgv)), "VERIFICATION_CONFLICT", "Cached result does not verify the newly requested command");
 	return manifest;
 }
+const archiveObservations = new WeakMap<object, { store: FleetStore; taskDigest: string; evidence: any }>();
+/** Consume only: callers cannot mint observations, replay them, or move them between tasks/stores. */
+export function consumeArchiveObservation(token: object, store: FleetStore, task: TaskRecord): any {
+	const observation = archiveObservations.get(token);
+	archiveObservations.delete(token);
+	demand(observation?.store === store && observation.taskDigest === digest(task), "ARCHIVE_AUTHORITY", "Trusted Fleet archive observation required");
+	return observation.evidence;
+}
 export class Fleet {
+	async archive(id: string, request: ArchiveEvidence = {}, actor = "operator"): Promise<TaskRecord> {
+		request = JSON.parse(canonicalJson(request));
+		const task = this.store.task(id);
+		demand(task, "TASK_NOT_FOUND", "Unknown task");
+		demand(typeof task.nodeId === "string" && task.nodeId.trim().length > 0, "ARCHIVE_NODE", "Present original nodeId required");
+		const node = this.store.nodes().find(node => node.id === task.nodeId);
+		const override = request.operatorOverride;
+		if (request.noSessionConfirmation) demand(["never_started", "create_outcome_unknown_operator_confirmed"].includes(request.noSessionConfirmation.kind) && typeof request.noSessionConfirmation.reason === "string" && request.noSessionConfirmation.reason.trim().length > 0, "ARCHIVE_OVERRIDE", "Explicit no-session classification and audited reason required");
+		if (override) demand(["never_started", "create_outcome_unknown_operator_confirmed", "node_retired"].includes(override.kind) && typeof override.reason === "string" && override.reason.trim().length > 0, "ARCHIVE_OVERRIDE", "Explicit operator classification and audited reason required");
+		const capturedAt = new Date().toISOString();
+		let command: string[] = [], raw = "", sessionList: any;
+		if (!node) {
+			demand(override?.kind === "node_retired", "ARCHIVE_NODE", "Missing registry node requires explicit audited node_retired override");
+		} else {
+			demand(override?.kind !== "node_retired", "ARCHIVE_NODE", "node_retired requires a missing registry node");
+			const transport = task.nodeSnapshot?.sdkTransport;
+			demand(transport && task.nodeSnapshot?.id === task.nodeId, "ARCHIVE_NODE", "Recorded original node SDK transport required");
+			const args = ["sdk", "session", "list", "--scope", "all", "--json"];
+			command = [transport.command, ...transport.args, ...args];
+			if (transport.command === "ssh") {
+				const remote = transport.args.at(-1) ?? "";
+				let guarded: string;
+				if (task.nodeSnapshot.os === "win32") {
+					demand(/^cmd\.exe \/c /i.test(remote), "ARCHIVE_TRANSPORT", "Cannot disable remote broker autostart");
+					guarded = `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(/^cmd\.exe \/c /i, "") } ${args.join(" ")}"`;
+				} else guarded = `env GJC_SDK_BROKER_AUTOSTART=0 ${remote} ${args.join(" ")}`;
+				command = ["ssh", ...transport.args.slice(0, -1), guarded];
+			}
+			const child = Bun.spawn(command, { env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" }, stdout: "pipe", stderr: "pipe" });
+			const timer = setTimeout(() => child.kill(), 15000);
+			async function bounded(stream: ReadableStream<Uint8Array>, limit: number): Promise<string> {
+				const reader = stream.getReader(), parts: Uint8Array[] = [];
+				let size = 0;
+				try {
+					for (;;) {
+						const {done, value} = await reader.read();
+						if (done) return Buffer.concat(parts).toString();
+						size += value.byteLength;
+						demand(size <= limit, "ARCHIVE_OUTPUT_LIMIT", "Original node session query exceeded output limit");
+						parts.push(value);
+					}
+				} catch (error) { child.kill(); throw error; }
+				finally { reader.releaseLock(); }
+			}
+			try {
+				const outputs = await Promise.all([bounded(child.stdout, 8 * 1024 * 1024), bounded(child.stderr, 1024 * 1024), child.exited]);
+				demand(outputs[2] === 0, "ARCHIVE_QUERY", "Original node session query failed");
+				raw = outputs[0];
+				sessionList = JSON.parse(raw);
+			} finally { clearTimeout(timer); }
+		}
+		const token = {};
+		archiveObservations.set(token, { store: this.store, taskDigest: digest(task), evidence: { capturedAt, nodeId: task.nodeId, command, rawResponseDigest: sha256(raw), sessionList, request } });
+		return this.store.archive(id, token, actor);
+	}
 	private readonly approvalBackends = new Map<string, TaskApprovalBackend>();
 	private readonly approvalChannels = new Map<string, TaskApprovalChannel>();
 	private readonly localNodeId?: string;

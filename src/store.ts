@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { consumeArchiveObservation } from "./fleet";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	chmodSync,
@@ -242,7 +243,7 @@ export class FleetStore {
 				.query<{ user_version: number }, []>("PRAGMA user_version")
 				.get()!.user_version;
 			demand(
-				version === 1 || (!this.readOnly && version === 0),
+				version === 2 || version === 1 || (!this.readOnly && version === 0),
 				"SCHEMA_VERSION",
 				"Unsupported database schemaVersion",
 			);
@@ -264,7 +265,7 @@ export class FleetStore {
 				"Refusing an unrelated database",
 			);
 			if (this.readOnly) {
-				this.validateMetadata();
+				this.validateMetadata(version);
 				return;
 			}
 			chmodSync(dbPath, 0o600);
@@ -272,21 +273,30 @@ export class FleetStore {
 				"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",
 			);
 			try {
+				if (version === 1) {
+					this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v1;
+					CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=2), global_cap INTEGER NOT NULL CHECK(global_cap>0));
+					INSERT INTO fleet_meta SELECT id,2,global_cap FROM fleet_meta_v1;
+					DROP TABLE fleet_meta_v1;`);
+				}
 				this.db.exec(`
-          CREATE TABLE IF NOT EXISTS fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=1), global_cap INTEGER NOT NULL CHECK(global_cap>0));
+          CREATE TABLE IF NOT EXISTS fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=2), global_cap INTEGER NOT NULL CHECK(global_cap>0));
           CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, data TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, caller TEXT NOT NULL, request_key TEXT NOT NULL, input_digest TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(caller,request_key));
           CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), attempt_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(attempt_id,kind));
           CREATE TABLE IF NOT EXISTS receipts (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), data TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS audit (sequence INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS audit_global_kind ON audit(kind) WHERE task_id IS NULL;
+          CREATE TRIGGER IF NOT EXISTS archived_phase_fence BEFORE UPDATE OF data ON tasks
+          WHEN json_extract(OLD.data,'$.phase')='archived' AND json_extract(NEW.data,'$.phase') IS NOT 'archived'
+          BEGIN SELECT RAISE(ABORT,'Archived phase is immutable'); END;
         `);
 				this.db
-					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,1,?)")
+					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)")
 					.run(globalCap);
 				this.validateMetadata();
 				this.db.exec(
-					"PRAGMA application_id=1195789396; PRAGMA user_version=1; COMMIT;",
+					"PRAGMA application_id=1195789396; PRAGMA user_version=2; COMMIT;",
 				);
 			} catch (error) {
 				try {
@@ -304,14 +314,14 @@ export class FleetStore {
 		for (const file of [path, `${path}-wal`, `${path}-shm`])
 			if (existsSync(file)) chmodSync(file, 0o600);
 	}
-	private validateMetadata(): void {
+	private validateMetadata(expectedVersion = 2): void {
 		const meta = this.db
 			.query<{ schema_version: number; global_cap: number }, []>(
 				"SELECT schema_version,global_cap FROM fleet_meta WHERE id=1",
 			)
 			.get();
 		demand(
-			meta?.schema_version === 1 && meta.global_cap === this.globalCap,
+			meta?.schema_version === expectedVersion && meta.global_cap === this.globalCap,
 			"SCHEMA_VERSION",
 			"Database schemaVersion or global cap differs from configuration",
 		);
@@ -776,6 +786,7 @@ export class FleetStore {
 			const result = this.transaction("reserve", taskId, () => {
 				const task = this.requireTask(taskId);
 				if (eligible && !eligible(task)) return task;
+				demand(task.phase !== "archived", "ARCHIVED_TASK", "Archived tasks cannot be reserved");
 				if (task.attemptId) return task;
 				this.assertDispatchEnabled();
 				const origin = this.enqueueOrigins.get(taskId);
@@ -1269,6 +1280,7 @@ export class FleetStore {
 	finishCancellation(taskId: string, closeReceipt: Json): TaskRecord {
 		return this.transaction("finishCancellation", taskId, () => {
 			const task = this.requireTask(taskId);
+			if (task.phase === "archived") return task;
 			const receipt = closeReceipt as any;
 			const close = this.getOperation(taskId, "cancel-close");
 			const original = this.authority(task).payload as any;
@@ -1334,6 +1346,59 @@ export class FleetStore {
 				{ reason, failure: this.failureAttributes(context) },
 				taskId,
 			);
+			return this.save(task);
+		});
+	}
+	archive(taskId: string, token: object, actor = "operator"): TaskRecord {
+		return this.transaction("archive", taskId, () => {
+			const task = this.requireTask(taskId);
+			text(actor);
+			const evidence = consumeArchiveObservation(token, this, task);
+			const evidenceDigest = digest({nodeId: evidence.nodeId, request: evidence.request});
+			if (task.phase === "archived") {
+				demand(task.archiveEvidenceDigest === evidenceDigest && task.archiveActor === actor,
+					"ARCHIVE_CONFLICT", "Archive identity differs from retained evidence or actor");
+				return task;
+			}
+			demand(["blocked_unknown", "cancel_unknown", "failed"].includes(task.phase),
+				"ARCHIVE_PHASE", "Only unknown or failed tasks may be archived");
+			const age = Date.now() - Date.parse(evidence.capturedAt);
+			const list = evidence.sessionList as any;
+			demand(typeof task.nodeId === "string" && task.nodeId.trim().length > 0 && evidence.nodeId === task.nodeId, "ARCHIVE_NODE", "Present equal nodeId required");
+			const retired = evidence.request.operatorOverride?.kind === "node_retired";
+			demand(Number.isFinite(age) && age >= 0 && age <= 300000 && (retired || (
+				list?.ok === true && list.result?.version === 2 && list.result.source === "broker" &&
+				list.result.scope === "all" && list.result.selection?.scope === "all" &&
+				Array.isArray(list.result.sessions) && Array.isArray(list.result.warnings) &&
+				list.result.warnings.length === 0 && list.result.truncated !== true && list.result.hasMore !== true &&
+				list.result.partial !== true && list.result.complete !== false && !list.result.nextCursor)),
+				"ARCHIVE_EVIDENCE", "Fresh complete all-scope broker session-list evidence for the task node required");
+			const workspace = task.workspace as any;
+			if (!task.sessionId && this.getOperation(taskId, "create")?.receipt === undefined) {
+				const confirmation = evidence.request.noSessionConfirmation ?? evidence.request.operatorOverride;
+				demand(["never_started", "create_outcome_unknown_operator_confirmed"].includes(confirmation?.kind), "ARCHIVE_CREATE_UNKNOWN", "No session or create outcome requires explicit operator classification and reason");
+			}
+			for (const session of list?.result?.sessions ?? []) {
+				demand(session && typeof session.sessionId === "string" && session.sessionId.length > 0 &&
+					typeof session.live === "boolean" && session.locator &&
+					typeof session.locator.cwd === "string" && typeof session.locator.worktreeRoot === "string",
+					"ARCHIVE_EVIDENCE", "Incomplete session identity or liveness");
+				const paths = [session.cwd, ...Object.values(session.locator)].filter((path): path is string => typeof path === "string");
+				const matches = session.sessionId === task.sessionId || session.taskId === task.id ||
+					(task.attemptId && session.attemptId === task.attemptId) || paths.some((path: string) =>
+						path === workspace?.path || path.includes(task.id) || (!!task.attemptId && path.includes(task.attemptId)));
+				demand(!(matches && session.live), "ARCHIVE_LIVE_SESSION", "Original task or attempt session is still live");
+			}
+			task.archivedFrom = { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}),
+				...(task.result !== undefined ? { result: task.result } : {}) };
+			task.archivedAt = new Date().toISOString();
+			task.archiveActor = actor;
+			task.archiveEvidenceDigest = evidenceDigest;
+			task.phase = "archived";
+			if (task.held) this.audit("released", { attemptId: task.attemptId ?? null, cause: "archived" }, taskId);
+			task.held = false;
+			this.audit("archived", { archivedFrom: task.archivedFrom as unknown as Json,
+				archivedAt: task.archivedAt, actor, evidenceDigest, observation: {nodeId: evidence.nodeId, capturedAt: evidence.capturedAt, command: evidence.command, rawResponseDigest: evidence.rawResponseDigest}, request: evidence.request }, taskId);
 			return this.save(task);
 		});
 	}
@@ -1517,6 +1582,7 @@ export class FleetStore {
 				},
 				taskId,
 			);
+			if (task.phase === "archived") return task;
 			if (this.getOperation(taskId, "cancel")) {
 				// Retain native late evidence, but cancellation owns retirement and release.
 				if (observation.terminal && !task.result?.executionTerminal)
@@ -1629,6 +1695,7 @@ export class FleetStore {
 			() => {
 				text(reason);
 				const task = this.requireTask(taskId);
+				if (task.phase === "archived") return task;
 				if (pollSequence !== undefined) {
 					demand(
 						Number.isSafeInteger(pollSequence) &&

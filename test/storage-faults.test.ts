@@ -386,11 +386,11 @@ test("constructor preserves native CHECK auto-abort error identity and closes th
 			const describe = (error) => error ? { name: error.name, code: error.code, errno: error.errno, native: error instanceof SQLiteError } : null;
 			try {
 				Database.prototype.query = function(sql, ...args) {
-					if (hits === 0 && sql === "INSERT OR IGNORE INTO fleet_meta VALUES (1,1,?)") {
+					if (hits === 0 && sql === "INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)") {
 						hits++;
 						faultDatabase = this;
 						try {
-							originalQuery.call(this, "INSERT OR ROLLBACK INTO fleet_meta VALUES (0,1,2)").run();
+							originalQuery.call(this, "INSERT OR ROLLBACK INTO fleet_meta VALUES (0,2,2)").run();
 						} catch (error) {
 							primary = error;
 							inTransactionAtFault = this.inTransaction;

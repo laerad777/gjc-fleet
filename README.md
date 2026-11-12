@@ -21,6 +21,16 @@ bun run build
 
 ## 먼저 기존 노드 상태 확인
 
+### 불명·실패 작업을 활성 화면에서 보관 이력으로 이동
+
+`bun src/cli.ts --db /absolute/own/fleet.sqlite task archive TASK_ID [--notes /absolute/notes.json]`은 `blocked_unknown`, `cancel_unknown`, `failed`만 `archived`로 전환합니다. 실행을 취소하거나 세션을 종료하지 않습니다. 작업·결과·작업 의도·감사 기록을 삭제하지 않고 `archivedFrom`에 원래 상태·사유·결과를 보존하며, 보유 예약만 해제합니다. 활성 목록과 파이프라인 집계에서는 빠지고 대시보드의 접힌 보관 이력에서 확인할 수 있습니다.
+
+API는 `await new Fleet(store).archive(id, {notes?, operatorOverride?, noSessionConfirmation?}, actor = "operator")`입니다. Fleet가 보관 시점에 작업의 기록된 `nodeSnapshot.sdkTransport`로 `sdk session list --scope all --json`을 직접 조회하며 로컬·SSH 원격 broker 자동시작을 차단합니다. 노드 레지스트리의 현재 transport로 대체하지 않습니다. 제출한 JSON·시각·목록은 조회 권한 증거가 아니며 notes는 감사용 주석일 뿐입니다. `store.archive` 직접 호출에는 Fleet 내부 일회용 권한이 필요하므로 공개 증거 JSON은 거절됩니다. 성공한 전체 broker 목록, 명시적인 live/locator, Fleet 측 조회 시작 시각 기준 5분 이내를 요구합니다. 살아 있는 원래 sessionId나 작업/시도 ID locator가 있으면 거절합니다. 감사 이벤트는 노드 ID, 실제 명령, 원본 응답 SHA256, Fleet 시각, actor, 주석과 예외 사유를 보존합니다. 같은 요청·actor 재호출은 재조회하지만 중복 이벤트를 만들지 않습니다. 조회는 15초 timeout, stdout 8 MiB와 stderr 1 MiB 상한을 초과하면 거절합니다.
+
+퇴역 노드에 sessionId/create receipt도 없으면 `node_retired`만으로 충분하지 않습니다. 별도로 `--no-session-confirmation never_started --no-session-reason '미생성 확인 근거'` 또는 `--no-session-confirmation create_outcome_unknown_operator_confirmed --no-session-reason '생성 결과 불명 확인 근거'`가 필요합니다. API의 `noSessionConfirmation`은 `{kind, reason}` 형태이며 두 사유를 모두 감사 이력에 남깁니다.
+
+sessionId도 create 결과 receipt도 없으면 `--operator-override never_started --reason '실행하지 않았음을 확인한 근거'` 또는 `--operator-override create_outcome_unknown_operator_confirmed --reason '생성 결과 불명에 대한 운영자 확인 근거'`를 명시해야 합니다. 등록 노드가 없으면 자동 허용하지 않으며 `--operator-override node_retired --reason '노드 퇴역 확인 근거'` 경로만 허용합니다. 이 퇴역 예외는 원격 조회가 불가능하다는 운영자 책임의 행정 판단이지 세션 부재의 기술적 증명이 아닙니다. 어떤 경로에서도 작업의 비어 있지 않은 원래 nodeId가 필수입니다. schema/user_version 2로 구 writer 재열기를 차단하고 archived phase 변경 trigger로 이미 열린 구 writer의 상태 복귀도 차단합니다. 구 schema 1 DB의 첫 쓰기 열기는 트랜잭션으로 metadata만 이관하며 기존 이력은 유지합니다. 신뢰 경계는 등록된 SDK 실행 파일/SSH와 운영자 권한이며 악의적인 transport 자체나 DB 직접 변조는 방어 대상이 아닙니다.
+
 ```sh
 gjc --version
 gjc sdk diagnostics broker --json --timeout-ms 3000

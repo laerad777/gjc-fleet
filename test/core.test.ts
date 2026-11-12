@@ -656,7 +656,7 @@ test("durable database uses WAL, schema checks and POSIX private file modes", ()
 	expect(
 		(db.query("PRAGMA user_version").get() as { user_version: number })
 			.user_version,
-	).toBe(1);
+	).toBe(2);
 	db.close();
 	// Windows inherited-DACL privacy is outside this POSIX mode-bit assertion's scope.
 	if (process.platform !== "win32")
@@ -664,7 +664,7 @@ test("durable database uses WAL, schema checks and POSIX private file modes", ()
 	expect(() => open(path, 3)).toThrow("global cap");
 	const badPath = dbPath();
 	const bad = new Database(badPath, { create: true });
-	bad.exec("PRAGMA user_version=2");
+	bad.exec("PRAGMA user_version=3");
 	bad.close();
 	expect(() => open(badPath)).toThrow("schemaVersion");
 	const linkPath = join(directories[0], "link.sqlite");

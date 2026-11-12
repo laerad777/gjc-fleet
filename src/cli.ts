@@ -30,6 +30,9 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   rollback                      permanently suppress local new admissions/effect claims
   cancel TASK_ID                exact fresh exclusively owned ephemeral session abort and close
   stop TASK_ID                  supported close of a proven settled owned session
+  task archive ID [--notes FILE] [--operator-override KIND --reason TEXT]
+                  [--no-session-confirmation KIND --no-session-reason TEXT]
+                                query original node and archive failed/unknown task
   ui [--port PORT] [--host IP] [--no-probe]
                                 serve single-hub web dashboard (default: 127.0.0.1:8080);
                                 --no-probe skips live SSH/GJC node measurement
@@ -266,6 +269,24 @@ export async function cli(argv: string[]): Promise<number> {
 					{ localNodeId, limit: second === undefined ? 10 : Number(second) })).map(summary);
 				break;
 			}
+			case "task":
+				if (first !== "archive" || !second) throw new Error("usage_task_archive_ID");
+				{
+					const options: Record<string, string> = {};
+					for (let i = 3; i < args.length; i += 2) {
+						const flag = args[i]!;
+						if (!["--notes", "--operator-override", "--reason", "--no-session-confirmation", "--no-session-reason"].includes(flag) || !args[i+1] || options[flag]) throw new Error("invalid_archive_option");
+						options[flag] = args[i+1]!;
+					}
+					if (!!options["--operator-override"] !== !!options["--reason"]) throw new Error("archive_override_requires_reason");
+					if (!!options["--no-session-confirmation"] !== !!options["--no-session-reason"]) throw new Error("archive_confirmation_requires_reason");
+					value = summary(await fleet.archive(second, {
+						...(options["--notes"] ? {notes: await json(options["--notes"])} : {}),
+						...(options["--no-session-confirmation"] ? {noSessionConfirmation: {kind: options["--no-session-confirmation"] as any, reason: options["--no-session-reason"]!}} : {}),
+						...(options["--operator-override"] ? {operatorOverride: {kind: options["--operator-override"] as any, reason: options["--reason"]!}} : {}),
+					}));
+				}
+				break;
 			case "node":
 				if (first === "add") {
 					store.putNode(await json(second));
@@ -411,7 +432,7 @@ export async function cli(argv: string[]): Promise<number> {
 							...stateObj,
 						}));
 					}
-					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown"].includes(task.phase);
+					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown", "archived"].includes(task.phase);
 					if (terminal) break;
 					await new Promise((r) => setTimeout(r, interval));
 				}

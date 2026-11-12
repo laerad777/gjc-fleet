@@ -425,7 +425,9 @@ describe("explicit compatible local read-only observation", () => {
 	test("unrelated, unsupported, uninitialized and cap-mismatched databases fail without repair", async () => {
 		for (const kind of [
 			"unrelated",
-			"schema2",
+			"schema3",
+			"version2-meta1",
+			"version1-meta2",
 			"uninitialized",
 			"cap",
 			"appid",
@@ -439,7 +441,7 @@ describe("explicit compatible local read-only observation", () => {
 				db.exec("PRAGMA journal_mode=DELETE");
 				if (kind !== "uninitialized") {
 					db.exec(
-						`PRAGMA application_id=${kind === "appid" || kind === "unrelated" ? 42 : 0x47464c54}; PRAGMA user_version=${kind === "schema2" ? 2 : 1};`,
+						`PRAGMA application_id=${kind === "appid" || kind === "unrelated" ? 42 : 0x47464c54}; PRAGMA user_version=${kind === "schema3" ? 3 : kind === "version2-meta1" ? 2 : 1};`,
 					);
 					if (kind !== "missing-meta") {
 						db.exec(
@@ -447,7 +449,7 @@ describe("explicit compatible local read-only observation", () => {
 						);
 						if (kind !== "empty-meta")
 							db.exec(
-								`INSERT INTO fleet_meta VALUES(1,1,${kind === "cap" ? 3 : 2})`,
+								`INSERT INTO fleet_meta VALUES(1,${kind === "version1-meta2" ? 2 : 1},${kind === "cap" ? 3 : 2})`,
 							);
 					}
 				}

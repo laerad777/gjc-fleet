@@ -123,6 +123,7 @@ function state(tasks: DashboardTask[]): DashboardState {
 			exclusions: {}, probe: null, resources: null,
 		}],
 		tasks,
+		archivedTasks: [],
 	};
 }
 

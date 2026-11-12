@@ -367,7 +367,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		return h;
 	}
 	function taskHtml(t,i){
-		var p=PHASE[t.phase]||['info',t.phase],t0=t.submittedAt?Date.parse(t.submittedAt):0;
+		var p=t.phase==='archived'?['mute','보관됨']:(PHASE[t.phase]||['info',t.phase]),t0=t.submittedAt?Date.parse(t.submittedAt):0;
 		if(t.phase==='completed_unverified'&&!t.executionTerminal)p=['warn','종료 미확인 · 실행 슬롯 유지'];
 		var total=t0&&t.lastEventAt?dur(Date.parse(t.lastEventAt)-t0):'';
 		var labels=STAGES.map(function(l,k){var at=t.stages[k];return '<span class="'+(at?'hit':'')+'">'+l+(at&&t0?'<br>+'+dur(Date.parse(at)-t0):'')+'</span>'}).join('');
@@ -382,6 +382,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		var ids='<dt>키</dt><dd>'+esc(t.key)+'</dd><dt>작업</dt><dd class="mono">'+esc(t.id)+'</dd><dt>요청자</dt><dd>'+esc(t.caller)+'</dd>'+
 			(t.sessionId?'<dt>세션</dt><dd class="mono">'+esc(t.sessionId)+'</dd>':'')+(t.turnId?'<dt>턴</dt><dd class="mono">'+esc(t.turnId)+'</dd>':'')+
 			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:esc(t.resultStatus)+' · 미검증')+'</dd>':'')+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'');
+		if(t.archivedFrom)ids+='<dt>보관 전 상태</dt><dd>'+esc(t.archivedFrom.phase)+'</dd><dt>원래 사유</dt><dd>'+esc(t.archivedFrom.reason||'없음')+'</dd>';
 		var tl=t.timeline.map(function(e){
 			var cls=KEYKIND[e.kind]?'key':e.kind==='blocked'?'bad':'';
 			return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(e.count>1?' ×'+e.count:'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
@@ -399,11 +400,12 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		return '<button class="fold'+(folds[name]?' open':'')+'" data-fold="'+name+'"><span>'+label+'</span><span class="caret"></span></button><div class="folded"><div>'+inner+'</div></div>';
 	}
 	function isDone(t){return !(t.phase==='completed_unverified'&&!t.executionTerminal)&&!RUN[t.phase]&&t.phase!=='queued'&&t.phase!=='approval_required'}
-	function tasksHtml(tasks){
-		if(!tasks.length)return '<div class="empty">이 허브 DB에는 아직 접수된 작업이 없습니다</div>';
+	function tasksHtml(tasks,archived){
+		if(!tasks.length&&!archived.length)return '<div class="empty">이 허브 DB에는 아직 접수된 작업이 없습니다</div>';
 		var live=tasks.filter(function(t){return !isDone(t)}),done=tasks.filter(isDone);
 		var h=live.length?live.map(taskHtml).join(''):'<div class="empty">진행 중인 작업이 없습니다</div>';
 		if(done.length)h+=fold('tasks','결과 / 상태 확인 작업 '+done.length+'건',done.map(taskHtml).join(''));
+		if(archived.length)h+=fold('archived','보관된 작업 '+archived.length+'건',archived.map(taskHtml).join(''));
 		return h;
 	}
 	function probeChip(n){
@@ -505,7 +507,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		put('flow',d.pipeline,flowHtml(d.pipeline));
 		$('flow').className='flow'+(s.activeTasks>0?' busy':'');
 		put('outcome',[d.pipeline.outcome,s.queuedTasks,s.activeTasks],outcomeHtml(d));
-		put('tasks',d.tasks,tasksHtml(d.tasks));
+		put('tasks',[d.tasks,d.archivedTasks],tasksHtml(d.tasks,d.archivedTasks));
 
 		$('n-count').textContent=s.totalNodes+'대';
 		put('nodes',d.nodes.map(function(n){var c={};for(var k in n)c[k]=n[k];delete c.resources;c.probe=n.probe&&{o:n.probe.ok,p:n.probe.probed,v:n.probe.version,e:n.probe.error,l:n.probe.liveSessions,t:n.probe.totalSessions,se:n.probe.sessionsError,ms:Math.round((n.probe.elapsedMs||0)/200)};return c}),
