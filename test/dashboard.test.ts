@@ -250,3 +250,50 @@ test("balloon-reclaimed Linux memory is reported apart from real use and half-tr
 	// Without the balloon split the same node looks out of memory.
 	expect(resourceReasons("/home/hatch/w", { ...base, memTotal: muse.memTotal, memUsed: muse.memTotal - 318_276 * 1024 }, 0, now)).toContain("memory_low");
 });
+
+test("a resource stream that goes silent is killed and reconnected", async () => {
+	const { startResourceStreams } = await import("../src/dashboard");
+	const node = { id: "FROZEN", os: "linux" } as any;
+	let launches = 0;
+	const samples: boolean[] = [];
+	const streams = startResourceStreams(
+		() => [node],
+		(_id, resources) => samples.push(resources.ok),
+		{
+			stallMs: 400,
+			// One valid sample, then the remote freezes without closing the session.
+			command: () => {
+				launches += 1;
+				return { argv: ["sh", "-c", "echo 'L 4 0.50 900 1000 8000000 6000000|100000 60000 /'; exec sleep 600"], script: "\n" };
+			},
+		},
+	);
+	try {
+		const deadline = Date.now() + 8_000;
+		while (launches < 2 && Date.now() < deadline) await Bun.sleep(50);
+		expect(launches).toBeGreaterThanOrEqual(2);
+		expect(samples[0]).toBe(true);
+		expect(samples).toContain(false); // the stall surfaced as a reconnecting, not-ok state
+	} finally {
+		streams.stop();
+	}
+});
+
+test("a resource stream that keeps sampling is not killed", async () => {
+	const { startResourceStreams } = await import("../src/dashboard");
+	const node = { id: "LIVE", os: "linux" } as any;
+	let launches = 0;
+	const streams = startResourceStreams(() => [node], () => {}, {
+		stallMs: 400,
+		command: () => {
+			launches += 1;
+			return { argv: ["sh", "-c", "while read -r _; do echo 'L 4 0.50 900 1000 8000000 6000000|100000 60000 /'; done"], script: "\n" };
+		},
+	});
+	try {
+		await Bun.sleep(1_500);
+		expect(launches).toBe(1);
+	} finally {
+		streams.stop();
+	}
+});

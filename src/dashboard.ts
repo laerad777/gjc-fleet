@@ -801,6 +801,12 @@ const TICK_RETRY_MS = 8_000;
 const WINDOWS_LIFETIME_SECONDS = 600;
 /** A sample older than this means the stream stalled even though the process is still there. */
 const SAMPLE_STALE_MS = 12_000;
+/**
+ * A stream with no sample for this long is killed so the normal reconnect path replaces it. A
+ * paused/hibernated host can leave the SSH session open while the remote loop is frozen; without
+ * this the hub kept that silent process forever and the node stayed resources_unknown.
+ */
+const STREAM_STALL_MS = 45_000;
 
 const LINUX_STREAM = `n=$(grep -c '^cpu[0-9]' /proc/stat)
 p=$(LC_ALL=C lscpu -p=SOCKET,CORE 2>/dev/null | awk '!/^#/ && !seen[$0]++ {n++} END{print n+0}')
@@ -941,7 +947,10 @@ export interface ResourceStreams {
 export function startResourceStreams(
 	nodes: () => NodeConfig[],
 	onSample: (nodeId: string, resources: NodeResources) => void,
+	options: { stallMs?: number; command?: (node: NodeConfig) => { argv: string[]; script?: string } | undefined } = {},
 ): ResourceStreams {
+	const stallMs = options.stallMs ?? STREAM_STALL_MS;
+	const commandFor = options.command ?? streamCommand;
 	interface Entry {
 		proc?: any;
 		resources?: NodeResources;
@@ -962,7 +971,7 @@ export function startResourceStreams(
 		const entry = entries.get(nodeId);
 		const node = nodes().find((candidate) => candidate.id === nodeId);
 		if (stopped || !entry || !node) return;
-		const command = streamCommand(node);
+		const command = commandFor(node);
 		if (!command) {
 			publish(nodeId, entry, { ok: false, error: `자원 스트림 미지원: ${node.os}` });
 			return;
@@ -978,8 +987,19 @@ export function startResourceStreams(
 		// One tick per answered sample, so a slow node is never sent a backlog it would keep working through.
 		let lastTick = 0;
 		let awaiting = false;
+		let lastOutput = Date.now();
+		let stalled = false;
 		const tick = () => {
 			const now = Date.now();
+			if (!stalled && now - lastOutput > stallMs) {
+				// Frozen remote (e.g. hibernated sandbox): end this process; the exit handler reconnects.
+				stalled = true;
+				try {
+					proc.kill();
+				} catch {}
+				return;
+			}
+			if (!command.script) return; // Windows loops sample on their own; only the watchdog applies.
 			if (now - lastTick < SAMPLE_MS || (awaiting && now - lastTick < TICK_RETRY_MS)) return;
 			lastTick = now;
 			awaiting = true;
@@ -990,7 +1010,7 @@ export function startResourceStreams(
 		};
 		if (command.script) proc.stdin.write(command.script);
 		tick();
-		const ticker = setInterval(command.script ? tick : () => {}, 250);
+		const ticker = setInterval(tick, 250);
 		proc.exited.then(() => clearInterval(ticker));
 		const stderr = new Response(proc.stderr).text().catch(() => "");
 		(async () => {
@@ -1000,6 +1020,7 @@ export function startResourceStreams(
 			const decoder = new TextDecoder();
 			try {
 				for await (const chunk of proc.stdout as AsyncIterable<Uint8Array>) {
+					lastOutput = Date.now();
 					buffer += decoder.decode(chunk, { stream: true });
 					let newline = buffer.indexOf("\n");
 					while (newline >= 0) {
