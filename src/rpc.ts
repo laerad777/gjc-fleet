@@ -1,5 +1,5 @@
 import type { NodeConfig } from "./contracts";
-import { nodeRpcTimeoutMs } from "./core";
+import { nodeObservationTimeoutMs, nodeRpcTimeoutMs } from "./core";
 import { sha256 } from "./workspace";
 
 export class TransportError extends Error {
@@ -16,12 +16,17 @@ export class TransportError extends Error {
 }
 /**
  * The only constructor of a node's Coordinator RPC client. The per-call limit is the node's effective
- * `transport.timeoutMs` (see nodeRpcTimeoutMs) unless a caller with its own documented deadline
- * (onboarding probe, placement preflight) passes one explicitly.
+ * `transport.timeoutMs` (see nodeRpcTimeoutMs), and nodeObservationTimeoutMs for the observation reads,
+ * unless a caller with its own documented deadline (onboarding probe, placement preflight) passes one
+ * explicitly; that one then bounds every request.
  */
-export function nodeRpc(node: Pick<NodeConfig, "os" | "transport">, timeoutMs = nodeRpcTimeoutMs(node)): StdioRpc {
-	return new StdioRpc(node.transport.command, node.transport.args, timeoutMs);
+export function nodeRpc(node: Pick<NodeConfig, "os" | "transport">, timeoutMs?: number): StdioRpc {
+	return timeoutMs === undefined
+		? new StdioRpc(node.transport.command, node.transport.args, nodeRpcTimeoutMs(node), nodeObservationTimeoutMs(node))
+		: new StdioRpc(node.transport.command, node.transport.args, timeoutMs);
 }
+/** Read-only Coordinator tools; their calls are bounded by the observation limit of the client. */
+export const OBSERVATION_TOOLS: ReadonlySet<string> = new Set(["gjc_coordinator_read_turn", "gjc_coordinator_list_questions"]);
 /** Authenticated local process or an explicitly configured SSH stdio command; no shell or PTY. */
 export class StdioRpc {
 	private child: ReturnType<typeof Bun.spawn>;
@@ -32,6 +37,7 @@ export class StdioRpc {
 			resolve: (value: any) => void;
 			reject: (e: Error) => void;
 			timer: ReturnType<typeof setTimeout>;
+			limitMs: number;
 		}
 	>();
 	private stopped = false;
@@ -41,6 +47,7 @@ export class StdioRpc {
 		command: string,
 		args: string[] = [],
 		private timeoutMs = 30000,
+		private observationTimeoutMs = timeoutMs,
 	) {
 		const env: Record<string, string> = {};
 		for (const [key, value] of Object.entries(process.env)) {
@@ -138,19 +145,23 @@ export class StdioRpc {
 			this.fail(new TransportError("invalid_transport_output", "unknown"));
 		}
 	}
-	async request(method: string, params: unknown): Promise<any> {
+	async request(method: string, params: unknown, limitMs = this.timeoutMs): Promise<any> {
 		if (this.stopped)
 			throw new TransportError("transport_closed", "before_send");
 		if (this.pending.size >= 16)
 			throw new TransportError("too_many_requests", "before_send");
+		// Any expiry fails the whole connection, so a pending request with another limit would be bounded by
+		// the earlier one: requests with different limits never overlap; refused before anything is written.
+		for (const pending of this.pending.values())
+			if (pending.limitMs !== limitMs) throw new TransportError("too_many_requests", "before_send");
 		const id = ++this.nextId;
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				const timeout = new TransportError("transport_timeout", "unknown");
-				timeout.timeoutMs = this.timeoutMs;
+				timeout.timeoutMs = limitMs;
 				this.fail(timeout);
-			}, this.timeoutMs);
-			this.pending.set(id, { resolve, reject, timer });
+			}, limitMs);
+			this.pending.set(id, { resolve, reject, timer, limitMs });
 			try {
 				(this.child.stdin as any).write(
 					JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
@@ -179,7 +190,7 @@ export class StdioRpc {
 		return list.tools;
 	}
 	async call(name: string, args: Record<string, unknown>): Promise<any> {
-		const r = await this.request("tools/call", { name, arguments: args });
+		const r = await this.request("tools/call", { name, arguments: args }, OBSERVATION_TOOLS.has(name) ? this.observationTimeoutMs : this.timeoutMs);
 		let value = r.structuredContent;
 		if (value === undefined) {
 			const chunks = r.content

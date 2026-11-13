@@ -239,6 +239,19 @@ export function nodeRpcTimeoutMs(node: Pick<NodeConfig, "os" | "transport">): nu
 	}
 	return node.os === "win32" ? DEFAULT_NODE_RPC_TIMEOUT_MS.win32 : DEFAULT_NODE_RPC_TIMEOUT_MS.posix;
 }
+/**
+ * Floor of the per-call limit of the read-only observation calls (Coordinator read_turn, list_questions).
+ * A read of a RUNNING turn on a Windows node takes 37-53 s (earlier samples 28-62 s) because the
+ * Coordinator reconciles its whole session roster; 180 s is about 3x the longest sample. POSIX keeps 30 s.
+ */
+export const NODE_OBSERVATION_TIMEOUT_FLOOR_MS = { posix: 30_000, win32: 180_000 } as const;
+/**
+ * Per-call limit of a node's observation reads: never shorter than the node's effective transport limit
+ * (nodeRpcTimeoutMs, so `transport.timeoutMs` raises it too) and never below the OS floor. No own setting.
+ */
+export function nodeObservationTimeoutMs(node: Pick<NodeConfig, "os" | "transport">): number {
+	return Math.max(nodeRpcTimeoutMs(node), node.os === "win32" ? NODE_OBSERVATION_TIMEOUT_FLOOR_MS.win32 : NODE_OBSERVATION_TIMEOUT_FLOOR_MS.posix);
+}
 export function validateNode(value: unknown): asserts value is NodeConfig {
 	canonicalJson(value);
 	object(value);

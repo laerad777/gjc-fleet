@@ -29,6 +29,8 @@ export interface ControlledState {
 	/** Persist the effect, then delay its acknowledgement by hangMs (a genuinely in-flight call); "read" delays read_turn. */
 	hang?: "start" | "send" | "read";
 	hangMs?: number;
+	/** Delay every read_turn / list_questions reply by this many ms (a Coordinator reconciling a running turn). */
+	readDelayMs?: number;
 }
 
 // Every commit and cleanup belongs to this canonical temporary directory, never upstream.
@@ -253,6 +255,8 @@ if (import.meta.main) {
 						(state.hang === "read" && name.endsWith("read_turn")))
 				)
 					await Bun.sleep(state.hangMs);
+				if (state.readDelayMs && (name.endsWith("read_turn") || name.endsWith("list_questions")))
+					await Bun.sleep(state.readDelayMs);
 				const lost =
 					(state.lose === "start" && name.endsWith("start_session")) ||
 					(state.lose === "send" && name.endsWith("send_prompt")) ||

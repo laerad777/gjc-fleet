@@ -185,3 +185,12 @@ No catch site was added, removed or reclassified; every row above records what i
 - `operation_claim_released` is a new, non-converting audit event: the released claim's id, kind and digest plus the
   deny-by-default diagnostic (Fleet.result/call) of the failure that proved the verifier request was not sent.
 - `Fleet.stop` connects before it claims (no conversion site added or removed).
+
+## Observation-read limit (call-deadlines r2)
+
+No catch site, event kind, source, phase, error class or code was added, moved or removed.
+- `timeoutMs` (already present for `transport:transport_timeout`) is now the limit of the request that expired:
+  the node's observation limit (`nodeObservationTimeoutMs`) for `read_turn` / `list_questions`, otherwise the
+  node's transport limit (`nodeRpcTimeoutMs`). Its bound (1..600000) is unchanged; the observation limit never exceeds 600000.
+- A request refused because a request with a different limit is pending on the same connection is recorded with the
+  existing `transport:too_many_requests` code (certainty `before_send`: nothing was written).

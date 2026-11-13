@@ -12,7 +12,9 @@ import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, filterTaskStates
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
 Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--local-node-id ID] [--read-only] COMMAND
   node add CONFIG.json          enroll explicit nonsecret node configuration; optional transport.timeoutMs
-                                (5000-600000) bounds each Coordinator call (default 30000, win32 120000)
+                                (5000-600000) bounds each Coordinator call (default 30000, win32 120000);
+                                read_turn/list_questions use max(it, 30000; win32 180000). Part of the node
+                                identity: put the same value in the target NODE_CONFIG (helper upgraded first)
   node list                     inventory (not a live readiness assertion) + effectiveRpcTimeoutMs
   node drain|enable|disable ID   change new admission, never move live tasks
   node remove ID                drop a node from inventory; refused if any task references it

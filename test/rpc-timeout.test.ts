@@ -4,7 +4,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NodeConfig, TaskInput } from "../src/contracts";
-import { canonicalJson, DEFAULT_NODE_RPC_TIMEOUT_MS, FleetError, nodeRpcTimeoutMs, validateNode } from "../src/core";
+import { canonicalJson, DEFAULT_NODE_RPC_TIMEOUT_MS, FleetError, nodeObservationTimeoutMs, nodeRpcTimeoutMs, validateNode } from "../src/core";
 import { DIAGNOSTIC_TEXT, normalizeDiagnostic } from "../src/diagnostic";
 import { Fleet } from "../src/fleet";
 import { nodeRpc, TransportError } from "../src/rpc";
@@ -189,21 +189,34 @@ test.concurrent("exactly at the limit (answer delayed by exactly transport.timeo
 	f.store.close();
 }, 60 * SECOND);
 
-// ---- reads use the same limit ---------------------------------------------------------------------------
-test.concurrent("strict inspect: read_turn answered under the limit observes; over the limit it is unknown with the limit in the diagnostic", async () => {
+// ---- reads use the observation limit max(transport.timeoutMs, OS floor); effects keep transport.timeoutMs ----
+test.concurrent("strict inspect: read_turn answered under the observation limit observes (even past transport.timeoutMs); over it it is unknown with the observation limit in the diagnostic; a send on the same node stays bounded by transport.timeoutMs", async () => {
 	const f = await fixture({ os: "posix", timeoutMs: 5000 });
+	const observation = nodeObservationTimeoutMs(f.node);
+	expect(observation).toBe(posix);
+	// The same node configuration with a send that answers 1 s over 5000: unknown at 5000, never re-sent.
+	const sendOver = fixture({ os: "posix", timeoutMs: 5000, state: { hang: "send", hangMs: 6000 } }).then((over) => sendTimedOut(over, 5000, 6000));
 	await f.fleet.start(f.id);
 	await f.change({ hang: "read", hangMs: 4000 });
 	expect((await f.fleet.inspect(f.id)).task).toMatchObject({ phase: "active" });
-	expect(f.unknownEvents()).toEqual([]);
+	// Past the 5000 transport limit but under the observation limit: still observed, nothing unknown.
 	await f.change({ hangMs: 6000 });
+	expect((await f.fleet.inspect(f.id)).task).toMatchObject({ phase: "active" });
+	expect(f.unknownEvents()).toEqual([]);
+	await f.change({ hangMs: observation + SECOND });
+	const started = performance.now();
 	const inspected = await f.fleet.inspect(f.id);
+	const elapsed = performance.now() - started;
+	expect(elapsed).toBeGreaterThanOrEqual(observation);
+	expect(elapsed).toBeLessThan(observation + SECOND);
 	expect(inspected.task).toMatchObject({ phase: "blocked_unknown", held: true });
-	expect((f.unknownEvents()[0]!.data as any).failureDiagnostic).toEqual(timeoutDiagnostic("Fleet.inspect.read_turn", undefined, 5000));
-	expect(await f.calls()).toEqual({ start: 1, send: 1, read: 2 });
+	expect(f.unknownEvents()).toHaveLength(1);
+	expect((f.unknownEvents()[0]!.data as any).failureDiagnostic).toEqual(timeoutDiagnostic("Fleet.inspect.read_turn", undefined, observation));
+	expect(await f.calls()).toEqual({ start: 1, send: 1, read: 3 });
+	expect(await sendOver).toBeLessThan(6000);
 	await Bun.sleep(1500);
 	f.store.close();
-}, 60 * SECOND);
+}, 90 * SECOND);
 
 // ---- explicit caller deadlines keep their meaning ---------------------------------------------------------
 test("an explicit caller deadline (onboarding 5 s, preflight timeoutMs) wins over the node value; the timeout carries it", async () => {
