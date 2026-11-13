@@ -150,7 +150,7 @@ export interface RunResult {
 }
 const defaultLeaseMs = 60_000;
 /** A lease is live until it expires, unless its holder is a process on this host that no longer exists. */
-function leaseLive(held: OperationLease, now = Date.now()): boolean {
+export function leaseLive(held: Pick<OperationLease, "expiresAt" | "host" | "pid">, now = Date.now()): boolean {
 	if (held.expiresAt <= now) return false;
 	if (held.host !== hostname()) return true;
 	try {

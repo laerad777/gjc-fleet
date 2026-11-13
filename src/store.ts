@@ -29,6 +29,7 @@ import type {
 	Observation,
 	OperationIntent,
 	OperationLease,
+	Phase,
 	SessionAuthority,
 	TaskInput,
 	TaskRecord,
@@ -60,6 +61,46 @@ type DataRow = { data: string };
  * full row natively (in this process), so memory follows the largest single row, not the total result size.
  */
 const STATE_COLUMN = "json_remove(data,'$.resultManifest','$.resultExternal')";
+/**
+ * Row key of the daemon owner lease in the existing token-CAS lease table (resource_return_leases).
+ * It contains ':' so it can never be a node id (validateNode allows [a-zA-Z0-9_-] only).
+ */
+export const DAEMON_LEASE_KEY = "daemon:owner";
+/** Upper bound of the published daemon status carried by its lease row. */
+export const DAEMON_STATUS_LIMIT = 64 * 1024;
+/** The process that holds the daemon owner lease (persisted as the lease token, with its published status). */
+export interface DaemonLeaseHolder {
+	owner: string;
+	pid: number;
+	host: string;
+	startedAt: string;
+	status?: Json;
+}
+/**
+ * The scheduling projection of one task: scalars SQLite extracts from the row, so no result body,
+ * prompt or observation evidence reaches this process (see schedulingIndex).
+ */
+export interface SchedulingRow {
+	id: string;
+	phase: Phase;
+	nodeId?: string;
+	attemptId?: string;
+	sessionId?: string;
+	turnId?: string;
+	held: boolean;
+	reason?: string;
+	approvalContract?: string;
+	executionTerminal: boolean;
+	resultStatus?: string;
+	settledAt?: string;
+	lateObservationUntil?: string;
+	lateReceipt: boolean;
+	/** A collected result is stored (inline or externalised); never read here. */
+	resultStored: boolean;
+	workspace: boolean;
+	sdkTransport: boolean;
+	nodeOs?: string;
+}
 
 // Operator report text of `migrate results --apply` (failed[].message) and `results check`
 // (rows[].problem): fixed, chosen by a code only, never copied from the error
@@ -1920,6 +1961,193 @@ export class FleetStore {
 			this.db.query("DELETE FROM resource_return_leases WHERE node_id=? AND token=?").run(nodeId, token);
 		});
 	}
+	/** Raw daemon lease row; an older read-only database without the lease table has none. */
+	private daemonLeaseRow(): { token: string; expires: number } | null {
+		if (!this.hasTable("resource_return_leases")) return null;
+		return this.db
+			.query<{ token: string; expires: number }, [string]>("SELECT token, expires FROM resource_return_leases WHERE node_id=?")
+			.get(DAEMON_LEASE_KEY);
+	}
+	/** Pure read of the daemon owner lease. An unparsable token (never written by this build) is reported with owner = token. */
+	daemonLease(): { holder: DaemonLeaseHolder; expires: number } | null {
+		const row = this.daemonLeaseRow();
+		if (!row) return null;
+		let holder: any;
+		try {
+			holder = JSON.parse(row.token);
+		} catch {
+			holder = undefined;
+		}
+		const valid = holder && typeof holder === "object" && typeof holder.owner === "string" && Number.isSafeInteger(holder.pid) && typeof holder.host === "string" && typeof holder.startedAt === "string";
+		return { holder: valid ? holder : { owner: row.token, pid: 0, host: "", startedAt: "" }, expires: row.expires };
+	}
+	/**
+	 * Single-instance guarantee of the daemon: the same wall-clock token-CAS lease as the resource-return
+	 * pacing lease, on a key that is never a node id. Taken when absent, expired, or when `replaceable`
+	 * (the caller's liveness check of the holder process) says the holder is gone. Like that lease it is
+	 * NOT a mutation fence: effects stay fenced by their durable claims (UNIQUE(attempt_id,kind)).
+	 */
+	claimDaemonLease(holder: DaemonLeaseHolder, ttlMs: number, replaceable: (held: { holder: DaemonLeaseHolder; expires: number }) => boolean = () => false): boolean {
+		return this.transaction("claimDaemonLease", undefined, () => {
+			text(holder?.owner); text(holder?.host); text(holder?.startedAt);
+			demand(holder.owner.length <= 128 && holder.host.length <= 256 && Number.isSafeInteger(holder.pid) && holder.pid > 0 && Number.isSafeInteger(ttlMs) && ttlMs >= 1000 && ttlMs <= 600_000, "INVALID_INPUT", "Bounded daemon lease holder and lifetime required");
+			const now = Date.now();
+			const token = canonicalJson({ owner: holder.owner, pid: holder.pid, host: holder.host, startedAt: holder.startedAt });
+			const prior = this.daemonLeaseRow();
+			if (prior) {
+				const held = this.daemonLease()!;
+				if (prior.expires > now && !replaceable(held)) return false;
+				return this.db.query("UPDATE resource_return_leases SET token=?,expires=? WHERE node_id=? AND token=?").run(token, now + ttlMs, DAEMON_LEASE_KEY, prior.token).changes === 1;
+			}
+			return this.db.query("INSERT OR IGNORE INTO resource_return_leases VALUES (?,?,?)").run(DAEMON_LEASE_KEY, token, now + ttlMs).changes === 1;
+		});
+	}
+	/** Renews only while `owner` holds the unexpired lease, publishing its bounded status in the same row. */
+	renewDaemonLease(owner: string, ttlMs: number, status: Json): boolean {
+		return this.transaction("renewDaemonLease", undefined, () => {
+			text(owner);
+			demand(Number.isSafeInteger(ttlMs) && ttlMs >= 1000 && ttlMs <= 600_000, "INVALID_INPUT", "Bounded daemon lease lifetime required");
+			const now = Date.now();
+			const prior = this.daemonLeaseRow();
+			const held = this.daemonLease();
+			if (!prior || !held || held.holder.owner !== owner || prior.expires <= now) return false;
+			const { status: _previous, ...holder } = held.holder;
+			const token = canonicalJson({ ...holder, status });
+			demand(Buffer.byteLength(token) <= DAEMON_STATUS_LIMIT, "INVALID_INPUT", "Daemon status exceeds its byte limit");
+			return this.db.query("UPDATE resource_return_leases SET token=?,expires=? WHERE node_id=? AND token=?").run(token, now + ttlMs, DAEMON_LEASE_KEY, prior.token).changes === 1;
+		});
+	}
+	/** Graceful stop: removes the row only for its own owner, so the store looks as if no daemon ever ran. */
+	releaseDaemonLease(owner: string): boolean {
+		return this.transaction("releaseDaemonLease", undefined, () => {
+			text(owner);
+			const prior = this.daemonLeaseRow();
+			if (!prior || this.daemonLease()!.holder.owner !== owner) return false;
+			return this.db.query("DELETE FROM resource_return_leases WHERE node_id=? AND token=?").run(DAEMON_LEASE_KEY, prior.token).changes === 1;
+		});
+	}
+	/** Read-only view of the daemon for CLI, dashboard and observability; undefined when no daemon row exists. */
+	daemonStatus(now = Date.now()): { alive: boolean; leaseExpiresAt: string; owner: string; pid: number; host: string; startedAt: string; status: Json } | undefined {
+		const lease = this.daemonLease();
+		if (!lease) return undefined;
+		return {
+			alive: lease.expires > now,
+			leaseExpiresAt: new Date(lease.expires).toISOString(),
+			owner: lease.holder.owner,
+			pid: lease.holder.pid,
+			host: lease.holder.host,
+			startedAt: lease.holder.startedAt,
+			status: lease.holder.status ?? null,
+		};
+	}
+	/**
+	 * Change feed of the scheduling projection: every write of a task row commits an audit event for that
+	 * task in the same transaction (except the poll counter, which the projection does not contain), and a
+	 * new task gets a larger rowid. A cursor taken before the projection is read therefore never misses a
+	 * change; one that arrives during the read is reported again next time.
+	 */
+	schedulingCursor(): { audit: number; rowid: number } {
+		const row = this.db
+			.query<{ audit: number | null; rowid: number | null }, []>("SELECT (SELECT max(sequence) FROM audit) AS audit, (SELECT max(rowid) FROM tasks) AS rowid")
+			.get()!;
+		return { audit: row.audit ?? 0, rowid: row.rowid ?? 0 };
+	}
+	/** Task ids changed after `since` (see schedulingCursor), or undefined when more than `limit` changed. */
+	schedulingChanges(since: { audit: number; rowid: number }, limit = 1000): string[] | undefined {
+		demand(Number.isSafeInteger(since.audit) && Number.isSafeInteger(since.rowid) && Number.isSafeInteger(limit) && limit > 0, "INVALID_INPUT", "Bounded scheduling cursor required");
+		const ids = this.db
+			.query<{ id: string }, [number, number, number]>(
+				"SELECT id FROM (SELECT DISTINCT task_id AS id FROM audit WHERE sequence>? AND task_id IS NOT NULL UNION SELECT id FROM tasks WHERE rowid>?) LIMIT ?",
+			)
+			.all(since.audit, since.rowid, limit + 1)
+			.map((row) => row.id);
+		return ids.length > limit ? undefined : ids;
+	}
+	/** Operation kinds recorded for exactly this attempt of the task (no task row is read). */
+	attemptOperationKinds(taskId: string, attemptId: string): Set<string> {
+		text(taskId); text(attemptId);
+		return new Set(
+			this.db
+				.query<{ kind: string }, [string, string]>("SELECT kind FROM operations WHERE task_id=? AND attempt_id=?")
+				.all(taskId, attemptId)
+				.map((row) => row.kind),
+		);
+	}
+	/**
+	 * The scheduling projection of every task, or of the given ids (rowid order). SQLite extracts only scalars
+	 * and type tests, so neither result form, the prompt nor observation evidence is materialised in this process.
+	 */
+	schedulingIndex(ids?: readonly string[]): SchedulingRow[] {
+		type Row = { id: string; phase: Phase; node_id: string | null; attempt_id: string | null; session_id: string | null; turn_id: string | null; held: number | null; reason: unknown; approval: unknown; terminal: number | null; status: unknown; settled_at: unknown; late_until: unknown; late_receipt: number; result_stored: number; workspace: number; sdk: number; node_os: unknown };
+		const str = (value: unknown) => (typeof value === "string" ? value : undefined);
+		return this.db
+			.query<Row, string[]>(
+				`SELECT id, json_extract(data,'$.phase') AS phase, json_extract(data,'$.nodeId') AS node_id,
+					json_extract(data,'$.attemptId') AS attempt_id, json_extract(data,'$.sessionId') AS session_id,
+					json_extract(data,'$.turnId') AS turn_id, json_extract(data,'$.held') AS held, json_extract(data,'$.reason') AS reason,
+					json_extract(data,'$.input.approvalContract') AS approval, json_extract(data,'$.result.executionTerminal') AS terminal,
+					json_extract(data,'$.result.status') AS status, json_extract(data,'$.result.settlement.settledAt') AS settled_at,
+					json_extract(data,'$.result.settlement.lateObservationUntil') AS late_until,
+					json_type(data,'$.result.lateReceipt') IS NOT NULL AS late_receipt,
+					(json_type(data,'$.resultManifest') IS NOT NULL OR json_type(data,'$.resultExternal') IS NOT NULL) AS result_stored,
+					json_type(data,'$.workspace') IS NOT NULL AS workspace, json_type(data,'$.nodeSnapshot.sdkTransport') IS NOT NULL AS sdk,
+					json_extract(data,'$.nodeSnapshot.os') AS node_os
+				FROM tasks ${ids ? "WHERE id IN (SELECT value FROM json_each(?))" : ""} ORDER BY rowid`,
+			)
+			.all(...(ids ? [JSON.stringify(ids)] : []))
+			.map((row) => ({
+				id: row.id,
+				phase: row.phase,
+				...(typeof row.node_id === "string" ? { nodeId: row.node_id } : {}),
+				...(typeof row.attempt_id === "string" ? { attemptId: row.attempt_id } : {}),
+				...(typeof row.session_id === "string" ? { sessionId: row.session_id } : {}),
+				...(typeof row.turn_id === "string" ? { turnId: row.turn_id } : {}),
+				held: row.held === 1,
+				...(str(row.reason) !== undefined ? { reason: str(row.reason) } : {}),
+				...(str(row.approval) !== undefined ? { approvalContract: str(row.approval) } : {}),
+				executionTerminal: row.terminal === 1,
+				...(str(row.status) !== undefined ? { resultStatus: str(row.status) } : {}),
+				...(str(row.settled_at) !== undefined ? { settledAt: str(row.settled_at) } : {}),
+				...(str(row.late_until) !== undefined ? { lateObservationUntil: str(row.late_until) } : {}),
+				lateReceipt: row.late_receipt === 1,
+				resultStored: row.result_stored === 1,
+				workspace: row.workspace === 1,
+				sdkTransport: row.sdk === 1,
+				...(str(row.node_os) !== undefined ? { nodeOs: str(row.node_os) } : {}),
+			}));
+	}
+	/**
+	 * Resource-return outcomes recorded for the task's given attempt (audit only; no task body is read). With
+	 * `afterClose` (a close claim's operation id): only the outcomes recorded after that claim.
+	 */
+	resourceReturnOutcomes(taskId: string, attemptId: string, afterClose?: string): { kind: string; reason: string | null }[] {
+		text(taskId); text(attemptId);
+		if (afterClose !== undefined) text(afterClose);
+		return this.db
+			.query<{ kind: string; reason: unknown }, [string, string, string, string | null]>(
+				"SELECT kind, json_extract(data,'$.reason') AS reason FROM audit WHERE task_id=? AND kind IN ('resource_return_unknown','resource_return_not_ours','resource_return_session_busy') AND json_extract(data,'$.attemptId')=? AND sequence > COALESCE((SELECT max(sequence) FROM audit WHERE task_id=? AND kind='resource_return_close_intent' AND json_extract(data,'$.operationId')=?),0) ORDER BY sequence",
+			)
+			.all(taskId, attemptId, taskId, afterClose ?? null)
+			.map((row) => ({ kind: row.kind, reason: typeof row.reason === "string" ? row.reason : null }));
+	}
+	/**
+	 * Why the daemon did not act on a task, as an audit observation written at most once per task attempt
+	 * and note (repeated cycles add nothing). Not a conversion: nothing about the task changes.
+	 */
+	recordDaemonNote(taskId: string, note: string): boolean {
+		return this.transaction("recordDaemonNote", taskId, () => {
+			demand(typeof note === "string" && /^[a-z0-9_:.-]{1,160}$/.test(note), "INVALID_INPUT", "Bounded daemon note required");
+			const task = this.taskState(taskId);
+			demand(task, "TASK_NOT_FOUND", "Unknown task");
+			const attemptId = task.attemptId ?? null;
+			const seen = this.db
+				.query("SELECT 1 FROM audit WHERE task_id=? AND kind='daemon_note' AND json_extract(data,'$.note')=? AND json_extract(data,'$.attemptId') IS ? LIMIT 1")
+				.get(taskId, note, attemptId);
+			if (seen) return false;
+			this.audit("daemon_note", { note, attemptId }, taskId, task);
+			return true;
+		});
+	}
 	recordResourceReturnUnknown(taskId: string, reason: string, diagnostic?: FailureDiagnostic): void {
 		this.recordResourceReturnOutcome(taskId, "resource_return_unknown", reason, null, diagnostic);
 	}
@@ -2949,10 +3177,16 @@ export class FleetStore {
 			return sequence;
 		});
 	}
+	/**
+	 * `recordUnchanged: false` (the daemon's periodic poll): a current poll whose digest equals the observation
+	 * already applied to this non-terminal task only advances pollApplied (as applying it would); it writes no
+	 * receipt and no audit row, so an unchanged task does not grow either table.
+	 */
 	observe(
 		taskId: string,
 		observation: Observation,
 		pollSequence?: number,
+		recordUnchanged = true,
 	): TaskRecord {
 		return this.transaction("observe", taskId, () => {
 			validateObservation(observation);
@@ -3008,6 +3242,7 @@ export class FleetStore {
 					return task;
 				}
 				task.pollApplied = pollSequence;
+				if (!recordUnchanged && this.appliedUnchanged(task, observation)) return this.save(task);
 			}
 			this.db
 				.query("INSERT INTO receipts(event_id,task_id,data) VALUES (?,?,?)")
@@ -3101,6 +3336,23 @@ export class FleetStore {
 			}
 			return this.save(task);
 		});
+	}
+	/** True when applying `observation` would change nothing but pollApplied: its digest is the applied one. */
+	private appliedUnchanged(task: TaskRecord, observation: Observation): boolean {
+		const result = task.result;
+		if (!result || result.executionTerminal || observation.terminal || task.phase === "archived") return false;
+		if (task.phase !== observation.status || task.phase === "blocked_unknown" || task.phase === "cancel_unknown") return false;
+		if (this.getOperation(task.id, "cancel")) return false;
+		// Observation digests are digest() of the body without eventId/digest (validateObservation).
+		const applied = digest({
+			sessionId: task.sessionId!,
+			...(task.turnId !== undefined ? { turnId: task.turnId } : {}),
+			status: result.status,
+			terminal: result.executionTerminal,
+			evidence: result.evidence,
+			...(result.settlement ? { settlement: result.settlement } : {}),
+		});
+		return applied === observation.digest;
 	}
 	private failureAttributes(context?: FailureContext): Record<string, Json> {
 		try {
@@ -3561,6 +3813,7 @@ export class FleetStore {
 		return this.db
 			.transaction(() => {
 				const collectedAt = new Date().toISOString();
+				const daemon = this.daemonStatus();
 				const gauges = this.db
 					.query<
 						{
@@ -3830,6 +4083,8 @@ export class FleetStore {
 					warningScope:
 						"operator_local_only_not_external_alert_delivery_not_remote_settlement",
 					logs,
+					// Only while a daemon lease row exists (running, or crashed and not yet taken over).
+					...(daemon ? { daemon } : {}),
 				};
 			})
 			.deferred();

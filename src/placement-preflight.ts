@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { NodeConfig, TaskInput, TaskRecord, TaskState, Selection } from "./contracts";
 import type { AdmissionContext, ResourceSample, AdmissionPolicy } from "./admission";
-import { digest, selectNode, validateNode, validateTaskInput } from "./core";
+import { digest, FleetError, selectNode, validateNode, validateTaskInput } from "./core";
 import { nodeOperation, answer, oneShot, type OperationProgress } from "./node";
 import { validateInputPackage } from "./inputs";
 import { nodeRpc, type StdioRpc } from "./rpc";
@@ -40,6 +40,13 @@ export interface PreflightOptions {
 	/** Explicit identity, NOT inferred from matching OS/arch (another Mac is not local). */
 	localNodeId?: string;
 	timeoutMs?: number;
+	/**
+	 * Runs one node's remote readiness probes (Coordinator catalog, then workspace probe: one at a time) as ONE
+	 * call slot, e.g. the daemon's per-node gate. Rejecting with FleetError NODE_BUSY means "not probed now":
+	 * that node is not ready in this report (probe_deferred_node_busy). Any other rejection propagates.
+	 * Default: probe directly (both probes overlap).
+	 */
+	nodeCall?: <T>(nodeId: string, probe: () => Promise<T>) => Promise<T>;
 }
 const pass = (code: string): ReadinessCheck => ({ ok: true, code, action: "none" });
 const fail = (code: string, action: string): ReadinessCheck => ({ ok: false, code, action });
@@ -165,27 +172,42 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 		const otherReasons = hard.filter(reason => !reason.startsWith("model"));
 		const resource = selectNode(input, [node], tasks, admission).exclusions[0]?.reasons.filter(reason => !hard.includes(reason)) ?? [];
 		const model = modelReasons.length ? fail(modelReasons.join("+"), "Configure an eligible model/profile on this node and verify provider access separately.") : pass("model_declared_only_execution_unverified");
-		let filesystem: { source: ReadinessCheck; workspace: ReadinessCheck };
 		const skipped = fail("hard_ineligible_probe_skipped", "Resolve hard eligibility before probing this node.");
-		const coordinator = hard.length ? Promise.resolve(skipped) : coordinatorProbe(node, timeoutMs);
-		if (hard.length) {
-			filesystem = { source: skipped, workspace: skipped };
-		} else if (node.workspaceTransport) {
-			try { filesystem = await workspaceProbe(node, metadata, timeoutMs); }
-			catch {
-				const unavailable = fail("workspace_transport_unverified", "Configure workspaceTransport to run placement-preflight.ts NODE_CONFIG on the target host; verify its exact config and source/base. Legacy node.ts does not support the read-only probe.");
-				filesystem = { source: unavailable, workspace: unavailable };
+		const probe = async () => {
+			let filesystem: { source: ReadinessCheck; workspace: ReadinessCheck };
+			// In one call slot the node gets one call at a time: the catalog probe finishes before the workspace probe.
+			const coordinator = hard.length ? Promise.resolve(skipped) : options.nodeCall ? Promise.resolve(await coordinatorProbe(node, timeoutMs)) : coordinatorProbe(node, timeoutMs);
+			if (hard.length) {
+				filesystem = { source: skipped, workspace: skipped };
+			} else if (node.workspaceTransport) {
+				try { filesystem = await workspaceProbe(node, metadata, timeoutMs); }
+				catch {
+					const unavailable = fail("workspace_transport_unverified", "Configure workspaceTransport to run placement-preflight.ts NODE_CONFIG on the target host; verify its exact config and source/base. Legacy node.ts does not support the read-only probe.");
+					filesystem = { source: unavailable, workspace: unavailable };
+				}
+			} else if (options.localNodeId === node.id) {
+				filesystem = await probePlacementSource(node, metadata);
+			} else {
+				const missing = fail("workspace_transport_required", "Configure authenticated workspaceTransport on this host, or explicitly identify this node as local. Matching OS/arch is insufficient.");
+				filesystem = { source: missing, workspace: missing };
 			}
-		} else if (options.localNodeId === node.id) {
-			filesystem = await probePlacementSource(node, metadata);
-		} else {
-			const missing = fail("workspace_transport_required", "Configure authenticated workspaceTransport on this host, or explicitly identify this node as local. Matching OS/arch is insufficient.");
-			filesystem = { source: missing, workspace: missing };
+			return { ...filesystem, coordinator: await coordinator };
+		};
+		let probed: { source: ReadinessCheck; workspace: ReadinessCheck; coordinator: ReadinessCheck };
+		if (hard.length || !options.nodeCall) probed = await probe();
+		else {
+			try { probed = await options.nodeCall(node.id, probe); }
+			catch (error) {
+				if (!(error instanceof FleetError && error.code === "NODE_BUSY")) throw error;
+				const deferred = fail("probe_deferred_node_busy", "Another call to this node was in flight; a later pass probes it again.");
+				probed = { source: deferred, workspace: deferred, coordinator: deferred };
+			}
 		}
 		const checks = {
 			eligibility: otherReasons.length ? fail(otherReasons.join("+"), "Resolve node enablement, platform, repository allowlist and required operations.") : pass("eligible"),
-			...filesystem,
-			coordinator: await coordinator,
+			source: probed.source,
+			workspace: probed.workspace,
+			coordinator: probed.coordinator,
 			model,
 			resources: resource.length ? fail(resource.join("+"), "Refresh node resource measurements or wait for measured headroom.") : pass("resources_admissible"),
 		};

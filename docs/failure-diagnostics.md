@@ -116,6 +116,19 @@ calls a state-converting store method itself. The codes it throws are in the cod
   - R: fixed-code rethrow.
   - N: watch display fallback (a strict inspect failure was already recorded by `Fleet.inspect`).
   - N: top-level stderr line.
+- **daemon.ts** (`fleet daemon`, daemon lane). The daemon converts nothing itself: every conversion it causes is
+  recorded by an existing row above, through `Fleet.inspect`, `returnResources` or a `Store.transaction`
+  refusal. `test/daemon.test.ts` runs a daemon under this guard and finds no violation. Its own `daemon_note`
+  audit event is not a converting event: it records why the daemon took no action, and nothing about the task
+  changes.
+  - N: failed cycle (logged once per code; the store is unchanged and the next cycle retries).
+  - N: observation failure (Fleet.inspect already recorded `abandoned_poll`/`unknown`; the daemon only backs
+    off the node), and a failed reachability check before a poll of a backed-off node (no poll was issued and
+    nothing about the task changed; the daemon only backs off the node).
+  - N: return pass failure (returnResources already recorded its outcome).
+  - N: queue pass failure, resource sample failure, note write failure, logging failure.
+  - N: lease renew and release (the lease is not task state).
+  - R: none.
 - **dashboard.ts** (18 catches) and **onboarding.ts** (10): N. These are read-only probes, child-process cleanup, readiness report codes, enrollment rollback with rethrow, and CLI stderr. They hold no task state.
 - **fleet.ts**:
   - R: archive session query.
@@ -130,7 +143,9 @@ calls a state-converting store method itself. The codes it throws are in the cod
   - N: run claim refused, start under rollback, receipt race (the refusals themselves are `Store.transaction` refusals).
   - N: watch after an abandoned tolerant read.
   - R: lease take.
-- **placement-preflight.ts**: N for the readiness report codes. R for the workspace ancestor walk.
+- **placement-preflight.ts**: N for the readiness report codes, including `probe_deferred_node_busy` (only a
+  `nodeCall` gate refusal typed `FleetError` `NODE_BUSY`; any other `nodeCall` rejection is rethrown, R). R
+  for the workspace ancestor walk.
 - **resource-return.ts**:
   - R: operator-release gone check.
   - G: `diagnose`, `noted`, and the diagnostic-only lookup of a competing close claim.

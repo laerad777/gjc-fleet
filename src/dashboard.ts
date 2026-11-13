@@ -193,6 +193,8 @@ export interface DashboardState {
 	nodes: DashboardNode[];
 	tasks: DashboardTask[];
 	archivedTasks: DashboardTask[];
+	/** The `fleet daemon` owner lease and its published status; absent when no daemon row exists. */
+	daemon?: ReturnType<FleetStore["daemonStatus"]>;
 }
 
 /** One SSH connection per destination at a time; parallel logins to one host get refused. */
@@ -753,6 +755,7 @@ export function getDashboardState(
 	const provisional = (t: { phase: Phase; result?: TaskRecord["result"] }) => t.phase === "completed_unverified" && t.result?.executionTerminal !== true;
 	const terminal = (t: DashboardTask) => !(t.phase === "completed_unverified" && !t.executionTerminal) && !RUNNING.includes(t.phase) && t.phase !== "queued" && t.phase !== "approval_required";
 	const count = (phases: Phase[]) => allTasks.filter((t) => phases.includes(t.phase)).length;
+	const daemon = store.daemonStatus();
 	return {
 		generatedAt: new Date().toISOString(),
 		live: resources !== undefined,
@@ -786,6 +789,7 @@ export function getDashboardState(
 		nodes,
 		tasks: visible.slice(0, TASK_LIMIT),
 		archivedTasks: archived,
+		...(daemon ? { daemon } : {}),
 	};
 }
 

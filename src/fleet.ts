@@ -209,8 +209,13 @@ export function retainedResult(task: TaskRecord, testArgv: string[], resultTest?
 	demand(manifest.tests.some(test => canonicalJson(test.argv) === canonicalJson(testArgv)), "VERIFICATION_CONFLICT", "Cached result does not verify the newly requested command");
 	return manifest;
 }
+/** The fields lateReceiptWatched reads; a full task or the daemon's scheduling projection. */
+export interface LateReceiptFacts {
+	phase: TaskRecord["phase"];
+	result?: { executionTerminal?: boolean; settlement?: { settledAt: string; lateObservationUntil: string }; lateReceipt?: unknown };
+}
 /** True while a receipt-less failed settlement is still inside its late-receipt window. */
-function lateReceiptWatched(task: TaskRecord, now: number): boolean {
+export function lateReceiptWatched(task: LateReceiptFacts, now: number): boolean {
 	const settlement = task.result?.settlement;
 	if (!(task.phase === "failed" && task.result?.executionTerminal && settlement && !task.result.lateReceipt))
 		return false;
@@ -768,22 +773,37 @@ export class Fleet {
 		}
 	}
 	/**
+	 * Read-only reachability check of the Coordinator an observation of this task would read: the same
+	 * connection and tool catalog as inspect, then closed. It issues no poll sequence and writes nothing (the
+	 * daemon's gate before a new poll of a node in failure backoff).
+	 */
+	async observationReachable(id: string): Promise<void> {
+		const task = this.task(id);
+		const late = lateReceiptWatched(task, this.clock());
+		const rpc = await this.connect(task.nodeSnapshot!, [
+			"gjc_coordinator_read_turn",
+			...(late || task.input.approvalContract ? [] : ["gjc_coordinator_list_questions"]),
+		]);
+		rpc.close();
+	}
+	/**
 	 * The single public exact-turn observation path. With `tolerateReadFailure`, only a failed read step
 	 * (connect, read_turn, question/approval discovery, execution receipt) or an incomplete question
 	 * reconciliation throws OBSERVATION_UNAVAILABLE instead of marking the attempt unknown: the task stays as it
 	 * was and held, and the read is abandoned so it never supersedes a concurrent strict poll's failure.
 	 * Identity/binding mismatches and local errors (including the original approval channel, authority and
 	 * discovery binding checks) take the strict path in both modes. Settlement rules are
-	 * identical in both modes.
+	 * identical in both modes. With `recordUnchanged: false` (the daemon), a read whose observation digest
+	 * equals the one already applied writes no receipt and no audit row (see FleetStore.observe).
 	 */
 	async inspect(
 		id: string,
-		options: { tolerateReadFailure?: boolean } = {},
+		options: { tolerateReadFailure?: boolean; recordUnchanged?: boolean } = {},
 	): Promise<{ task: TaskRecord; publicTurn?: unknown; questions?: unknown; lateReceipt?: unknown }> {
 		const start = this.store.beginReconcileTiming();
 		let outcome: "applied" | "stale" | "unknown" | "failed" | undefined;
 		try {
-			return await this.inspectSnapshot(id, options.tolerateReadFailure === true, (value) => {
+			return await this.inspectSnapshot(id, options.tolerateReadFailure === true, options.recordUnchanged !== false, (value) => {
 				outcome = value;
 			});
 		} catch (error) {
@@ -796,6 +816,7 @@ export class Fleet {
 	private async inspectSnapshot(
 		id: string,
 		tolerateReadFailure: boolean,
+		recordUnchanged: boolean,
 		setOutcome: (
 			value: "applied" | "stale" | "unknown" | "failed" | undefined,
 		) => void,
@@ -1005,6 +1026,7 @@ export class Fleet {
 					digest: observationDigest(body),
 				},
 				pollSequence,
+				recordUnchanged,
 			);
 			setOutcome(
 				observed.pollApplied !== pollSequence

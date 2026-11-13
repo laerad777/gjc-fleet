@@ -74,6 +74,20 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   ui [--port PORT] [--host IP] [--no-probe]
                                 serve single-hub web dashboard (default: 127.0.0.1:8080);
                                 --no-probe skips live SSH/GJC node measurement
+  daemon run [--cycle-ms MS] [--lease-ms MS] [--queue-limit N] [--grace-ms MS]
+                                the ONE supervised owner of periodic work on this DB (owner lease; a
+                                second daemon is refused): re-checks queued tasks with fresh measurements
+                                and publishes the ones admissible now (never reserves or starts them:
+                                queue reconsider does), observes every observable task through poll (one
+                                observation per task, one call per node, per-node pacing and backoff) and
+                                returns settled sessions whose result is collected where return needs no
+                                operator decision (at most the first close of an attempt), else notes why
+                                once. Never sends prompts, answers, archives, verifies, collects or
+                                resends. SIGTERM/SIGINT/SIGHUP stop it gracefully (in-flight calls get
+                                --grace-ms, default 60000; on Windows only a console Ctrl+C does: a signal
+                                sent by another process ends it at once); JSON lines on stdout
+  daemon status                 the daemon's owner lease and published status: alive, last cycle,
+                                per-node last success and backlog (exit 0 alive, 10 not running)
   watch TASK_ID [--interval MS] stream live poll observations until terminal
   watch --all-active [--interval MS] [--max-polls N]
                                 bounded poll of every task seen active; a failed read is reported, not
@@ -91,8 +105,8 @@ No automatic retries, merge, push, deployment or service installation.
 Coordinator metadata cancellation is not execution cancellation.
 Rollback still permits observation and backup; already claimed/forwarded effects are not stopped.
 It is not a remote fence or proof that older snapshots/writers are safe.
---read-only permits only tasks, show, events, observability, node list, results status and results check
-on an existing compatible DB.
+--read-only permits only tasks, show, events, observability, node list, results status, results check
+and daemon status on an existing compatible DB.
 This is a local snapshot view, NOT live remote settlement or permission to replay work.
 ${exitCodeHelp()}
 `;
@@ -148,7 +162,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		(["tasks", "observability", "ui"].includes(command!) && args.length >= 1) ||
 		(["show", "events", "watch"].includes(command!) && args.length >= 2) ||
 		(command === "node" && first === "list" && args.length === 2) ||
-		(command === "results" && (first === "check" || first === "status") && args.length === 2);
+		(command === "results" && (first === "check" || first === "status") && args.length === 2) ||
+		(command === "daemon" && first === "status" && args.length === 2);
 	if (readOnly && !metadata) throw new Error("READ_ONLY");
 	async function json(path: string | undefined) {
 		if (!path) throw new Error("json_file_required");
@@ -287,9 +302,16 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		}
 	}
 	const store = new FleetStore(db, cap, {
-		readOnly: readOnly || command === "observability",
+		readOnly: readOnly || command === "observability" || (command === "daemon" && first === "status"),
 	});
 	try {
+		if (command === "daemon" && first === "status") {
+			if (args.length !== 2) throw new Error("usage_daemon_status");
+			const daemon = store.daemonStatus();
+			console.log(JSON.stringify({ ok: true, running: daemon?.alive === true, daemon: daemon ?? null }, null, 2));
+			// 10: outside the operator exit-code table (there 3 is blocked_unknown).
+			return daemon?.alive ? 0 : 10;
+		}
 		if (command === "return-override" || command === "return-unblock") {
 			if (args.length !== 3 || !first) throw new Error(`usage_${command.replace("-", "_")}`);
 			const approval = await json(second);
@@ -404,6 +426,33 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		}
 		const { Fleet } = await import("./fleet");
 		const fleet = new Fleet(store, { localNodeId });
+		if (command === "daemon") {
+			if (first !== "run") throw new Error("usage_daemon_run_or_status");
+			if (resourcesFile) throw new Error("daemon_requires_fresh_measurement");
+			if (localNodeId && !store.nodes().some(node => node.id === localNodeId)) throw new Error("local_node_not_registered");
+			const flags: Record<string, keyof import("./daemon").DaemonOptions> = { "--cycle-ms": "cycleMs", "--lease-ms": "leaseMs", "--queue-limit": "queueLimit", "--grace-ms": "graceMs" };
+			const options: Record<string, number> = {};
+			for (let i = 2; i < args.length; i += 2) {
+				const key = flags[args[i]!];
+				const value = Number(args[i + 1]);
+				if (!key || options[key] !== undefined || args[i + 1] === undefined || !Number.isSafeInteger(value)) throw new Error("usage_daemon_run");
+				options[key] = value;
+			}
+			const { FleetDaemon } = await import("./daemon");
+			const daemon = new FleetDaemon(fleet, { ...options, ...(localNodeId ? { localNodeId } : {}), log: event => console.log(JSON.stringify(event)) });
+			daemon.acquire();
+			const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+			const onSignal = () => daemon.stop();
+			for (const signal of signals) process.on(signal, onSignal);
+			try {
+				const { abandoned } = await daemon.run();
+				// Abandoned in-flight reads are dropped with this process; their issued polls are superseded later.
+				if (abandoned) setTimeout(() => process.exit(process.exitCode ?? 0), 0).unref?.();
+				return 0;
+			} finally {
+				for (const signal of signals) process.off(signal, onSignal);
+			}
+		}
 		if (command === "run") {
 			if (!first || args.length > 3 || (args[2] !== undefined && args[2] !== "--wait")) throw new Error("usage_run_TASK_JSON_wait");
 			if (resourcesFile) throw new Error("run_requires_fresh_measurement");

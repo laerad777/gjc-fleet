@@ -181,6 +181,21 @@ function latestClose(store: FleetStore, taskId: string): { ordinal: number; inte
 	}
 	return { ordinal, intent };
 }
+/**
+ * Durable return history of a task's current attempt for an automatic caller (the daemon), read without
+ * the task body: how many idle-only closes were claimed, how the latest one was answered (unanswered =
+ * outcome unknown, never replayed), the recorded per-attempt return outcomes and those recorded after the
+ * latest close claim.
+ */
+export function returnHistory(store: FleetStore, taskId: string, attemptId: string): { closes: number; lastClose?: CloseClass | "unanswered"; outcomes: { kind: string; reason: string | null }[]; afterClose: { kind: string; reason: string | null }[] } {
+	const { ordinal, intent } = latestClose(store, taskId);
+	let lastClose: CloseClass | "unanswered" | undefined;
+	if (intent) {
+		const authority = store.getOperation(taskId, "session-authority")?.payload as any;
+		lastClose = intent.receipt === undefined ? "unanswered" : authority ? classify(intent.receipt, { sessionId: authority.sessionId, cwd: authority.cwd, endpointGeneration: authority.endpointGeneration, endpointIncarnation: authority.endpointIncarnation }) : "unknown";
+	}
+	return { closes: ordinal, ...(lastClose ? { lastClose } : {}), outcomes: store.resourceReturnOutcomes(taskId, attemptId), afterClose: intent ? store.resourceReturnOutcomes(taskId, attemptId, intent.id) : [] };
+}
 const RELEASED_GONE = "observed_gone_after_operator_release";
 /** Operator diagnostic for an error recorded as an unknown/blocked outcome. Never throws and never feeds a decision. */
 function diagnose(error: unknown, step: DiagnosticStep): FailureDiagnostic | undefined {
