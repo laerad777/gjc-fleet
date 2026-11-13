@@ -4,15 +4,23 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
+	constants,
 	existsSync,
 	fsyncSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
+	readdirSync,
 	readFileSync,
+	readSync,
+	rmdirSync,
+	rmSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { hostname } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import type {
 	AuditEvent,
 	Json,
@@ -24,6 +32,7 @@ import type {
 	SessionAuthority,
 	TaskInput,
 	TaskRecord,
+	TaskState,
 } from "./contracts";
 import {
 	canonicalJson,
@@ -42,8 +51,226 @@ import {
 } from "./core";
 import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "./admission";
 import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic } from "./diagnostic";
+import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "./result-store";
 
 type DataRow = { data: string };
+/** A task row without either result form, computed by SQLite. */
+const STATE_COLUMN = "json_remove(data,'$.resultManifest','$.resultExternal')";
+
+// Backup staging `DEST.backup-<token>`: the token is a fresh UUID, recorded with the destination, host and
+// pid in BACKUP_OWNER before anything else is created; BACKUP_RESULTS_INTENT is written before DEST.results
+// is created and BACKUP_RESULTS_OWNER (its dev:ino:birthtime) right after; BACKUP_PUBLISH_INTENT is written
+// before DEST is linked, so a retry knows a DEST absent by then was published and moved away.
+const BACKUP_TOOL = "gjc-fleet-backup";
+const BACKUP_OWNER = "owner.json";
+const BACKUP_RESULTS_INTENT = "results.intent";
+const BACKUP_RESULTS_OWNER = "results.owner";
+const BACKUP_PUBLISH_INTENT = "publish.intent";
+const SNAPSHOT_FILES = ["snapshot.sqlite", "snapshot.sqlite-journal", "snapshot.sqlite-wal", "snapshot.sqlite-shm"];
+// Removal order: the ownership proof goes last, so a killed removal stays provable for the next retry.
+const BACKUP_STAGING_FILES = [...SNAPSHOT_FILES, BACKUP_RESULTS_INTENT, BACKUP_RESULTS_OWNER, BACKUP_PUBLISH_INTENT, BACKUP_OWNER];
+const BACKUP_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+/** dev:ino:birthtime of a path (not followed), or undefined when it does not exist. */
+function fileIdentity(path: string): string | undefined {
+	try {
+		const stat = lstatSync(path, { bigint: true });
+		return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+function regularFile(path: string): boolean {
+	const stat = lstatSync(path, { throwIfNoEntry: false });
+	return stat !== undefined && stat.isFile();
+}
+/**
+ * The staging directory is provably a dead backup's own: a real directory of this user whose entries are only
+ * the files backup() writes, with an intact ownership record naming this token and destination, written on
+ * this host by a process that no longer exists.
+ */
+function deadBackupStaging(staging: string, token: string, destination: string): boolean {
+	const stat = lstatSync(staging, { throwIfNoEntry: false });
+	if (!stat?.isDirectory() || (process.getuid && stat.uid !== process.getuid())) return false;
+	const entries = readdirSync(staging);
+	if (!entries.includes(BACKUP_OWNER) || !entries.every((name) => BACKUP_STAGING_FILES.includes(name) && regularFile(join(staging, name)))) return false;
+	let owner: { tool?: unknown; token?: unknown; destination?: unknown; host?: unknown; pid?: unknown };
+	try {
+		owner = JSON.parse(readFileSync(join(staging, BACKUP_OWNER), "utf8"));
+	} catch {
+		return false;
+	}
+	if (owner?.tool !== BACKUP_TOOL || owner.token !== token || owner.destination !== destination || owner.host !== hostname()) return false;
+	if (!Number.isSafeInteger(owner.pid) || (owner.pid as number) <= 0 || owner.pid === process.pid) return false;
+	try {
+		process.kill(owner.pid as number, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+/** SHA-256 of a regular file's bytes, read without following a symlink. */
+function fileSha256(path: string): string {
+	const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+	try {
+		const hash = createHash("sha256");
+		const chunk = Buffer.allocUnsafe(1024 * 1024);
+		for (let n: number, position = 0; (n = readSync(fd, chunk, 0, chunk.length, position)) > 0; position += n)
+			hash.update(chunk.subarray(0, n));
+		return hash.digest("hex");
+	} finally {
+		closeSync(fd);
+	}
+}
+/**
+ * What a backup's DEST.results may be removed as: exactly what ResultStore.copyTo writes into it, `<sha256>`
+ * directories holding at most a regular `data` file whose bytes hash to that name, and the store's own
+ * `<sha256>.tmp-XXXXXX` directories (a killed write) holding at most a regular `data` file. Undefined when it
+ * holds anything else (another name, a symlink, a special file, a nested directory, other bytes) or cannot be
+ * read: such a DEST.results is never touched.
+ */
+function backupResultsRemoval(resultsPath: string): { files: string[]; directories: string[] } | undefined {
+	const files: string[] = [];
+	const directories: string[] = [];
+	try {
+		for (const name of readdirSync(resultsPath)) {
+			const published = BLOB_NAME.test(name);
+			if (!published && !BLOB_TEMP.test(name)) return undefined;
+			const directory = join(resultsPath, name);
+			if (!lstatSync(directory).isDirectory()) return undefined;
+			const entries = readdirSync(directory);
+			if (entries.some((entry) => entry !== "data")) return undefined;
+			if (entries.length === 1) {
+				const data = join(directory, "data");
+				if (!regularFile(data) || (published && fileSha256(data) !== name)) return undefined;
+				files.push(data);
+			}
+			directories.push(directory);
+		}
+	} catch {
+		return undefined;
+	}
+	return { files, directories };
+}
+/**
+ * Removes a backup's own DEST.results one entry at a time (files, then each directory, then DEST.results,
+ * never recursively), only when backupResultsRemoval proves every entry; false (nothing foreign removed)
+ * otherwise, also when something appears meanwhile.
+ */
+function removeBackupResults(resultsPath: string): boolean {
+	const removal = backupResultsRemoval(resultsPath);
+	if (!removal) return false;
+	try {
+		for (const file of removal.files) unlinkSync(file);
+		for (const directory of removal.directories) rmdirSync(directory);
+		rmdirSync(resultsPath);
+		return true;
+	} catch {
+		return false;
+	}
+}
+function removeBackupStaging(staging: string): void {
+	for (const name of BACKUP_STAGING_FILES) rmSync(join(staging, name), { force: true });
+	// Fails on anything this tool did not write: that is left in place and named by the next retry.
+	rmdirSync(staging);
+}
+/**
+ * Leftovers of killed backups to this destination. A dead backup's own staging directory is removed, and so
+ * is the DEST.results it recorded creating when DEST itself was never published (DEST absent, no publish
+ * intent), entry by entry and only when it holds nothing but the blobs backup() writes. Anything else that may
+ * be such a leftover (a staging directory without an intact record or of a possibly live process, a
+ * DEST.results whose creation was intended but not recorded, that holds anything else, or whose DEST was
+ * published and then moved away) is never touched: the backup is refused with BACKUP_LEFTOVER naming exactly
+ * those paths.
+ */
+function recoverBackupLeftovers(destination: string, resultsPath: string): void {
+	const parent = dirname(destination);
+	const prefix = `${basename(destination)}.backup-`;
+	let names: string[];
+	try {
+		names = readdirSync(parent);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const named: string[] = [];
+	let moved = false;
+	for (const name of names.sort()) {
+		if (!name.startsWith(prefix) || !BACKUP_TOKEN.test(name.slice(prefix.length))) continue;
+		const staging = join(parent, name);
+		const results = fileIdentity(resultsPath);
+		const unpublished = results !== undefined && fileIdentity(destination) === undefined;
+		if (!deadBackupStaging(staging, name.slice(prefix.length), destination)) {
+			if (unpublished && regularFile(join(staging, BACKUP_RESULTS_INTENT)) && !named.includes(resultsPath)) named.push(resultsPath);
+			named.push(staging);
+			continue;
+		}
+		if (unpublished) {
+			let recorded: string | undefined;
+			try {
+				recorded = readFileSync(join(staging, BACKUP_RESULTS_OWNER), "utf8");
+			} catch {}
+			if (recorded === results) {
+				const published = existsSync(join(staging, BACKUP_PUBLISH_INTENT));
+				moved ||= published;
+				if (published || !removeBackupResults(resultsPath)) {
+					if (!named.includes(resultsPath)) named.push(resultsPath);
+					named.push(staging);
+					continue;
+				}
+			} else if (existsSync(join(staging, BACKUP_RESULTS_INTENT))) {
+				if (!named.includes(resultsPath)) named.push(resultsPath);
+				named.push(staging);
+				continue;
+			}
+		}
+		removeBackupStaging(staging);
+	}
+	if (named.length > 0)
+		throw new FleetError(
+			"BACKUP_LEFTOVER",
+			`backup_leftover: an interrupted or running backup to this destination left paths this tool cannot prove it may remove${moved ? `; ${resultsPath} may hold the results of a published backup whose database was moved away: keep it with that database (move it, do not delete it)` : ""}; make sure no backup is running, then remove exactly ${JSON.stringify(named)}`,
+		);
+}
+/**
+ * The migration ladder owns PRAGMA user_version: it is the ladder version and
+ * nothing else, and fleet_meta.schema_version always equals it. This build
+ * opens exactly these versions and refuses every other value, read-only
+ * included, before it changes any file.
+ *   1  legacy layout; a writable open upgrades it to 2.
+ *   2  archived-phase fence (production 52374c9).
+ *   3  fleet_features: must-understand format capabilities. Applied only in
+ *      the write transaction that commits the first externalised result row,
+ *      and only while the operator switch (below) is on, so a database without
+ *      externalised results stays at 2 and older code keeps opening it.
+ * Later format capabilities are rows in fleet_features and never move
+ * user_version; only a real layout change adds a ladder step.
+ *
+ * The operator switch is the single row of RESULT_SWITCH_TABLE, an additive
+ * table that ladder-v2 code ignores. `results enable --confirm-one-way --reason`
+ * creates it; `results disable --reason` drops it. Enabling changes no ladder
+ * version: it only permits the one-way step, which then happens in the
+ * transaction of the first save or migration that externalises a row. While
+ * the switch is off every new result is stored inline; rows already
+ * externalised stay externalised and readable (the fence is never removed).
+ */
+const LEGACY_VERSION = 1;
+const ARCHIVE_VERSION = 2;
+const FEATURES_VERSION = 3;
+export const RESULT_STORE_FEATURE = "result-store-v1";
+const KNOWN_FEATURES: ReadonlySet<string> = new Set([RESULT_STORE_FEATURE]);
+const RESULT_STORE_OFF_MESSAGE =
+	"Result externalisation is off; an operator turns it on with `results enable --confirm-one-way --reason TEXT` (the first externalised row then moves the database to ladder v3, one-way)";
+/** Operator switch for externalising new results; present = on. Never read by ladder-v2 code. */
+const RESULT_SWITCH_TABLE = "result_externalisation";
+/** Part of result-store-v1: no writer (older code included) can store a result in both forms. */
+const RESULT_FORM_TRIGGERS = ["INSERT", "UPDATE OF data"]
+	.map(
+		(event) => `CREATE TRIGGER IF NOT EXISTS result_form_fence_${event === "INSERT" ? "insert" : "update"} BEFORE ${event} ON tasks
+		WHEN json_type(NEW.data,'$.resultExternal') IS NOT NULL AND json_type(NEW.data,'$.resultManifest') IS NOT NULL
+		BEGIN SELECT RAISE(ABORT,'Result stored both inline and externalised'); END;`,
+	)
+	.join("\n");
 const failureSources = [
 	"Fleet.start.prepare",
 	"Fleet.start.connect",
@@ -186,7 +413,15 @@ export const OPERATOR_RELEASE_STATEMENT = "Released by operator: the session was
 export type ResourceReturnStatus =
 	| { state: "returned"; observedGone: true; observed: string; afterOperatorRelease: boolean }
 	| { state: "released_by_operator_unconfirmed"; observedGone: false; possiblyRunningOnNode: true; statement: string; operator: string; reason: string; nodeId: string | null; sessionId: string | null; at: string | null };
+/** The CLI listing summary of a stored result, read without its body (see taskListing). */
+export type ResultListing =
+	| { stored: "inline" | "external"; digest: string; status?: Json; files?: number; tests?: number }
+	/** A falsy manifest value (null, false, 0, ""): listed as the value itself, as for a full task. */
+	| { stored: "inline" | "external"; value: Json };
 export class FleetStore {
+	private readonly results: ResultStore;
+	/** Stored form of manifests this instance decoded or externalised; reused only while the digest is unchanged. */
+	private readonly externalised = new WeakMap<object, ExternalManifest>();
 	private readonly db: Database;
 	private readonly readOnly: boolean;
 	private readonly enqueueOrigins = new Map<string, number>();
@@ -226,6 +461,7 @@ export class FleetStore {
 		this.readOnly = options.readOnly === true;
 		demand(options.deferTerminalRelease === undefined || typeof options.deferTerminalRelease === "boolean", "INVALID_INPUT", "deferTerminalRelease must be boolean");
 		this.deferTerminalRelease = options.deferTerminalRelease === true;
+		this.results = new ResultStore(`${dbPath}.results`, { readOnly: this.readOnly });
 		this.globalCap = globalCap;
 		demand(
 			dbPath !== ":memory:",
@@ -272,41 +508,21 @@ export class FleetStore {
 		try {
 			this.db.exec("PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;");
 			if (this.readOnly) this.db.exec("PRAGMA query_only=ON;");
-			const version = this.db
-				.query<{ user_version: number }, []>("PRAGMA user_version")
-				.get()!.user_version;
-			demand(
-				version === 2 || version === 1 || (!this.readOnly && version === 0),
-				"SCHEMA_VERSION",
-				"Unsupported database schemaVersion",
-			);
-			const applicationId = this.db
-				.query<{ application_id: number }, []>("PRAGMA application_id")
-				.get()!.application_id;
-			const tables = this.db
-				.query<{ name: string }, []>(
-					"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-				)
-				.all();
-			demand(
-				applicationId === 0x47464c54 ||
-					(!this.readOnly &&
-						applicationId === 0 &&
-						version === 0 &&
-						tables.length === 0),
-				"SCHEMA_VERSION",
-				"Refusing an unrelated database",
-			);
-			if (this.readOnly) {
-				this.validateMetadata(version);
-				return;
-			}
+			// L2: the whole format fence is validated in one read transaction before
+			// this process changes any file (no chmod, no journal-mode change).
+			// L1: one snapshot, so a fence committing concurrently is seen either
+			// entirely or not at all.
+			this.db.transaction(() => this.inspectFormat()).deferred();
+			if (this.readOnly) return;
 			chmodSync(dbPath, 0o600);
 			this.db.exec(
 				"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",
 			);
 			try {
-				if (version === 1) {
+				// Re-read under the write lock: another process may have upgraded or
+				// fenced the database since the snapshot above.
+				const locked = this.inspectFormat();
+				if (locked === LEGACY_VERSION) {
 					this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v1;
 					CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=2), global_cap INTEGER NOT NULL CHECK(global_cap>0));
 					INSERT INTO fleet_meta SELECT id,2,global_cap FROM fleet_meta_v1;
@@ -329,9 +545,13 @@ export class FleetStore {
 				this.db
 					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)")
 					.run(globalCap);
-				this.validateMetadata();
+				// Opening only ever reaches ladder v2; v3 is never set here.
+				const target = locked === FEATURES_VERSION ? FEATURES_VERSION : ARCHIVE_VERSION;
+				this.validateMetadata(target);
 				this.db.exec(
-					"PRAGMA application_id=1195789396; PRAGMA user_version=2; COMMIT;",
+					locked === target
+						? "PRAGMA application_id=1195789396; COMMIT;"
+						: `PRAGMA application_id=1195789396; PRAGMA user_version=${target}; COMMIT;`,
 				);
 			} catch (error) {
 				try {
@@ -349,7 +569,7 @@ export class FleetStore {
 		for (const file of [path, `${path}-wal`, `${path}-shm`])
 			if (existsSync(file)) chmodSync(file, 0o600);
 	}
-	private validateMetadata(expectedVersion = 2): void {
+	private validateMetadata(expectedVersion: number): void {
 		const meta = this.db
 			.query<{ schema_version: number; global_cap: number }, []>(
 				"SELECT schema_version,global_cap FROM fleet_meta WHERE id=1",
@@ -361,15 +581,177 @@ export class FleetStore {
 			"Database schemaVersion or global cap differs from configuration",
 		);
 	}
+	private userVersion(): number {
+		return this.db
+			.query<{ user_version: number }, []>("PRAGMA user_version")
+			.get()!.user_version;
+	}
+	private hasFeatureTable(): boolean {
+		return Boolean(
+			this.db
+				.query(
+					"SELECT 1 FROM sqlite_master WHERE type='table' AND name='fleet_features'",
+				)
+				.get(),
+		);
+	}
+	/** Every recorded capability must be one this build understands (must-understand). */
+	private validateFeatures(): string[] {
+		const features = this.db
+			.query<{ name: unknown }, []>("SELECT name FROM fleet_features ORDER BY name")
+			.all()
+			.map((row) => String(row.name));
+		const unknown = features.filter((name) => !KNOWN_FEATURES.has(name));
+		demand(
+			unknown.length === 0,
+			"SCHEMA_VERSION",
+			`Database requires format features this build does not support: ${unknown.join(", ").slice(0, 200)}`,
+		);
+		return features;
+	}
+	/**
+	 * Validates the ladder version, application id, fleet_meta and the format
+	 * fence. Reads only; callers run it inside one read or write transaction so
+	 * every value comes from the same snapshot. Returns the ladder version
+	 * (0 only for a new, empty database opened writable).
+	 */
+	private inspectFormat(): number {
+		const version = this.userVersion();
+		demand(
+			version === LEGACY_VERSION ||
+				version === ARCHIVE_VERSION ||
+				version === FEATURES_VERSION ||
+				(!this.readOnly && version === 0),
+			"SCHEMA_VERSION",
+			"Unsupported database schemaVersion",
+		);
+		const tables = this.db
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+			)
+			.all();
+		// Ladder v3 and the fence table exist together or not at all.
+		const features = tables.some((table) => table.name === "fleet_features");
+		demand(
+			features === (version === FEATURES_VERSION),
+			"SCHEMA_VERSION",
+			features
+				? "Unsupported database schemaVersion: a format fence table below ladder version 3"
+				: "Unsupported database schemaVersion: ladder version 3 requires the format fence table",
+		);
+		const applicationId = this.db
+			.query<{ application_id: number }, []>("PRAGMA application_id")
+			.get()!.application_id;
+		demand(
+			applicationId === 0x47464c54 ||
+				(!this.readOnly &&
+					applicationId === 0 &&
+					version === 0 &&
+					tables.length === 0),
+			"SCHEMA_VERSION",
+			"Refusing an unrelated database",
+		);
+		if (features && this.validateFeatures().includes(RESULT_STORE_FEATURE))
+			demand(
+				this.hasResultFormTriggers(),
+				"SCHEMA_VERSION",
+				"Unsupported database schemaVersion: the result-store format requires its row-form triggers",
+			);
+		if (version !== 0) this.validateMetadata(version);
+		return version;
+	}
+	/**
+	 * Ladder step v2 -> v3 plus the result-store capability row and its row-form
+	 * triggers, in the caller's write transaction. Only encodeTask calls it, in
+	 * the transaction that commits the first externalised row, and only while
+	 * the operator switch is on: opening, listing, enabling, inline saves and
+	 * dry-runs never move the ladder. fleet_meta is rebuilt because its CHECK
+	 * pins the version (as the v1 -> v2 step does).
+	 */
+	private stepResultStoreFormat(): void {
+		demand(
+			!this.readOnly && this.db.inTransaction,
+			"STORE_ERROR",
+			"The format fence is set only under the write lock",
+		);
+		const version = this.userVersion();
+		if (version === ARCHIVE_VERSION) {
+			demand(
+				!this.hasFeatureTable(),
+				"SCHEMA_VERSION",
+				"Unsupported database schemaVersion: a format fence table below ladder version 3",
+			);
+			this.validateMetadata(ARCHIVE_VERSION);
+			this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v2;
+				CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=3), global_cap INTEGER NOT NULL CHECK(global_cap>0));
+				INSERT INTO fleet_meta SELECT id,3,global_cap FROM fleet_meta_v2;
+				DROP TABLE fleet_meta_v2;
+				CREATE TABLE fleet_features (name TEXT PRIMARY KEY NOT NULL CHECK(length(name) BETWEEN 1 AND 64)) WITHOUT ROWID;
+				PRAGMA user_version=3;`);
+		} else
+			demand(
+				version === FEATURES_VERSION && this.hasFeatureTable(),
+				"SCHEMA_VERSION",
+				"Unsupported database schemaVersion",
+			);
+		this.validateMetadata(FEATURES_VERSION);
+		// L2: a row can never hold both forms, whichever process writes it. A
+		// process of older code that opened the database before this step
+		// checks the version only at open; these triggers refuse its write of
+		// an inline result onto an externalised row (and any other writer's).
+		this.db.exec(RESULT_FORM_TRIGGERS);
+		if (!this.validateFeatures().includes(RESULT_STORE_FEATURE))
+			this.db.query("INSERT INTO fleet_features(name) VALUES (?)").run(RESULT_STORE_FEATURE);
+	}
+	/** The operator switch row, read in the caller's snapshot; undefined = off. */
+	private resultSwitch(): { enabledAt: string; enabledBy: string; reason: string } | undefined {
+		if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(RESULT_SWITCH_TABLE)) return undefined;
+		const row = this.db
+			.query<{ enabled_at: string; enabled_by: string; reason: string }, []>(
+				`SELECT enabled_at, enabled_by, reason FROM ${RESULT_SWITCH_TABLE} WHERE id=1`,
+			)
+			.get();
+		return row ? { enabledAt: row.enabled_at, enabledBy: row.enabled_by, reason: row.reason } : undefined;
+	}
+	/** The switch as committed now (one short read snapshot). */
+	private externalisationOn(): boolean {
+		return this.db.inTransaction
+			? this.resultSwitch() !== undefined
+			: this.db.transaction(() => this.resultSwitch() !== undefined).deferred();
+	}
+	private hasResultFormTriggers(): boolean {
+		return (
+			this.db
+				.query<{ n: number }, []>(
+					"SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger' AND tbl_name='tasks' AND name IN ('result_form_fence_insert','result_form_fence_update')",
+				)
+				.get()!.n === 2
+		);
+	}
+	/** Committed fences are never removed, so a fence seen outside a transaction is cached. */
+	private resultFenceCommitted = false;
+	/** True when externalised rows are valid here: ladder v3 with the result-store capability (and only known ones). */
+	private resultFenced(): boolean {
+		if (this.resultFenceCommitted) return true;
+		const read = () =>
+			this.userVersion() === FEATURES_VERSION &&
+			this.hasFeatureTable() &&
+			this.validateFeatures().includes(RESULT_STORE_FEATURE);
+		// One snapshot (L1): inside the caller's transaction, or a short read transaction.
+		const fenced = this.db.inTransaction ? read() : this.db.transaction(read).deferred();
+		if (fenced && !this.db.inTransaction) this.resultFenceCommitted = true;
+		return fenced;
+	}
 	private audit(
 		kind: string,
 		data: Json,
 		taskId?: string,
-		knownTask?: TaskRecord,
+		knownTask?: TaskState,
 	): void {
 		// Only facts known at this event are retained. Never enrich historical
 		// events from a later task row or infer a hub epoch from endpoint state.
-		const task = knownTask ?? (taskId ? this.task(taskId) : undefined);
+		// Attribution needs row metadata only: the result is never read here.
+		const task = knownTask ?? (taskId ? this.taskState(taskId) : undefined);
 		const attributes: Record<string, Json> = {};
 		if (taskId) attributes.taskId = taskId;
 		if (task) {
@@ -580,15 +962,416 @@ export class FleetStore {
 			throw error;
 		}
 	}
+	/** Row JSON → TaskRecord. An externalised manifest is fully rehydrated and digest-verified, never summarised from claims. */
+	private decodeTask(data: string): TaskRecord {
+		const row = JSON.parse(data);
+		if (!Object.hasOwn(row, "resultExternal")) return row;
+		const { resultExternal, ...rest } = row;
+		let resultManifest: TaskRecord["resultManifest"];
+		try {
+			demand(!Object.hasOwn(row, "resultManifest"), "RESULT_INTEGRITY", "Inline and externalised manifests both present");
+			demand(this.resultFenced(), "RESULT_INTEGRITY", "Externalised result in a database without the result-store format fence");
+			resultManifest = this.results.rehydrate(resultExternal);
+		} catch (error) {
+			throw new FleetError("RESULT_INTEGRITY", `Task ${row.id} result: ${(error as Error).message}`);
+		}
+		// Same top-level key order as the inline row (canonicalJson sorts keys), so `show` prints both forms identically.
+		const task = Object.fromEntries(
+			Object.entries({ ...rest, resultManifest }).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+		) as unknown as TaskRecord;
+		if (typeof task.resultManifest === "object" && task.resultManifest !== null)
+			this.externalised.set(task.resultManifest, resultExternal);
+		return task;
+	}
+	/**
+	 * TaskRecord → row JSON. Must run under the write lock: blob publication
+	 * happens before the row commit.
+	 * Switch off and never stepped (the default; ladder v2): the row is exactly
+	 * what code without this feature writes, canonicalJson(task).
+	 * Switch on: a result already stored inline stays inline (only
+	 * migrateResults moves it) and an archived task's result is never
+	 * externalised; any other result is externalised, and the first such row
+	 * takes the one-way ladder step v2 -> v3 in this same transaction.
+	 * Switch off after the step: new results are stored inline again; a result
+	 * already externalised stays externalised (and readable).
+	 */
+	private encodeTask(task: TaskRecord, migrate = false): string {
+		if (task.resultManifest === undefined) return canonicalJson(task);
+		const fenced = this.resultFenced();
+		const on = this.resultSwitch() !== undefined;
+		if (!fenced && !on) {
+			demand(!migrate, "RESULT_STORE_OFF", RESULT_STORE_OFF_MESSAGE);
+			return canonicalJson(task);
+		}
+		const { resultManifest, ...rest } = task;
+		const object =
+			typeof resultManifest === "object" && resultManifest !== null
+				? resultManifest
+				: undefined;
+		const manifestDigest = digest(resultManifest);
+		const cached = fenced && object ? this.externalised.get(object) : undefined;
+		let known = cached?.digest === manifestDigest ? cached : undefined;
+		if (!known) {
+			if (!migrate) {
+				const current = this.db
+					.query<DataRow, [string]>("SELECT data FROM tasks WHERE id=?")
+					.get(task.id);
+				const row = current ? JSON.parse(current.data) : undefined;
+				if (row && Object.hasOwn(row, "resultManifest")) {
+					demand(
+						digest(row.resultManifest) === manifestDigest,
+						"RESULT_CONFLICT",
+						"Result manifest is immutable",
+					);
+					return canonicalJson(task);
+				}
+				// An externalised result this instance did not decode keeps its stored
+				// form once it rehydrates to exactly this manifest (switch on or off).
+				if (fenced && row && Object.hasOwn(row, "resultExternal") && row.resultExternal?.digest === manifestDigest) {
+					demand(
+						canonicalJson(this.results.rehydrate(row.resultExternal)) === canonicalJson(resultManifest),
+						"RESULT_INTEGRITY",
+						"Externalised result does not match the saved manifest",
+					);
+					known = row.resultExternal as ExternalManifest;
+				}
+			}
+			if (!known) {
+				if (task.phase === "archived") return canonicalJson(task);
+				if (!on) {
+					demand(!migrate, "RESULT_STORE_OFF", RESULT_STORE_OFF_MESSAGE);
+					return canonicalJson(task);
+				}
+			}
+		}
+		const stored = known ?? this.results.externalise(resultManifest);
+		if (!fenced) {
+			// The one-way point: only here, in the transaction that commits the first externalised row.
+			const fromVersion = this.userVersion();
+			const enabled = this.resultSwitch()!;
+			this.stepResultStoreFormat();
+			this.audit("result_store_format_step", {
+				fromVersion,
+				toVersion: FEATURES_VERSION,
+				feature: RESULT_STORE_FEATURE,
+				firstTaskId: task.id,
+				by: migrate ? "migrate" : "save",
+				enabledBy: enabled.enabledBy,
+				reason: enabled.reason,
+				oneWay: true,
+			});
+		}
+		if (object) this.externalised.set(object, stored);
+		return canonicalJson({ ...rest, resultExternal: stored } as unknown as Json);
+	}
 	private save(task: TaskRecord): TaskRecord {
 		this.db
 			.query("UPDATE tasks SET data=? WHERE id=?")
-			.run(canonicalJson(task), task.id);
+			.run(this.encodeTask(task), task.id);
 		return task;
+	}
+	/**
+	 * Move inline legacy manifests to the result store, one row per write
+	 * transaction. Each row is shrunk only after its new encoding decodes back
+	 * to exactly the original row (full canonical equality, not only blob
+	 * digests). A failing row is reported and left untouched; the run continues.
+	 */
+	migrateResults(apply = false) {
+		demand(!apply || !this.readOnly, "READ_ONLY", "Store is read-only");
+		const externalisation = this.externalisationOn() ? ("on" as const) : ("off" as const);
+		// Shrinking existing rows is a separate explicit step after the audited switch;
+		// its first migrated row takes the one-way ladder step.
+		demand(!apply || externalisation === "on", "RESULT_STORE_OFF", RESULT_STORE_OFF_MESSAGE);
+		const report = {
+			dryRun: !apply,
+			externalisation,
+			eligible: 0,
+			eligibleBytes: 0,
+			migrated: 0,
+			alreadyExternal: 0,
+			/** Inline results of archived tasks: never externalised. */
+			archived: 0,
+			failed: [] as { taskId: string; code: string; message: string }[],
+		};
+		const select = this.db.query<DataRow, [string]>("SELECT data FROM tasks WHERE id=?");
+		const ids = this.db
+			.query<{ id: string }, []>("SELECT id FROM tasks ORDER BY rowid")
+			.all()
+			.map((row) => row.id);
+		for (const id of ids) {
+			const scanned = select.get(id);
+			const parsed = scanned ? JSON.parse(scanned.data) : undefined;
+			if (!parsed || !Object.hasOwn(parsed, "resultManifest")) continue;
+			if (parsed.phase === "archived") {
+				report.archived++;
+				continue;
+			}
+			report.eligible++;
+			report.eligibleBytes += Buffer.byteLength(canonicalJson(parsed.resultManifest));
+			if (!apply) continue;
+			try {
+				const outcome = this.transaction("migrateResults", id, () => {
+					const row = select.get(id);
+					if (!row) return "alreadyExternal" as const;
+					const legacy = JSON.parse(row.data);
+					if (!Object.hasOwn(legacy, "resultManifest")) return "alreadyExternal" as const;
+					if (legacy.phase === "archived") return "archived" as const;
+					const encoded = this.encodeTask(legacy, true);
+					demand(
+						canonicalJson(this.decodeTask(encoded)) === canonicalJson(legacy),
+						"RESULT_INTEGRITY",
+						"Migration round trip mismatch",
+					);
+					const changes = this.db
+						.query("UPDATE tasks SET data=? WHERE id=? AND data=?")
+						.run(encoded, id, row.data).changes;
+					demand(changes === 1, "MIGRATION_NOT_APPLIED", "Row update was not applied");
+					return "migrated" as const;
+				});
+				report[outcome]++;
+			} catch (error) {
+				report.failed.push({
+					taskId: id,
+					code: error instanceof FleetError ? error.code : "STORE_ERROR",
+					message: String((error as Error)?.message ?? error).slice(0, 300),
+				});
+			}
+		}
+		// Freed pages stay in the file until the operator runs VACUUM (I4).
+		const pages = this.db
+			.query<{ free: number; size: number }, []>(
+				"SELECT (SELECT freelist_count FROM pragma_freelist_count) AS free, (SELECT page_size FROM pragma_page_size) AS size",
+			)
+			.get()!;
+		return { ...report, freeBytes: pages.free * pages.size };
+	}
+	/**
+	 * Blob references of every externalised row, read one row at a time; inline
+	 * rows are filtered out by SQLite and never parsed here. Rows whose stored
+	 * form is unusable are reported in `rows` (L2), not thrown, so one bad row
+	 * cannot hide the others. `unknownReferences` is true when some row's blob
+	 * list cannot be read, so the referenced set is incomplete and gc must not run.
+	 */
+	private referencedResults(): {
+		referenced: Map<string, { bytes: number; taskIds: string[] }>;
+		rows: { taskId: string; problem: string }[];
+		unknownReferences: boolean;
+		externalRows: string[];
+	} {
+		const referenced = new Map<string, { bytes: number; taskIds: string[] }>();
+		const rows: { taskId: string; problem: string }[] = [];
+		const externalRows: string[] = [];
+		let unknownReferences = false;
+		const fenced = this.resultFenced();
+		const select = this.db.query<DataRow, [string]>("SELECT data FROM tasks WHERE id=?");
+		const ids = this.db
+			.query<{ id: string }, []>(
+				"SELECT id FROM tasks WHERE json_type(data,'$.resultExternal') IS NOT NULL ORDER BY rowid",
+			)
+			.all();
+		for (const { id } of ids) {
+			const row = select.get(id);
+			if (!row) continue;
+			const parsed = JSON.parse(row.data);
+			const stored = parsed.resultExternal;
+			if (Object.hasOwn(parsed, "resultManifest"))
+				rows.push({ taskId: id, problem: "Inline and externalised manifests both present" });
+			else if (!fenced)
+				rows.push({ taskId: id, problem: "Externalised result in a database without the result-store format fence" });
+			else externalRows.push(id);
+			const blobs: unknown[] | undefined = Array.isArray(stored?.blobs) ? stored.blobs : undefined;
+			const valid =
+				blobs?.every(
+					(ref: any) =>
+						typeof ref?.sha256 === "string" &&
+						/^[a-f0-9]{64}$/.test(ref.sha256) &&
+						Number.isSafeInteger(ref.bytes) &&
+						ref.bytes >= 0,
+				) ?? false;
+			if (!valid) {
+				unknownReferences = true;
+				rows.push({ taskId: id, problem: "Invalid externalised result manifest or blob reference" });
+				const at = externalRows.indexOf(id);
+				if (at >= 0) externalRows.splice(at, 1);
+				continue;
+			}
+			for (const ref of blobs as { sha256: string; bytes: number }[]) {
+				const entry = referenced.get(ref.sha256) ?? { bytes: ref.bytes, taskIds: [] };
+				if (!entry.taskIds.includes(id)) entry.taskIds.push(id);
+				referenced.set(ref.sha256, entry);
+			}
+		}
+		return { referenced, rows, unknownReferences, externalRows };
+	}
+	/**
+	 * References and the directory listing, taken under the write lock when the
+	 * store is writable: no writer then holds published blobs whose row has not
+	 * committed, so the unreferenced/temporary lists are exact. A read-only
+	 * store cannot take the lock and reports exact: false.
+	 */
+	private resultListing() {
+		const take = () => {
+			const references = this.referencedResults();
+			return { references, listing: this.results.listEntries(references.referenced) };
+		};
+		if (this.readOnly) return { ...take(), exact: false };
+		return { ...this.transaction("resultListing", undefined, take), exact: true };
+	}
+	/**
+	 * Verifies every referenced blob (outside the lock: gc never removes a
+	 * referenced blob) and lists missing/corrupt (with task ids), unreferenced,
+	 * temporary and unknown entries.
+	 */
+	resultInventory(): ResultInventory & { exact: boolean; rows: { taskId: string; problem: string }[] } {
+		const { references, listing, exact } = this.resultListing();
+		const blobs = this.results.verifyReferenced(references.referenced);
+		// Row level: every externalised row whose blobs are all intact must also
+		// rehydrate to its recorded digest (skeleton and reference list included).
+		const damaged = new Set([...blobs.missing, ...blobs.corrupt].flatMap((entry) => entry.taskIds));
+		const rows = [...references.rows];
+		const select = this.db.query<DataRow, [string]>("SELECT data FROM tasks WHERE id=?");
+		for (const id of references.externalRows) {
+			if (damaged.has(id)) continue;
+			const row = select.get(id);
+			if (!row) continue;
+			try {
+				this.results.rehydrate(JSON.parse(row.data).resultExternal);
+			} catch (error) {
+				rows.push({ taskId: id, problem: String((error as Error).message).slice(0, 300) });
+			}
+		}
+		return { ...blobs, ...listing, rows, exact };
+	}
+	/** Dry-run by default. --apply removes unreferenced blobs and abandoned temporaries while holding the write lock. */
+	collectResults(apply = false) {
+		demand(!apply || !this.readOnly, "READ_ONLY", "Store is read-only");
+		if (!apply) {
+			const { listing, exact, references } = this.resultListing();
+			demand(!references.unknownReferences, "RESULT_INTEGRITY", "A row's result references cannot be read; run results check");
+			return {
+				dryRun: true,
+				exact,
+				removable: [...listing.unreferenced.map((entry) => entry.sha256), ...listing.temporary],
+			};
+		}
+		return {
+			dryRun: false,
+			...this.transaction("collectResults", undefined, () => {
+				const { referenced, unknownReferences } = this.referencedResults();
+				demand(!unknownReferences, "RESULT_INTEGRITY", "A row's result references cannot be read; run results check");
+				return this.results.collect(referenced);
+			}),
+		};
+	}
+	/**
+	 * The operator switch (on). Result externalisation is off until an operator
+	 * calls this: deploying the code, opening, saving results, listing and
+	 * dry-runs never change the format. Enabling itself changes no ladder
+	 * version either: it records the switch row (an additive table ladder-v2
+	 * code ignores) and a `result_store_enabled` audit event in one write
+	 * transaction, so the database still opens in ladder-v2 builds and
+	 * disableResultStore() fully undoes it until the first externalised row.
+	 * The one-way step v2 -> v3 happens only in the transaction that commits the
+	 * first externalised row (a later save, or migrateResults(true)).
+	 * Idempotent: a second call changes nothing.
+	 */
+	enableResultStore(request: { actor: string; reason: string }) {
+		return this.transaction("enableResultStore", undefined, () => {
+			this.switchRequest(request);
+			const userVersion = this.userVersion();
+			const fenced = this.resultFenced();
+			if (this.resultSwitch())
+				return { enabled: true, changed: false, userVersion, oneWayStepTaken: fenced };
+			this.db.exec(
+				`CREATE TABLE IF NOT EXISTS ${RESULT_SWITCH_TABLE} (id INTEGER PRIMARY KEY CHECK(id=1), enabled_at TEXT NOT NULL, enabled_by TEXT NOT NULL CHECK(length(enabled_by) BETWEEN 1 AND 200), reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 1000))`,
+			);
+			this.db
+				.query(`INSERT INTO ${RESULT_SWITCH_TABLE}(id, enabled_at, enabled_by, reason) VALUES (1,?,?,?)`)
+				.run(new Date().toISOString(), request.actor, request.reason);
+			const counts = this.resultCounts();
+			this.audit("result_store_enabled", {
+				actor: request.actor,
+				reason: request.reason,
+				userVersion,
+				feature: RESULT_STORE_FEATURE,
+				inlineResults: counts.inline,
+				externalResults: counts.external,
+				oneWayStepTaken: fenced,
+				oneWayAt: fenced ? "taken" : "first externalised row",
+			});
+			return { enabled: true, changed: true, userVersion, oneWayStepTaken: fenced };
+		});
+	}
+	/**
+	 * The operator switch (off). New results are stored inline again from the
+	 * next write transaction on. Before the first externalised row this removes
+	 * every trace of the switch except its audit events: the database is the
+	 * ladder-v2 format older builds open. After the one-way step the database
+	 * stays at ladder v3 and every externalised row stays readable; migrate
+	 * --apply is refused until the switch is on again. Idempotent.
+	 */
+	disableResultStore(request: { actor: string; reason: string }) {
+		return this.transaction("disableResultStore", undefined, () => {
+			this.switchRequest(request);
+			const userVersion = this.userVersion();
+			const fenced = this.resultFenced();
+			if (!this.resultSwitch())
+				return { enabled: false, changed: false, userVersion, oneWayStepTaken: fenced };
+			this.db.exec(`DROP TABLE ${RESULT_SWITCH_TABLE}`);
+			const counts = this.resultCounts();
+			this.audit("result_store_disabled", {
+				actor: request.actor,
+				reason: request.reason,
+				userVersion,
+				inlineResults: counts.inline,
+				externalResults: counts.external,
+				oneWayStepTaken: fenced,
+			});
+			return { enabled: false, changed: true, userVersion, oneWayStepTaken: fenced };
+		});
+	}
+	private switchRequest(request: { actor: string; reason: string }): void {
+		text(request?.actor);
+		text(request.reason);
+		demand(request.reason.length <= 1000 && request.actor.length <= 200, "INVALID_INPUT", "Reason or actor too long");
+	}
+	private resultCounts(): { inline: number; external: number } {
+		return this.db
+			.query<{ inline: number; external: number }, []>(
+				"SELECT COALESCE(SUM(json_type(data,'$.resultManifest') IS NOT NULL),0) AS inline, COALESCE(SUM(json_type(data,'$.resultExternal') IS NOT NULL),0) AS external FROM tasks",
+			)
+			.get()!;
+	}
+	/** Read-only report of the externalisation switch, the ladder and where results are stored. */
+	resultStoreStatus() {
+		return this.db
+			.transaction(() => {
+				const userVersion = this.userVersion();
+				const features = this.hasFeatureTable() ? this.validateFeatures() : [];
+				const counts = this.resultCounts();
+				const enabled = this.resultSwitch();
+				return {
+					externalisation: enabled ? ("on" as const) : ("off" as const),
+					userVersion,
+					features,
+					/** True once the first externalised row moved the database to ladder v3. */
+					oneWayStepTaken: this.resultFenced(),
+					inlineResults: counts.inline,
+					externalResults: counts.external,
+					...(enabled ? { enabledAt: enabled.enabledAt, enabledBy: enabled.enabledBy, reason: enabled.reason } : {}),
+				};
+			})
+			.deferred();
 	}
 	private requireTask(id: string): TaskRecord {
 		text(id);
 		const task = this.task(id);
+		demand(task, "NOT_FOUND", "Task does not exist");
+		return task;
+	}
+	/** requireTask without the result: for reads that need row metadata only. */
+	private requireTaskState(id: string): TaskState {
+		const task = this.taskState(id);
 		demand(task, "NOT_FOUND", "Task does not exist");
 		return task;
 	}
@@ -626,7 +1409,7 @@ export class FleetStore {
 	removeNode(nodeId: string): void {
 		this.transaction("removeNode", undefined, () => {
 			if (!this.nodes().some((node) => node.id === nodeId)) throw new Error("node_not_found");
-			if (this.tasks().some((task) => task.nodeId === nodeId)) throw new Error("node_has_tasks");
+			if (this.taskStates().some((task) => task.nodeId === nodeId)) throw new Error("node_has_tasks");
 			this.db.query("DELETE FROM nodes WHERE id=?").run(nodeId);
 			this.audit("node_removed", { nodeId });
 		});
@@ -647,7 +1430,7 @@ export class FleetStore {
 			}
 			demand(!node.enabled, "NODE_ENABLED", "Disable the node before unregistering it");
 			demand(
-				!this.tasks().some(
+				!this.taskStates().some(
 					(task) =>
 						(task.nodeId === nodeId || task.nodeSnapshot?.id === nodeId) &&
 						["preparing", "dispatching", "active", "approval_required"].includes(task.phase),
@@ -685,7 +1468,7 @@ export class FleetStore {
 					)
 					.get(input.caller, input.key);
 				if (existing) {
-					const task: TaskRecord = JSON.parse(existing.data);
+					const task = this.decodeTask(existing.data);
 					demand(
 						task.inputDigest === inputDigest,
 						"KEY_CONFLICT",
@@ -738,18 +1521,105 @@ export class FleetStore {
 		}
 		return result;
 	}
+	/** Every task with its fully verified result; one unreadable result fails the whole list. */
 	tasks(): TaskRecord[] {
 		return this.db
 			.query<DataRow, []>("SELECT data FROM tasks ORDER BY rowid")
 			.all()
+			.map((row) => this.decodeTask(row.data));
+	}
+	/**
+	 * Every task without its result. Scheduling, placement, the queue, the
+	 * dashboard and listings use this, so one damaged result cannot stop
+	 * admission of other work; results are verified where they are consumed
+	 * (task(), tasks()). SQLite drops both result forms before the row reaches
+	 * this process, so an inline multi-MB result is never materialised here and
+	 * result blobs are never opened.
+	 */
+	taskStates(): TaskState[] {
+		return this.db
+			.query<DataRow, []>(`SELECT ${STATE_COLUMN} AS data FROM tasks ORDER BY rowid`)
+			.all()
 			.map((row) => JSON.parse(row.data));
+	}
+	/** One task without its result (see taskStates). */
+	taskState(id: string): TaskState | undefined {
+		text(id);
+		const row = this.db
+			.query<DataRow, [string]>(`SELECT ${STATE_COLUMN} AS data FROM tasks WHERE id=?`)
+			.get(id);
+		return row ? JSON.parse(row.data) : undefined;
+	}
+	/**
+	 * Listing rows: each task without its result plus the listing summary of
+	 * its result (the CLI `tasks` contract: digest, status, files, tests), all
+	 * read without the result body. SQLite hands JS only the scalars: status,
+	 * the files/tests counts, the truthiness of the manifest value and, for an
+	 * externalised row, its recorded digest (verified on every full read). An
+	 * inline row's digest is the one its `result_saved` audit event recorded
+	 * (results are immutable once saved); only a row without that event (written
+	 * by hand or by a pre-audit build) is hashed here, one row at a time.
+	 * show TASK_ID (task()) reads and verifies the result itself.
+	 */
+	taskListing(): { state: TaskState; result?: ResultListing }[] {
+		return this.db
+			.transaction(() => {
+				const saved = new Map<string, string>();
+				for (const row of this.db
+					.query<{ task_id: string; digest: unknown }, []>(
+						"SELECT task_id, json_extract(data,'$.digest') AS digest FROM audit WHERE kind='result_saved' AND task_id IS NOT NULL ORDER BY sequence",
+					)
+					.all())
+					if (typeof row.digest === "string") saved.set(row.task_id, row.digest);
+				const inlineManifest = this.db.query<{ manifest: string }, [string]>(
+					"SELECT data -> '$.resultManifest' AS manifest FROM tasks WHERE id=?",
+				);
+				return this.db
+					.query<
+						{ id: string; data: string; stored: "inline" | "external" | null; falsy: string | null; external_digest: unknown; status: string | null; files: number | null; tests: number | null },
+						[]
+					>(
+						`SELECT id, state AS data, stored, external_digest,
+							CASE json_type(full, root) WHEN 'null' THEN 'null' WHEN 'false' THEN 'false'
+								WHEN 'integer' THEN CASE WHEN json_extract(full, root) = 0 THEN '0' END
+								WHEN 'real' THEN CASE WHEN json_extract(full, root) = 0 THEN '0' END
+								WHEN 'text' THEN CASE WHEN length(json_extract(full, root)) = 0 THEN '""' END END AS falsy,
+							full -> (root || '.status') AS status,
+							CASE json_type(full, root || '.files') WHEN 'array' THEN json_array_length(full, root || '.files') END AS files,
+							CASE json_type(full, root || '.tests') WHEN 'array' THEN json_array_length(full, root || '.tests') END AS tests
+						FROM (SELECT rowid AS position, id, ${STATE_COLUMN} AS state, data AS full,
+							CASE WHEN json_type(data,'$.resultExternal') IS NOT NULL THEN 'external' WHEN json_type(data,'$.resultManifest') IS NOT NULL THEN 'inline' END AS stored,
+							CASE WHEN json_type(data,'$.resultExternal') IS NOT NULL THEN '$.resultExternal.skeleton' WHEN json_type(data,'$.resultManifest') IS NOT NULL THEN '$.resultManifest' END AS root,
+							json_extract(data,'$.resultExternal.digest') AS external_digest
+						FROM tasks) ORDER BY position`,
+					)
+					.all()
+					.map((row) => {
+						const state = JSON.parse(row.data) as TaskState;
+						if (!row.stored) return { state };
+						if (row.falsy !== null) return { state, result: { stored: row.stored, value: JSON.parse(row.falsy) } };
+						const recorded = row.stored === "external" ? row.external_digest : saved.get(row.id);
+						const result: ResultListing = {
+							stored: row.stored,
+							digest:
+								typeof recorded === "string"
+									? recorded
+									: digest(JSON.parse(inlineManifest.get(row.id)?.manifest ?? "null")),
+							...(row.status !== null ? { status: JSON.parse(row.status) } : {}),
+							...(row.files !== null ? { files: row.files } : {}),
+							...(row.tests !== null ? { tests: row.tests } : {}),
+						};
+						return { state, result };
+					});
+			})
+			.deferred();
 	}
 	task(id: string): TaskRecord | undefined {
 		text(id);
 		const row = this.db
 			.query<DataRow, [string]>("SELECT data FROM tasks WHERE id=?")
 			.get(id);
-		return row ? JSON.parse(row.data) : undefined;
+		return row ? this.decodeTask(row.data) : undefined;
 	}
 	setNodeState(
 		id: string,
@@ -794,7 +1664,7 @@ export class FleetStore {
 				.map((row) => [row.task_id, Date.parse(row.at)] as const)
 				.filter(([, at]) => Number.isFinite(at)),
 		);
-		for (const task of this.tasks()) {
+		for (const task of this.taskStates()) {
 			if (!task.held || !task.nodeId) continue;
 			const list = out.get(task.nodeId) ?? [];
 			// A missing or unparsable time counts as "after the sample" so it is always charged.
@@ -842,7 +1712,7 @@ export class FleetStore {
 				const selection = selectNode(
 					task.input,
 					this.nodes(),
-					this.tasks(),
+					this.taskStates(),
 					resources
 						? {
 								samples: resources.samples,
@@ -1094,11 +1964,12 @@ export class FleetStore {
 		if (confirmed) return { state: "returned", observedGone: true, observed: String((confirmed.payload as any)?.observed), afterOperatorRelease: Boolean(released) };
 		if (!released) return undefined;
 		const p = released.payload as any;
-		return { state: "released_by_operator_unconfirmed", observedGone: false, possiblyRunningOnNode: true, statement: OPERATOR_RELEASE_STATEMENT, operator: String(p.operator), reason: String(p.reason), nodeId: p.nodeId ?? this.task(taskId)?.nodeId ?? null, sessionId: p.sessionId ?? null, at: p.at ?? null };
+		return { state: "released_by_operator_unconfirmed", observedGone: false, possiblyRunningOnNode: true, statement: OPERATOR_RELEASE_STATEMENT, operator: String(p.operator), reason: String(p.reason), nodeId: p.nodeId ?? this.taskState(taskId)?.nodeId ?? null, sessionId: p.sessionId ?? null, at: p.at ?? null };
 	}
 	getOperation(taskId: string, kind: string): OperationIntent | undefined {
 		text(kind);
-		const task = this.requireTask(taskId);
+		// Only the attempt id is needed: never read (or fail on) the task's result here.
+		const task = this.requireTaskState(taskId);
 		if (!task.attemptId) return undefined;
 		const row = this.db
 			.query<DataRow, [string, string]>(
@@ -1153,7 +2024,8 @@ export class FleetStore {
 	 * refusal.
 	 */
 	retainedPreparationRefusal(taskId: string): OperationIntent | undefined {
-		const task = this.requireTask(taskId);
+		// Metadata only (M2): listings call this per task; the result is never read here.
+		const task = this.requireTaskState(taskId);
 		if (
 			!task.attemptId ||
 			!task.held ||
@@ -1499,7 +2371,7 @@ export class FleetStore {
 				value.createOperationId === create.id &&
 				canonicalJson(value.workspace) === canonicalJson(task.workspace) &&
 				(create.payload as any).cwd === (task.workspace as any)?.path &&
-				!this.tasks().some(
+				!this.taskStates().some(
 					(other) =>
 						other.id !== task.id &&
 						other.nodeId === task.nodeId &&
@@ -1852,7 +2724,7 @@ export class FleetStore {
 				"SESSION_CONFLICT",
 				"Session identity is immutable",
 			);
-			const owner = this.tasks().find(
+			const owner = this.taskStates().find(
 				(other) =>
 					other.id !== taskId &&
 					other.sessionId === sessionId &&
@@ -2847,24 +3719,48 @@ export class FleetStore {
 				data: JSON.parse(row.data),
 			}));
 	}
+	/**
+	 * Consistent local snapshot of the whole database (every table: tasks,
+	 * operations, audit, nodes, resource-return leases and node blocks, the
+	 * result switch and fence) plus, when the snapshot has externalised
+	 * results, exactly the blobs they reference in DEST.results.
+	 * SQLite's VACUUM INTO writes one committed read snapshot page by page into
+	 * a new private file next to the destination: no size limit, no whole-file
+	 * buffer in memory, free pages dropped. The copy is switched to rollback
+	 * (DELETE) journal mode, checked, its blobs are copied and verified, and only
+	 * then is it published under the destination name with an exclusive link,
+	 * so DEST never names an incomplete backup. Any failure removes everything
+	 * this call created.
+	 */
 	backup(destination: string): {
 		path: string;
 		sha256: string;
 		bytes: number;
 		directorySynced: boolean;
+		results: { path: string | null; blobs: number; bytes: number; inventorySha256: string };
 	} {
 		demand(!this.readOnly, "READ_ONLY", "Store is read-only");
 		let fd: number | undefined;
+		// Artifacts this call created exclusively; removed if the backup fails.
+		const created: string[] = [];
+		let stagingDirectory: string | undefined;
+		let resultsDirectory: string | undefined;
 		try {
 			text(destination);
 			const path = resolve(destination);
+			const resultsPath = `${path}.results`;
+			// A backup to this destination that was killed leaves its staging directory (and possibly an
+			// unpublished DEST.results). Remove only what is provably its own; name anything else.
+			recoverBackupLeftovers(path, resultsPath);
 			// Refuse stale SQLite companions too: opening the copy must never replay
 			// a pre-existing journal. The parent directory must be operator-owned.
+			// An existing result directory is never merged into.
 			for (const file of [
 				path,
 				`${path}-wal`,
 				`${path}-shm`,
 				`${path}-journal`,
+				resultsPath,
 			]) {
 				try {
 					lstatSync(file);
@@ -2873,99 +3769,131 @@ export class FleetStore {
 					if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 				}
 			}
-			const snapshot = this.db
-				.transaction(() => {
-					// A read pins one committed WAL view throughout page counting and
-					// sqlite3_serialize's pager reads; no checkpoint or raw file copy.
-					this.db
-						.query("SELECT schema_version FROM fleet_meta WHERE id=1")
-						.get();
-					const pages = this.db
-						.query<{ page_count: number }, []>("PRAGMA page_count")
-						.get()!.page_count;
-					const pageSize = this.db
-						.query<{ page_size: number }, []>("PRAGMA page_size")
-						.get()!.page_size;
-					demand(
-						pages * pageSize > 0 && pages * pageSize <= 256 * 1024 * 1024,
-						"BACKUP_LIMIT",
-						"backup_size_limit_256_mib",
-					);
-					const bytes = this.db.serialize();
-					demand(
-						bytes.byteLength === pages * pageSize,
-						"BACKUP_FAILED",
-						"backup_failed",
-					);
-					return bytes;
-				})
-				.deferred();
-			fd = openSync(path, "wx", 0o600);
-			writeFileSync(fd, snapshot);
-			closeSync(fd);
-			fd = undefined;
-			// serialize preserves the WAL-mode header. Convert only this owned
-			// destination using SQLite's supported journal transition so its first
-			// reader needs no WAL/SHM creation (sqlite.org/wal.html#read_only_databases).
-			const copy = new Database(path, {
+			// VACUUM INTO only creates a new file: give it an exclusive owner-only directory.
+			const token = randomUUID();
+			stagingDirectory = `${path}.backup-${token}`;
+			mkdirSync(stagingDirectory, { mode: 0o700 });
+			created.push(stagingDirectory);
+			// The ownership record a retry after a kill uses as proof (recoverBackupLeftovers).
+			writeFileSync(join(stagingDirectory, BACKUP_OWNER), JSON.stringify({ tool: BACKUP_TOOL, token, destination: path, host: hostname(), pid: process.pid }), { flag: "wx", mode: 0o600 });
+			const staging = join(stagingDirectory, "snapshot.sqlite");
+			this.db.query("VACUUM INTO ?").run(staging);
+			chmodSync(staging, 0o600);
+			const copy = new Database(staging, {
 				readwrite: true,
 				create: false,
 				strict: true,
 			});
+			const external: string[] = [];
 			try {
 				copy.exec("PRAGMA busy_timeout=10000; PRAGMA synchronous=FULL;");
+				// Readers of the copy need no WAL/SHM (sqlite.org/wal.html#read_only_databases).
 				const mode = copy
 					.query<{ journal_mode: string }, []>("PRAGMA journal_mode=DELETE")
 					.get();
+				demand(mode?.journal_mode === "delete", "BACKUP_FAILED", "backup_failed");
 				demand(
-					mode?.journal_mode === "delete",
+					copy.query<{ quick_check: string }, []>("PRAGMA quick_check").get()?.quick_check === "ok",
 					"BACKUP_FAILED",
 					"backup_failed",
 				);
+				const header = copy
+					.query<{ user_version: number; application_id: number }, []>(
+						"SELECT (SELECT user_version FROM pragma_user_version) AS user_version, (SELECT application_id FROM pragma_application_id) AS application_id",
+					)
+					.get()!;
+				const meta = copy
+					.query<{ schema_version: number }, []>("SELECT schema_version FROM fleet_meta WHERE id=1")
+					.get();
+				demand(
+					header.application_id === 0x47464c54 && meta?.schema_version === header.user_version,
+					"BACKUP_FAILED",
+					"backup_failed",
+				);
+				// Only the small stored forms reach this process, one row at a time.
+				for (const row of copy
+					.query<{ stored: string }, []>(
+						"SELECT data -> '$.resultExternal' AS stored FROM tasks WHERE json_type(data,'$.resultExternal') IS NOT NULL ORDER BY rowid",
+					)
+					.iterate())
+					external.push(row.stored);
 			} finally {
 				copy.close(true);
 			}
-			fd = openSync(path, "r+");
+			// Blobs before the database name: DEST only appears once every referenced
+			// blob is copied byte-for-byte and the copy's results rehydrate.
+			const blobs = new Map<string, number>();
+			if (external.length > 0) {
+				writeFileSync(join(stagingDirectory, BACKUP_RESULTS_INTENT), "", { flag: "wx", mode: 0o600 });
+				mkdirSync(resultsPath, { mode: 0o700 });
+				created.push(resultsPath);
+				resultsDirectory = resultsPath;
+				writeFileSync(join(stagingDirectory, BACKUP_RESULTS_OWNER), fileIdentity(resultsPath)!, { flag: "wx", mode: 0o600 });
+				const target = new ResultStore(resultsPath);
+				for (const stored of external)
+					for (const ref of this.results.copyTo(target, JSON.parse(stored)))
+						blobs.set(ref.sha256, ref.bytes);
+			}
+			fd = openSync(staging, "r+");
 			fsyncSync(fd);
-			const finalBytes = readFileSync(fd);
-			demand(
-				finalBytes.byteLength === snapshot.byteLength,
-				"BACKUP_FAILED",
-				"backup_failed",
-			);
-			const sha256 = createHash("sha256").update(finalBytes).digest("hex");
+			const hash = createHash("sha256");
+			const chunk = Buffer.allocUnsafe(1024 * 1024);
+			let bytes = 0;
+			for (let n: number; (n = readSync(fd, chunk, 0, chunk.length, bytes)) > 0; bytes += n)
+				hash.update(chunk.subarray(0, n));
 			closeSync(fd);
 			fd = undefined;
-			let directorySynced = false;
-			// Windows does not expose portable directory fsync through node:fs.
-			if (process.platform !== "win32") {
-				fd = openSync(dirname(path), "r");
-				try {
-					fsyncSync(fd);
-					directorySynced = true;
-				} catch (error) {
-					if (
-						!["EINVAL", "ENOTSUP", "EOPNOTSUPP"].includes(
-							(error as NodeJS.ErrnoException).code ?? "",
-						)
-					)
-						throw error;
-				}
-				closeSync(fd);
-				fd = undefined;
-			}
-			return { path, sha256, bytes: finalBytes.byteLength, directorySynced };
+			demand(bytes > 0, "BACKUP_FAILED", "backup_failed");
+			const sha256 = hash.digest("hex");
+			// From here a retry after a kill treats an absent DEST as published and moved away (its results stay).
+			writeFileSync(join(stagingDirectory, BACKUP_PUBLISH_INTENT), "", { flag: "wx", mode: 0o600 });
+			// Exclusive publication: never replaces a destination created meanwhile.
+			linkSync(staging, path);
+			created.push(path);
+			removeBackupStaging(stagingDirectory);
+			// Flushes the entries of both the database file and its result directory.
+			const directorySynced = syncDirectory(dirname(path));
+			const inventory = [...blobs]
+				.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+				.map(([sha, size]) => `${sha} ${size}\n`)
+				.join("");
+			created.length = 0;
+			return {
+				path,
+				sha256,
+				bytes,
+				directorySynced,
+				results: {
+					path: external.length > 0 ? resultsPath : null,
+					blobs: blobs.size,
+					bytes: [...blobs.values()].reduce((sum, n) => sum + n, 0),
+					inventorySha256: createHash("sha256").update(inventory).digest("hex"),
+				},
+			};
 		} catch (error) {
-			if (error instanceof FleetError) throw error;
-			if ((error as NodeJS.ErrnoException).code === "EEXIST")
-				throw new FleetError("BACKUP_EXISTS", "backup_destination_exists");
-			throw new FleetError("BACKUP_FAILED", "backup_failed");
-		} finally {
 			if (fd !== undefined) {
 				try {
 					closeSync(fd);
 				} catch {}
+				fd = undefined;
 			}
+			// Staging last: its ownership record outlives the other artifacts if this cleanup is killed. A
+			// DEST.results holding anything this call did not write is kept, with the staging directory as the
+			// proof a retry names (BACKUP_LEFTOVER).
+			let keepStaging = false;
+			for (const file of created.reverse()) {
+				try {
+					if (file === stagingDirectory) {
+						if (!keepStaging) removeBackupStaging(file);
+					} else if (file === resultsDirectory) {
+						if (!removeBackupResults(file)) keepStaging = true;
+					} else rmSync(file, { recursive: true, force: true });
+				} catch {}
+			}
+			if (error instanceof FleetError) throw error;
+			if ((error as NodeJS.ErrnoException).code === "EEXIST")
+				throw new FleetError("BACKUP_EXISTS", "backup_destination_exists");
+			throw new FleetError("BACKUP_FAILED", "backup_failed");
 		}
 	}
 	close(): void {

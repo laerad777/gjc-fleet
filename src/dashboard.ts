@@ -1,5 +1,5 @@
 import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks } from "./admission";
-import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskRecord } from "./contracts";
+import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskRecord, TaskState } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 
@@ -608,7 +608,7 @@ function eventDetail(event: AuditEvent): string | undefined {
 	}
 }
 
-function projectTask(task: TaskRecord, events: AuditEvent[], resourceReturn: ResourceReturnStatus | undefined): DashboardTask {
+function projectTask(task: TaskState, events: AuditEvent[], resourceReturn: ResourceReturnStatus | undefined): DashboardTask {
 	const stages: Array<string | null> = PIPELINE_STAGES.map(() => null);
 	let stageIndex = -1;
 	let selection: DashboardTask["selection"];
@@ -674,7 +674,7 @@ export function getDashboardState(
 	probes: ReadonlyMap<string, NodeProbe> = new Map(),
 	resources?: (nodeId: string) => NodeResources | undefined,
 ): DashboardState {
-	const allTasks = store.tasks();
+	const allTasks = store.taskStates();
 	const allNodes = store.nodes();
 	const projected = allTasks.map((task) => projectTask(task, store.events(task.id), store.resourceReturnStatus(task.id)));
 	projected.sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""));

@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { access, lstat, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { NodeConfig, TaskInput, TaskRecord, Selection } from "./contracts";
+import type { NodeConfig, TaskInput, TaskRecord, TaskState, Selection } from "./contracts";
 import type { AdmissionContext, ResourceSample, AdmissionPolicy } from "./admission";
 import { digest, selectNode, validateNode, validateTaskInput } from "./core";
 import { nodeOperation, answer, oneShot, type OperationProgress } from "./node";
@@ -143,7 +143,7 @@ async function coordinatorProbe(node: NodeConfig, timeoutMs: number): Promise<Re
  * algorithm, including held-task charges; input.required and preferences are never rewritten.
  * A green report means prerequisites, NOT remote execution or provider readiness proven.
  */
-export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], tasks: TaskRecord[], admission: AdmissionContext, options: PreflightOptions = {}): Promise<PlacementReport> {
+export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], tasks: readonly TaskState[], admission: AdmissionContext, options: PreflightOptions = {}): Promise<PlacementReport> {
 	validateTaskInput(input);
 	if (input.inputPackage) validateInputPackage(input.inputPackage);
 	for (const node of nodes) validateNode(node);
@@ -210,7 +210,7 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 export interface PlacementStore {
 	task(id: string): TaskRecord | undefined;
 	nodes(): NodeConfig[];
-	tasks(): TaskRecord[];
+	taskStates(): TaskState[];
 	heldCharges(): AdmissionContext["held"];
 	reserve(id: string, resources: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy }): TaskRecord;
 }
@@ -224,7 +224,7 @@ export async function reservePlacement(store: PlacementStore, id: string, resour
 	const task = store.task(id);
 	if (!task) throw new Error("task_not_found");
 	if (task.attemptId) throw new Error("placement_already_reserved");
-	const report = await preflightPlacement(task.input, store.nodes(), store.tasks(), { ...resources, held: store.heldCharges(), now: Date.now() }, options);
+	const report = await preflightPlacement(task.input, store.nodes(), store.taskStates(), { ...resources, held: store.heldCharges(), now: Date.now() }, options);
 	if (digest(store.task(id)?.input) !== report.inputDigest || digest(Object.fromEntries(store.nodes().map(node => [node.id, digest(node)]))) !== digest(report.nodeDigests)) throw new Error("placement_changed_during_preflight");
 	const readyIds = new Set(report.nodes.filter(node => node.ready).map(node => node.nodeId));
 	const samples = new Map([...resources.samples].filter(([nodeId]) => readyIds.has(nodeId)));

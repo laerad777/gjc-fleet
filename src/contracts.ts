@@ -150,6 +150,8 @@ export interface TaskRecord {
 	pollIssued?: number;
 	pollApplied?: number;
 }
+/** A task row without its result: what scheduling, placement and listings need. */
+export type TaskState = Omit<TaskRecord, "resultManifest">;
 export interface OperationIntent {
 	id: string;
 	key: string;

@@ -78,6 +78,21 @@ Kinds:
 |---|---|---|
 | every `Store.transaction` refusal (incl. unblock, override, claimResourceReturnClose, archive, operator run, reservation, and a store error inside any transaction) | refused | Store.transaction/record |
 
+### store.ts / result-store.ts: result store (driven in `test/result-store-diagnostic.test.ts`)
+
+Every result-store conversion is a `Store.transaction` refusal, so it records the row above; no result-store code
+calls a state-converting store method itself. The codes it throws are in the code table (`fleet:result_integrity`,
+`fleet:result_store_off`, `fleet:migration_not_applied`, `fleet:backup_leftover`, `fleet:store_error`).
+
+| site | event | source/phase (errorClass, code) |
+|---|---|---|
+| `enableResultStore` / `disableResultStore` refused (invalid actor/reason) | refused | Store.transaction/record (FleetError, fleet:invalid_input) |
+| a damaged externalised result read inside a transaction (`decodeTask` via `requireTask`: saveResult, markUnknown and every other task write on that task) | refused | Store.transaction/record (FleetError, fleet:result_integrity) |
+| `collectResults(true)` (`results gc --apply`) with unreadable references | refused | Store.transaction/record (FleetError, fleet:result_integrity) |
+| `migrateResults(true)` (`migrate results --apply`) per-row refusal: result directory not plain (driven); round-trip mismatch, row not updated (same writer, not driven: no deterministic fault seam) | refused | Store.transaction/record (FleetError, fleet:result_integrity / fleet:migration_not_applied) |
+| `resultListing` (`results check`, `results gc` dry-run, writable) with a result directory that is not plain | refused | Store.transaction/record (FleetError, fleet:result_integrity) |
+| blob publication failing inside a saveResult/migrate transaction with a non-Fleet error (I/O, `directory_flush_*`); same writer, not driven (no deterministic fault seam) | refused | Store.transaction/record (Error, unclassified: class only) |
+
 ## N: conversions without a diagnostic by design (the guard allows exactly these)
 
 | site | why |
@@ -118,6 +133,8 @@ Kinds:
   - R: operator-release gone check.
   - G: `diagnose`, `noted`, and the diagnostic-only lookup of a competing close claim.
   - N: per-id eligibility (report only) and the listing after an operator release (report only).
+- **result-store.ts** (result store, rebase lane): R: `entry` (ENOENT/ENOTDIR only), `syncDirectory` (EINVAL/ENOTSUP only), `entries`/`ensureDirectory`/`read` (rethrow as RESULT_INTEGRITY), publication rename race (rethrow unless a concurrent publisher won). N: `verifyReferenced` (corrupt list, report only), `listEntries` size probe (report only).
+- **store.ts** (result store, rebase lane): R: `fileIdentity` (ENOENT only), `decodeTask` (rethrow as RESULT_INTEGRITY), backup cleanup then rethrow. N: `deadBackupStaging` (unreadable owner record or live pid = not provably dead), `backupResultsRemoval` (unreadable = never removed), backup leftover/cleanup probes, `migrateResults` per-row report (the refusal itself is the `Store.transaction` row), `resultInventory` row report.
 - **store.ts**:
   - R: DB path/create, migration rollback, open failure, reserve timing, backup checks.
   - N: telemetry (clock, durations, rollback, refused-audit write, enqueue origin, backup fd close).

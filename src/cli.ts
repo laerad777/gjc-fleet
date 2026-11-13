@@ -2,12 +2,12 @@
 import { resolve } from "node:path";
 import { lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { FleetStore, refusalCode } from "./store";
+import { FleetStore, refusalCode, type ResultListing } from "./store";
 import { digest } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
-import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, operatorExit, parseTaskFilters, runTask, watchTasks } from "./operator-commands";
+import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, filterTaskStates, operatorExit, parseTaskFilters, runTask, watchTasks } from "./operator-commands";
 
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
 Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--local-node-id ID] [--read-only] COMMAND
@@ -24,8 +24,9 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 (continues an unstarted attempt under an owner lease, never replays an
                                 unknown effect; an archived task is reported, never run); exit codes below
   tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--compact]
-                                durable local state, no remote mutation; JSON unless --compact
-  show TASK_ID                  durable local state, no remote mutation
+                                durable local state, no remote mutation; JSON unless --compact; lists
+                                only where a result is stored
+  show TASK_ID                  durable local state, no remote mutation; reads and verifies the result
   poll TASK_ID                  public exact-turn observation and questions; a receipt-less failed
                                 settlement keeps a read-only late-receipt check for 24 h
   answer TASK_ID ANSWER.json    exact fresh workflow binding, never auto-approve
@@ -33,7 +34,19 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   result TASK_ID [ARGV.json]     retrieve bound bytes; optionally run explicit test
   events TASK_ID                task-bound audit facts
   observability                 coherent local gauges, safe logs and coverage (not remote live)
-  backup NEW_DESTINATION        consistent local DB snapshot, never dispatch/restore
+  backup NEW_DESTINATION        consistent DB + NEW_DESTINATION.results; restore both together
+  results status                result externalisation on/off, ladder version, inline/external counts
+  results enable --confirm-one-way --reason TEXT
+                                audited switch ON: new results' >=1 KiB fields leave the row. The DB stays
+                                ladder v2 until the first externalised row, whose transaction takes the
+                                ONE-WAY step to v3 (older builds then refuse the DB). Off by default
+  results disable --reason TEXT audited switch OFF: new results inline again; externalised rows stay
+                                readable; before the first externalised row the DB is plain ladder v2 again
+  migrate results [--apply]     dry-run inline result migration; --apply (only when enabled) verifies each
+                                row round trip then shrinks it; run VACUUM afterwards to shrink the file
+  results check                 verify every referenced result blob and externalised row; list missing/corrupt/
+                                rows/unreferenced/temporary
+  results gc [--apply]          dry-run; --apply removes unreferenced blobs and abandoned temporaries
   rollback                      permanently suppress local new admissions/effect claims
   cancel TASK_ID                exact fresh exclusively owned ephemeral session abort and close
   stop TASK_ID                  legacy single-shot coordinator stop (session id only; prefer return)
@@ -77,7 +90,8 @@ No automatic retries, merge, push, deployment or service installation.
 Coordinator metadata cancellation is not execution cancellation.
 Rollback still permits observation and backup; already claimed/forwarded effects are not stopped.
 It is not a remote fence or proof that older snapshots/writers are safe.
---read-only permits only tasks, show, events, observability and node list on an existing compatible DB.
+--read-only permits only tasks, show, events, observability, node list, results status and results check
+on an existing compatible DB.
 This is a local snapshot view, NOT live remote settlement or permission to replay work.
 ${exitCodeHelp()}
 `;
@@ -132,7 +146,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 	const metadata =
 		(["tasks", "observability", "ui"].includes(command!) && args.length >= 1) ||
 		(["show", "events", "watch"].includes(command!) && args.length >= 2) ||
-		(command === "node" && first === "list" && args.length === 2);
+		(command === "node" && first === "list" && args.length === 2) ||
+		(command === "results" && (first === "check" || first === "status") && args.length === 2);
 	if (readOnly && !metadata) throw new Error("READ_ONLY");
 	async function json(path: string | undefined) {
 		if (!path) throw new Error("json_file_required");
@@ -140,8 +155,11 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		if (file.size > 32 * 1024 * 1024) throw new Error("json_input_limit");
 		return file.json();
 	}
-	function summary(task: TaskRecord) {
-		const { input, nodeSnapshot, ...state } = task;
+	/** stored: a listing's result summary read without the body (taskListing); same keys and place as for a full task. */
+	function summary(task: TaskRecord, stored?: ResultListing) {
+		const { input, nodeSnapshot, ...state } = stored
+			? (Object.fromEntries(Object.entries({ ...task, resultManifest: "value" in stored ? stored.value : null }).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) as unknown as TaskRecord)
+			: task;
 		const { inputPackage, ...withoutPackage } = input;
 		return {
 			...state,
@@ -160,7 +178,9 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 						},
 					}
 				: {}),
-			...(state.resultManifest
+			...(stored && "digest" in stored
+				? { resultManifest: { digest: stored.digest, status: stored.status, files: stored.files, tests: stored.tests } }
+				: state.resultManifest
 				? {
 						resultManifest: {
 							digest: digest(state.resultManifest),
@@ -304,24 +324,26 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			let value: unknown;
 			// An operator release is shown as possibly still running until a fresh listing shows it gone; a
 			// held attempt whose prepare the node provably refused before send is shown with its typed refusal.
-			const view = (task: TaskRecord) => {
+			const view = (task: TaskRecord, stored?: ResultListing) => {
 				const resourceReturn = store.resourceReturnStatus(task.id);
 				const refused = store.retainedPreparationRefusal(task.id);
 				const refusal = (refused?.receipt as any)?.nodeRefusal;
 				return {
-					...summary(task),
+					...summary(task, stored),
 					...(refused ? { preparationRefusal: { operationId: refused.id, attemptId: refused.attemptId, code: refusalCode(refusal), certainty: refusal.certainty } } : {}),
 					...(resourceReturn ? { resourceReturn } : {}),
 				};
 			};
 			if (command === "tasks") {
 				const filters = parseTaskFilters(args.slice(1));
-				const tasks = filteredTasks(store, filters);
 				if (filters.compact) {
-					for (const task of tasks) console.log(compactTask(store, task));
+					for (const task of filteredTasks(store, filters)) console.log(compactTask(store, task));
 					return 0;
 				}
-				value = tasks.map(view);
+				// A listing never reads result bodies (taskListing); show TASK_ID reads and verifies the result.
+				const listing = store.taskListing();
+				const kept = new Set(filterTaskStates(store, listing.map(({ state }) => state), filters).map((task) => task.id));
+				value = listing.filter(({ state }) => kept.has(state.id)).map(({ state, result }) => view(state as TaskRecord, result));
 			} else if (command === "observability") value = store.observability();
 			else if (command === "events") value = store.events(first!);
 			else if (command === "node") value = store.nodes();
@@ -340,6 +362,44 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				JSON.stringify({ ok: true, ...store.backup(args[1]!) }, null, 2),
 			);
 			return 0;
+		}
+		if (command === "migrate") {
+			if (first !== "results" || args.length > 3 || (args.length === 3 && args[2] !== "--apply"))
+				throw new Error("usage_migrate_results_apply");
+			const report = store.migrateResults(args.length === 3);
+			console.log(JSON.stringify({ ok: report.failed.length === 0, ...report }, null, 2));
+			return report.failed.length === 0 ? 0 : 1;
+		}
+		if (command === "results") {
+			if (first === "status" && args.length === 2) {
+				console.log(JSON.stringify({ ok: true, ...store.resultStoreStatus() }, null, 2));
+				return 0;
+			}
+			if (first === "enable") {
+				// The deliberate, audited switch: never implied by deploy, save or migrate. It permits
+				// the one-way step, which the first externalised row's transaction then takes.
+				if (args.length !== 5 || args[2] !== "--confirm-one-way" || args[3] !== "--reason" || !args[4])
+					throw new Error("usage_results_enable_--confirm-one-way_--reason_TEXT");
+				console.log(JSON.stringify({ ok: true, ...store.enableResultStore({ actor: "operator", reason: args[4] }) }, null, 2));
+				return 0;
+			}
+			if (first === "check" && args.length === 2) {
+				const report = store.resultInventory();
+				const ok = report.missing.length === 0 && report.corrupt.length === 0 && report.rows.length === 0;
+				console.log(JSON.stringify({ ok, ...report }, null, 2));
+				return ok ? 0 : 1;
+			}
+			if (first === "gc" && (args.length === 2 || (args.length === 3 && args[2] === "--apply"))) {
+				console.log(JSON.stringify({ ok: true, ...store.collectResults(args.length === 3) }, null, 2));
+				return 0;
+			}
+			if (first === "disable") {
+				if (args.length !== 4 || args[2] !== "--reason" || !args[3])
+					throw new Error("usage_results_disable_--reason_TEXT");
+				console.log(JSON.stringify({ ok: true, ...store.disableResultStore({ actor: "operator", reason: args[3] }) }, null, 2));
+				return 0;
+			}
+			throw new Error("usage_results_status_enable_disable_check_or_gc_apply");
 		}
 		const { Fleet } = await import("./fleet");
 		const fleet = new Fleet(store, { localNodeId });
@@ -379,7 +439,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				value = (await reconsiderQueue(fleet, async () => resourcesFile
 					? new Map(Object.entries(await json(resourcesFile)))
 					: sampleResourcesOnce(store.nodes().filter(node => node.enabled && !node.draining)),
-					{ localNodeId, limit: second === undefined ? 10 : Number(second) })).map(summary);
+					{ localNodeId, limit: second === undefined ? 10 : Number(second) })).map((task) => summary(task));
 				break;
 			}
 			case "task":
@@ -522,7 +582,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				}
 				let lastDigest = "";
 				while (true) {
-					const task = store.task(first);
+					// Metadata only (M2): never reads the result body.
+					const task = store.taskState(first);
 					if (!task) throw new Error("task_not_found");
 					let publicTurn: any;
 					let questionCount = 0;

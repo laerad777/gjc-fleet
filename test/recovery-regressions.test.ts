@@ -147,10 +147,10 @@ test("R3 provisional completion remains active and in pipeline until exact settl
  expect(settled.summary.activeTasks).toBe(0);
  expect(settled.pipeline.outcome.unverified).toBe(1);
  // Projection must preserve terminal proof even if a holding is retained separately.
- const tasks = f.store.tasks.bind(f.store);
- f.store.tasks = () => tasks().map(task => ({ ...task, held: true }));
+ const tasks = f.store.taskStates.bind(f.store);
+ f.store.taskStates = () => tasks().map(task => ({ ...task, held: true }));
  expect(getDashboardState(f.store).nodes[0]?.holding[0]?.executionTerminal).toBe(true);
- f.store.tasks = tasks;
+ f.store.taskStates = tasks;
  const page = await readFile(join(import.meta.dir, "../src/dashboard-page.ts"), "utf8");
  const isDone = new Function("RUN", "return " + page.match(/function isDone\(t\)\{[^\n]+\}/)![0])({ preparing: 1, dispatching: 1, active: 1 });
  expect(isDone(provisional.tasks[0])).toBe(false);

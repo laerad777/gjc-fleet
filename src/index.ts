@@ -13,7 +13,7 @@ export async function submitPlacement(
 	options: PreflightOptions = {},
 ) {
 	const store = fleet.store;
-	const report = await preflightPlacement(input, store.nodes(), store.tasks(), {
+	const report = await preflightPlacement(input, store.nodes(), store.taskStates(), {
 		...resources, held: store.heldCharges(), now: Date.now(),
 	}, options);
 	if (digest(input) !== report.inputDigest ||
@@ -33,11 +33,12 @@ export async function reconsiderQueue(
 	const limit = options.limit ?? 10;
 	if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("queue_limit_1_to_100");
 	const store = fleet.store;
-	const candidates = store.tasks().filter(task => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held).slice(0, limit);
+	// Metadata only (M2): a damaged or large result of another task never stops or slows admission.
+	const candidates = store.taskStates().filter(task => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held).slice(0, limit);
 	const results = [];
 	for (const candidate of candidates) {
 		const samples = await sample();
-		const report = await preflightPlacement(candidate.input, store.nodes(), store.tasks(), {
+		const report = await preflightPlacement(candidate.input, store.nodes(), store.taskStates(), {
 			samples, held: store.heldCharges(), now: Date.now(),
 		}, options);
 		if (digest(Object.fromEntries(store.nodes().map(node => [node.id, digest(node)]))) !== digest(report.nodeDigests))

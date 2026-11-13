@@ -1,6 +1,6 @@
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
-import type { TaskInput, TaskRecord, Phase, OperationIntent, OperationLease } from "./contracts";
+import type { TaskInput, TaskRecord, TaskState, Phase, OperationIntent, OperationLease } from "./contracts";
 import type { Fleet } from "./fleet";
 import { operatorRunPayload, type FleetStore } from "./store";
 import type { ResourceSample } from "./admission";
@@ -64,7 +64,7 @@ const phaseSet: Record<Phase, true> = { queued: true, preparing: true, dispatchi
 const phases = Object.keys(phaseSet) as Phase[];
 // Archived is terminal: never watched, run, started or steered again.
 const active = new Set<Phase>(["preparing", "dispatching", "active", "approval_required", "completed_unverified"]);
-export function taskExit(task: TaskRecord): number {
+export function taskExit(task: TaskState): number {
 	switch (task.phase) {
 		case "queued": return operatorExit.queued;
 		case "blocked_unknown": return operatorExit.blocked_unknown;
@@ -117,13 +117,17 @@ function submittedAt(store: FleetStore, id: string): number | undefined {
 	const event = store.events(id).find(e => e.kind === "submitted");
 	return event ? Date.parse(event.at) : undefined;
 }
-export function filteredTasks(store: FleetStore, filters: TaskFilters): TaskRecord[] {
-	return store.tasks().filter(task => (!filters.phases || filters.phases.includes(task.phase)) &&
+/** Metadata only (M2): filtering never reads a result body. */
+export function filteredTasks(store: FleetStore, filters: TaskFilters): TaskState[] {
+	return filterTaskStates(store, store.taskStates(), filters);
+}
+export function filterTaskStates<T extends TaskState>(store: FleetStore, tasks: readonly T[], filters: TaskFilters): T[] {
+	return tasks.filter(task => (!filters.phases || filters.phases.includes(task.phase)) &&
 		(!filters.node || task.nodeId === filters.node) &&
 		(filters.keyPrefix === undefined || task.input.key.startsWith(filters.keyPrefix)) &&
 		(filters.since === undefined || (submittedAt(store, task.id) ?? -Infinity) >= filters.since));
 }
-export function compactTask(store: FleetStore, task: TaskRecord, now = Date.now()): string {
+export function compactTask(store: FleetStore, task: TaskState, now = Date.now()): string {
 	const at = submittedAt(store, task.id);
 	const age = at === undefined ? "?" : `${Math.max(0, Math.floor((now - at) / 1000))}s`;
 	// Escape control characters and whitespace in operator-supplied keys; never print prompts.
@@ -175,7 +179,9 @@ export async function runTask(fleet: Fleet, input: TaskInput, options: RunOption
 		throw new Error("local_node_not_registered");
 	const leaseMs = options.leaseMs ?? defaultLeaseMs;
 	if (!Number.isSafeInteger(leaseMs) || leaseMs < 100) throw new Error("invalid_lease_ms");
-	const existing = store.tasks().find(t => t.input.caller === input.caller && t.input.key === input.key);
+	// Metadata only (M2): locating the caller/key never reads another task's result.
+	const existingId = store.taskStates().find(t => t.input.caller === input.caller && t.input.key === input.key)?.id;
+	const existing = existingId === undefined ? undefined : store.task(existingId);
 	if (existing && existing.inputDigest !== digest(input)) throw new Error("run_input_conflict");
 	const reused = existing !== undefined;
 	// An archived caller/key is terminal: never admitted, reserved or started again.
@@ -295,10 +301,11 @@ export async function watchTasks(fleet: Fleet, options: WatchOptions): Promise<n
 		return exit;
 	};
 	for (let poll = 0; poll < maxPolls; poll++) {
-		if (options.allActive) for (const task of store.tasks()) if (active.has(task.phase)) watched.add(task.id);
+		if (options.allActive) for (const task of store.taskStates()) if (active.has(task.phase)) watched.add(task.id);
 		for (const id of watched) {
 			if (codes.has(id)) continue;
-			let task = store.task(id);
+			// Metadata only (M2): the watch decision never reads a result body; one damaged result cannot stop the watch.
+			let task: TaskState | undefined = store.taskState(id);
 			if (!task) throw new Error("task_not_found");
 			if (active.has(task.phase) && !task.result?.executionTerminal) {
 				try { task = (await fleet.inspect(id, { tolerateReadFailure: true })).task; failures.delete(id); }

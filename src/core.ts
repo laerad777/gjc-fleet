@@ -8,8 +8,8 @@ import type {
 	Phase,
 	Selection,
 	TaskInput,
-	TaskRecord,
 	TaskResult,
+	TaskState,
 } from "./contracts";
 import { type AdmissionContext, resourceReasons, unmeasuredTasks } from "./admission";
 
@@ -405,7 +405,7 @@ export function receiptlessUnverifiable(result: TaskResult | undefined): boolean
 export function selectNode(
 	input: TaskInput,
 	nodes: NodeConfig[],
-	tasks: TaskRecord[],
+	tasks: readonly TaskState[],
 	admission?: AdmissionContext,
 ): Selection {
 	// No slot limits: a node's new work is bounded only by measured resource headroom.
