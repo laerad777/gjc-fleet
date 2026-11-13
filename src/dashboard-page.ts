@@ -363,7 +363,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		var o=d.pipeline.outcome,s=d.summary;
 		function c(cls,label,n){return '<span class="chip '+(n?cls:'mute')+'"><b></b><span>'+label+' '+n+'</span></span>'}
 		return c('warn','대기',s.queuedTasks)+c('info','진행',s.activeTasks)+c('warn','승인 대기',o.approval)+c('ok',PHASE.succeeded[1],o.succeeded)+
-			c('warn',PHASE.completed_unverified[1],o.unverified)+c('warn','실패 / 상태 불명',o.troubled)+c('','취소',o.cancelled);
+			c('warn',PHASE.completed_unverified[1],o.unverified)+(o.unsettled>0?c('warn','정산 대기',o.unsettled):'')+c('warn','실패 / 상태 불명',o.troubled)+c('','취소',o.cancelled);
 	}
 	function stepsHtml(t){
 		var h='';
@@ -460,8 +460,9 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 	}
 	function nodeHtml(n,i){
 		var a=n.admission,adm;
-		if(!a)adm='<div class="adm"><i></i><span>자원 실측 꺼짐 · 배정 유지 <b>'+n.currentLoad+'</b></span></div>';
-		else adm='<div class="adm '+(a.open?'open':'hold')+'"><i></i><span>'+(a.open?'<b>신규 배정 가능</b>':'<b>신규 배정 보류</b> · '+esc(a.reasons.map(function(r){return REASON[r]||r}).join(', ')))+' · 배정 유지 <b>'+n.currentLoad+'</b></span></div>';
+		var idle=n.heldNotRunning>0?' · 미반환 <b>'+n.heldNotRunning+'</b>':'';
+		if(!a)adm='<div class="adm"><i></i><span>자원 실측 꺼짐 · 배정 유지 <b>'+n.currentLoad+'</b>'+idle+'</span></div>';
+		else adm='<div class="adm '+(a.open?'open':'hold')+'"><i></i><span>'+(a.open?'<b>신규 배정 가능</b>':'<b>신규 배정 보류</b> · '+esc(a.reasons.map(function(r){return REASON[r]||r}).join(', ')))+' · 배정 유지 <b>'+n.currentLoad+'</b>'+idle+'</span></div>';
 		var state=!n.enabled?'비활성':n.draining?'배출 중':'';
 		var hold=n.holding.length?'<div class="hold">'+n.holding.map(function(t){var p=phaseLabel(t);return chip(p[0],t.key+' · '+p[1],RUN[t.phase]?'<span class="spin"></span>':'')}).join('')+'</div>':'';
 		var unconfirmed=(n.possiblyRunning||[]).length?'<div class="hold">'+n.possiblyRunning.map(function(t){return chip('warn',t.key+' · '+RELEASED_UNCONFIRMED)}).join('')+'</div>':'';

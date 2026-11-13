@@ -5,6 +5,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { refuseHostGjc } from "./host-gjc-guard";
+import { observationDigest } from "../src/core";
+import { activeOn, node } from "./fixtures/daemon";
 
 test("dashboard state extracts summary, nodes and tasks", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-dash-test-"));
@@ -33,6 +35,38 @@ test("dashboard state extracts summary, nodes and tasks", async () => {
 		const html = renderDashboardHtml();
 		expect(html).toContain("GJC Fleet Dashboard");
 		expect(html).toContain("/api/state");
+	} finally {
+		store.close();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("only running phases count as active work and node load; unsettled and unreturned slots are reported apart", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-dash-truth-"));
+	const store = new FleetStore(join(dir, "fleet.sqlite"));
+	try {
+		store.putNode(node("n", dir));
+		const running = activeOn(store, "n", "running");
+		const provisional = activeOn(store, "n", "provisional");
+		const ended = { sessionId: `session-${provisional}`, turnId: `turn-${provisional}`, status: "completed_unverified" as const, terminal: false, evidence: {} };
+		store.observe(provisional, { eventId: "provisional", digest: observationDigest(ended), ...ended });
+		const done = activeOn(store, "n", "done");
+		const succeeded = { sessionId: `session-${done}`, turnId: `turn-${done}`, status: "succeeded" as const, terminal: true, evidence: { native: "done" } };
+		store.observe(done, { eventId: "done", digest: observationDigest(succeeded), ...succeeded });
+		expect(store.taskStates().map((t) => [t.id, t.phase, t.held, t.result?.executionTerminal === true])).toEqual(
+			expect.arrayContaining([[running, "preparing", true, false], [provisional, "completed_unverified", true, false], [done, "succeeded", false, true]]),
+		);
+
+		const state = getDashboardState(store);
+		expect(state.summary.activeTasks).toBe(1);
+		expect(state.summary.unsettledTasks).toBe(1);
+		expect(state.summary.heldTasks).toBe(2);
+		expect(state.pipeline.stages.reduce((n, stage) => n + stage.inFlight, 0)).toBe(1);
+		expect(state.pipeline.outcome).toMatchObject({ succeeded: 1, unverified: 0, unsettled: 1 });
+		const n = state.nodes[0]!;
+		expect(n.currentLoad).toBe(1);
+		expect(n.heldNotRunning).toBe(1);
+		expect(n.holding.map((t) => t.id).sort()).toEqual([running, provisional].sort());
 	} finally {
 		store.close();
 		await rm(dir, { recursive: true, force: true });

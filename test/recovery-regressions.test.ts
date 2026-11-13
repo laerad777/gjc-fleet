@@ -131,20 +131,23 @@ for (const missing of [undefined, null, 7, "", " "]) test(`R2 configured SDK inc
  expect(exact.task.held).toBe(false);
 });
 
-test("R3 provisional completion remains active and in pipeline until exact settlement", async () => {
+test("R3 provisional completion is reported unsettled, not active or in flight, until exact settlement", async () => {
  const f = await fixture();
  f.store.recordSession(f.task.id, "session", true); f.store.recordTurn(f.task.id, "turn");
  f.observe(false);
  const provisional = getDashboardState(f.store);
  expect(provisional.tasks[0]?.executionTerminal).toBe(false);
  expect(provisional.nodes[0]?.holding[0]?.executionTerminal).toBe(false);
- expect(provisional.summary.activeTasks).toBe(1);
+ expect(provisional.summary.activeTasks).toBe(0);
+ expect(provisional.summary.unsettledTasks).toBe(1);
  expect(provisional.pipeline.outcome.unverified).toBe(0);
- expect(provisional.pipeline.stages.reduce((n, stage) => n + stage.inFlight, 0)).toBe(1);
+ expect(provisional.pipeline.outcome.unsettled).toBe(1);
+ expect(provisional.pipeline.stages.reduce((n, stage) => n + stage.inFlight, 0)).toBe(0);
  f.observe(true);
  const settled = getDashboardState(f.store);
  expect(settled.tasks[0]?.executionTerminal).toBe(true);
  expect(settled.summary.activeTasks).toBe(0);
+ expect(settled.summary.unsettledTasks).toBe(0);
  expect(settled.pipeline.outcome.unverified).toBe(1);
  // Projection must preserve terminal proof even if a holding is retained separately.
  const tasks = f.store.taskStates.bind(f.store);

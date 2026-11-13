@@ -107,18 +107,19 @@ function state(tasks: DashboardTask[]): DashboardState {
 	const succeeded = count("succeeded");
 	const troubled = count("failed", "blocked_unknown", "cancel_unknown");
 	const holding = tasks.filter((t) => t.held);
+	const running = holding.filter((t) => ["preparing", "dispatching", "active"].includes(t.phase)).length;
 	return {
 		generatedAt: "2026-01-01T00:00:00Z", live: false,
 		summary: {
-			totalNodes: 1, healthyNodes: 1, activeTasks: count("active", "preparing", "dispatching"),
+			totalNodes: 1, healthyNodes: 1, activeTasks: count("active", "preparing", "dispatching"), unsettledTasks: 0,
 			queuedTasks: count("queued"), succeededTasks: succeeded, failedTasks: troubled,
 			heldTasks: holding.length, openNodes: null, totalTasks: tasks.length,
 		},
-		pipeline: { stages: [], outcome: { succeeded, unverified: count("completed_unverified"), troubled, cancelled: count("cancelled"), approval: count("approval_required") } },
+		pipeline: { stages: [], outcome: { succeeded, unverified: count("completed_unverified"), unsettled: 0, troubled, cancelled: count("cancelled"), approval: count("approval_required") } },
 		gjcRuntime: { installed: false, lastCheckedAt: "2026-01-01T00:00:00Z" },
 		nodes: [{
 			id: "local", os: "linux", arch: "x64", enabled: true, draining: false, reachable: true,
-			sdkReady: true, modelReady: true, currentLoad: holding.length, admission: null,
+			sdkReady: true, modelReady: true, currentLoad: running, heldNotRunning: holding.length - running, admission: null,
 			modelProfiles: [], operations: [], holding, assignedTotal: tasks.length, succeeded, troubled,
 			exclusions: {}, probe: null, resources: null,
 		}],
@@ -164,8 +165,9 @@ test("false or missing settlement proof keeps completion metadata visible and ne
 		if (proof === undefined) delete (provisional as Partial<DashboardTask>).executionTerminal;
 		const snapshot = state([provisional]);
 		// Use the server's authoritative aggregate contract, not a page-side recount.
-		snapshot.summary.activeTasks = 1;
+		snapshot.summary.unsettledTasks = 1;
 		snapshot.pipeline.outcome.unverified = 0;
+		snapshot.pipeline.outcome.unsettled = 1;
 		const view = await page(snapshot);
 		const rendered = view.element("tasks").innerHTML;
 		const pending = "종료 미확인 · 실행 슬롯 유지";
@@ -175,7 +177,15 @@ test("false or missing settlement proof keeps completion metadata visible and ne
 		expect(rendered).not.toContain("진행 중인 작업이 없습니다");
 		expect(rendered).not.toContain(awaiting);
 		expect((await select(view.element("nodes").innerHTML, ".hold .chip"))[0].text).toBe(`completion · ${pending}`);
+		expect((await select(view.element("outcome").innerHTML, ".chip")).map((item) => item.text)).toContain("정산 대기 1");
+		expect((await select(view.element("nodes").innerHTML, ".adm span"))[0].text).toBe("자원 실측 꺼짐 · 배정 유지 0 · 미반환 1");
 	}
+});
+
+test("running work shows no unsettled or unreturned counts", async () => {
+	const view = await page(state([task("active")]));
+	expect((await select(view.element("outcome").innerHTML, ".chip")).map((item) => item.text).join(" ")).not.toContain("정산 대기");
+	expect((await select(view.element("nodes").innerHTML, ".adm span"))[0].text).toBe("자원 실측 꺼짐 · 배정 유지 1");
 });
 
 test("unknown states use warning and waiting markers, while confirmed failure stays failed", async () => {

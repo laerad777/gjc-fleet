@@ -149,7 +149,10 @@ export interface DashboardNode {
 	reachable: boolean;
 	sdkReady: boolean;
 	modelReady: boolean;
+	/** Held tasks whose phase is running (preparing, dispatching, active). */
 	currentLoad: number;
+	/** Held tasks in any other phase: the slot is still reserved but no work is running. */
+	heldNotRunning: number;
 	/** Whether a new task would be admitted by measured headroom now; null when not measuring live. */
 	admission: { open: boolean; reasons: string[] } | null;
 	modelProfiles: string[];
@@ -177,6 +180,8 @@ export interface DashboardState {
 		totalNodes: number;
 		healthyNodes: number;
 		activeTasks: number;
+		/** completed_unverified tasks without executionTerminal proof: not running, not settled. */
+		unsettledTasks: number;
 		queuedTasks: number;
 		succeededTasks: number;
 		failedTasks: number;
@@ -187,7 +192,7 @@ export interface DashboardState {
 	};
 	pipeline: {
 		stages: Array<{ key: string; label: string; inFlight: number; reached: number }>;
-		outcome: { succeeded: number; unverified: number; troubled: number; cancelled: number; approval: number };
+		outcome: { succeeded: number; unverified: number; unsettled: number; troubled: number; cancelled: number; approval: number };
 	};
 	gjcRuntime: GjcRuntimeStatus;
 	nodes: DashboardNode[];
@@ -733,7 +738,8 @@ export function getDashboardState(
 			reachable: n.reachable,
 			sdkReady: n.sdkReady,
 			modelReady: n.modelReady,
-			currentLoad: mine.filter((t) => t.held).length,
+			currentLoad: mine.filter((t) => t.held && RUNNING.includes(t.phase)).length,
+			heldNotRunning: mine.filter((t) => t.held && !RUNNING.includes(t.phase)).length,
 			admission: admissionView(n),
 			modelProfiles: n.modelProfiles ?? [],
 			operations: n.operations ?? [],
@@ -753,7 +759,8 @@ export function getDashboardState(
 	});
 
 	const provisional = (t: { phase: Phase; result?: TaskRecord["result"] }) => t.phase === "completed_unverified" && t.result?.executionTerminal !== true;
-	const terminal = (t: DashboardTask) => !(t.phase === "completed_unverified" && !t.executionTerminal) && !RUNNING.includes(t.phase) && t.phase !== "queued" && t.phase !== "approval_required";
+	const inFlight = (t: DashboardTask) => RUNNING.includes(t.phase) || t.phase === "queued" || t.phase === "approval_required";
+	const unsettled = allTasks.filter(provisional).length;
 	const count = (phases: Phase[]) => allTasks.filter((t) => phases.includes(t.phase)).length;
 	const daemon = store.daemonStatus();
 	return {
@@ -762,7 +769,8 @@ export function getDashboardState(
 		summary: {
 			totalNodes: allNodes.length,
 			healthyNodes: allNodes.filter((n) => n.enabled && n.reachable && n.sdkReady && n.modelReady && !n.draining).length,
-			activeTasks: count(RUNNING) + allTasks.filter(provisional).length,
+			activeTasks: count(RUNNING),
+			unsettledTasks: unsettled,
 			queuedTasks: count(["queued"]),
 			succeededTasks: count(["succeeded"]),
 			failedTasks: count(TROUBLE),
@@ -774,12 +782,13 @@ export function getDashboardState(
 			stages: PIPELINE_STAGES.map((stage, index) => ({
 				key: stage.key,
 				label: stage.label,
-				inFlight: visible.filter((t) => !terminal(t) && t.stageIndex === index).length,
+				inFlight: visible.filter((t) => inFlight(t) && t.stageIndex === index).length,
 				reached: visible.filter((t) => t.stages[index] !== null).length,
 			})),
 			outcome: {
 				succeeded: count(["succeeded"]),
 				unverified: allTasks.filter(t => t.phase === "completed_unverified" && t.result?.executionTerminal === true).length,
+				unsettled,
 				troubled: count(TROUBLE),
 				cancelled: count(["cancelled"]),
 				approval: count(["approval_required"]),
