@@ -8,6 +8,7 @@ import { FleetStore } from "../src/store";
 import { Fleet } from "../src/fleet";
 import { getDashboardState, startDashboardServer, renderDashboardHtml } from "../src/dashboard";
 import { runInNewContext } from "node:vm";
+import { refuseHostGjc } from "./host-gjc-guard";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const close of cleanup.splice(0)) close(); });
 export function fixture(phase: Phase = "blocked_unknown", held = true) {
@@ -46,7 +47,7 @@ for(const identity of ["session","cwd","attempt","stateRoot","topCwd"])test(`rej
 test("dead session with stale active activity is not live",async()=>{const f=fixture();f.list.result.sessions=[{sessionId:f.task.sessionId,live:false,locator:{cwd:"/other",worktreeRoot:"/other"},activity:{state:"active"}}];expect((await f.archive()).phase).toBe("archived");});
 for(const mutation of ["warnings","scope","missingLive","pagination","partial","failed"])test(`rejects incomplete queried evidence ${mutation}`,async()=>{const f=fixture(),list=f.list.result;if(mutation==="warnings")list.warnings=["partial"];if(mutation==="scope")list.scope="cwd";if(mutation==="pagination")list.nextCursor="more";if(mutation==="partial")list.complete=false;if(mutation==="failed")f.list.ok=false;if(mutation==="missingLive")list.sessions=[{sessionId:f.task.sessionId,locator:{cwd:"/owned",worktreeRoot:"/owned"}}];await expect(f.archive()).rejects.toThrow();expect(f.store.task(f.task.id)?.held).toBe(true);});
 test("dashboard API and page render archived history collapsed with original reason",async()=>{
- const f=fixture();await f.archive();const server=startDashboardServer(f.store,0,"127.0.0.1",{probeNodes:false});
+ const f=fixture();await f.archive();cleanup.push(refuseHostGjc());const server=startDashboardServer(f.store,0,"127.0.0.1",{probeNodes:false});
  try{const response=await fetch(`http://127.0.0.1:${server.port}/api/state`);expect(response.status).toBe(200);const state:any=await response.json();expect(state.tasks).toEqual([]);expect(state.archivedTasks[0].archivedFrom.reason).toBe(f.task.reason);
  const elements=new Map<string,any>();const element=(id:string)=>{if(!elements.has(id))elements.set(id,{innerHTML:"",textContent:"",className:"",lastElementChild:{textContent:""},classList:{add(){},remove(){}},addEventListener(){}});return elements.get(id);};const html=renderDashboardHtml();runInNewContext(html.slice(html.indexOf("<script>")+8,html.indexOf("</script>")),{document:{getElementById:element,querySelector:()=>element("main"),body:element("body")},fetch:async()=>({ok:true,json:async()=>state}),WebSocket:class{},location:{protocol:"http:",host:"localhost"},setInterval(){},setTimeout(){}});await new Promise(resolve=>setImmediate(resolve));expect(element("tasks").innerHTML).toContain('class="fold" data-fold="archived"');expect(element("tasks").innerHTML).not.toContain('class="fold open" data-fold="archived"');expect(element("tasks").innerHTML).toContain("original unknown");}finally{server.stop(true);}
 });

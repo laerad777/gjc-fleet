@@ -342,12 +342,19 @@ const child=Bun.spawn([process.execPath,${JSON.stringify(helperTs)},${JSON.strin
 		}
 	};
 	cleanups.push(killHeld);
+	// Windows has no signals: a self-sent SIGKILL is TerminateProcess(self, 1), indistinguishable from
+	// exit(1). There the child stops synchronously at the point (nothing after it runs, a transaction
+	// stays open) and the parent terminates it with the real kill Bun reports as SIGKILL.
+	const dying = (pid: number) => file("dying-" + pid);
+	const die = process.platform === "win32"
+		? `const die = () => { require("node:fs").writeFileSync(${JSON.stringify(file("dying-"))} + process.pid, ""); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000); process.exit(99); };`
+		: `const die = () => process.kill(process.pid, "SIGKILL");`;
 	const script = file("run-death.ts");
 	await writeFile(script, `import { Fleet } from ${JSON.stringify(join(srcDir, "fleet.ts"))};
 import { FleetStore } from ${JSON.stringify(join(srcDir, "store.ts"))};
 import { runTask } from ${JSON.stringify(join(srcDir, "operator-commands.ts"))};
 const [db, inputFile, point] = process.argv.slice(2);
-const die = () => process.kill(process.pid, "SIGKILL");
+${die}
 const P = FleetStore.prototype as any;
 const after = (name: string, when: (...a: any[]) => boolean = () => true) => {
 	const original = P[name];
@@ -381,6 +388,10 @@ console.log("SURVIVED");`);
 		/** The real runTask in its own process, SIGKILLed by itself at `point`. */
 		async dieAt(point: string) {
 			const child = Bun.spawn([process.execPath, script, w.db, w.file, point], { cwd: root, stdout: "pipe", stderr: "pipe" });
+			if (process.platform === "win32") {
+				while (child.exitCode === null && child.signalCode === null && !(await Bun.file(dying(child.pid)).exists())) await Bun.sleep(10);
+				child.kill("SIGKILL");
+			}
 			const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
 			expect({ signal: child.signalCode, stdout, stderr }).toEqual({ signal: "SIGKILL", stdout: "", stderr: "" });
 		},

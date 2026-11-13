@@ -9,9 +9,22 @@ import { FleetStore } from "../src/store";
 import { headroom } from "./admission-fixture";
 
 const dirs: string[] = [];
+// Windows cannot remove a directory a process still uses (cwd, open handle): a timed-out helper's
+// tree is terminated by taskkill /T asynchronously, after oneShot already rejected. Bun ignores
+// rm's maxRetries, so the bounded wait for that termination is explicit.
+async function removeDir(dir: string) {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await rm(dir, { recursive: true, force: true });
+		} catch (error: any) {
+			if (process.platform !== "win32" || error?.code !== "EBUSY" || attempt >= 30) throw error;
+			await Bun.sleep(100);
+		}
+	}
+}
 afterEach(async () => {
 	for (const dir of dirs.splice(0))
-		await rm(dir, { recursive: true, force: true });
+		await removeDir(dir);
 });
 async function fixture() {
 	const f = await repositoryFixture("node-refusal-");

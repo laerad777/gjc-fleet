@@ -4,6 +4,7 @@ import { FleetStore } from "../src/store";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { refuseHostGjc } from "./host-gjc-guard";
 
 test("dashboard state extracts summary, nodes and tasks", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-dash-test-"));
@@ -43,6 +44,7 @@ test("dashboard HTTP server serves index, /api/state and the live WebSocket", as
 	const dbPath = join(dir, "fleet.sqlite");
 	const store = new FleetStore(dbPath);
 
+	const restoreGjc = refuseHostGjc();
 	const server = startDashboardServer(store, 0, "127.0.0.1", { probeNodes: false });
 	try {
 		const resHtml = await fetch(`http://127.0.0.1:${server.port}/`);
@@ -67,6 +69,7 @@ test("dashboard HTTP server serves index, /api/state and the live WebSocket", as
 		expect(first.state.summary.totalNodes).toBe(0);
 	} finally {
 		server.stop(true);
+		restoreGjc();
 		store.close();
 		await rm(dir, { recursive: true, force: true });
 	}
