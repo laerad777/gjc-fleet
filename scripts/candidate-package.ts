@@ -46,6 +46,7 @@ export const LIMITS: Readonly<Limits> = Object.freeze({
 const TRAILER_MIN = 1024;
 const TRAILER_MAX = 10240;
 const GIT_STDOUT_MAX = 64 * 1024 * 1024;
+const GIT_VERSION_MAX = 4096;
 const IDENTITY_MAX = 64 * 1024;
 const CHUNK = 1024 * 1024;
 /** Exact gzip header the packager writes: no flags, mtime 0, XFL 2 (level 9), OS 255. */
@@ -82,6 +83,33 @@ export interface Manifest {
 const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 const pad512 = (n: number) => Math.ceil(n / 512) * 512;
 const json = (v: unknown) => JSON.stringify(v);
+
+/** Read-only open that never follows a final symbolic link and never blocks on a FIFO or device (POSIX). */
+const OPEN_READ = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+/**
+ * Opens `path` for reading only if it is a regular file, or returns null: lstat (no link followed) must report a
+ * regular file, the open itself neither follows a final link (O_NOFOLLOW) nor blocks (O_NONBLOCK), and fstat of
+ * the opened descriptor must report a regular file that is the one lstat saw (st_dev + st_ino; on Windows the
+ * volume serial number and file id, which Bun reports alike for lstat and fstat). So a FIFO, socket, device or link
+ * is never read, even if it replaces the file between the check and the open (Windows has no O_NOFOLLOW: a link
+ * swapped in is followed, and the identity comparison refuses it). lstat and open errors other than a link met by
+ * O_NOFOLLOW are thrown.
+ */
+function openRegular(path: string): number | null {
+	const before = lstatSync(path, { bigint: true });
+	if (!before.isFile()) return null;
+	let fd: number;
+	try {
+		fd = openSync(path, OPEN_READ);
+	} catch (error: any) {
+		if (error?.code === "ELOOP") return null;
+		throw error;
+	}
+	const after = fstatSync(fd, { bigint: true });
+	if (after.isFile() && after.dev === before.dev && after.ino === before.ino) return fd;
+	closeSync(fd);
+	return null;
+}
 
 // ---------------------------------------------------------------------------------------
 // Portable path policy (shared by package and verify)
@@ -242,6 +270,13 @@ function k32() {
 		FindFirstFileNameW: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.i64 },
 		FindNextFileNameW: { args: [FFIType.i64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
 		FindClose: { args: [FFIType.i64], returns: FFIType.i32 },
+		CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i64 },
+		SetInformationJobObject: { args: [FFIType.i64, FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+		QueryInformationJobObject: { args: [FFIType.i64, FFIType.i32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
+		OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.i64 },
+		AssignProcessToJobObject: { args: [FFIType.i64, FFIType.i64], returns: FFIType.i32 },
+		TerminateJobObject: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
+		GetLastError: { args: [], returns: FFIType.u32 },
 	}).symbols);
 }
 const wide = (s: string) => Buffer.from(s + "\0", "utf16le");
@@ -623,16 +658,216 @@ function gitEnvironment(gitExe: string, root: string): Record<string, string | u
 	return { ...isolatedGitEnvironment(root), PATH: dirname(gitExe) };
 }
 
-/** Refuses a git that cannot be identified or is older than MIN_GIT_VERSION, before any repository command. */
-export function checkGitVersion(gitExe: string, root: string): void {
-	let r: ReturnType<typeof Bun.spawnSync>;
+/** JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64): 144 bytes; BasicLimitInformation.LimitFlags at offset 16. */
+const JOB_EXTENDED_LIMITS = 9;
+const JOB_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+/** JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: 48 bytes; ActiveProcesses at offset 40. */
+const JOB_ACCOUNTING = 1;
+const PROCESS_TERMINATE = 0x0001;
+const PROCESS_SET_QUOTA = 0x0100;
+
+/**
+ * Windows: a job object that only this process holds (the handle is not inheritable). It allows no breakaway, so
+ * every process a member starts is a member too: the Git for Windows launcher (cmd\git.exe), the real git it
+ * starts, and anything git starts. TerminateJobObject ends all of them; closing the handle ends whatever is still
+ * in it (KILL_ON_JOB_CLOSE), also if this process dies.
+ */
+class GitJob {
+	private constructor(private readonly handle: bigint) {}
+	static create(): GitJob {
+		const handle = BigInt(k32().CreateJobObjectW(null, null));
+		if (handle === 0n) refuse("git-unavailable", `cannot create a job object for git (Win32 error ${k32().GetLastError()})`);
+		const job = new GitJob(handle);
+		const limits = Buffer.alloc(144);
+		limits.writeUInt32LE(JOB_LIMIT_KILL_ON_JOB_CLOSE, 16);
+		if (!k32().SetInformationJobObject(handle, JOB_EXTENDED_LIMITS, limits, limits.length)) {
+			const error = k32().GetLastError();
+			job.close();
+			refuse("git-unavailable", `cannot configure the job object for git (Win32 error ${error})`);
+		}
+		return job;
+	}
+	/** Puts the process `pid` (a child this process holds and has not reaped) in the job; null, or why not. */
+	assign(pid: number): string | null {
+		const child = BigInt(k32().OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, 0, pid));
+		if (child === 0n) return `OpenProcess failed (Win32 error ${k32().GetLastError()})`;
+		try {
+			return k32().AssignProcessToJobObject(this.handle, child) ? null : `AssignProcessToJobObject failed (Win32 error ${k32().GetLastError()})`;
+		} finally {
+			k32().CloseHandle(child);
+		}
+	}
+	terminate(): void {
+		k32().TerminateJobObject(this.handle, 1);
+	}
+	/** Processes still running in the job, or -1 if the job cannot be queried. */
+	active(): number {
+		const info = Buffer.alloc(48);
+		return k32().QueryInformationJobObject(this.handle, JOB_ACCOUNTING, info, info.length, null) ? info.readUInt32LE(40) : -1;
+	}
+	/** Waits at most `ms` for the job to have no running process; returns the number still running (-1: unknown). */
+	async emptied(ms: number): Promise<number> {
+		for (const end = Date.now() + ms; ; await Bun.sleep(10)) {
+			const n = this.active();
+			if (n === 0 || Date.now() >= end) return n;
+		}
+	}
+	close(): void {
+		k32().CloseHandle(this.handle);
+	}
+}
+
+/** First words a Windows git launcher writes to stderr (before exiting 127) when git itself cannot be started. */
+const LAUNCH_FAILED = "candidate-package launcher: cannot start git: ";
+/**
+ * Windows: the program the same Bun runtime (process.execPath) runs as the direct child. It starts nothing before
+ * it has read all of stdin, which the packager writes only after the launcher is in the job; then it runs git with
+ * the argv, directory and environment given there, stdout and stderr inherited (the packager's pipes), and exits
+ * with git's exit code. So git and everything it starts are in the job from their first instruction.
+ */
+const WIN_LAUNCHER = `const c=[];for await(const b of process.stdin)c.push(b);const r=JSON.parse(Buffer.concat(c).toString("utf8"));let p;try{p=Bun.spawn(r.argv,{cwd:r.cwd,env:r.env,stdin:"ignore",stdout:"inherit",stderr:"inherit"})}catch(e){process.stderr.write(${JSON.stringify(LAUNCH_FAILED)}+String(e));process.exit(127)}process.exit(await p.exited)`;
+/** The launcher's own environment: nothing from the caller and no HOME (a Bun config there could preload code). */
+const launcherEnvironment = () => ({ SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR });
+
+/** Wall-clock bounds on each git child process, in milliseconds. */
+export interface GitTimeouts {
+	/** `git --version`. */
+	versionMs: number;
+	/** Each repository command (rev-parse, ls-files). */
+	commandMs: number;
+	/** After the process group (Windows: job object) is killed: how long to wait for its processes to end. */
+	reapMs: number;
+}
+/**
+ * git opens workspace-controlled files (.gitignore, .git/info/exclude, config include targets, .git, HEAD, the
+ * index) with blocking open(2); a FIFO there blocks it forever. Every git child therefore has a deadline. The
+ * largest measured inventory (30001 files, 2000 ignored directories, macOS) takes about 5 s for the whole run;
+ * 120 s per repository command leaves more than 20x headroom on slow disks and still ends an unattended run.
+ * `--version` reads no repository file; 30 s covers a cold xcrun shim. On expiry the child's process group is
+ * killed (SIGKILL) and the child reaped (Windows: the job object holding git and every process it started is
+ * terminated); the run is refused [git-timeout] before any output exists.
+ */
+export const GIT_TIMEOUTS: Readonly<GitTimeouts> = Object.freeze({ versionMs: 30_000, commandMs: 120_000, reapMs: 5_000 });
+
+interface GitRun {
+	exitCode: number | null;
+	stdout: Buffer;
+	stderr: string;
+	/** stdout or stderr exceeded the byte bound; the child was killed. */
+	overflow: boolean;
+}
+
+/**
+ * Runs the resolved git binary with argv from its own directory and the isolated environment. POSIX: the child
+ * leads a new process group (setsid), so a deadline or output overflow kills it and everything it started with
+ * one SIGKILL to the group; the group is signalled only while the child is unreaped or a member still exists,
+ * so its id cannot have been reused. Windows: git is started by WIN_LAUNCHER inside a GitJob, and the whole job
+ * is terminated (the Git for Windows cmd\git.exe is itself a launcher; ending only the direct child would leave
+ * the real git running). Never waits past `timeoutMs` + `reapMs`.
+ */
+async function runGit(gitExe: string, root: string, argv: string[], timeoutMs: number, reapMs: number, maxBytes: number, what: string): Promise<GitRun> {
+	if (process.platform !== "win32") return runGitIn(undefined, gitExe, root, argv, timeoutMs, reapMs, maxBytes, what);
+	const job = GitJob.create();
 	try {
-		r = Bun.spawnSync([gitExe, "--version"], { cwd: dirname(gitExe), env: gitEnvironment(gitExe, root), stdin: "ignore", maxBuffer: 4096 });
+		return await runGitIn(job, gitExe, root, argv, timeoutMs, reapMs, maxBytes, what);
+	} finally {
+		job.close();
+	}
+}
+async function runGitIn(job: GitJob | undefined, gitExe: string, root: string, argv: string[], timeoutMs: number, reapMs: number, maxBytes: number, what: string): Promise<GitRun> {
+	let proc: ReturnType<typeof Bun.spawn<"pipe" | "ignore", "pipe", "pipe">>;
+	try {
+		proc = job
+			? Bun.spawn([process.execPath, "--no-env-file", "-e", WIN_LAUNCHER], { cwd: dirname(process.execPath), env: launcherEnvironment(), stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+			: Bun.spawn([gitExe, ...argv], { cwd: dirname(gitExe), env: gitEnvironment(gitExe, root), stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true });
 	} catch (error) {
 		return refuse("git-unavailable", String(error));
 	}
-	const text = r.stdout?.toString("utf8").trim() ?? "";
-	const v = r.exitCode === 0 ? parseGitVersion(text) : null;
+	const kill = () => {
+		try {
+			if (job) job.terminate();
+			else process.kill(-proc.pid, "SIGKILL");
+		} catch {
+			// ESRCH: the group is already gone.
+		}
+	};
+	if (job) {
+		// The launcher is held unreaped here, so its pid names it; it starts git only after reading stdin.
+		const why = job.assign(proc.pid);
+		if (why !== null) {
+			proc.kill("SIGKILL");
+			const reaped = await reap(proc.exited, reapMs);
+			return refuse("git-unavailable", `cannot put the git launcher in a job object: ${why}; git was not started and the launcher was killed${reaped ? "" : `, but had not exited ${reapMs} ms later`}`);
+		}
+		try {
+			const stdin = proc.stdin as import("bun").FileSink;
+			stdin.write(JSON.stringify({ argv: [gitExe, ...argv], cwd: dirname(gitExe), env: gitEnvironment(gitExe, root) }));
+			await stdin.end();
+		} catch (error) {
+			kill();
+			await reap(proc.exited, reapMs);
+			return refuse("git-unavailable", `the git launcher did not accept its request: ${String(error)}`);
+		}
+	}
+	let overflow = false;
+	const readers = [proc.stdout.getReader(), proc.stderr.getReader()];
+	const drain = async (reader: (typeof readers)[number]) => {
+		const chunks: Buffer[] = [];
+		let n = 0;
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) return Buffer.concat(chunks);
+			n += value.length;
+			if (n <= maxBytes) chunks.push(Buffer.from(value));
+			else if (!overflow) {
+				overflow = true;
+				kill();
+			}
+		}
+	};
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<null>((res) => (timer = setTimeout(() => res(null), timeoutMs)));
+	const work = Promise.all([drain(readers[0]), drain(readers[1]), proc.exited]);
+	let result: [Buffer, Buffer, number] | null;
+	try {
+		result = await Promise.race([work, deadline]);
+	} catch (error) {
+		kill();
+		await reap(proc.exited, reapMs);
+		return refuse("git-failed", `git ${what}: reading its output failed: ${String(error)}`);
+	} finally {
+		clearTimeout(timer);
+	}
+	if (result === null) {
+		work.catch(() => {});
+		kill();
+		const started = Date.now();
+		const reaped = await reap(proc.exited, reapMs);
+		const left = job ? await job.emptied(Math.max(0, reapMs - (Date.now() - started))) : 0;
+		for (const r of readers) r.cancel().catch(() => {});
+		// Windows: the launcher is a member of the job, so an empty job means it has ended too.
+		if (job) return refuse("git-timeout", `git ${what} did not finish within ${timeoutMs} ms; its job object (git and every process it started) was terminated${left === 0 ? " and every process in it ended" : `, but ${left < 0 ? "an unknown number of" : left} process(es) in it had not ended ${reapMs} ms later`}`);
+		return refuse("git-timeout", `git ${what} did not finish within ${timeoutMs} ms; its process group was killed${reaped ? " and the child reaped" : `, but the child had not exited ${reapMs} ms later`}`);
+	}
+	const stderr = result[1].toString("utf8").trim();
+	if (job && proc.exitCode === 127 && stderr.startsWith(LAUNCH_FAILED)) refuse("git-unavailable", stderr.slice(0, 500));
+	return { exitCode: proc.exitCode, stdout: result[0], stderr, overflow };
+}
+/** Waits at most `ms` for an exit; true when it happened. */
+async function reap(exited: Promise<number>, ms: number): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([exited.then(() => true), new Promise<boolean>((res) => (timer = setTimeout(() => res(false), ms)))]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Refuses a git that cannot be identified or is older than MIN_GIT_VERSION, before any repository command. */
+export async function checkGitVersion(gitExe: string, root: string, timeouts: GitTimeouts = GIT_TIMEOUTS): Promise<void> {
+	const r = await runGit(gitExe, root, ["--version"], timeouts.versionMs, timeouts.reapMs, GIT_VERSION_MAX, "--version");
+	const text = r.stdout.toString("utf8").trim();
+	const v = r.exitCode === 0 && !r.overflow ? parseGitVersion(text) : null;
 	if (!v) return refuse("git-version-unknown", `${json(gitExe)} --version exited ${r.exitCode}: ${json(text.slice(0, 200))}`);
 	const min = MIN_GIT_VERSION.split(".").map(Number);
 	const cmp = v[0] - min[0] || v[1] - min[1] || v[2] - min[2];
@@ -640,19 +875,13 @@ export function checkGitVersion(gitExe: string, root: string): void {
 }
 
 /** Runs the resolved git binary from its own directory (outside the workspace); -C selects the repository. */
-function git(gitExe: string, root: string, args: string[]): string {
-	let r: ReturnType<typeof Bun.spawnSync>;
-	try {
-		r = Bun.spawnSync([gitExe, ...GIT_OPTIONS, "-C", root, ...args], { cwd: dirname(gitExe), env: gitEnvironment(gitExe, root), stdin: "ignore", maxBuffer: GIT_STDOUT_MAX });
-	} catch (error) {
-		return refuse("git-unavailable", String(error));
-	}
-	const stderr = r.stderr?.toString("utf8").trim() ?? "";
-	if (r.exitedDueToMaxBuffer) refuse("git-output-too-large", `git ${args.join(" ")} exceeded ${GIT_STDOUT_MAX} bytes`);
-	if (r.exitCode !== 0) refuse("git-failed", `git ${args.join(" ")} exited ${r.exitCode}: ${stderr}`);
+async function git(gitExe: string, root: string, args: string[], timeouts: GitTimeouts): Promise<string> {
+	const r = await runGit(gitExe, root, [...GIT_OPTIONS, "-C", root, ...args], timeouts.commandMs, timeouts.reapMs, GIT_STDOUT_MAX, args.join(" "));
+	if (r.overflow) refuse("git-output-too-large", `git ${args.join(" ")} exceeded ${GIT_STDOUT_MAX} bytes`);
+	if (r.exitCode !== 0) refuse("git-failed", `git ${args.join(" ")} exited ${r.exitCode}: ${r.stderr}`);
 	// Git reports skipped/unreadable paths ("Filename too long", "could not open directory") as
 	// warnings with exit 0. Any stderr output means the listing may be incomplete.
-	if (stderr) refuse("git-stderr", `git ${args.join(" ")} wrote to stderr: ${stderr.slice(0, 500)}`);
+	if (r.stderr) refuse("git-stderr", `git ${args.join(" ")} wrote to stderr: ${r.stderr.slice(0, 500)}`);
 	return r.stdout.toString("utf8");
 }
 const zlist = (s: string) => s.split("\0").filter(Boolean);
@@ -681,7 +910,14 @@ function isBareRepository(dir: string): boolean {
 	const refs = lstatOrNull(join(dir, "refs"));
 	const head = lstatOrNull(join(dir, "HEAD"));
 	if (!objects?.isDirectory() || !refs?.isDirectory() || !head?.isFile() || head.size > 4096) return false;
-	const text = readFileSync(join(dir, "HEAD"), "utf8");
+	const fd = openRegular(join(dir, "HEAD"));
+	if (fd === null) return false;
+	let text: string;
+	try {
+		text = readFileSync(fd, "utf8");
+	} finally {
+		closeSync(fd);
+	}
 	return /^(?:ref: refs\/[^\0\n]+|[0-9a-f]{40}|[0-9a-f]{64})\n?$/.test(text);
 }
 
@@ -690,9 +926,9 @@ interface Inventory {
 	exclusions: Manifest["exclusions"];
 }
 
-function inventory(gitExe: string, root: string, limits: Limits): Inventory {
+async function inventory(git: (args: string[]) => Promise<string>, root: string, limits: Limits): Promise<Inventory> {
 	const exclusions: Manifest["exclusions"] = [];
-	const stage = zlist(git(gitExe, root, ["ls-files", "-z", "--stage", "--full-name"]));
+	const stage = zlist(await git(["ls-files", "-z", "--stage", "--full-name"]));
 	const tracked = new Map<string, number>();
 	const gitlinks = new Set<string>();
 	for (const line of stage) {
@@ -707,10 +943,10 @@ function inventory(gitExe: string, root: string, limits: Limits): Inventory {
 		else refuse("git-unexpected-output", `index mode ${mode} for ${json(path)}`);
 	}
 	for (const g of gitlinks) exclusions.push({ path: g + "/", reason: "submodule" });
-	const ignored = zlist(git(gitExe, root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"]));
+	const ignored = zlist(await git(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"]));
 	const ignoredDirs = ignored.filter((p) => p.endsWith("/")).map((p) => p.slice(0, -1));
 	const ignoredFiles = new Set(ignored.filter((p) => !p.endsWith("/")));
-	const untracked = zlist(git(gitExe, root, ["ls-files", "-z", "--others", "--exclude-standard"]));
+	const untracked = zlist(await git(["ls-files", "-z", "--others", "--exclude-standard"]));
 	const nestedRepos = new Set(untracked.filter((p) => p.endsWith("/")).map((p) => p.slice(0, -1)));
 	const trackedDirs = new Set<string>();
 	for (const p of tracked.keys()) for (let i = p.indexOf("/"); i >= 0; i = p.indexOf("/", i + 1)) trackedDirs.add(p.slice(0, i));
@@ -800,12 +1036,14 @@ function inventory(gitExe: string, root: string, limits: Limits): Inventory {
 
 /** Streams one regular file in fixed chunks; refuses if it changes size while being read. */
 async function readFileChunks(full: string, path: string, size: number, onChunk: (b: Buffer) => unknown): Promise<string> {
-	let fd: number;
+	let opened: number | null;
 	try {
-		fd = openSync(full, "r");
+		opened = openRegular(full);
 	} catch (error: any) {
 		return refuse("filesystem-unreadable", `${json(path)}: ${error?.code ?? error}`);
 	}
+	if (opened === null) return refuse("file-changed-during-package", `no longer a regular file: ${json(path)}`);
+	const fd = opened;
 	try {
 		const st = fstatSync(fd);
 		if (!st.isFile() || st.size !== size) refuse("file-changed-during-package", json(path));
@@ -844,7 +1082,17 @@ function lstatOrNull(p: string): Stats | null {
 	}
 }
 
-export async function packageCandidate(workspace: string, output: string, limits: Limits = LIMITS): Promise<string> {
+export interface PackageOptions {
+	/**
+	 * Test seam: the search path resolveGit() is given instead of process.env.PATH. Every trust check of
+	 * resolveGit() still applies (absolute entries only, final path and identity outside the workspace).
+	 */
+	gitSearchPath?: string;
+	/** Test seam: shorter bounds for the git children than GIT_TIMEOUTS. */
+	gitTimeouts?: Partial<GitTimeouts>;
+}
+
+export async function packageCandidate(workspace: string, output: string, limits: Limits = LIMITS, options: PackageOptions = {}): Promise<string> {
 	let root = "";
 	try {
 		root = realpathSync.native(workspace);
@@ -860,13 +1108,23 @@ export async function packageCandidate(workspace: string, output: string, limits
 	if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep)) refuse("output-inside-workspace", json(out));
 	const sidecar = out + ".manifest.json";
 	for (const target of [out, sidecar]) if (lstatOrNull(target)) refuse("output-exists", `refusing to overwrite or follow existing path: ${json(target)}`);
-	const gitExe = resolveGit(root);
-	checkGitVersion(gitExe, root);
-	const top = git(gitExe, root, ["rev-parse", "--show-toplevel"]).trim();
-	if (realpathSync.native(top) !== root) refuse("workspace-not-repository-root", `${json(root)} is not the top level (${json(top)})`);
-	const baseCommit = git(gitExe, root, ["rev-parse", "--verify", "HEAD^{commit}"]).trim();
+	const gitExe = resolveGit(root, options.gitSearchPath);
+	const timeouts: GitTimeouts = { ...GIT_TIMEOUTS, ...options.gitTimeouts };
+	await checkGitVersion(gitExe, root, timeouts);
+	const run = (args: string[]) => git(gitExe, root, args, timeouts);
+	const top = (await run(["rev-parse", "--show-toplevel"])).trim();
+	let topFinal: string | null = null;
+	try {
+		if (isAbsolute(top)) topFinal = realpathSync.native(top);
+	} catch {
+		// Not an existing path: refused below.
+	}
+	if (topFinal === null) refuse("git-unexpected-output", `git rev-parse --show-toplevel printed ${json(top.slice(0, 200))}, which is not an existing absolute path`);
+	if (topFinal !== root) refuse("workspace-not-repository-root", `${json(root)} is not the top level (${json(top)})`);
+	const baseCommit = (await run(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+	if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseCommit)) refuse("git-unexpected-output", `git rev-parse --verify HEAD^{commit} printed ${json(baseCommit.slice(0, 200))}, which is not a full object id`);
 
-	const inv = inventory(gitExe, root, limits);
+	const inv = await inventory(run, root, limits);
 	const files: ManifestFile[] = [];
 	let total = 0;
 	for (const f of inv.files) {
@@ -883,10 +1141,19 @@ export async function packageCandidate(workspace: string, output: string, limits
 	const idStat = lstatOrNull(idPath);
 	if (idStat) {
 		if (!idStat.isFile() || idStat.size > IDENTITY_MAX) refuse("identity-invalid", "identity must be a regular file <= 64 KiB");
+		let fd: number | null = null;
 		try {
-			identity = JSON.parse(readFileSync(idPath, "utf8"));
+			fd = openRegular(idPath);
 		} catch {
 			refuse("identity-invalid", "identity is not JSON");
+		}
+		if (fd === null) refuse("identity-invalid", "identity must be a regular file <= 64 KiB");
+		try {
+			identity = JSON.parse(readFileSync(fd!, "utf8"));
+		} catch {
+			refuse("identity-invalid", "identity is not JSON");
+		} finally {
+			closeSync(fd!);
 		}
 	}
 	const manifest: Manifest = { toolVersion: VERSION, baseCommit, identity, exclusions: inv.exclusions, files };
@@ -956,22 +1223,41 @@ export async function packageCandidate(workspace: string, output: string, limits
 // ---------------------------------------------------------------------------------------
 // Verify
 // ---------------------------------------------------------------------------------------
-async function sha256File(path: string, maxBytes: number): Promise<string> {
+/** Hashes an open descriptor from offset 0 to its end in fixed chunks (the descriptor stays open). */
+function sha256Fd(fd: number, path: string, maxBytes: number): string {
 	const h = createHash("sha256");
+	const buf = Buffer.alloc(64 * 1024);
 	let n = 0;
-	for await (const c of createReadStream(path, { highWaterMark: 64 * 1024 })) {
-		n += c.length;
+	for (let r; (r = readSync(fd, buf, 0, buf.length, n)) > 0; ) {
+		n += r;
 		if (n > maxBytes) refuse("bound-compressed-size", `${path} exceeds ${maxBytes} bytes`);
-		h.update(c);
+		h.update(buf.subarray(0, r));
 	}
 	return h.digest("hex");
+}
+function sha256File(path: string, maxBytes: number): string {
+	const fd = openRegular(path);
+	if (fd === null) return refuse("input-not-regular-file", json(path));
+	try {
+		return sha256Fd(fd, path, maxBytes);
+	} finally {
+		closeSync(fd);
+	}
+}
+/** Both descriptors are the same file (st_dev + st_ino; Windows: volume serial number + file id). */
+function sameFile(a: number, b: number): boolean {
+	const x = fstatSync(a, { bigint: true });
+	const y = fstatSync(b, { bigint: true });
+	return x.dev === y.dev && x.ino === y.ino;
 }
 
 function readBounded(path: string, max: number, rule: string): Buffer {
 	const st = lstatOrNull(path);
 	if (!st?.isFile()) refuse("input-not-regular-file", json(path));
 	if (st!.size > max) refuse(rule, `${st!.size} bytes > ${max}: ${json(path)}`);
-	const fd = openSync(path, "r");
+	const opened = openRegular(path);
+	if (opened === null) return refuse("input-not-regular-file", json(path));
+	const fd = opened;
 	try {
 		const buf = Buffer.alloc(st!.size + 1);
 		let n = 0;
@@ -997,6 +1283,12 @@ function validateManifest(bytes: Buffer, limits: Limits): Manifest {
 	if (typeof m.baseCommit !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(m.baseCommit)) refuse("manifest-invalid", "baseCommit is not a full object id");
 	if (!Array.isArray(m.exclusions) || !m.exclusions.every((e: any) => e && typeof e.path === "string" && typeof e.reason === "string" && Object.keys(e).length === 2))
 		refuse("manifest-invalid", "exclusions must be {path, reason} entries");
+	let previousExclusion: string | undefined;
+	for (const e of m.exclusions as Manifest["exclusions"]) {
+		checkExclusion(e);
+		if (previousExclusion !== undefined && !(previousExclusion < e.path)) refuse("manifest-not-sorted", `exclusions: ${json(previousExclusion)} then ${json(e.path)}`);
+		previousExclusion = e.path;
+	}
 	if (!Array.isArray(m.files)) refuse("manifest-invalid", "files must be an array");
 	if (m.files.length > limits.members) refuse("bound-member-count", `${m.files.length} files > ${limits.members}`);
 	let previous: string | undefined;
@@ -1015,6 +1307,24 @@ function validateManifest(bytes: Buffer, limits: Limits): Manifest {
 	}
 	checkCollisions(m.files.map((f: ManifestFile) => f.path));
 	return m as Manifest;
+}
+
+const EXCLUSION_REASONS: ReadonlySet<string> = new Set<ExclusionReason>(["git-dir", "nested-repository", "nested-bare-repository", "submodule", "ignored"]);
+/**
+ * An exclusion is what the packager writes: a known reason and a relative path of directory-entry names
+ * (no empty, "." or ".." segment, no NUL), with a trailing "/" exactly for directories. "git-dir" is the
+ * top-level .git entry (any case); submodules and nested repositories are directories; "ignored" is either.
+ * Names are not held to safePath(): ignored entries are never archived, and the packager lists them as they
+ * are on disk (Windows-reserved characters, NFD, ...), so packages it wrote earlier must still verify.
+ */
+function checkExclusion(e: { path: string; reason: string }): void {
+	const bad = (why: string) => refuse("manifest-invalid", `exclusion ${json(e.path.slice(0, 200))} (${json(e.reason.slice(0, 40))}): ${why}`);
+	if (!EXCLUSION_REASONS.has(e.reason)) bad(`reason must be one of ${json([...EXCLUSION_REASONS])}`);
+	const dir = e.path.endsWith("/");
+	const body = dir ? e.path.slice(0, -1) : e.path;
+	if (body.split("/").some((seg) => seg === "" || seg === "." || seg === ".." || seg.includes("\0"))) bad("not a relative path of entry names");
+	if (e.reason === "git-dir" && (dir || body.includes("/") || body.toLowerCase() !== ".git")) bad("git-dir must be the top-level .git entry");
+	if ((e.reason === "submodule" || e.reason === "nested-repository" || e.reason === "nested-bare-repository") && !dir) bad(`${e.reason} must be a directory (trailing "/")`);
 }
 
 /** Incremental restricted-USTAR checker; holds at most one header block plus a hash state. */
@@ -1155,20 +1465,27 @@ export async function verifyCandidate(archive: string, manifestPath: string, exp
 	if (body + TRAILER_MIN > limits.uncompressedBytes) refuse("bound-uncompressed-total", `manifest implies ${body + TRAILER_MIN} bytes > ${limits.uncompressedBytes}`);
 	const maxTotal = Math.min(body + TRAILER_MAX, limits.uncompressedBytes);
 
-	// Pass 1: hash the compressed bytes (streamed) and check the trusted hash before inflating.
+	// Every read below goes through this one descriptor of the checked regular file.
 	const size = st!.size;
-	const digest = await sha256File(archive, limits.compressedBytes);
-	if (expectedHash !== undefined && digest !== expectedHash) refuse("sha256-mismatch", `package SHA256 ${digest} != expected ${expectedHash}`);
-	const head = Buffer.alloc(10);
-	const tail = Buffer.alloc(8);
-	const fd = openSync(archive, "r");
+	const opened = openRegular(archive);
+	if (opened === null) return refuse("archive-not-regular-file", json(archive));
+	const fd = opened;
 	try {
-		if (fstatSync(fd).size !== size) refuse("archive-changed-during-verify", json(archive));
-		readSync(fd, head, 0, 10, 0);
-		readSync(fd, tail, 0, 8, size - 8);
+		return await verifyOpenArchive(fd, archive, size, members, maxTotal, limits, m, expectedHash);
 	} finally {
 		closeSync(fd);
 	}
+}
+
+async function verifyOpenArchive(fd: number, archive: string, size: number, members: ManifestFile[], maxTotal: number, limits: Limits, m: Manifest, expectedHash: string | undefined): Promise<VerifyResult> {
+	// Pass 1: hash the compressed bytes (streamed) and check the trusted hash before inflating.
+	const digest = sha256Fd(fd, archive, limits.compressedBytes);
+	if (expectedHash !== undefined && digest !== expectedHash) refuse("sha256-mismatch", `package SHA256 ${digest} != expected ${expectedHash}`);
+	const head = Buffer.alloc(10);
+	const tail = Buffer.alloc(8);
+	if (fstatSync(fd).size !== size) refuse("archive-changed-during-verify", json(archive));
+	readSync(fd, head, 0, 10, 0);
+	readSync(fd, tail, 0, 8, size - 8);
 	if (!head.equals(GZIP_HEADER)) refuse("gzip-header", `header ${head.toString("hex")} is not the canonical packager header`);
 
 	// Pass 2: re-hash while inflating the raw deflate body; bounded output, constant memory.
@@ -1176,7 +1493,14 @@ export async function verifyCandidate(archive: string, manifestPath: string, exp
 	const again = createHash("sha256").update(head);
 	let crc = 0;
 	const inflate = createInflateRaw({ chunkSize: 64 * 1024 });
-	const input = createReadStream(archive, { start: 10, end: size - 9, highWaterMark: 64 * 1024 });
+	// The stream owns (and closes) a second descriptor of the same checked file: Bun's destroy() closes a
+	// stream's descriptor even with autoClose false.
+	const streamFd = openRegular(archive);
+	if (streamFd === null || !sameFile(streamFd, fd)) {
+		if (streamFd !== null) closeSync(streamFd);
+		refuse("archive-changed-during-verify", json(archive));
+	}
+	const input = createReadStream("", { fd: streamFd!, start: 10, end: size - 9, highWaterMark: 64 * 1024 });
 	try {
 		await new Promise<void>((res, rej) => {
 			const fail = (e: unknown) => {
