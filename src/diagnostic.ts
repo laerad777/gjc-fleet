@@ -178,7 +178,7 @@ const MAX_PROTOTYPE_DEPTH = 64;
  * code: the value or any prototype is a Proxy (whose getPrototypeOf trap `instanceof` would call),
  * or the chain is implausibly deep. Object.getPrototypeOf of a non-Proxy object runs no user code.
  */
-function prototypeChain(value: object): object[] | undefined {
+export function prototypeChain(value: object): object[] | undefined {
 	const chain: object[] = [];
 	let current: object | null = value;
 	while (current !== null) {

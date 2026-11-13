@@ -50,12 +50,82 @@ import {
 	validateTaskInput,
 } from "./core";
 import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "./admission";
-import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic } from "./diagnostic";
+import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic, prototypeChain } from "./diagnostic";
 import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "./result-store";
 
 type DataRow = { data: string };
-/** A task row without either result form, computed by SQLite. */
+/**
+ * A task row without either result form, computed by SQLite. SQLite still reads and JSON-parses each
+ * full row natively (in this process), so memory follows the largest single row, not the total result size.
+ */
 const STATE_COLUMN = "json_remove(data,'$.resultManifest','$.resultExternal')";
+
+// Operator report text of `migrate results --apply` (failed[].message) and `results check`
+// (rows[].problem): fixed, chosen by a code only, never copied from the error
+// (deny-by-default, docs/failure-diagnostics.md). A failed row's transaction is rolled back
+// (or never began), so "row left inline" holds for every code that says it.
+const MIGRATION_FAILURE_TEXT: ReadonlyMap<string, string> = new Map([
+	// Fleet's own codes.
+	["MIGRATION_NOT_APPLIED", "Row update was not applied"],
+	["RESULT_INTEGRITY", "Result integrity check failed; row left inline (run results check)"],
+	["RESULT_STORE_OFF", "Result store switch is off; row left inline"],
+	["SCHEMA_VERSION", "Unsupported database format version; row left inline"],
+	// SQLite errors, by primary result code.
+	["DB_BUSY", "Database is locked by another connection; row left inline (retry when the other writer is done)"],
+	["DB_FULL", "Database or disk is full; row left inline"],
+	["DB_CONSTRAINT", "Database constraint refused the migration write; row left inline"],
+	["DB_ERROR", "Database error; row left inline"],
+	// OS errors: inside a migration transaction only result-directory file operations raise them.
+	["RESULT_DIR_DENIED", "Result directory not writable (permission denied or read-only file system); row left inline"],
+	["RESULT_DIR_FULL", "No space left for the result directory (disk full or quota); row left inline"],
+	["RESULT_DIR_ERROR", "Result directory file operation failed; row left inline"],
+	// Anything else (a programming error, a non-Error value, an error without a known code).
+	["STORE_ERROR", "Error not classified further; row left inline"],
+]);
+/** Text for a Fleet code outside the table: still reported by its code. */
+const MIGRATION_FAILURE_OTHER = "Row not migrated; row left inline";
+const FLEET_CODE = /^[A-Z][A-Z0-9_]{1,63}$/;
+const OS_CODE = /^E[A-Z0-9]{1,31}$/;
+/** An own data property holding a string; accessors and everything else yield undefined (no user code runs). */
+function ownString(value: object, key: string): string | undefined {
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	return descriptor !== undefined && Object.hasOwn(descriptor, "value") && typeof descriptor.value === "string" ? descriptor.value : undefined;
+}
+/**
+ * The report code of a failed migration row. Reads only the prototype chain (src/diagnostic.ts, which
+ * refuses Proxies) and own data properties, so no getter, toString or Proxy trap of the thrown value runs.
+ * bun:sqlite errors are plain Errors whose class test is `name === "SQLiteError"` (its Symbol.hasInstance);
+ * the same test is made here on the own data `name`, together with an own `SQLITE_*` code.
+ */
+function migrationFailureCode(error: unknown): string {
+	if ((typeof error !== "object" && typeof error !== "function") || error === null) return "STORE_ERROR";
+	const chain = prototypeChain(error);
+	if (!chain) return "STORE_ERROR";
+	const code = ownString(error, "code");
+	if (chain.includes(FleetError.prototype)) return code !== undefined && FLEET_CODE.test(code) ? code : "STORE_ERROR";
+	if (!chain.includes(Error.prototype) || code === undefined) return "STORE_ERROR";
+	if (ownString(error, "name") === "SQLiteError" && /^SQLITE_[A-Z_]{1,40}$/.test(code)) {
+		if (/^SQLITE_(BUSY|LOCKED)(_|$)/.test(code)) return "DB_BUSY";
+		if (code === "SQLITE_FULL") return "DB_FULL";
+		if (/^SQLITE_CONSTRAINT(_|$)/.test(code)) return "DB_CONSTRAINT";
+		return "DB_ERROR";
+	}
+	if (OS_CODE.test(code)) {
+		if (["EACCES", "EPERM", "EROFS"].includes(code)) return "RESULT_DIR_DENIED";
+		if (["ENOSPC", "EDQUOT"].includes(code)) return "RESULT_DIR_FULL";
+		return "RESULT_DIR_ERROR";
+	}
+	return "STORE_ERROR";
+}
+/** True only for Fleet's own RESULT_INTEGRITY error, read without running any code of the thrown value. */
+function isResultIntegrity(error: unknown): boolean {
+	if ((typeof error !== "object" && typeof error !== "function") || error === null) return false;
+	const chain = prototypeChain(error);
+	return chain !== undefined && chain.includes(FleetError.prototype) && ownString(error, "code") === "RESULT_INTEGRITY";
+}
+const REHYDRATE_INTEGRITY_TEXT =
+	"Externalised result does not verify (invalid manifest or blob reference, unreadable blob, or skeleton/digest mismatch)";
+const REHYDRATE_OTHER_TEXT = "Externalised result could not be read";
 
 // Backup staging `DEST.backup-<token>`: the token is a fresh UUID, recorded with the destination, host and
 // pid in BACKUP_OWNER before anything else is created; BACKUP_RESULTS_INTENT is written before DEST.results
@@ -1130,11 +1200,8 @@ export class FleetStore {
 				});
 				report[outcome]++;
 			} catch (error) {
-				report.failed.push({
-					taskId: id,
-					code: error instanceof FleetError ? error.code : "STORE_ERROR",
-					message: String((error as Error)?.message ?? error).slice(0, 300),
-				});
+				const code = migrationFailureCode(error);
+				report.failed.push({ taskId: id, code, message: MIGRATION_FAILURE_TEXT.get(code) ?? MIGRATION_FAILURE_OTHER });
 			}
 		}
 		// Freed pages stay in the file until the operator runs VACUUM (I4).
@@ -1237,7 +1304,10 @@ export class FleetStore {
 			try {
 				this.results.rehydrate(JSON.parse(row.data).resultExternal);
 			} catch (error) {
-				rows.push({ taskId: id, problem: String((error as Error).message).slice(0, 300) });
+				rows.push({
+					taskId: id,
+					problem: isResultIntegrity(error) ? REHYDRATE_INTEGRITY_TEXT : REHYDRATE_OTHER_TEXT,
+				});
 			}
 		}
 		return { ...blobs, ...listing, rows, exact };
@@ -1533,8 +1603,11 @@ export class FleetStore {
 	 * dashboard and listings use this, so one damaged result cannot stop
 	 * admission of other work; results are verified where they are consumed
 	 * (task(), tasks()). SQLite drops both result forms before the row reaches
-	 * this process, so an inline multi-MB result is never materialised here and
-	 * result blobs are never opened.
+	 * JavaScript, so an inline result is never copied into a JS string or
+	 * parsed here and result blobs are never opened. SQLite itself still reads
+	 * and JSON-parses every full row in this process, one row at a time: peak
+	 * memory follows the largest single row, not the total size of all results,
+	 * and no fixed memory figure is guaranteed.
 	 */
 	taskStates(): TaskState[] {
 		return this.db
