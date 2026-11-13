@@ -67,6 +67,25 @@ export async function repositoryFixture(prefix: string) {
 	return { dir, repo, baseCommit, workspaceRoot: join(dir, "workspaces"), git };
 }
 
+/** Printed once on stderr when a concurrent reader defers the state replace (a test barrier). */
+const STATE_REPLACE_DEFERRED = "controlled fixture: state replace deferred by a concurrent reader";
+
+// Windows refuses to rename over a file that another process holds open (EPERM/EACCES/EBUSY); here that
+// is a sibling fixture process reading the state. POSIX never refuses. Retry until that read closes the
+// file, bounded (~10 s) so a stuck reader still fails visibly instead of hanging the test.
+async function replaceState(temporary: string, statePath: string) {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await rename(temporary, statePath);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (!(code === "EPERM" || code === "EACCES" || code === "EBUSY") || attempt >= 1000) throw error;
+			if (attempt === 0) process.stderr.write(STATE_REPLACE_DEFERRED + "\n");
+			await Bun.sleep(Math.min(attempt + 1, 10));
+		}
+	}
+}
+
 if (import.meta.main) {
 	const statePath = process.argv[2];
 	if (!statePath) throw new Error("controlled_state_path_required");
@@ -222,10 +241,11 @@ if (import.meta.main) {
 				}
 				// Atomic replace: concurrent fixture processes (one per RPC connection) read this file while
 				// another writes it. An in-place write lets a reader see a truncated file and fail the call
-				// with a spurious transport error; a per-process temporary file renamed over it never does.
+				// with a spurious transport error; a per-process temporary file renamed over it never does,
+				// provided the rename waits out a concurrent reader on Windows (replaceState).
 				const temporary = `${statePath}.${process.pid}.${request.id}.tmp`;
 				await writeFile(temporary, JSON.stringify(state));
-				await rename(temporary, statePath);
+				await replaceState(temporary, statePath);
 				if (
 					state.hangMs &&
 					((state.hang === "start" && name.endsWith("start_session")) ||

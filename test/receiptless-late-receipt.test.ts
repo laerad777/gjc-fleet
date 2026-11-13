@@ -677,6 +677,29 @@ store.close();`);
 		expect(f.released()).toBe(1);
 		expect([...f.store.heldCharges().values()].flat().length).toBe(0);
 	});
+
+	test("explicit interleaving: an older poll's confirmation is fenced by a newer concurrent poll whose read fails; the candidate restarts", async () => {
+		const f = await scenario(failedMissing);
+		await f.inspect(0);
+		f.setNow(INTERVAL);
+		const older = f.fleet.inspect(f.id); // issues poll 2 before its first await, then reads a confirming turn
+		const newer = f.store.beginObservation(f.id)!; // a second inspector issues poll 3 before poll 2 applies
+		expect((await older).task).toMatchObject({ phase: "completed_unverified", held: true, pollIssued: 3, pollApplied: 1 });
+		expect(f.events("stale_poll").map((e) => e.data.sequence)).toEqual([2]);
+		// Poll 3's read fails (on the Windows fixture: the coordinator process exited): it decides, as unknown.
+		const unknown = f.store.markObservationUnknown(f.id, newer, "observation_unavailable_original_attempt_held", { source: "Fleet.inspect.read_turn", errorType: "transport_error", certainty: "unknown" });
+		expect(unknown).toMatchObject({ phase: "blocked_unknown", held: true, pollApplied: 3 });
+		expect(f.released()).toBe(0);
+		// The next good poll pairs with nothing: one observation, not settled, never success.
+		const restarted = await f.inspect(INTERVAL + 1000);
+		expect(restarted).toMatchObject({ phase: "completed_unverified", held: true, pollApplied: 4 });
+		expect((restarted.result!.evidence as any).receiptless).toMatchObject({ firstPoll: 4, firstObservedAt: T0 + INTERVAL + 1000, confirmed: false });
+		expect(held(await f.inspect(2 * INTERVAL + 999))).toBe(true);
+		const settled = await f.inspect(2 * INTERVAL + 1000);
+		expect(settled).toMatchObject({ phase: "failed", held: false, result: { executionTerminal: true, verified: false } });
+		expect((settled.result!.evidence as any).receiptless).toMatchObject({ firstPoll: 4, poll: 6, confirmed: true });
+		expect(f.released()).toBe(1);
+	});
 });
 
 describe("review repro: (3)(5) never verified, but output retrievable (F3)", () => {
