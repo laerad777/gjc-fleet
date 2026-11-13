@@ -37,7 +37,7 @@ Kinds:
 - `Fleet.start.prompt`: claim, call, validate, record (including the approval turn binding)
 - `Fleet.start.close/call`
 
-`DISPATCH_DISABLED` and a retained refusal are rethrown (N; base writes nothing here).
+`DISPATCH_DISABLED`, `NODE_NOT_ADMISSIBLE` and a retained refusal are rethrown (N; base writes nothing here). `NODE_NOT_ADMISSIBLE` comes from `FleetStore.assertNodeAdmissible` (Fleet.start.prepare/precondition, before the source-carrying preflight of a retained refusal) or from the same check inside the transaction of a new prepare/create/approval-attach/prompt claim; both are `Store.transaction` refusals and record `refused Store.transaction/record FleetError` (fleet:node_not_admissible) there. Nothing is sent or claimed and the task is not marked unknown; `reconsiderQueue` stops its pass on it (index.ts, R) and `runTask` reports `not_started` (operator-commands.ts, N).
 
 **Other D rows in fleet.ts:**
 
@@ -58,6 +58,7 @@ Kinds:
 | `Fleet.cancel` catch → `cancellationUnknown` | cancel_unknown | Fleet.cancel.abort/call, abort/record, Fleet.cancel.close/claim, close/call, close/record |
 | condition: repeated cancel | cancel_unknown | Fleet.cancel.abort/claim (none; names the cancel claim when it can be read) |
 | `Fleet.result` catch | result_validation_rejected / node_operation_failure | Fleet.result/validate |
+| `Fleet.result` verifier claim whose request provably never reached the node (proven before_send failure of the test request, or any failure of the read-only pre-verifier collect/compare of `result-test`): the exact unreceipted `verify-test`/`result-test` claim is released (`FleetStore.releaseUnsentClaim`) | operation_claim_released (not a converting event; carries the diagnostic of the failure) + the `Fleet.result` catch row above | Fleet.result/call |
 
 ### resource-return.ts
 
@@ -122,6 +123,7 @@ calls a state-converting store method itself. The codes it throws are in the cod
   - R: connect close-then-rethrow, close-step labelling, inspect timing.
   - N: read-only late-receipt check.
   - G: a failed result refusal record (telemetry only).
+  - G: a failed release of an unsent verifier claim (telemetry only; the claim then stays and the task reports TEST_UNKNOWN, never a rerun).
 - **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others.
 - **operator-commands.ts**:
   - N: lease liveness probe, lease renew and lease release.
@@ -158,3 +160,13 @@ No catch site was added, removed or reclassified; every row above records what i
   the same rule, so a forged or out-of-range value is dropped, and a stored diagnostic without it still loads.
 - The diagnostic stays version 1 and is still never read by a decision: the timeout is still recorded
   `unknown` and never re-sent.
+
+## Change in fix lane preflight-claim (src)
+
+- Send-time node admission (`FleetStore.assertNodeAdmissible`, and inside the prepare/create/approval-attach/prompt claims):
+  a refusal is a `Store.transaction` refusal row (`refused Store.transaction/record FleetError`, code
+  `fleet:node_not_admissible`), already a listed pair. `Fleet.start` rethrows it like `DISPATCH_DISABLED`: no
+  `unknown`, nothing sent, the reservation stays held.
+- `operation_claim_released` is a new, non-converting audit event: the released claim's id, kind and digest plus the
+  deny-by-default diagnostic (Fleet.result/call) of the failure that proved the verifier request was not sent.
+- `Fleet.stop` connects before it claims (no conversion site added or removed).

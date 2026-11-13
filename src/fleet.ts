@@ -496,6 +496,10 @@ export class Fleet {
 				// path, which never dispatches for them; no preflight reaches their node.
 				const refused = this.store.retainedPreparationRefusal(id);
 				if (refused) {
+					// Send-time admission: the preflight carries the input package. Nothing awaits between
+					// this check and the spawn of the preflight request. (A new prepare claim checks the same
+					// atomically; an existing uncertain claim is never sent again, whatever the node state.)
+					this.store.assertNodeAdmissible(id);
 					// The helper proved this preparation ran nothing. Re-run only its side-effect-free
 					// preflight; the refused claim itself is never replayed.
 					const outcome = await this.reevaluatePreparation(task, refused);
@@ -743,7 +747,7 @@ export class Fleet {
 				}
 			}
 		} catch (error) {
-			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED")
+			if (error instanceof FleetError && (error.code === "DISPATCH_DISABLED" || error.code === "NODE_NOT_ADMISSIBLE"))
 				throw error;
 			// Nothing effectful was dispatched while re-evaluating; the original attempt stays held.
 			if (error === retainedRefusal) throw error;
@@ -1401,16 +1405,19 @@ export class Fleet {
 			allow_mutation: true,
 			reason: "Fleet task execution settled",
 		};
-		const op = this.store.claimOperation(id, "stop", args);
-		demand(
-			op,
-			"STOP_UNKNOWN",
-			"Stop was already requested; inspect original session, never force-close",
-		);
+		const stopped = "Stop was already requested; inspect original session, never force-close";
+		demand(!this.store.getOperation(id, "stop"), "STOP_UNKNOWN", stopped);
+		this.store.assertDispatchEnabled();
+		// The once-only claim depends on a connected Coordinator exposing the stop tool: verify that
+		// first, so an unreachable Coordinator leaves no claim behind. Nothing awaits between the
+		// claim and the write of the stop request.
 		const rpc = await this.connect(task.nodeSnapshot!, [
 			"gjc_coordinator_stop_session",
 		]);
 		try {
+			if (!rpc.open) throw new TransportError("transport_closed", "before_send");
+			const op = this.store.claimOperation(id, "stop", args);
+			demand(op, "STOP_UNKNOWN", stopped);
 			return await rpc.call("gjc_coordinator_stop_session", args);
 		} finally {
 			rpc.close();
@@ -1497,11 +1504,18 @@ export class Fleet {
 				"TEST_UNKNOWN",
 				"Test command already admitted; never rerun unknown effects",
 			);
-			const receipt = await this.node(task, {
-				action: "test",
-				identity,
-				argv: testArgv,
-			});
+			let receipt: any;
+			try {
+				receipt = await this.node(task, {
+					action: "test",
+					identity,
+					argv: testArgv,
+				});
+			} catch (error) {
+				// The node checks the workspace path and identity before it runs anything.
+				this.releaseUnsentVerifier(id, "verify-test", op.id, error, false);
+				throw error;
+			}
 			validateTestEvidence(identity, receipt);
 			this.store.recordVerification(id, receipt as Json);
 			tests.push(receipt);
@@ -1524,10 +1538,23 @@ export class Fleet {
 		const operation = this.store.claimResultTest(id, argv);
 		demand(operation, "TEST_UNKNOWN", "Result-test already claimed; never rerun unknown effects");
 		const identity = cached.identity;
-		const before = await this.node(task, { action: "collect", identity, tests: [] });
-		validateResult(identity, before);
-		demand(artifactDigest(before) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: workspace no longer matches collected bytes");
-		const test = await this.node(task, { action: "test", identity, argv });
+		let before: any;
+		try {
+			before = await this.node(task, { action: "collect", identity, tests: [] });
+			validateResult(identity, before);
+			demand(artifactDigest(before) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: workspace no longer matches collected bytes");
+		} catch (error) {
+			// Read-only collection failed or refused: the verifier was never sent.
+			this.releaseUnsentVerifier(id, "result-test", operation.id, error, true);
+			throw error;
+		}
+		let test: any;
+		try {
+			test = await this.node(task, { action: "test", identity, argv });
+		} catch (error) {
+			this.releaseUnsentVerifier(id, "result-test", operation.id, error, false);
+			throw error;
+		}
 		validateTestEvidence(identity, test);
 		demand(canonicalJson((test as any).argv) === canonicalJson(argv), "VERIFICATION_CONFLICT", "Verifier receipt must match explicit argv");
 		const after = await this.node(task, { action: "collect", identity, tests: [] });
@@ -1535,6 +1562,21 @@ export class Fleet {
 		demand(artifactDigest(after) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: verifier changed collected artifact bytes");
 		this.store.recordOperationReceipt(id, "result-test", operation.id, { manifestDigest: digest(cached), beforeDigest: artifactDigest(before), afterDigest: artifactDigest(after), test: test as Json });
 		return withResultTest(task, cached, this.store.getOperation(id, "result-test"));
+	}
+	/**
+	 * Release a verifier claim when its verifier request provably never reached the node: it failed
+	 * before that request (`beforeVerifier`), or the request failed with proven before_send certainty
+	 * (a typed node refusal: the helper checks workspace path and identity before running anything; or
+	 * a spawn failure). Any other outcome is unknown and keeps the claim (TEST_UNKNOWN, never rerun).
+	 * A failed release also keeps the claim; the original error is what the caller sees.
+	 */
+	private releaseUnsentVerifier(id: string, kind: "verify-test" | "result-test", operationId: string, error: unknown, beforeVerifier: boolean): void {
+		if (!beforeVerifier && !(error instanceof TransportError && error.certainty === "before_send")) return;
+		try {
+			this.store.releaseUnsentClaim(id, kind, operationId, this.diagnose(error, { source: "Fleet.result", phase: "call" }));
+		} catch {
+			this.store.noteTelemetryFailure();
+		}
 	}
 	private acceptResult(id: string, result: ResultManifest): void {
 		if (result.status === "verified")

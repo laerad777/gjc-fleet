@@ -51,9 +51,10 @@ export async function reconsiderQueue(
 			try {
 				result = await fleet.start(task.id);
 			} catch (error) {
-				// A proven before_send preparation refusal keeps this attempt held and retained; report it
-				// with the tasks already started in this pass and stop, as for blocked_unknown.
-				if (!(error instanceof FleetError && error.code.startsWith("node_refused:"))) throw error;
+				// A proven before_send preparation refusal, or a node that stopped being admissible between
+				// reservation and send, keeps this attempt held (nothing sent); report it with the tasks
+				// already started in this pass and stop, as for blocked_unknown.
+				if (!(error instanceof FleetError && (error.code.startsWith("node_refused:") || error.code === "NODE_NOT_ADMISSIBLE"))) throw error;
 				results.push(store.task(task.id)!);
 				break;
 			}

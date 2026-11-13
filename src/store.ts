@@ -44,6 +44,7 @@ import {
 	positiveCap,
 	receiptlessUnverifiable,
 	selectNode,
+	sendRefusals,
 	text,
 	validateNode,
 	validateObservation,
@@ -409,6 +410,10 @@ type DurationOutcome =
 	| "applied"
 	| "stale"
 	| "unknown";
+/** Claims whose send carries source/archive bytes, session-creation arguments or a prompt: new work for the node. */
+const SEND_CLAIM_KINDS: ReadonlySet<string> = new Set(["prepare", "create", "approval-attach", "prompt"]);
+/** Post-execution verifier claims that are released when their request provably never reached the node. */
+const RELEASABLE_CLAIM_KINDS: ReadonlySet<string> = new Set(["verify-test", "result-test"]);
 // Bounded node diagnostic vocabulary. node_refused = proven before_send; node_failed = unknown.
 const nodePairs =
 	"unsafe_path:unsafe_entry|nested_repository:git_entry|identity_mismatch:identity|root_denied:allowlist|workspace_missing:workspace|output_limit:bytes|timeout:deadline|git_failed:git_exit|invalid_request:request|internal:exception:[a-f0-9-]{36}";
@@ -1464,6 +1469,26 @@ export class FleetStore {
 			"Unknown execution requires authoritative observation, not another effect",
 		);
 	}
+	private requireAdmissibleNode(task: TaskRecord): void {
+		const current = task.nodeId === undefined ? undefined : this.nodes().find((node) => node.id === task.nodeId);
+		demand(
+			sendRefusals(task.input, task.nodeSnapshot, current).length === 0,
+			"NODE_NOT_ADMISSIBLE",
+			"The admitted node is not active for this task now; nothing is sent and the reservation stays held",
+		);
+	}
+	/**
+	 * Send-time admission: the task's admitted node, as registered NOW, is still hard-eligible for this
+	 * task and still has the admitted route (see core sendRefusals). Callers check this immediately
+	 * before a send that carries source, an archive, a prompt or session-creation arguments; the
+	 * prepare/create/approval-attach/prompt claims check it again atomically. A refusal is audited
+	 * (`refused`, NODE_NOT_ADMISSIBLE) and changes no task state: the reservation stays held.
+	 */
+	assertNodeAdmissible(taskId: string): void {
+		this.transaction("assertNodeAdmissible", taskId, () => {
+			this.requireAdmissibleNode(this.requireTask(taskId));
+		});
+	}
 	putNode(node: NodeConfig): void {
 		this.transaction("putNode", undefined, () => {
 			validateNode(node);
@@ -2088,6 +2113,43 @@ export class FleetStore {
 		});
 	}
 	/**
+	 * Release a post-execution verifier claim (verify-test, result-test) whose verifier request
+	 * provably never reached the node: the caller saw a proven before_send failure of that request, or
+	 * failed before sending it. Only the exact, unreceipted claim of the current attempt is deleted
+	 * (never a claim with a receipt, never one whose test receipt is retained), so the same task can be
+	 * verified once its environment is repaired; an uncertain outcome is never released. The release is
+	 * audited (`operation_claim_released`) with the deny-by-default diagnostic of the failure. Returns
+	 * false when that exact claim no longer exists (already released or superseded).
+	 */
+	releaseUnsentClaim(taskId: string, kind: string, operationId: string, diagnostic?: FailureDiagnostic): boolean {
+		return this.transaction("releaseUnsentClaim", taskId, () => {
+			text(kind);
+			text(operationId);
+			demand(RELEASABLE_CLAIM_KINDS.has(kind), "RESERVED_OPERATION", "Only an unsent verifier claim can be released");
+			const task = this.requireTask(taskId);
+			const row = this.db.query<DataRow, [string, string, string, string]>(
+				"SELECT data FROM operations WHERE task_id=? AND attempt_id=? AND kind=? AND id=?",
+			).get(taskId, task.attemptId ?? "", kind, operationId);
+			if (!row) return false;
+			const intent: OperationIntent = JSON.parse(row.data);
+			demand(
+				intent.taskId === taskId && intent.attemptId === task.attemptId && intent.kind === kind &&
+					intent.id === operationId && intent.digest === digest(intent.payload) && intent.receipt === undefined &&
+					(kind !== "verify-test" || task.testReceipt === undefined),
+				"OPERATION_BINDING",
+				"Only the exact unreceipted verifier claim can be released",
+			);
+			this.db.query("DELETE FROM operations WHERE task_id=? AND attempt_id=? AND kind=? AND id=?")
+				.run(taskId, task.attemptId!, kind, operationId);
+			this.audit(
+				"operation_claim_released",
+				{ operationId, kind, digest: intent.digest, cause: "verifier_not_sent", ...this.diagnosticData(diagnostic) },
+				taskId,
+			);
+			return true;
+		});
+	}
+	/**
 	 * The current attempt's prepare claim when it is a retained, proven before_send refusal: the
 	 * task is held in `dispatching` with no workspace, session, turn, cancel or terminal result,
 	 * and the attempt has exactly one effect operation, an unaltered prepare claim whose only receipt
@@ -2356,6 +2418,8 @@ export class FleetStore {
 					return claimOnly ? null : intent;
 				}
 				this.assertDispatchEnabled();
+				// Atomic with the claim: the send that follows it is linearized here.
+				if (SEND_CLAIM_KINDS.has(kind)) this.requireAdmissibleNode(task);
 				const id = randomUUID();
 				const intent: OperationIntent = {
 					id,

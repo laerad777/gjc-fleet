@@ -87,6 +87,10 @@ export class StdioRpc {
 			this.fail(new TransportError("stderr_failure", "unknown"));
 		}
 	}
+	/** False once the transport failed or was closed: a request now would be refused before send. */
+	get open(): boolean {
+		return !this.stopped;
+	}
 	diagnostics() {
 		return {
 			stderrBytes: this.stderrBytes,

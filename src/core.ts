@@ -499,3 +499,44 @@ export function selectNode(
 		exclusions,
 	};
 }
+/**
+ * The node fields a send of THIS task to its admission snapshot actually uses: its own repository
+ * root only, and the SDK transport only when the snapshot has one (start never uses another).
+ */
+function sendRoute(node: NodeConfig, repoId: string, withSdkTransport: boolean) {
+	return {
+		id: node.id,
+		os: node.os,
+		arch: node.arch,
+		root: Object.hasOwn(node.roots, repoId) ? node.roots[repoId] : null,
+		workspaceRoot: node.workspaceRoot,
+		transport: node.transport,
+		workspaceTransport: node.workspaceTransport ?? null,
+		sdkTransport: withSdkTransport ? (node.sdkTransport ?? null) : null,
+	};
+}
+/**
+ * Why the admitted node may not receive new work of this task NOW ([] = admissible). Fleet sends to
+ * the task's admission snapshot, so the CURRENT registry entry must still be hard-eligible for this
+ * task (enabled, not draining, reachable, ready, repository, platform, model, operations, manual pin)
+ * and must still describe the same route. Resource headroom is not re-measured: the reservation
+ * already charges it.
+ */
+export function sendRefusals(
+	input: TaskInput,
+	snapshot: NodeConfig | undefined,
+	current: NodeConfig | undefined,
+): string[] {
+	if (!snapshot) return ["not_admitted"];
+	if (!current) return ["not_registered"];
+	const reasons = [
+		...(selectNode(input, [current], []).exclusions[0]?.reasons ?? []),
+	];
+	const withSdk = snapshot.sdkTransport !== undefined;
+	if (
+		canonicalJson(sendRoute(current, input.repoId, withSdk)) !==
+		canonicalJson(sendRoute(snapshot, input.repoId, withSdk))
+	)
+		reasons.push("route_changed");
+	return reasons;
+}

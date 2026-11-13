@@ -23,7 +23,7 @@ export const exitCodes = [
 	{ code: 6, outcome: "approval_required", rank: 4, meaning: "approval_required: operator action needed" },
 	{ code: 7, outcome: "in_progress", rank: 7, meaning: "another live run holds this task's start lease; this run sent nothing" },
 	{ code: 8, outcome: "cancel_unknown", rank: 2, meaning: "cancel_unknown: a cancellation outcome is unknown; held" },
-	{ code: 9, outcome: "not_started", rank: 6, meaning: "reserved but not started: local dispatch is disabled (rollback)" },
+	{ code: 9, outcome: "not_started", rank: 6, meaning: "reserved but not started: local dispatch is disabled (rollback), or the admitted node is not admissible now (disabled, draining, not ready or route changed); nothing was sent and the reservation stays held" },
 ] as const;
 type ExitRow = (typeof exitCodes)[number];
 export type ExitOutcome = ExitRow["outcome"];
@@ -246,7 +246,7 @@ export async function runTask(fleet: Fleet, input: TaskInput, options: RunOption
 		try {
 			await fleet.start(id);
 		} catch (error) {
-			if (error instanceof FleetError && error.code === "DISPATCH_DISABLED") return report(operatorExit.not_started);
+			if (error instanceof FleetError && (error.code === "DISPATCH_DISABLED" || error.code === "NODE_NOT_ADMISSIBLE")) return report(operatorExit.not_started);
 			throw error;
 		}
 		const current = store.task(id)!;
