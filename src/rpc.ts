@@ -1,6 +1,10 @@
+import type { NodeConfig } from "./contracts";
+import { nodeRpcTimeoutMs } from "./core";
 import { sha256 } from "./workspace";
 
 export class TransportError extends Error {
+	/** The per-call limit that expired; set only on `transport_timeout` from StdioRpc. */
+	declare timeoutMs?: number;
 	constructor(
 		public code: string,
 		public certainty: "before_send" | "unknown",
@@ -9,6 +13,14 @@ export class TransportError extends Error {
 	) {
 		super(message);
 	}
+}
+/**
+ * The only constructor of a node's Coordinator RPC client. The per-call limit is the node's effective
+ * `transport.timeoutMs` (see nodeRpcTimeoutMs) unless a caller with its own documented deadline
+ * (onboarding probe, placement preflight) passes one explicitly.
+ */
+export function nodeRpc(node: Pick<NodeConfig, "os" | "transport">, timeoutMs = nodeRpcTimeoutMs(node)): StdioRpc {
+	return new StdioRpc(node.transport.command, node.transport.args, timeoutMs);
 }
 /** Authenticated local process or an explicitly configured SSH stdio command; no shell or PTY. */
 export class StdioRpc {
@@ -130,7 +142,9 @@ export class StdioRpc {
 		const id = ++this.nextId;
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
-				this.fail(new TransportError("transport_timeout", "unknown"));
+				const timeout = new TransportError("transport_timeout", "unknown");
+				timeout.timeoutMs = this.timeoutMs;
+				this.fail(timeout);
 			}, this.timeoutMs);
 			this.pending.set(id, { resolve, reject, timer });
 			try {

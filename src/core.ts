@@ -211,6 +211,34 @@ export function validateTaskInput(value: unknown): asserts value is TaskInput {
 		);
 	}
 }
+/** Bounds of a node's configured per-call Coordinator transport timeout (`transport.timeoutMs`). */
+export const NODE_RPC_TIMEOUT_MIN_MS = 5_000;
+export const NODE_RPC_TIMEOUT_MAX_MS = 600_000;
+/**
+ * Per-call default when `transport.timeoutMs` is absent. POSIX nodes keep the historical 30 s (measured
+ * max 6.3 s). Windows nodes answer a prompt in 17.7-20.1 s on average, up to 29.5 s, and 6 of 47 sends hit
+ * 30 s while delivered; 120 s is 4x the old limit and the longest observed answer, and the same ceiling
+ * the node helper (`oneShot`) already uses.
+ */
+export const DEFAULT_NODE_RPC_TIMEOUT_MS = { posix: 30_000, win32: 120_000 } as const;
+function rpcTimeout(value: unknown): asserts value is number {
+	demand(
+		Number.isSafeInteger(value) &&
+			(value as number) >= NODE_RPC_TIMEOUT_MIN_MS &&
+			(value as number) <= NODE_RPC_TIMEOUT_MAX_MS,
+		"INVALID_INPUT",
+		`transport.timeoutMs must be an integer from ${NODE_RPC_TIMEOUT_MIN_MS} to ${NODE_RPC_TIMEOUT_MAX_MS} ms`,
+	);
+}
+/** Effective per-call limit of a node's Coordinator transport: the configured value, else the OS default. */
+export function nodeRpcTimeoutMs(node: Pick<NodeConfig, "os" | "transport">): number {
+	const configured = node.transport.timeoutMs;
+	if (configured !== undefined) {
+		rpcTimeout(configured);
+		return configured;
+	}
+	return node.os === "win32" ? DEFAULT_NODE_RPC_TIMEOUT_MS.win32 : DEFAULT_NODE_RPC_TIMEOUT_MS.posix;
+}
 export function validateNode(value: unknown): asserts value is NodeConfig {
 	canonicalJson(value);
 	object(value);
@@ -270,7 +298,7 @@ export function validateNode(value: unknown): asserts value is NodeConfig {
 	if (value.modelProfiles !== undefined) strings(value.modelProfiles);
 	strings(value.operations);
 	object(value.transport);
-	keys(value.transport, ["command", "args"]);
+	keys(value.transport, ["command", "args", "timeoutMs"]);
 	text(value.transport.command);
 	demand(
 		Array.isArray(value.transport.args) &&
@@ -278,6 +306,7 @@ export function validateNode(value: unknown): asserts value is NodeConfig {
 		"INVALID_INPUT",
 		"Transport args must be strings",
 	);
+	if (value.transport.timeoutMs !== undefined) rpcTimeout(value.transport.timeoutMs);
 	for (const key of ["workspaceTransport", "sdkTransport"])
 		if (value[key] !== undefined) {
 			const transport = value[key];

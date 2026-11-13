@@ -6,7 +6,7 @@ import { posix, win32 } from "node:path";
 import type { NodeConfig } from "./contracts";
 import type { ReadinessCheck } from "./placement-preflight";
 import { canonicalJson, digest, validateNode } from "./core";
-import { StdioRpc } from "./rpc";
+import { nodeRpc, type StdioRpc } from "./rpc";
 
 export interface Registration {
  node: NodeConfig;
@@ -63,7 +63,7 @@ export async function probeRegistration(value: Registration) {
  catch { checks.push(check(false, "workspace_unavailable", "Provide an existing canonical writable workspaceRoot on the target.")); }
  let rpc: StdioRpc | undefined;
  try {
-  rpc = new StdioRpc(value.node.transport.command, value.node.transport.args, 5000);
+  rpc = nodeRpc(value.node, 5000);
   await rpc.initialize(); const tools = await rpc.tools();
   const required = ["start_session", "send_prompt", "read_turn", "list_questions"].map(x => "gjc_coordinator_" + x);
   const missing = required.filter(x => !tools.some(t => t.name === x));

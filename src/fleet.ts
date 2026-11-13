@@ -12,7 +12,7 @@ import {
 	receiptlessUnverifiable,
 	validateTaskInput,
 } from "./core";
-import { StdioRpc, TransportError } from "./rpc";
+import { nodeRpc, type StdioRpc, TransportError } from "./rpc";
 import { nodeOperation, oneShot, NodeReplyError, PREFLIGHT_PASSED } from "./node";
 import { discoverOrdinary } from "./ordinary";
 import {
@@ -418,7 +418,7 @@ export class Fleet {
 		return nodeOperation(node, request);
 	}
 	private async connect(node: NodeConfig, required: string[]) {
-		const rpc = new StdioRpc(node.transport.command, node.transport.args);
+		const rpc = nodeRpc(node);
 		try {
 			await rpc.initialize();
 			const tools = await rpc.tools();

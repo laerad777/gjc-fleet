@@ -7,7 +7,7 @@ import type { AdmissionContext, ResourceSample, AdmissionPolicy } from "./admiss
 import { digest, selectNode, validateNode, validateTaskInput } from "./core";
 import { nodeOperation, answer, oneShot, type OperationProgress } from "./node";
 import { validateInputPackage } from "./inputs";
-import { StdioRpc } from "./rpc";
+import { nodeRpc, type StdioRpc } from "./rpc";
 import { isolatedGitEnvironment, run } from "./workspace";
 
 export interface ReadinessCheck {
@@ -128,7 +128,7 @@ async function workspaceProbe(node: NodeConfig, input: ReadinessInput, timeoutMs
 async function coordinatorProbe(node: NodeConfig, timeoutMs: number): Promise<ReadinessCheck> {
 	let rpc: StdioRpc | undefined;
 	try {
-		rpc = new StdioRpc(node.transport.command, node.transport.args, timeoutMs);
+		rpc = nodeRpc(node, timeoutMs);
 		await rpc.initialize();
 		const catalog = await rpc.tools();
 		const missing = tools.filter(name => !catalog.some(tool => tool.name === name));

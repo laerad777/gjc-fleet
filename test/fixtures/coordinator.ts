@@ -26,8 +26,8 @@ export interface ControlledState {
 	sidecarTurnOmitted?: boolean;
 	/** Verbatim read_turn reply, for replaying recorded production evidence shapes. */
 	readTurn?: Record<string, any>;
-	/** Persist the effect, then delay its acknowledgement by hangMs (a genuinely in-flight call). */
-	hang?: "start" | "send";
+	/** Persist the effect, then delay its acknowledgement by hangMs (a genuinely in-flight call); "read" delays read_turn. */
+	hang?: "start" | "send" | "read";
 	hangMs?: number;
 }
 
@@ -249,7 +249,8 @@ if (import.meta.main) {
 				if (
 					state.hangMs &&
 					((state.hang === "start" && name.endsWith("start_session")) ||
-						(state.hang === "send" && name.endsWith("send_prompt")))
+						(state.hang === "send" && name.endsWith("send_prompt")) ||
+						(state.hang === "read" && name.endsWith("read_turn")))
 				)
 					await Bun.sleep(state.hangMs);
 				const lost =

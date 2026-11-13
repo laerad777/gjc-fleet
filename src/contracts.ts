@@ -24,7 +24,11 @@ export interface NodeConfig {
 	modelReady: boolean;
 	models: string[];
 	modelProfiles?: string[];
-	transport: { command: string; args: string[] };
+	/**
+	 * Coordinator stdio transport. `timeoutMs` bounds each call over it (initialize, tools/list and every
+	 * tool call); absent = the OS default (see `nodeRpcTimeoutMs`).
+	 */
+	transport: { command: string; args: string[]; timeoutMs?: number };
 	workspaceTransport?: { command: string; args: string[] };
 	sdkTransport?: { command: string; args: string[] };
 	operations: string[];

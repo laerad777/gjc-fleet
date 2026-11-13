@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { FleetStore, refusalCode, type ResultListing } from "./store";
-import { digest } from "./core";
+import { digest, nodeRpcTimeoutMs } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
@@ -11,8 +11,9 @@ import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, filterTaskStates
 
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
 Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--local-node-id ID] [--read-only] COMMAND
-  node add CONFIG.json          enroll explicit nonsecret node configuration
-  node list                     inventory (not a live readiness assertion)
+  node add CONFIG.json          enroll explicit nonsecret node configuration; optional transport.timeoutMs
+                                (5000-600000) bounds each Coordinator call (default 30000, win32 120000)
+  node list                     inventory (not a live readiness assertion) + effectiveRpcTimeoutMs
   node drain|enable|disable ID   change new admission, never move live tasks
   node remove ID                drop a node from inventory; refused if any task references it
   node unregister ID            archive and remove disabled inventory only; refuses live/approval tasks
@@ -346,7 +347,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				value = listing.filter(({ state }) => kept.has(state.id)).map(({ state, result }) => view(state as TaskRecord, result));
 			} else if (command === "observability") value = store.observability();
 			else if (command === "events") value = store.events(first!);
-			else if (command === "node") value = store.nodes();
+			else if (command === "node") value = store.nodes().map((node) => ({ ...node, effectiveRpcTimeoutMs: nodeRpcTimeoutMs(node) }));
 			else {
 				const task = store.task(first!);
 				if (!task) throw new Error("task_not_found");

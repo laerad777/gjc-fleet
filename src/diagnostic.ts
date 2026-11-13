@@ -10,7 +10,9 @@ import { TransportError } from "./rpc";
  * step, phase and operation identifiers), the error class and an allowlisted code. Nothing else
  * is taken from the thrown value: the class is found by walking its prototype chain (no user code
  * runs, Proxies are never touched) and the code is read only from Fleet's own error classes, and
- * only when it is an own data property (no getter, toString or Proxy trap is ever invoked). No
+ * only when it is an own data property (no getter, toString or Proxy trap is ever invoked). For a
+ * TransportError classified `transport:transport_timeout` only, the expired per-call limit is read
+ * the same way (own data property `timeoutMs`) and kept only when it is a bounded integer. No
  * message, length, hash or other derivative of error text is stored. Codes outside the table are
  * stored as "unclassified". A diagnostic is never read back by any decision: it is not
  * settlement, replay or reclassification evidence.
@@ -70,7 +72,15 @@ export type FailureDiagnostic = DiagnosticStep & {
 	code: string;
 	/** Fixed text for `code` from DIAGNOSTIC_TEXT; never text from the error. */
 	message: string;
+	/** `transport:transport_timeout` only: the per-call limit that expired, in ms. */
+	timeoutMs?: number;
 };
+/** Largest per-call limit a diagnostic can carry (the node transport.timeoutMs maximum). */
+const MAX_DIAGNOSTIC_TIMEOUT_MS = 600_000;
+const TIMEOUT_CODE = "transport:transport_timeout";
+function timeoutValue(value: unknown): number | undefined {
+	return Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= MAX_DIAGNOSTIC_TIMEOUT_MS ? (value as number) : undefined;
+}
 
 // ---- code table ---------------------------------------------------------------------------
 // Every FleetError code Fleet itself throws. test/catch-site-behaviour.test.ts fails when a driven
@@ -161,7 +171,7 @@ function transportCode(raw: string | undefined): string {
 	const match = raw !== undefined ? /^([a-z][a-z0-9_]{1,63})(?::|$)/.exec(raw) : null;
 	return match ? known("transport:" + match[1]) : "unclassified";
 }
-// ---- the only two reads of a thrown value -----------------------------------------------------
+// ---- the only reads of a thrown value -----------------------------------------------------------
 const MAX_PROTOTYPE_DEPTH = 64;
 /**
  * The prototype chain of an object, or undefined when it cannot be walked without running user
@@ -183,8 +193,13 @@ function ownCode(value: object): string | undefined {
 	const descriptor = Object.getOwnPropertyDescriptor(value, "code");
 	return descriptor !== undefined && Object.hasOwn(descriptor, "value") && typeof descriptor.value === "string" ? descriptor.value : undefined;
 }
+/** `timeoutMs` when it is an own data property holding a bounded integer; read only for a classified transport timeout. */
+function ownTimeout(value: object): number | undefined {
+	const descriptor = Object.getOwnPropertyDescriptor(value, "timeoutMs");
+	return descriptor !== undefined && Object.hasOwn(descriptor, "value") ? timeoutValue(descriptor.value) : undefined;
+}
 
-type Classified = { errorClass: DiagnosticErrorClass; code: string };
+type Classified = { errorClass: DiagnosticErrorClass; code: string; timeoutMs?: number };
 /** Equivalent of the instanceof checks, in subclass-first order, without invoking any trap. */
 function classify(error: unknown): Classified {
 	if ((typeof error !== "object" && typeof error !== "function") || error === null) return { errorClass: "non_error", code: "unclassified" };
@@ -192,7 +207,11 @@ function classify(error: unknown): Classified {
 	if (!chain) return { errorClass: "unclassified", code: "unclassified" };
 	const has = (constructor: { prototype: object }) => chain.includes(constructor.prototype);
 	if (has(FleetError)) return { errorClass: "FleetError", code: fleetCode(ownCode(error)) };
-	if (has(TransportError)) return { errorClass: "TransportError", code: transportCode(ownCode(error)) };
+	if (has(TransportError)) {
+		const code = transportCode(ownCode(error));
+		const timeoutMs = code === TIMEOUT_CODE ? ownTimeout(error) : undefined;
+		return { errorClass: "TransportError", code, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+	}
 	if (has(SyntaxError)) return { errorClass: "SyntaxError", code: "unclassified" };
 	if (has(TypeError)) return { errorClass: "TypeError", code: "unclassified" };
 	if (has(RangeError)) return { errorClass: "RangeError", code: "unclassified" };
@@ -224,6 +243,7 @@ export function failureDiagnostic(error: unknown, step: DiagnosticStep): Failure
 		errorClass: classified.errorClass,
 		code: classified.code,
 		message: table.get(classified.code)!,
+		...(classified.timeoutMs !== undefined ? { timeoutMs: classified.timeoutMs } : {}),
 	};
 }
 
@@ -242,6 +262,7 @@ export function normalizeDiagnostic(value: unknown): FailureDiagnostic | undefin
 	if (!(diagnosticPhases as readonly unknown[]).includes(d.phase)) return undefined;
 	if (!(diagnosticErrorClasses as readonly unknown[]).includes(d.errorClass)) return undefined;
 	const code = known(d.code);
+	const timeoutMs = d.errorClass === "TransportError" && code === TIMEOUT_CODE ? timeoutValue(d.timeoutMs) : undefined;
 	const out: Record<string, Json> = {
 		version: 1,
 		use: "diagnostic_only_not_evidence",
@@ -249,6 +270,7 @@ export function normalizeDiagnostic(value: unknown): FailureDiagnostic | undefin
 		errorClass: d.errorClass as string,
 		code,
 		message: table.get(code)!,
+		...(timeoutMs !== undefined ? { timeoutMs } : {}),
 	};
 	return out as unknown as FailureDiagnostic;
 }

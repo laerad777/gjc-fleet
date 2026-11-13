@@ -146,3 +146,15 @@ The guard found one site that converted without a diagnostic:
 - In `Fleet.claimed` (start claim conditions, repeated cancel), the diagnostic-only read of the retained claim threw. The `unknown` / `cancel_unknown` was then recorded with no diagnostic at all.
 - Now the condition `operation_already_claimed` is still recorded, without the claim id. This matches the resource-return claim race.
 - Nothing else changed: no decision, reason, event kind, exit code or exception.
+
+## Change in the per-node RPC timeout lane (src)
+
+No catch site was added, removed or reclassified; every row above records what it recorded before.
+- A diagnostic with `errorClass` `TransportError` and `code` `transport:transport_timeout` now also carries
+  `timeoutMs`: the per-call limit that expired (the node's `transport.timeoutMs`, else its OS default
+  30000 / win32 120000; or the explicit onboarding / preflight deadline). It is read from the thrown
+  TransportError's own data property only (no getter, toString or Proxy trap), and kept only when it is an
+  integer from 1 to 600000. Any other code or class never carries it; `normalizeDiagnostic` rebuilds it under
+  the same rule, so a forged or out-of-range value is dropped, and a stored diagnostic without it still loads.
+- The diagnostic stays version 1 and is still never read by a decision: the timeout is still recorded
+  `unknown` and never re-sent.

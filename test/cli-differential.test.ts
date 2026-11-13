@@ -90,6 +90,15 @@ function cases(ids: Record<string, string>, perPhase: number): Case[] {
 	};
 	// --compact renders the age of each task relative to now: the age column is clock dependent.
 	const age = (s: string) => s.replace(/\b\d+[smhd]\b/g, "<AGE>");
+	// Justified difference: node list adds each node's derived effectiveRpcTimeoutMs (asserted in
+	// rpc-timeout.test.ts); the stored node fields must stay identical.
+	const nodeList = (s: string) => {
+		try {
+			const value = JSON.parse(s);
+			if (Array.isArray(value)) return JSON.stringify(value.map(({ effectiveRpcTimeoutMs: _, ...node }) => node), null, 2) + "\n";
+		} catch {}
+		return s;
+	};
 	const readOnly: Case[] = [
 		{ args: ["tasks"] },
 		{ args: ["tasks", "--compact"], normalise: age },
@@ -108,7 +117,7 @@ function cases(ids: Record<string, string>, perPhase: number): Case[] {
 		{ args: ["events", "00000000-0000-4000-8000-000000000000"] },
 		// collectedAt is the time of the call.
 		{ args: ["observability"], normalise: (s) => s.replace(/"collectedAt": "[^"]+"/, '"collectedAt": "<NOW>"') },
-		{ args: ["node", "list"] },
+		{ args: ["node", "list"], normalise: nodeList },
 	];
 	out.push(...readOnly, ...readOnly.map((c) => ({ ...c, args: ["--read-only", ...c.args] })));
 	out.push(
@@ -132,12 +141,12 @@ function cases(ids: Record<string, string>, perPhase: number): Case[] {
 		...[[], ["1"], ["2"], ["100"]].map((limit) => ({ args: ["--resources", "<SEED>/stale.json", "queue", "reconsider", ...limit], after: ["tasks"] })),
 		...SETTLED.flatMap((phase) => pick(phase).map((key) => ({ args: ["watch", ids[key]!, "--interval", "10"], normalise: (s: string) => s.replace(ISO, "<NOW>") }))),
 		{ args: ["watch", "--all-active", "--interval", "10", "--max-polls", "2"], after: ["tasks"] },
-		{ args: ["node", "drain", "n1"], after: ["node", "list"] },
-		{ args: ["node", "enable", "n2"], after: ["node", "list"] },
-		{ args: ["node", "disable", "n1"], after: ["node", "list"] },
-		{ args: ["node", "remove", "n2"], after: ["node", "list"] },
-		{ args: ["node", "remove", "n1"], after: ["node", "list"] },
-		{ args: ["node", "add", "<SEED>/node.json"], after: ["node", "list"] },
+		{ args: ["node", "drain", "n1"], after: ["node", "list"], normalise: nodeList },
+		{ args: ["node", "enable", "n2"], after: ["node", "list"], normalise: nodeList },
+		{ args: ["node", "disable", "n1"], after: ["node", "list"], normalise: nodeList },
+		{ args: ["node", "remove", "n2"], after: ["node", "list"], normalise: nodeList },
+		{ args: ["node", "remove", "n1"], after: ["node", "list"], normalise: nodeList },
+		{ args: ["node", "add", "<SEED>/node.json"], after: ["node", "list"], normalise: nodeList },
 		{ args: ["rollback"], after: ["observability"], normalise: (s) => s.replace(ISO, "<NOW>") },
 		...(perPhase ? [{ args: ["task", "accept-late-receipt", ids["failed-0"]!, "--reason", "differential"], after: ["show", ids["failed-0"]!] }] : []),
 		{
@@ -239,12 +248,17 @@ for (const perPhase of [0, 1, 2, 5]) {
 			const removed = o.filter((line) => !n.includes(line));
 			const added = n.filter((line) => !o.includes(line));
 			expect(removed).toEqual([
+				"  node add CONFIG.json          enroll explicit nonsecret node configuration",
+				"  node list                     inventory (not a live readiness assertion)",
 				"                                durable local state, no remote mutation; JSON unless --compact",
 				"  show TASK_ID                  durable local state, no remote mutation",
 				"  backup NEW_DESTINATION        consistent local DB snapshot, never dispatch/restore",
 				"--read-only permits only tasks, show, events, observability and node list on an existing compatible DB.",
 			]);
 			expect(added).toEqual([
+				"  node add CONFIG.json          enroll explicit nonsecret node configuration; optional transport.timeoutMs",
+				"                                (5000-600000) bounds each Coordinator call (default 30000, win32 120000)",
+				"  node list                     inventory (not a live readiness assertion) + effectiveRpcTimeoutMs",
 				"                                durable local state, no remote mutation; JSON unless --compact; lists",
 				"                                only where a result is stored",
 				"  show TASK_ID                  durable local state, no remote mutation; reads and verifies the result",

@@ -293,7 +293,8 @@ describe("explicit compatible local read-only observation", () => {
 		);
 		const nodes = await run(f.path, ["node", "list"]);
 		expect(nodes.exit).toBe(0);
-		expect(JSON.parse(nodes.stdout)).toEqual([f.node]);
+		// The stored node, plus the per-call Coordinator timeout in effect for it (no transport.timeoutMs: the OS default).
+		expect(JSON.parse(nodes.stdout)).toEqual([{ ...f.node, effectiveRpcTimeoutMs: f.node.os === "win32" ? 120_000 : 30_000 }]);
 		const observation = await run(f.path, ["observability"]);
 		expect(observation.exit).toBe(0);
 		expect(JSON.parse(observation.stdout)).toMatchObject({

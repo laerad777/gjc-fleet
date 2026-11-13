@@ -92,13 +92,17 @@ export type {
 export {
 	FleetError,
 	canonicalJson,
+	DEFAULT_NODE_RPC_TIMEOUT_MS,
 	digest,
+	NODE_RPC_TIMEOUT_MAX_MS,
+	NODE_RPC_TIMEOUT_MIN_MS,
+	nodeRpcTimeoutMs,
 	observationDigest,
 	selectNode,
 	validateNode,
 	validateTaskInput,
 } from "./core";
-export { StdioRpc, TransportError } from "./rpc";
+export { nodeRpc, StdioRpc, TransportError } from "./rpc";
 export {
 	discoverOrdinary,
 	answerOrdinary,
