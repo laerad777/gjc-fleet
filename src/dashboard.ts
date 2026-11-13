@@ -807,6 +807,8 @@ const SAMPLE_STALE_MS = 12_000;
  * this the hub kept that silent process forever and the node stayed resources_unknown.
  */
 const STREAM_STALL_MS = 45_000;
+/** How long a stopped stream process gets after SIGTERM before it is sent SIGKILL. */
+const STOP_KILL_GRACE_MS = 1_000;
 
 const LINUX_STREAM = `n=$(grep -c '^cpu[0-9]' /proc/stat)
 p=$(LC_ALL=C lscpu -p=SOCKET,CORE 2>/dev/null | awk '!/^#/ && !seen[$0]++ {n++} END{print n+0}')
@@ -957,6 +959,8 @@ export function startResourceStreams(
 		at: number;
 		failures: number;
 		timer?: ReturnType<typeof setTimeout>;
+		/** Ends everything the current launch started: ticker, pipes, readers and the process. */
+		release?: () => void;
 	}
 	const entries = new Map<string, Entry>();
 	let stopped = false;
@@ -1012,16 +1016,46 @@ export function startResourceStreams(
 		tick();
 		const ticker = setInterval(tick, 250);
 		proc.exited.then(() => clearInterval(ticker));
-		const stderr = new Response(proc.stderr).text().catch(() => "");
+		// Explicit readers so a stop can cancel them: a child's own child (an ssh ControlPersist master)
+		// can hold the pipes open long after the child is gone, and a pending read keeps the process alive.
+		const stdoutReader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+		const stderrReader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
+		const stderr = (async () => {
+			const decoder = new TextDecoder();
+			let text = "";
+			try {
+				for (let read = await stderrReader.read(); !read.done; read = await stderrReader.read())
+					text += decoder.decode(read.value, { stream: true });
+			} catch {}
+			return text;
+		})();
+		entry.release = () => {
+			clearInterval(ticker);
+			try {
+				proc.stdin.end();
+			} catch {}
+			try {
+				proc.kill();
+			} catch {}
+			// A child that ignores SIGTERM (or is stuck) is killed outright after a short grace period.
+			const escalate = setTimeout(() => {
+				try {
+					proc.kill("SIGKILL");
+				} catch {}
+			}, STOP_KILL_GRACE_MS);
+			proc.exited.then(() => clearTimeout(escalate));
+			stdoutReader.cancel().catch(() => {});
+			stderrReader.cancel().catch(() => {});
+		};
 		(async () => {
 			let counters: { idle: number; total: number } | undefined;
 			let sampled = false;
 			let buffer = "";
 			const decoder = new TextDecoder();
 			try {
-				for await (const chunk of proc.stdout as AsyncIterable<Uint8Array>) {
+				for (let read = await stdoutReader.read(); !read.done; read = await stdoutReader.read()) {
 					lastOutput = Date.now();
-					buffer += decoder.decode(chunk, { stream: true });
+					buffer += decoder.decode(read.value, { stream: true });
 					let newline = buffer.indexOf("\n");
 					while (newline >= 0) {
 						const line = buffer.slice(0, newline).trim();
@@ -1054,14 +1088,10 @@ export function startResourceStreams(
 
 	const drop = (entry: Entry) => {
 		if (entry.timer) clearTimeout(entry.timer);
-		const proc = entry.proc;
+		const release = entry.release;
 		entry.proc = undefined;
-		try {
-			proc?.stdin?.end();
-		} catch {}
-		try {
-			proc?.kill();
-		} catch {}
+		entry.release = undefined;
+		release?.();
 	};
 
 	const reconcile = () => {
@@ -1084,6 +1114,7 @@ export function startResourceStreams(
 		if (stopped) return;
 		stopped = true;
 		clearInterval(reconcileTimer);
+		process.off("exit", stop);
 		for (const entry of entries.values()) drop(entry);
 		entries.clear();
 	};
