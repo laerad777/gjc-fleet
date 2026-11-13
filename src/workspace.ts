@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readAnchored, readAnchoredFile } from "./safe-reader";
 import { canonicalJson } from "./core";
 
@@ -110,10 +111,58 @@ export function isolatedGitEnvironment(
 		GIT_OPTIONAL_LOCKS: "0",
 	};
 }
-async function git(repo: string, args: string[]): Promise<string> {
+/**
+ * The one Git program every Fleet Git command runs, resolved on every call (never cached, so a Git
+ * upgrade or removal is seen by the next call): the first regular file named `git` (`git.exe` on
+ * Windows) in an absolute PATH entry (on Windows only drive-letter entries such as `C:\…`; UNC and
+ * `\\?\` entries are never searched) that this user may execute. It is returned, and run, under
+ * that PATH name, so a symlinked launcher that dispatches on its invoked name still runs as `git`.
+ * Never the start directory, an empty or relative PATH entry, PATHEXT, or a `.cmd`/`.bat` (cmd.exe
+ * would run it). Refused, so it never runs, when its final path lies inside the final path of any of
+ * `untrusted`: the trees the caller is about to run Git in or for (repository, task workspace,
+ * workspace root).
+ */
+export function gitProgram(untrusted: string[]): string {
+	const windows = process.platform === "win32";
+	let git: string | undefined;
+	let final: string | undefined;
+	for (const entry of (process.env.PATH ?? "").split(delimiter)) {
+		if (!(windows ? /^[a-zA-Z]:[\\/]/.test(entry) : entry.startsWith("/")))
+			continue;
+		const candidate = join(entry, windows ? "git.exe" : "git");
+		if (!existsSync(candidate) || !statSync(candidate).isFile()) continue;
+		try {
+			accessSync(candidate, constants.X_OK);
+		} catch (e: any) {
+			// Not executable by this user: skipped, exactly as the PATH lookup skips it.
+			if (e.code !== "EACCES") throw e;
+			continue;
+		}
+		git = candidate;
+		final = realpathSync.native(candidate);
+		break;
+	}
+	if (!git || !final) throw new Error("git_unavailable");
+	for (const tree of untrusted) {
+		if (!existsSync(tree)) continue;
+		const inside = relative(realpathSync.native(tree), final);
+		if (!inside || (inside !== ".." && !inside.startsWith(".." + sep) && !isAbsolute(inside)))
+			throw new Error("git_untrusted_location");
+	}
+	return git;
+}
+/** The trees a worker can write to or name for a task workspace: its own, its siblings', the source repository. */
+export function workspaceTrees(identity: WorkspaceIdentity): string[] {
+	return [identity.path, dirname(identity.path), identity.repo];
+}
+async function git(
+	repo: string,
+	args: string[],
+	untrusted: string[],
+): Promise<string> {
 	const r = await run(
 		[
-			"git",
+			gitProgram([repo, ...untrusted]),
 			...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
 			"-c",
 			"core.hooksPath=" + (process.platform === "win32" ? "NUL" : "/dev/null"),
@@ -184,30 +233,39 @@ export async function checkPreparation(
 	const repo = await realpath(input.repo);
 	if (repo !== resolve(input.repo))
 		throw new Error("repository_symlink_forbidden");
+	const trees = [input.workspaceRoot];
 	if (
-		(await realpath(await git(repo, ["rev-parse", "--show-toplevel"]))) !== repo
+		(await realpath(
+			await git(repo, ["rev-parse", "--show-toplevel"], trees),
+		)) !== repo
 	)
 		throw new Error("repository_root_required");
 	if (
-		(await git(repo, ["rev-parse", input.baseCommit + "^{commit}"])) !==
+		(await git(repo, ["rev-parse", input.baseCommit + "^{commit}"], trees)) !==
 		input.baseCommit
 	)
 		throw new Error("base_commit_mismatch");
 	// No checkout filters, fsmonitor or hooks may run during source preparation.
 	const filters = await run(
-		["git", "-C", repo, "config", "--get-regexp", "^filter[.]"],
+		[
+			gitProgram([repo, ...trees]),
+			"-C",
+			repo,
+			"config",
+			"--get-regexp",
+			"^filter[.]",
+		],
 		repo,
 		4 * 1024 * 1024,
 		isolatedGitEnvironment(repo),
 	);
 	if (filters.exit !== 1 || filters.stdout)
 		throw new Error("checkout_filters_not_authorized");
-	const tree = await git(repo, [
-		"ls-tree",
-		"-rz",
-		"--full-tree",
-		input.baseCommit,
-	]);
+	const tree = await git(
+		repo,
+		["ls-tree", "-rz", "--full-tree", input.baseCommit],
+		trees,
+	);
 	const names = new Map<string, string>();
 	const leaves = new Set<string>();
 	for (const row of tree.split("\0").filter(Boolean)) {
@@ -263,9 +321,14 @@ export async function materializeWorkspace(
 				)
 			: path;
 	await mkdir(checkout, { mode: 0o700 });
-	await git(repo, ["worktree", "add", "--detach", checkout, input.baseCommit]);
-	if (checkout !== path) await git(repo, ["worktree", "move", checkout, path]);
-	if ((await git(path, ["rev-parse", "HEAD"])) !== input.baseCommit)
+	await git(
+		repo,
+		["worktree", "add", "--detach", checkout, input.baseCommit],
+		[root],
+	);
+	if (checkout !== path)
+		await git(repo, ["worktree", "move", checkout, path], [root]);
+	if ((await git(path, ["rev-parse", "HEAD"], [root, repo])) !== input.baseCommit)
 		throw new Error("prepared_head_mismatch");
 	const identity: WorkspaceIdentity = {
 		schemaVersion: 1,
@@ -336,7 +399,8 @@ export async function collectResult(
 	);
 	if (canonicalJson(marker) !== canonicalJson(identity))
 		throw new Error("workspace_identity_mismatch");
-	const head = await git(identity.path, ["rev-parse", "HEAD"]);
+	const trees = workspaceTrees(identity);
+	const head = await git(identity.path, ["rev-parse", "HEAD"], trees);
 	// Binary diff is bounded by run(); truncated command output is never accepted.
 	const patch = await git(identity.path, [
 		"diff",
@@ -347,7 +411,7 @@ export async function collectResult(
 		"--",
 		".",
 		":(exclude).fleet-identity.json",
-	]);
+	], trees);
 	const tracked = await git(identity.path, [
 		"diff",
 		"--no-ext-diff",
@@ -355,14 +419,14 @@ export async function collectResult(
 		"--name-only",
 		"-z",
 		identity.baseCommit,
-	]);
+	], trees);
 	const untracked = await git(identity.path, [
 		"ls-files",
 		"--others",
 		"--exclude-standard",
 		"--exclude=.gjc/",
 		"-z",
-	]);
+	], trees);
 	const deleted = new Set(
 		(
 			await git(identity.path, [
@@ -373,7 +437,7 @@ export async function collectResult(
 				"--name-only",
 				"-z",
 				identity.baseCommit,
-			])
+			], trees)
 		).split("\0"),
 	);
 	const files: ResultManifest["files"] = [];
@@ -421,7 +485,7 @@ export async function collectResult(
 		}
 	}
 	if (
-		(await git(identity.path, ["rev-parse", "HEAD"])) !== head ||
+		(await git(identity.path, ["rev-parse", "HEAD"], trees)) !== head ||
 		(await git(identity.path, [
 			"diff",
 			"--no-ext-diff",
@@ -431,14 +495,14 @@ export async function collectResult(
 			"--",
 			".",
 			":(exclude).fleet-identity.json",
-		])) !== patch ||
+		], trees)) !== patch ||
 		(await git(identity.path, [
 			"ls-files",
 			"--others",
 			"--exclude-standard",
 			"--exclude=.gjc/",
 			"-z",
-		])) !== untracked
+		], trees)) !== untracked
 	)
 		throw new Error("result_changed_during_collection");
 	return {

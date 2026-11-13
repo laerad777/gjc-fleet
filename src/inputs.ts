@@ -16,7 +16,9 @@ import { canonicalJson } from "./core";
 import { writeWindowsInput } from "./windows-writer";
 import {
 	excluded,
+	gitProgram,
 	isolatedGitEnvironment,
+	workspaceTrees,
 	readOwnedFile,
 	safeRelative,
 	sha256,
@@ -385,6 +387,7 @@ export function authorizeInput(
 async function git(
 	repo: string,
 	args: string[],
+	untrusted: string[],
 	input?: Buffer,
 	limit = LIMIT,
 ): Promise<Buffer> {
@@ -392,7 +395,7 @@ async function git(
 	const env = isolatedGitEnvironment(repo);
 	const child = Bun.spawn(
 		[
-			"git",
+			gitProgram([repo, ...untrusted]),
 			...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
 			"--literal-pathspecs",
 			"-c",
@@ -440,17 +443,23 @@ async function git(
 		fail("git_failed:" + args[0] + ":" + err.toString().slice(0, 512));
 	return out;
 }
-async function exactRepo(repo: string, base: string): Promise<string> {
+async function exactRepo(
+	repo: string,
+	base: string,
+	untrusted: string[],
+): Promise<string> {
 	const root = await realpath(repo);
 	if (
 		root !== resolve(repo) ||
 		(await realpath(
-			(await git(root, ["rev-parse", "--show-toplevel"])).toString().trim(),
+			(await git(root, ["rev-parse", "--show-toplevel"], untrusted))
+				.toString()
+				.trim(),
 		)) !== root
 	)
 		fail("repository_root_required");
 	if (
-		(await git(root, ["rev-parse", "--verify", base + "^{commit}"]))
+		(await git(root, ["rev-parse", "--verify", base + "^{commit}"], untrusted))
 			.toString()
 			.trim() !== base
 	)
@@ -461,6 +470,7 @@ async function exportObjects(
 	repo: string,
 	base: string,
 	budget: number,
+	untrusted: string[],
 ): Promise<GitObject[]> {
 	const objects = new Map<string, GitObject>();
 	let total = 0,
@@ -474,13 +484,13 @@ async function exportObjects(
 		}
 		if (objects.size >= FILES * 3 + 2) fail("input_object_limit");
 		if (
-			(await git(repo, ["cat-file", "-t", id], undefined, 128))
+			(await git(repo, ["cat-file", "-t", id], untrusted, undefined, 128))
 				.toString()
 				.trim() !== type
 		)
 			fail("wrong_object_type");
 		const size = Number(
-			(await git(repo, ["cat-file", "-s", id], undefined, 128))
+			(await git(repo, ["cat-file", "-s", id], untrusted, undefined, 128))
 				.toString()
 				.trim(),
 		);
@@ -489,6 +499,7 @@ async function exportObjects(
 		const bytes = await git(
 			repo,
 			["cat-file", type, id],
+			untrusted,
 			undefined,
 			Math.max(size, 1),
 		);
@@ -545,8 +556,8 @@ export async function previewInput(input: {
 	)
 		fail("invalid_input_limits");
 	namesCheck(input.paths);
-	const repo = await exactRepo(input.repo, input.baseCommit);
-	const objects = await exportObjects(repo, input.baseCommit, budget);
+	const repo = await exactRepo(input.repo, input.baseCommit, []);
+	const objects = await exportObjects(repo, input.baseCommit, budget, []);
 	const pkg: InputPackage = {
 		schemaVersion: 1,
 		repoId: input.repoId,
@@ -587,7 +598,7 @@ export async function previewInput(input: {
 			let mode: Mode = stat.mode & 0o111 ? 100755 : 100644;
 			if (process.platform === "win32") {
 				const index = (
-					await git(repo, ["ls-files", "--stage", "-z", "--", path])
+					await git(repo, ["ls-files", "--stage", "-z", "--", path], [])
 				)
 					.toString("utf8")
 					.split("\0")
@@ -887,13 +898,20 @@ export async function applyInput(
 	);
 	if (canonicalJson(marker) !== canonicalJson(identity))
 		fail("workspace_identity_mismatch");
-	await exactRepo(identity.path, pkg.baseCommit);
+	const trees = workspaceTrees(identity);
+	await exactRepo(identity.path, pkg.baseCommit, trees);
 	if (
-		(await git(identity.path, ["rev-parse", "HEAD"])).toString().trim() !==
-		pkg.baseCommit
+		(await git(identity.path, ["rev-parse", "HEAD"], trees))
+			.toString()
+			.trim() !== pkg.baseCommit
 	)
 		fail("workspace_head_mismatch");
-	const objects = await exportObjects(identity.path, pkg.baseCommit, LIMIT);
+	const objects = await exportObjects(
+		identity.path,
+		pkg.baseCommit,
+		LIMIT,
+		trees,
+	);
 	const entries = closure({ ...pkg, objects }),
 		byPath = new Map(entries.map((e) => [e.path, e]));
 	namesCheck([
@@ -918,31 +936,35 @@ export async function applyInput(
 		writeWindowsInput(identity.path, pkg.changes);
 		for (const change of pkg.changes) {
 			if (change.after === null)
-				await git(identity.path, [
-					"update-index",
-					"--force-remove",
-					"--",
-					change.path,
-				]);
+				await git(
+					identity.path,
+					["update-index", "--force-remove", "--", change.path],
+					trees,
+				);
 			else {
 				const hash = (
 					await git(
 						identity.path,
 						["hash-object", "-w", "--stdin"],
+						trees,
 						content(change.after),
 						128,
 					)
 				)
 					.toString()
 					.trim();
-				await git(identity.path, [
-					"update-index",
-					"--add",
-					"--cacheinfo",
-					String(change.after.mode),
-					hash,
-					change.path,
-				]);
+				await git(
+					identity.path,
+					[
+						"update-index",
+						"--add",
+						"--cacheinfo",
+						String(change.after.mode),
+						hash,
+						change.path,
+					],
+					trees,
+				);
 			}
 		}
 		return;
@@ -957,9 +979,11 @@ export async function applyInput(
 		closeSync(root);
 	}
 }
+/** `untrusted`: the trees, besides the new repository, that must not hold the Git program (a node passes its workspace root). */
 export async function importRepository(
 	destination: string,
 	pkg: InputPackage,
+	untrusted: string[] = [],
 ): Promise<string> {
 	validateInputPackage(pkg);
 	if (!pkg.authorization || !pkg.objects) fail("authorized_objects_required");
@@ -970,18 +994,23 @@ export async function importRepository(
 		fail("import_parent_required");
 	// Non-recursive mkdir is the exclusive ownership boundary; never touch an existing destination.
 	await mkdir(path, { mode: 0o700 });
-	await git(path, [
-		"init",
-		"--quiet",
-		"--template=",
-		"--object-format=" + (pkg.baseCommit.length === 40 ? "sha1" : "sha256"),
-	]);
+	await git(
+		path,
+		[
+			"init",
+			"--quiet",
+			"--template=",
+			"--object-format=" + (pkg.baseCommit.length === 40 ? "sha1" : "sha256"),
+		],
+		untrusted,
+	);
 	for (const o of pkg.objects) {
 		if (
 			(
 				await git(
 					path,
 					["hash-object", "-w", "-t", o.type, "--stdin"],
+					untrusted,
 					content(o),
 					128,
 				)
@@ -993,7 +1022,9 @@ export async function importRepository(
 	}
 	// Git's documented shallow boundary keeps the exact original commit while
 	// declaring intentionally omitted ancestry, rather than leaving corrupt history.
-	const shallow = (await git(path, ["rev-parse", "--git-path", "shallow"]))
+	const shallow = (
+		await git(path, ["rev-parse", "--git-path", "shallow"], untrusted)
+	)
 		.toString()
 		.trim();
 	if (resolve(path, shallow) !== join(path, ".git", "shallow"))
@@ -1002,8 +1033,12 @@ export async function importRepository(
 		flag: "wx",
 		mode: 0o600,
 	});
-	await git(path, ["update-ref", "--no-deref", "HEAD", pkg.baseCommit]);
-	await git(path, ["read-tree", pkg.baseCommit]);
+	await git(
+		path,
+		["update-ref", "--no-deref", "HEAD", pkg.baseCommit],
+		untrusted,
+	);
+	await git(path, ["read-tree", pkg.baseCommit], untrusted);
 	// Materialize only verified regular blobs: no checkout, filters, hooks, submodules or LFS.
 	if (process.platform === "win32") {
 		writeWindowsInput(
@@ -1023,7 +1058,7 @@ export async function importRepository(
 			}),
 		);
 		if (
-			(await git(path, ["rev-parse", "HEAD"])).toString().trim() !==
+			(await git(path, ["rev-parse", "HEAD"], untrusted)).toString().trim() !==
 			pkg.baseCommit
 		)
 			fail("import_head_mismatch");
@@ -1049,7 +1084,7 @@ export async function importRepository(
 		closeSync(root);
 	}
 	if (
-		(await git(path, ["rev-parse", "HEAD"])).toString().trim() !==
+		(await git(path, ["rev-parse", "HEAD"], untrusted)).toString().trim() !==
 		pkg.baseCommit
 	)
 		fail("import_head_mismatch");

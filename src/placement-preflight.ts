@@ -8,7 +8,7 @@ import { digest, FleetError, selectNode, validateNode, validateTaskInput } from 
 import { nodeOperation, answer, oneShot, type OperationProgress } from "./node";
 import { validateInputPackage } from "./inputs";
 import { nodeRpc, type StdioRpc } from "./rpc";
-import { isolatedGitEnvironment, run } from "./workspace";
+import { gitProgram, isolatedGitEnvironment, run } from "./workspace";
 
 export interface ReadinessCheck {
 	ok: boolean;
@@ -89,7 +89,7 @@ export async function probePlacementSource(node: NodeConfig, input: ReadinessInp
 	} else if (repo && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.baseCommit)) {
 		try {
 			if (await realpath(repo) !== resolve(repo)) throw new Error("repository_symlink");
-			const git = (args: string[]) => run(["git", "-c", "core.fsmonitor=false", "-C", repo, ...args], repo, 1024 * 1024, isolatedGitEnvironment(repo));
+			const git = (args: string[]) => run([gitProgram([repo, node.workspaceRoot]), "-c", "core.fsmonitor=false", "-C", repo, ...args], repo, 1024 * 1024, isolatedGitEnvironment(repo));
 			const top = await git(["rev-parse", "--show-toplevel"]);
 			if (top.exit !== 0 || await realpath(top.stdout.trimEnd()) !== repo) throw new Error("repository_root");
 			const base = await git(["rev-parse", "--verify", input.baseCommit + "^{commit}"]);

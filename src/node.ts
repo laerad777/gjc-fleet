@@ -9,6 +9,7 @@ import {
 	checkPreparation,
 	materializeWorkspace,
 	collectResult,
+	gitProgram,
 	testWorkspace,
 	readOwnedFile,
 	type WorkspaceIdentity,
@@ -281,6 +282,8 @@ async function operate(
 				"Exact authorized input package required",
 			);
 			if (pkg.objects) {
+				// A Git program inside the workspace root is refused before any effect, never run.
+				gitProgram([node.workspaceRoot]);
 				if (preflight) return PREFLIGHT_PASSED;
 				started();
 				await mkdir(node.workspaceRoot, { recursive: true, mode: 0o700 });
@@ -299,6 +302,7 @@ async function operate(
 				repo = await importRepository(
 					join(inputRoot, String(p.taskId) + "-" + String(p.attemptId)),
 					pkg,
+					[node.workspaceRoot],
 				);
 			}
 		}

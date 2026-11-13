@@ -103,12 +103,21 @@ async function countingGit(dir: string) {
 	await mkdir(bin);
 	const marker = join(dir, "git-executed");
 	const real = Bun.which("git")!;
-	if (process.platform === "win32")
+	if (process.platform === "win32") {
+		// Fleet runs only a git.exe on Windows (never a .cmd/.bat), so the wrapper is a real executable.
+		const source = join(dir, "counting-git.ts");
 		await writeFile(
-			join(bin, "git.cmd"),
-			`@echo off\r\necho ran>>"${marker}"\r\n"${real}" %*\r\n`,
+			source,
+			`require("node:fs").appendFileSync(${JSON.stringify(marker)}, "ran\\n");\n` +
+				`const r = Bun.spawnSync([${JSON.stringify(real)}, ...process.argv.slice(2)], { stdin: "inherit", stdout: "inherit", stderr: "inherit" });\n` +
+				`process.exit(r.exitCode ?? 1);\n`,
 		);
-	else {
+		const build = Bun.spawnSync(
+			[process.execPath, "build", "--compile", source, "--outfile", join(bin, "git.exe")],
+			{ stdout: "pipe", stderr: "pipe", timeout: 120_000 },
+		);
+		if (build.exitCode !== 0) throw new Error(build.stderr.toString());
+	} else {
 		await writeFile(
 			join(bin, "git"),
 			`#!/bin/sh\nprintf 'ran\\n' >> '${marker}'\nexec '${real}' "$@"\n`,
