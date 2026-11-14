@@ -38,6 +38,7 @@ import type {
 	TaskProgress,
 	TaskRecord,
 	TaskState,
+	TaskWithdrawal,
 } from "./contracts";
 import {
 	canonicalJson,
@@ -55,6 +56,7 @@ import {
 	validateNode,
 	validateObservation,
 	validateTaskInput,
+	placementRecord,
 } from "./core";
 import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "./admission";
 import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic, prototypeChain } from "./diagnostic";
@@ -563,6 +565,8 @@ export const DISPOSITION_STATEMENT: Readonly<Record<DispositionKind, string>> = 
 export const DISPOSITION_KINDS = Object.keys(DISPOSITION_STATEMENT) as DispositionKind[];
 /** Upper bounds of operator-supplied disposition text (characters). */
 export const DISPOSITION_LIMITS = { reason: 2000, subject: 500, actor: 200, taskId: 200 } as const;
+/** Upper bounds of a queue withdrawal's operator text (characters). */
+export const WITHDRAWAL_LIMITS = { reason: 200, actor: 200 } as const;
 const dispositionFields: Readonly<Record<DispositionKind, readonly string[]>> = {
 	deployed: ["commit"],
 	superseded: ["supersededBy"],
@@ -1971,20 +1975,27 @@ export class FleetStore {
 					...[...excluded].map(([nodeId, reasons]) => ({ nodeId, reasons })),
 					...selection.exclusions,
 				];
-				this.audit(
-					"selection",
-					{
-						...JSON.parse(canonicalJson(selection)),
-						outcome: selection.nodeId ? "selected" : "rejected",
-						...(!selection.nodeId
-							? { reason: "no_eligible_node" }
-							: {}),
-					},
-					taskId,
-				);
-				if (!selection.nodeId) {
+				// A rejection with exactly the exclusions already recorded on the task is counted on its placement
+				// record instead of appending another identical selection row (bounded audit growth).
+				const rejection = selection.nodeId
+					? undefined
+					: placementRecord(task.placement, task.input, selection.exclusions, new Date(now).toISOString());
+				if (!rejection?.repeat)
+					this.audit(
+						"selection",
+						{
+							...JSON.parse(canonicalJson(selection)),
+							outcome: selection.nodeId ? "selected" : "rejected",
+							...(!selection.nodeId
+								? { reason: "no_eligible_node" }
+								: {}),
+						},
+						taskId,
+					);
+				if (rejection) {
 					outcome = "rejected";
 					task.reason = "no_eligible_node";
+					task.placement = rejection.placement;
 					return this.save(task);
 				}
 				task.nodeId = selection.nodeId;
@@ -1995,6 +2006,7 @@ export class FleetStore {
 				task.phase = "preparing";
 				task.held = true;
 				delete task.reason;
+				delete task.placement;
 				this.audit(
 					"reserved",
 					{ nodeId: task.nodeId, attemptId: task.attemptId },
@@ -3382,6 +3394,38 @@ export class FleetStore {
 		};
 		if (dryRun) return this.db.transaction(body).deferred();
 		return this.transaction("dispose", taskId, body);
+	}
+	/**
+	 * Audited operator withdrawal (`queue withdraw`) of a queued task that never had an admitted attempt: no
+	 * attempt id, node snapshot, session, workspace, reservation or operation row, so nothing was ever sent to a
+	 * node. It ends in the existing terminal phase `archived` (archivedFrom keeps phase and reason) with a
+	 * `withdrawal` record and one `withdrawn` audit row; it contacts no node. One write transaction, so it is
+	 * atomic against a concurrent reserve: a withdrawn task is never reserved (archived), and a task reserved
+	 * first is refused here (WITHDRAW_ATTEMPTED; cancel/return/task archive keep owning it). Any repeat on a
+	 * withdrawn task returns `already_withdrawn` and writes nothing.
+	 */
+	withdrawQueued(taskId: string, reason: string, actor: string): { task: TaskState; outcome: "withdrawn" | "already_withdrawn"; withdrawal: TaskWithdrawal; nodeContacted: false } {
+		return this.transaction("withdraw", taskId, () => {
+			demand(boundedText(reason, WITHDRAWAL_LIMITS.reason), "WITHDRAW_INPUT", `A nonempty reason of at most ${WITHDRAWAL_LIMITS.reason} characters is required`);
+			demand(boundedText(actor, WITHDRAWAL_LIMITS.actor), "WITHDRAW_INPUT", `A nonempty actor of at most ${WITHDRAWAL_LIMITS.actor} characters is required`);
+			const task = this.requireTask(taskId);
+			if (task.withdrawal) return { task, outcome: "already_withdrawn" as const, withdrawal: task.withdrawal, nodeContacted: false as const };
+			const operation = this.db.query("SELECT 1 FROM operations WHERE task_id=? LIMIT 1").get(taskId);
+			demand(
+				!task.attemptId && !task.nodeSnapshot && !task.sessionId && !task.held && task.workspace === undefined && !operation,
+				"WITHDRAW_ATTEMPTED",
+				`Task ${task.id} has an admitted attempt; withdraw only takes never-admitted queued tasks (use cancel, return or task archive)`,
+			);
+			demand(task.phase === "queued", "WITHDRAW_PHASE", `Only a queued task can be withdrawn; task ${task.id} is ${task.phase}`);
+			const at = new Date().toISOString();
+			const withdrawal: TaskWithdrawal = { actor, reason, at };
+			const archivedFrom = { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}) };
+			const placement = task.placement;
+			delete task.placement;
+			Object.assign(task, { archivedFrom, archivedAt: at, archiveActor: actor, phase: "archived", held: false, withdrawal });
+			this.audit("withdrawn", { actor, reason, archivedFrom, ...(placement ? { placement: placement as unknown as Json } : {}), nodeContacted: false }, taskId, task);
+			return { task: this.save(task), outcome: "withdrawn" as const, withdrawal, nodeContacted: false as const };
+		});
 	}
 	private attachSession(
 		taskId: string,

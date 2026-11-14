@@ -330,7 +330,8 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 	var SETTLE={failed_without_receipt:['bad','실패 · 실행 영수증 없음'],ended_without_receipt:['bad','종료 · 실행 영수증 없음 · 성공 아님']};
 	function settleLabel(t){var s=SETTLE[t.settlement.kind]||['bad',t.settlement.kind];return t.lateReceipt?[s[0],s[1]+' · 늦은 영수증 '+t.lateReceipt.status]:s}
 	var DISPO={deployed:'배포됨으로 기록 · 운영자 기록, Fleet 미검증',superseded:'후속 작업으로 대체 · 운영자 기록, 미검증 폐기','review-recorded':'검토 결과 기록 · 운영자 기록, Fleet 미검증',discarded:'폐기 · 운영자 기록, 미검증'};
-	function phaseLabel(t){if(t.phase==='archived')return t.disposition?['mute','보관됨 · '+(DISPO[t.disposition.kind]||'운영자 기록')]:['mute','보관됨'];if(t.settlement&&t.phase==='failed')return settleLabel(t);if(t.phase==='completed_unverified'&&!t.executionTerminal)return t.reason==='execution_failure_reported_end_unproven'?['warn','실패 보고됨 · 종료 미확인 · 실행 슬롯 유지']:['warn','종료 미확인 · 실행 슬롯 유지'];if(t.phase==='completed_unverified'&&t.deliverable)return ['warn',t.deliverable.label];return PHASE[t.phase]||['info',t.phase]}
+	function unplaceable(t){return t.phase==='queued'&&!!t.placement&&t.placement.verdict==='unplaceable'}
+	function phaseLabel(t){if(unplaceable(t))return ['bad','배정 불가 · 운영자 조치 필요'];if(t.phase==='archived'&&t.withdrawal)return ['mute','보관됨 · 운영자 철회 · 실행 안 됨'];if(t.phase==='archived')return t.disposition?['mute','보관됨 · '+(DISPO[t.disposition.kind]||'운영자 기록')]:['mute','보관됨'];if(t.settlement&&t.phase==='failed')return settleLabel(t);if(t.phase==='completed_unverified'&&!t.executionTerminal)return t.reason==='execution_failure_reported_end_unproven'?['warn','실패 보고됨 · 종료 미확인 · 실행 슬롯 유지']:['warn','종료 미확인 · 실행 슬롯 유지'];if(t.phase==='completed_unverified'&&t.deliverable)return ['warn',t.deliverable.label];return PHASE[t.phase]||['info',t.phase]}
 	function settleRows(t){if(!t.settlement)return '';var s=t.settlement,l=t.lateReceipt,h='<dt>원인</dt><dd>'+esc(s.cause)+'</dd>';
 		if(l){h+='<dt>늦은 영수증</dt><dd>'+esc(l.status)+' · <span class="mono">'+esc(String(l.digest).slice(0,12))+'</span> · '+esc(l.observedAt)+' · 확정 결과 유지</dd>';
 			if(l.acceptance)h+='<dt>영수증 승인</dt><dd>'+esc(l.acceptance.actor)+' · '+esc(l.acceptance.reason)+' · 검증기 대기</dd>';}
@@ -339,12 +340,12 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 	var KIND={submitted:'접수',selection:'노드 선택',reserved:'노드 배정',operation_intent:'실행 의도 기록',workspace_recorded:'작업공간 준비',
 		session_recorded:'세션 생성',turn_recorded:'턴 시작',observation:'상태 관측',result_saved:'결과 회수',verification_receipt:'검증 실행',
 		result_verified:'검증 완료',released:'배정 해제',unknown:'상태 불명',unknown_reconciled:'불명 해소',blocked:'차단',cancel_requested:'취소 요청',
-		late_receipt_contradiction:'늦은 실행 영수증 · 확정 결과와 모순',late_receipt_conflict:'늦은 영수증 불일치',late_receipt_accepted:'늦은 영수증 승인 · 검증기 대기',node_health_warning:'불안정 노드 고정 배정 경고',
+		late_receipt_contradiction:'늦은 실행 영수증 · 확정 결과와 모순',late_receipt_conflict:'늦은 영수증 불일치',late_receipt_accepted:'늦은 영수증 승인 · 검증기 대기',node_health_warning:'불안정 노드 고정 배정 경고',withdrawn:'대기열에서 철회 (운영자)',
 		output_head_created:'커밋 생성 증명(리뷰 대상 가능)',output_head_unproven:'커밋 생성 미증명(리뷰 불가)'};
 	var KEYKIND={submitted:1,reserved:1,workspace_recorded:1,session_recorded:1,turn_recorded:1,result_saved:1,result_verified:1};
 	var STATE={working:['ok','작업 중'],waiting_answer:['warn','답변 대기'],waiting_permission:['warn','도구 권한 대기'],waiting_workflow:['warn','워크플로 입력 대기'],idle:['info','대기'],stale:['bad','응답 없음'],unknown:['','상태 확인 중'],ended:['','종료']};
 	var STATE_ORDER={waiting_workflow:0,waiting_answer:0,waiting_permission:1,working:2,stale:3,unknown:4,idle:5,ended:6};
-	var REASON={node_capacity:'슬롯 가득(이전 기록)',global_capacity:'전체 한도(이전 기록)',resources_unknown:'자원 측정 없음',resources_stale:'자원 측정 지연',cpu_busy:'CPU 바쁨',memory_low:'메모리 부족',disk_low:'디스크 부족',workspace_disk_unknown:'작업 디스크 미확인',disabled:'비활성',draining:'배출 중',unreachable:'연결 불가',sdk_not_ready:'SDK 미준비',model_not_ready:'모델 미준비',
+	var REASON={node_capacity:'슬롯 가득(이전 기록)',global_capacity:'전체 한도(이전 기록)',resources_unknown:'자원 측정 없음',resources_stale:'자원 측정 지연',cpu_busy:'CPU 바쁨',memory_low:'메모리 부족',disk_low:'디스크 부족',workspace_disk_unknown:'작업 디스크 미확인',disabled:'비활성',draining:'배출 중',unreachable:'연결 불가',sdk_not_ready:'SDK 미준비',model_not_ready:'모델 미준비',repo_unavailable:'이 저장소 미제공',manual_node_mismatch:'지정 노드 아님',os_mismatch:'OS 불일치',arch_mismatch:'아키텍처 불일치',model_unavailable:'모델 미제공',model_profile_unavailable:'모델 프로필 미제공',
 		node_unstable:'노드 불안정',consecutive_observations:'안정 확인 관측 부족',decision_probe_required:'이번 결정의 실측 없음',no_history:'노드 건강 기록 없음'};
 	var HEALTH_DIM={reachable:'Coordinator 도달',brokerSessionListOk:'Broker 세션 목록',resourceSampleOk:'자원 실측'};
 	function reasonLabel(r){if(REASON[r])return REASON[r];if(HEALTH_DIM[r])return HEALTH_DIM[r]+' 실패 후 회복 중';if(String(r).indexOf('unobserved:')===0){var d=String(r).slice(11);return (HEALTH_DIM[d]||d)+' 미관측'}return r}
@@ -367,7 +368,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 	function outcomeHtml(d){
 		var o=d.pipeline.outcome,s=d.summary;
 		function c(cls,label,n){return '<span class="chip '+(n?cls:'mute')+'"><b></b><span>'+label+' '+n+'</span></span>'}
-		return c('warn','대기',s.queuedTasks)+c('info','진행',s.activeTasks)+c('warn','승인 대기',o.approval)+c('ok',PHASE.succeeded[1],o.succeeded)+
+		return c('warn','대기',s.queuedTasks-(s.unplaceableTasks||0))+(s.unplaceableTasks>0?c('bad','배정 불가 · 운영자 조치',s.unplaceableTasks):'')+c('info','진행',s.activeTasks)+c('warn','승인 대기',o.approval)+c('ok',PHASE.succeeded[1],o.succeeded)+
 			c('warn',PHASE.completed_unverified[1],o.unverified)+(o.unsettled>0?c('warn','정산 대기',o.unsettled):'')+(o.reportsCollected!=null?c('warn','보고서 회수됨 · 검증 아님',o.reportsCollected)+c('warn','운영자 분류 · 보고서 · 검증 아님',o.reportsClassified):'')+c('warn','실패 / 상태 불명',o.troubled)+c('','취소',o.cancelled);
 	}
 	function stepsHtml(t){
@@ -390,12 +391,16 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 			alloc='<dt>선택</dt><dd>'+esc(sel.nodeId||'없음')+(sel.globalFull?' · 전체 한도 도달':'')+'</dd>';
 			alloc+='<dt>제외</dt><dd>'+(sel.exclusions.length?sel.exclusions.map(function(x){return esc(x.nodeId)+' ('+x.reasons.map(function(r){return esc(reasonLabel(r))}).join(', ')+')'}).join(' · '):'없음')+'</dd>';
 		}
+		if(t.placement){var pl=t.placement,near=pl.blocking[0];
+			alloc+='<dt>배정 판정</dt><dd>'+(pl.verdict==='unplaceable'?'배정 불가 · 운영자 설정 변경 전에는 배정되지 않음':'용량 대기 · 스스로 풀릴 수 있음')+(near?' · '+esc(near.nodeId)+' ('+(pl.verdict==='unplaceable'?near.structural:near.reasons).map(function(r){return esc(reasonLabel(r))}).join(', ')+')':'')+'</dd>';
+			alloc+='<dt>판정 기록</dt><dd>거절 '+pl.rejections+'회 · '+esc(pl.since)+' 부터 · 최근 '+esc(pl.checkedAt)+'</dd><dt>운영자 문구</dt><dd>'+esc(pl.summary)+'</dd>';}
 		var req=[];for(var k in t.required){var v=t.required[k];if(v!=null&&String(v)!=='')req.push(k+'='+(Array.isArray(v)?v.join(','):v))}
 		alloc+='<dt>필수 조건</dt><dd>'+(req.length?esc(req.join(' · ')):'없음')+'</dd>';
 		if(t.preferences.length)alloc+='<dt>선호</dt><dd>'+esc(t.preferences.join(' · '))+'</dd>';
 		var ids='<dt>키</dt><dd>'+esc(t.key)+'</dd><dt>작업</dt><dd class="mono">'+esc(t.id)+'</dd><dt>요청자</dt><dd>'+esc(t.caller)+'</dd>'+
 			(t.sessionId?'<dt>세션</dt><dd class="mono">'+esc(t.sessionId)+'</dd>':'')+(t.resourceReturn?'<dt>자원 반환</dt><dd>'+(t.resourceReturn.state==='returned'?'반환됨 · 최신 조회에서 세션 종료 확인':esc(RELEASED_UNCONFIRMED+' · 해제자 '+t.resourceReturn.operator+' · 사유 '+t.resourceReturn.reason))+'</dd>':'')+(t.turnId?'<dt>턴</dt><dd class="mono">'+esc(t.turnId)+'</dd>':'')+
 			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:t.settlement?esc(settleLabel(t)[1]):t.executionTerminal?esc(t.resultStatus)+' · 미검증':'마지막 관측 '+esc(t.resultStatus)+' · 종료 미확인')+'</dd>':'')+settleRows(t)+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'');
+		if(t.withdrawal)ids+='<dt>철회</dt><dd>'+esc(t.withdrawal.actor)+' · '+esc(t.withdrawal.reason)+' · '+esc(t.withdrawal.at)+' · 노드에 보낸 것 없음</dd>';
 		if(t.archivedFrom)ids+='<dt>보관 전 상태</dt><dd>'+esc(t.archivedFrom.phase)+'</dd><dt>원래 사유</dt><dd>'+esc(t.archivedFrom.reason||'없음')+'</dd>';
 		if(t.disposition){var d=t.disposition;ids+='<dt>처분</dt><dd>'+esc(DISPO[d.kind]||d.kind)+'</dd>'+(d.commit?'<dt>커밋 (운영자 진술, 미검증)</dt><dd class="mono">'+esc(d.commit)+'</dd>':'')+(d.supersededBy?'<dt>대체한 작업</dt><dd class="mono">'+esc(d.supersededBy)+'</dd>':'')+(d.subject?'<dt>검토 대상</dt><dd>'+esc(d.subject)+'</dd><dt>판정 (운영자 기록)</dt><dd>'+(d.verdict==='clean'?'문제 없음':'문제 있음')+'</dd>':'')+'<dt>처분 사유</dt><dd>'+esc(d.reason)+'</dd><dt>처분자</dt><dd>'+esc(d.actor)+'</dd><dt>처분 시각</dt><dd>'+esc(d.at)+'</dd><dt>의미</dt><dd>운영자 기록 · Fleet 미검증 (전체 기록은 show)</dd>';}
 		var tl=t.timeline.map(function(e){
@@ -414,7 +419,8 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 	function fold(name,label,inner){
 		return '<button class="fold'+(folds[name]?' open':'')+'" data-fold="'+name+'"><span>'+label+'</span><span class="caret"></span></button><div class="folded"><div>'+inner+'</div></div>';
 	}
-	function isDone(t){return !(t.phase==='completed_unverified'&&!t.executionTerminal)&&!RUN[t.phase]&&t.phase!=='queued'&&t.phase!=='approval_required'}
+	/* An unplaceable queued task is not normally waiting work: it is listed with the tasks needing an operator check. */
+	function isDone(t){return (t.phase==='queued'&&!!t.placement&&t.placement.verdict==='unplaceable')||(!(t.phase==='completed_unverified'&&!t.executionTerminal)&&!RUN[t.phase]&&t.phase!=='queued'&&t.phase!=='approval_required')}
 	function tasksHtml(tasks,archived){
 		if(!tasks.length&&!archived.length)return '<div class="empty">이 허브 DB에는 아직 접수된 작업이 없습니다</div>';
 		var live=tasks.filter(function(t){return !isDone(t)}),done=tasks.filter(isDone);
@@ -527,7 +533,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		$('p-count').textContent='작업 '+s.totalTasks+'건';
 		put('flow',d.pipeline,flowHtml(d.pipeline));
 		$('flow').className='flow'+(s.activeTasks>0?' busy':'');
-		put('outcome',[d.pipeline.outcome,s.queuedTasks,s.activeTasks],outcomeHtml(d));
+		put('outcome',[d.pipeline.outcome,s.queuedTasks,s.unplaceableTasks,s.activeTasks],outcomeHtml(d));
 		put('tasks',[d.tasks,d.archivedTasks],tasksHtml(d.tasks,d.archivedTasks));
 
 		$('n-count').textContent=s.totalNodes+'대';

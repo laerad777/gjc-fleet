@@ -71,7 +71,14 @@ test("queue recovers cpu_busy without replacing identity; concurrent passes rese
  const db = new Database(f.db, { readonly: true });
  try {
   expect(db.query("SELECT count(*) AS n FROM audit WHERE task_id=? AND kind='reserved'").get(queued.id)).toEqual({ n: 1 });
-  expect((db.query("SELECT count(*) AS n FROM audit WHERE task_id=? AND kind='selection'").get(queued.id) as any).n).toBe(4);
+  const rows = db.query("SELECT data FROM audit WHERE task_id=? AND kind='selection' ORDER BY rowid").all(queued.id).map((row: any) => JSON.parse(row.data));
+  // The second cpu_busy rejection (identical exclusion set) is counted on the task, not appended; the
+  // CLI pass's changed set (resources_unknown) and the winning reservation are audited.
+  expect(rows.map((row: any) => [row.nodeId ?? null, row.exclusions])).toEqual([
+   [null, [{ nodeId: f.node.id, reasons: ["cpu_busy"] }]],
+   [null, [{ nodeId: f.node.id, reasons: ["resources_unknown"] }]],
+   [f.node.id, []],
+  ]);
  } finally { db.close(); }
 });
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });

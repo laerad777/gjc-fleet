@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { FleetStore, refusalCode, type ResultListing } from "./store";
-import { digest, executionOutcome, nodeRpcTimeoutMs } from "./core";
+import { digest, executionOutcome, nodeRpcTimeoutMs, placementView } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
@@ -27,7 +27,14 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   node unregister ID            archive and remove disabled inventory only; refuses live/approval tasks
                                 preserves task history and unknown/held effects; no replay, release or remote fence
   submit TASK.json              validate, deduplicate and admit onto a node with measured headroom
-  queue reconsider [LIMIT]      reconsider at most 10 (maximum 100) unattempted queued tasks and start
+  queue reconsider [LIMIT]      reconsider at most 10 (maximum 100) unattempted queued tasks and start;
+                                unplaceable tasks (only an operator change can place them) never take the
+                                slots of waiting ones and are re-checked least recently checked first
+  queue withdraw ID --reason TEXT [--actor NAME]
+                                audited withdrawal of a queued task that never had an admitted attempt
+                                (local DB only, never contacts a node): phase archived (exit table: failed);
+                                reason/actor at most 200 characters; a repeat is already_withdrawn;
+                                refused WITHDRAW_ATTEMPTED once an attempt exists (cancel/return own it)
   start TASK_ID                 prepare exact input, create then send once
   run TASK.json [--wait]        freshly measure/admit and start once; a repeat resolves the same task
                                 (continues an unstarted attempt under an owner lease, never replays an
@@ -262,6 +269,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			...state,
 			// Lane progress only while the task is in a progress phase (a settled task's record is a frozen last read).
 			...(state.progress && !progressShown(state) ? { progress: undefined } : {}),
+			// Waiting for capacity vs unplaceable, in operator words; only while the task is a never-admitted queued task.
+			...(state.placement ? { placement: placementView({ ...state, input }) } : {}),
 			...(state.result
 				? {
 						result: {
@@ -667,6 +676,18 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		let value: unknown;
 		switch (command) {
 			case "queue": {
+				if (first === "withdraw") {
+					// Local DB only: never contacts a node (the task never had an attempt).
+					const flags = new Map<string, string>();
+					for (let i = 3; i < args.length; i += 2) {
+						if (!["--reason", "--actor"].includes(args[i]!) || flags.has(args[i]!) || args[i + 1] === undefined) throw new Error("usage_queue_withdraw_ID_--reason_TEXT");
+						flags.set(args[i]!, args[i + 1]!);
+					}
+					if (!second || !flags.has("--reason")) throw new Error("usage_queue_withdraw_ID_--reason_TEXT");
+					const withdrawn = store.withdrawQueued(second, flags.get("--reason")!, flags.get("--actor") ?? "operator");
+					value = { ok: true, ...withdrawn, task: summary(withdrawn.task as TaskRecord) };
+					break;
+				}
 				if (first !== "reconsider" || args.length > 3) throw new Error("usage_queue_reconsider_LIMIT");
 				const { sampleResourcesOnce } = await import("./dashboard");
 				value = (await reconsiderQueue(fleet, async () => resourcesFile

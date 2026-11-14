@@ -253,6 +253,38 @@ export interface TaskRecord {
 	pollIssued?: number;
 	pollApplied?: number;
 	progress?: TaskProgress;
+	/**
+	 * Why the last selection of this never-admitted queued task found no node (core.placementRecord). Bounded;
+	 * removed when the task is admitted. Display and queue ordering only: never an input to node selection.
+	 */
+	placement?: TaskPlacement;
+	/** Present only on a queued task withdrawn by the operator (`queue withdraw`) before any attempt. */
+	withdrawal?: TaskWithdrawal;
+}
+export interface TaskPlacement {
+	/** waiting: some node is excluded only for reasons that can clear by themselves; unplaceable: only an operator change can clear it. */
+	verdict: "waiting" | "unplaceable";
+	/** First selection (ISO) that rejected the task with these verdict-deciding reasons. */
+	since: string;
+	/** Latest selection (ISO) that rejected the task with these verdict-deciding reasons. */
+	checkedAt: string;
+	/** Selections that rejected the task with these verdict-deciding reasons, the audited first one included. */
+	rejections: number;
+	/**
+	 * Digest of the verdict, the pin and each excluded node's verdict-deciding reasons (only the structural ones
+	 * of a structurally excluded node, all of any other node): a rejection with the same digest appends no
+	 * selection audit row.
+	 */
+	exclusionsDigest: string;
+	/** Nodes excluded by that selection (blocking keeps at most PLACEMENT_BLOCKING_LIMIT of them). */
+	nodes: number;
+	/** The pinned node first, then the closest nodes (fewest structural, then fewest reasons); bounded. */
+	blocking: NodeExclusion[];
+}
+export interface TaskWithdrawal {
+	actor: string;
+	reason: string;
+	at: string;
 }
 export type VerificationRecord =
 	| {

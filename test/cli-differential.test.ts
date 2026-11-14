@@ -211,7 +211,16 @@ test("H-1 queue reconsider prints every reconsidered task with 0, 1, 2 and 3 que
 		for (const t of listed) expect({ phase: t.phase, prompt: t.input.prompt }).toEqual({ phase: "queued", prompt: "[omitted; retained in private database]" });
 		if (oldTree) {
 			const old = await cli(oldTree, base, "pristine", ["--resources", "<SEED>/stale.json", "queue", "reconsider"]);
-			expect({ queued, exit: now.exit, stdout: now.stdout, stderr: now.stderr }).toEqual({ queued, exit: old.exit, stdout: old.stdout, stderr: old.stderr });
+			// Review d9783af8 F1: the one allowed difference is `placement` on never-admitted queued summaries (the same
+			// narrow rule as dispose-differential's allowPlacement): removed from this tree's output only, the output
+			// re-encoded exactly as printed (it must round-trip), and never present on the pristine side.
+			const pretty = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+			const summaries = JSON.parse(now.stdout) as Record<string, unknown>[];
+			expect(pretty(summaries)).toBe(now.stdout);
+			for (const task of summaries) if (task.phase === "queued" && !task.attemptId) delete task.placement;
+			expect(summaries.filter((task) => Object.hasOwn(task, "placement"))).toEqual([]);
+			expect((JSON.parse(old.stdout) as Record<string, unknown>[]).filter((task) => Object.hasOwn(task, "placement"))).toEqual([]);
+			expect({ queued, exit: now.exit, stdout: pretty(summaries), stderr: now.stderr }).toEqual({ queued, exit: old.exit, stdout: old.stdout, stderr: old.stderr });
 		}
 	}
 }, 120_000);

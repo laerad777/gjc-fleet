@@ -2,7 +2,7 @@ import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks 
 import type { AuditEvent, DispositionKind, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskProgress, TaskRecord, TaskState } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
-import { executionOutcome } from "./core";
+import { executionOutcome, placementView, reasonClass, shownPlacement } from "./core";
 import { diagnosticErrorClass } from "./diagnostic";
 import { progressShown } from "./progress";
 import type { FleetStore, ResourceReturnStatus } from "./store";
@@ -176,6 +176,21 @@ export interface DashboardTask {
 		globalFull?: boolean;
 		exclusions: Array<{ nodeId: string; reasons: string[] }>;
 	};
+	/**
+	 * Never-admitted queued task only: waiting for capacity vs unplaceable (core.placementView). blocking[].structural
+	 * lists the reasons only an operator change clears; summary is the CLI's operator words.
+	 */
+	placement?: {
+		verdict: "waiting" | "unplaceable";
+		since: string;
+		checkedAt: string;
+		rejections: number;
+		nodes: number;
+		summary: string;
+		blocking: Array<{ nodeId: string; reasons: string[]; structural: string[] }>;
+	};
+	/** Present only for a queued task the operator withdrew before any attempt (`queue withdraw`). */
+	withdrawal?: { actor: string; reason: string; at: string };
 	timeline: Array<{ at: string; kind: string; detail?: string; count?: number }>;
 }
 
@@ -277,6 +292,8 @@ export interface DashboardState {
 		/** Part of unsettledTasks: provisional with a reported but unproven failure (reason execution_failure_reported_end_unproven; slot held). */
 		failureReportedTasks: number;
 		queuedTasks: number;
+		/** Part of queuedTasks: never-admitted queued tasks whose last selection found them unplaceable. */
+		unplaceableTasks: number;
 		succeededTasks: number;
 		failedTasks: number;
 		heldTasks: number;
@@ -751,6 +768,7 @@ function eventDetail(event: AuditEvent): string | undefined {
 }
 
 function projectTask(task: TaskState, events: AuditEvent[], resourceReturn: ResourceReturnStatus | undefined): DashboardTask {
+	const placement = placementView(task);
 	const stages: Array<string | null> = PIPELINE_STAGES.map(() => null);
 	let stageIndex = -1;
 	let selection: DashboardTask["selection"];
@@ -811,6 +829,20 @@ function projectTask(task: TaskState, events: AuditEvent[], resourceReturn: Reso
 		// An audit-only return refusal is not task progress: it never moves the task's last event.
 		lastEventAt: events.filter((event) => event.kind !== "resource_return_refused").at(-1)?.at,
 		selection,
+		...(placement
+			? {
+					placement: {
+						verdict: placement.verdict,
+						since: placement.since,
+						checkedAt: placement.checkedAt,
+						rejections: placement.rejections,
+						nodes: placement.nodes,
+						summary: placement.summary,
+						blocking: placement.blocking.map((row) => ({ nodeId: row.nodeId, reasons: row.reasons, structural: row.reasons.filter((reason) => reasonClass(reason) === "structural") })),
+					},
+				}
+			: {}),
+		...(task.withdrawal ? { withdrawal: { actor: task.withdrawal.actor, reason: task.withdrawal.reason, at: task.withdrawal.at } } : {}),
 		timeline,
 	};
 }
@@ -923,6 +955,7 @@ export function getDashboardState(
 			provisionalTasks: allTasks.filter((t) => provisional(t) && t.reason !== EXECUTION_FAILURE_REPORTED).length,
 			failureReportedTasks: allTasks.filter((t) => provisional(t) && t.reason === EXECUTION_FAILURE_REPORTED).length,
 			queuedTasks: count(["queued"]),
+			unplaceableTasks: allTasks.filter((t) => shownPlacement(t)?.verdict === "unplaceable").length,
 			succeededTasks: count(["succeeded"]),
 			failedTasks: count(TROUBLE),
 			heldTasks: allTasks.filter((t) => t.held).length,

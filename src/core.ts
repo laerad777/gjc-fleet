@@ -4,10 +4,12 @@ import { posix, win32 } from "node:path";
 import type {
 	Json,
 	NodeConfig,
+	NodeExclusion,
 	Observation,
 	Phase,
 	Selection,
 	TaskInput,
+	TaskPlacement,
 	TaskResult,
 	TaskState,
 	TaskSubject,
@@ -606,6 +608,224 @@ export function selectNode(
 		...(eligible[0] ? { nodeId: eligible[0].node.id } : {}),
 		exclusions,
 	};
+}
+/**
+ * THE classification of every node exclusion reason (selectNode, admission.ts resourceReasons, the
+ * node-health gate and the legacy capacity reasons of older audit rows). structural: only an operator
+ * configuration change (node registry, task pin/requirements) clears it; transient: it can clear by
+ * itself (measurement, load, health, readiness, invocation). Not listed: transient, so a new or unknown
+ * reason never declares a task unplaceable. test/queue-unplaceable.test.ts drives every producer and fails
+ * when a reason it emits is missing here.
+ */
+export const PLACEMENT_REASON_CLASSES: Readonly<Record<string, "transient" | "structural">> = {
+	// selectNode hard filters (registry and task requirements).
+	disabled: "structural",
+	repo_unavailable: "structural",
+	os_mismatch: "structural",
+	arch_mismatch: "structural",
+	model_unavailable: "structural",
+	model_profile_unavailable: "structural",
+	manual_node_mismatch: "structural",
+	draining: "transient",
+	unreachable: "transient",
+	sdk_not_ready: "transient",
+	model_not_ready: "transient",
+	// admission.ts measured headroom.
+	resources_unknown: "transient",
+	resources_stale: "transient",
+	cpu_busy: "transient",
+	memory_low: "transient",
+	workspace_disk_unknown: "transient",
+	disk_low: "transient",
+	// Legacy slot reasons (older audit rows only).
+	node_capacity: "transient",
+	global_capacity: "transient",
+	// Node-health gate (node_unstable plus the failing dimensions of node-health.ts).
+	node_unstable: "transient",
+	no_history: "transient",
+	consecutive_observations: "transient",
+	decision_probe_required: "transient",
+	node_health_unavailable: "transient",
+	reachable: "transient",
+	brokerSessionListOk: "transient",
+	resourceSampleOk: "transient",
+	// Placement preflight check codes (as "<stage>:<code>[+<code>]" with the node-health switch on).
+	probe_platform_mismatch: "structural",
+	repo_or_base_unavailable: "transient",
+	workspace_unavailable: "transient",
+	workspace_transport_unverified: "transient",
+	// Depends on the invocation's --local-node-id, not only on configuration.
+	workspace_transport_required: "transient",
+	coordinator_unavailable: "transient",
+	coordinator_tools_missing: "transient",
+	hard_ineligible_probe_skipped: "transient",
+	probe_deferred_node_busy: "transient",
+};
+/** Parameterised reasons: `<prefix><name>`. */
+export const PLACEMENT_REASON_PREFIXES: Readonly<Record<string, "transient" | "structural">> = {
+	"operation_unavailable:": "structural",
+	"unobserved:": "transient",
+};
+/** Preflight check stages: an excluded node's reason is `<stage>:<code>` with codes joined by `+`. */
+export const PREFLIGHT_STAGES = ["eligibility", "source", "workspace", "coordinator", "model", "resources"] as const;
+export function reasonClass(reason: string): "transient" | "structural" {
+	if (Object.hasOwn(PLACEMENT_REASON_CLASSES, reason)) return PLACEMENT_REASON_CLASSES[reason]!;
+	for (const [prefix, kind] of Object.entries(PLACEMENT_REASON_PREFIXES))
+		if (reason.startsWith(prefix) && reason.length > prefix.length) return kind;
+	const colon = reason.indexOf(":");
+	if (colon > 0 && (PREFLIGHT_STAGES as readonly string[]).includes(reason.slice(0, colon)))
+		return reason.slice(colon + 1).split("+").some((code) => code !== "" && reasonClass(code) === "structural") ? "structural" : "transient";
+	return "transient";
+}
+/** Bounds of a TaskPlacement record. */
+export const PLACEMENT_BLOCKING_LIMIT = 8;
+export const PLACEMENT_REASONS_LIMIT = 8;
+const PLACEMENT_TEXT_LIMIT = 160;
+function byText(a: string, b: string) {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+/** The structural part of one reason: the reason itself, a preflight composite reduced to its structural codes, or undefined. */
+function structuralPart(reason: string): string | undefined {
+	if (reasonClass(reason) !== "structural") return undefined;
+	const colon = reason.indexOf(":");
+	if (colon <= 0 || !(PREFLIGHT_STAGES as readonly string[]).includes(reason.slice(0, colon))) return reason;
+	return `${reason.slice(0, colon + 1)}${reason.slice(colon + 1).split("+").filter((code) => code !== "" && reasonClass(code) === "structural").sort(byText).join("+")}`;
+}
+/**
+ * The reasons of one node that decide the verdict: a structurally excluded node only by its structural
+ * reasons (its load, measurement or health cannot change the verdict), any other node by all of them.
+ */
+function decidingReasons(reasons: readonly string[]): string[] {
+	const structural = [...new Set(reasons.map(structuralPart).filter((reason): reason is string => reason !== undefined))].sort(byText);
+	return structural.length ? structural : [...reasons];
+}
+/**
+ * The verdict of a selection that found no node. A pinned task is unplaceable when its pinned node is
+ * structurally excluded, whatever the other nodes say; otherwise the task is unplaceable only when at
+ * least one node was excluded and every excluded node has a structural reason. No exclusion at all (an
+ * empty registry) is waiting.
+ */
+export function placementVerdict(input: TaskInput, exclusions: readonly NodeExclusion[]): Omit<TaskPlacement, "since" | "checkedAt" | "rejections"> {
+	const merged = new Map<string, Set<string>>();
+	for (const row of exclusions) {
+		const reasons = merged.get(row.nodeId) ?? new Set<string>();
+		for (const reason of row.reasons) reasons.add(reason);
+		merged.set(row.nodeId, reasons);
+	}
+	const rows = [...merged].map(([nodeId, reasons]) => {
+		const sorted = [...reasons].sort(byText);
+		return { nodeId, reasons: sorted, structural: sorted.filter((reason) => reasonClass(reason) === "structural").length };
+	});
+	const pinned = input.required.nodeId;
+	const pin = pinned === undefined ? undefined : rows.find((row) => row.nodeId === pinned);
+	const unplaceable = pin ? pin.structural > 0 : rows.length > 0 && rows.every((row) => row.structural > 0);
+	rows.sort((a, b) =>
+		Number(b.nodeId === pinned) - Number(a.nodeId === pinned) || a.structural - b.structural || a.reasons.length - b.reasons.length || byText(a.nodeId, b.nodeId));
+	return {
+		verdict: unplaceable ? "unplaceable" : "waiting",
+		// Keyed on what decides the verdict only, so a transient flip on a structurally excluded node is a repeat.
+		exclusionsDigest: digest([unplaceable ? "unplaceable" : "waiting", pinned ?? null, [...rows].sort((a, b) => byText(a.nodeId, b.nodeId)).map((row) => [row.nodeId, decidingReasons(row.reasons)])]),
+		nodes: rows.length,
+		blocking: rows.slice(0, PLACEMENT_BLOCKING_LIMIT).map((row) => ({
+			nodeId: row.nodeId.slice(0, PLACEMENT_TEXT_LIMIT),
+			reasons: row.reasons.slice(0, PLACEMENT_REASONS_LIMIT).map((reason) => reason.slice(0, PLACEMENT_TEXT_LIMIT)),
+		})),
+	};
+}
+/**
+ * The placement record after one more rejection. The same verdict-deciding reasons (exclusionsDigest) keep
+ * `since` and count the rejection (`repeat`: the caller appends no selection audit row) while `blocking`
+ * shows the latest full reasons; changed deciding reasons start a new record.
+ */
+export function placementRecord(previous: TaskPlacement | undefined, input: TaskInput, exclusions: readonly NodeExclusion[], at: string): { placement: TaskPlacement; repeat: boolean } {
+	const next = placementVerdict(input, exclusions);
+	if (
+		previous &&
+		previous.exclusionsDigest === next.exclusionsDigest &&
+		Number.isSafeInteger(previous.rejections) &&
+		previous.rejections >= 1 &&
+		typeof previous.since === "string"
+	)
+		return { placement: { ...next, since: previous.since, checkedAt: at, rejections: Math.min(previous.rejections + 1, Number.MAX_SAFE_INTEGER) }, repeat: true };
+	return { placement: { ...next, since: at, checkedAt: at, rejections: 1 }, repeat: false };
+}
+/** The record is shown only while the task is a never-admitted queued task (an older tree may leave a stale one). */
+export function shownPlacement(task: Pick<TaskState, "phase" | "attemptId" | "placement">): TaskPlacement | undefined {
+	return task.phase === "queued" && !task.attemptId && task.placement && Array.isArray(task.placement.blocking) ? task.placement : undefined;
+}
+/** One exclusion reason of one node in operator words (never the prompt). */
+export function reasonWords(nodeId: string, reason: string, input: TaskInput): string {
+	const required = input.required;
+	const words: Record<string, string> = {
+		repo_unavailable: `${nodeId} does not serve repository ${input.repoId}`,
+		manual_node_mismatch: `task is pinned to ${required.nodeId ?? "another node"}, not ${nodeId}`,
+		disabled: `${nodeId} is disabled`,
+		draining: `${nodeId} is draining`,
+		unreachable: `${nodeId} is registered unreachable`,
+		sdk_not_ready: `${nodeId} SDK is registered not ready`,
+		model_not_ready: `${nodeId} model is registered not ready`,
+		os_mismatch: `${nodeId} does not run the required OS ${required.os ?? ""}`.trimEnd(),
+		arch_mismatch: `${nodeId} does not have the required architecture ${required.arch ?? ""}`.trimEnd(),
+		model_unavailable: `${nodeId} does not offer model ${required.model ?? ""}`.trimEnd(),
+		model_profile_unavailable: `${nodeId} does not offer model profile ${required.modelProfile ?? ""}`.trimEnd(),
+		resources_unknown: `${nodeId} has no resource measurement`,
+		resources_stale: `${nodeId} resource measurement is stale`,
+		cpu_busy: `${nodeId} CPU is busy`,
+		memory_low: `${nodeId} has too little free memory`,
+		disk_low: `${nodeId} has too little free workspace disk`,
+		workspace_disk_unknown: `${nodeId} workspace disk is not measured`,
+		node_unstable: `${nodeId} is not stable (node health)`,
+	};
+	if (Object.hasOwn(words, reason)) return words[reason]!;
+	if (reason.startsWith("operation_unavailable:")) return `${nodeId} does not offer operation ${reason.slice("operation_unavailable:".length)}`;
+	return `${nodeId}: ${reason}`;
+}
+/**
+ * The record in operator words: the verdict and the blocking reasons of the pinned/closest node (only
+ * its structural reasons when unplaceable).
+ */
+export function placementSummary(input: TaskInput, placement: TaskPlacement): string {
+	const closest = placement.blocking[0];
+	if (!closest) return placement.verdict === "unplaceable" ? "unplaceable" : "waiting for capacity";
+	const reasons = placement.verdict === "unplaceable" ? closest.reasons.filter((reason) => reasonClass(reason) === "structural") : closest.reasons;
+	const more = placement.nodes > 1 && input.required.nodeId === undefined ? ` (and ${placement.nodes - 1} other node${placement.nodes > 2 ? "s" : ""})` : "";
+	const detail = reasons.map((reason) => reasonWords(closest.nodeId, reason, input)).join("; ") + more;
+	return placement.verdict === "unplaceable"
+		? `unplaceable: ${detail}; only an operator change clears this (fix the node or task, or queue withdraw)`
+		: `waiting for capacity: ${detail}`;
+}
+/** The shown record with its operator-words summary (tasks, show, queue reconsider, dashboard); undefined when not shown. */
+export function placementView(task: Pick<TaskState, "phase" | "attemptId" | "placement" | "input">): (TaskPlacement & { summary: string }) | undefined {
+	const placement = shownPlacement(task);
+	return placement ? { ...placement, summary: placementSummary(task.input, placement) } : undefined;
+}
+/**
+ * Queue reconsider candidates: never-admitted queued tasks in queue order, at most `limit`. Unplaceable
+ * tasks never take the slots of waiting ones: waiting tasks fill up to limit-1 slots (all `limit` when no
+ * task is unplaceable), and the rest re-checks unplaceable tasks least recently checked first, so each of
+ * them still recovers on its own once the operator fixes its cause. `skipped` names the tasks the pass would
+ * skip without a reservation attempt (their checkedAt never advances): they are never re-checked, so they
+ * cannot hold the re-check slots. Limit 1 with both kinds: the waiting task, so LIMIT 1 never re-checks an
+ * unplaceable task while any waiting task exists.
+ */
+export function reconsiderCandidates<T extends TaskState>(states: readonly T[], limit: number, skipped: (task: T) => boolean = () => false): T[] {
+	const queued = states.filter((task) => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held);
+	const unplaceable = queued.filter((task) => shownPlacement(task)?.verdict === "unplaceable");
+	if (!unplaceable.length) return queued.slice(0, limit);
+	const waiting = queued.filter((task) => shownPlacement(task)?.verdict !== "unplaceable");
+	const recheckable = unplaceable.filter((task) => !skipped(task));
+	const waitingSlots = Math.min(waiting.length, limit > 1 && recheckable.length ? limit - 1 : limit);
+	const checkedAt = (task: T) => {
+		const at = Date.parse(task.placement!.checkedAt);
+		return Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
+	};
+	const recheck = recheckable
+		.map((task, index) => ({ task, index }))
+		.sort((a, b) => checkedAt(a.task) - checkedAt(b.task) || a.index - b.index)
+		.slice(0, limit - waitingSlots)
+		.map(({ task }) => task);
+	const chosen = new Set([...waiting.slice(0, waitingSlots), ...recheck]);
+	return queued.filter((task) => chosen.has(task));
 }
 /**
  * The node fields a send of THIS task to its admission snapshot actually uses: its own repository

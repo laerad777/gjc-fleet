@@ -3,13 +3,16 @@ import { Database } from "bun:sqlite";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { canonicalJson } from "../src/core";
 
 // Differential of every pre-existing CLI command, task-dispose lane: the real CLI process of this tree and of the
 // production base this change applies to (FLEET_BASE_TREE: an extract of production main plus its test-only
 // commit), each on its own copy of the same database seeded by the BASE code (test/fixtures/cli-differential-seed.ts
 // of that tree) with 0, 1 and 2 tasks in every phase. Exit code, stdout and stderr must be identical, and so must
 // the logical database content each command leaves (normalised for the call time). The only allowed difference is
-// the help text, which may only gain lines (the new task dispose usage and the tasks --disposition flag).
+// the help text, which may only gain lines (the new task dispose usage and the tasks --disposition flag), and the
+// `placement` record of the queue-unplaceable lane: allowed only on never-admitted queued task rows (tasks.data) and
+// their CLI summaries (allowPlacement); everything else, including those rows without it, is compared byte for byte.
 // Not run: commands that contact a real node or service (start, poll, answer, ordinary, result, cancel, stop,
 // return*, submit, input, ui); queue reconsider runs with recorded stale samples, so it admits nothing.
 const root = resolve(import.meta.dir, "..");
@@ -68,6 +71,61 @@ async function cli(tree: string, base: { dir: string; db: string }, label: strin
 		return { exit, stdout: clean(stdout), stderr: clean(stderr), state: norm(swap(logical(db), work, "<WORK>")) };
 	} finally { hub?.close(); }
 }
+/** A task row or summary that may carry the placement record: a never-admitted queued task. */
+const neverAdmittedQueued = (task: any) => !!task && typeof task === "object" && task.phase === "queued" && !task.attemptId;
+/**
+ * The one allowed difference of the queue-unplaceable lane: `placement` removed from never-admitted queued task
+ * rows and their CLI summaries only, each re-encoded exactly as written (a row or output that does not round-trip
+ * fails the test instead of being normalised). `stripped` counts removals; `left` counts any placement field
+ * still present anywhere in a task row or summary afterwards (it must be none).
+ */
+function allowPlacement(run: { stdout: string; state: string }) {
+	let stripped = 0, left = 0;
+	const exact = (text: string, encode: (value: unknown) => string) => {
+		const value = JSON.parse(text);
+		expect(encode(value)).toBe(text);
+		return value;
+	};
+	/** true when `task` lost its placement here; counts any placement field left on it. */
+	const strip = (task: any) => {
+		const removed = neverAdmittedQueued(task) && Object.hasOwn(task, "placement");
+		if (removed) { delete task.placement; stripped++; }
+		if (task && typeof task === "object" && Object.hasOwn(task, "placement")) left++;
+		return removed;
+	};
+	let state = run.state;
+	const tables = JSON.parse(state) as [string, any[]][];
+	let rowsChanged = false;
+	for (const [name, rows] of tables)
+		if (name === "tasks") for (const row of rows) {
+			let task: any;
+			try { task = JSON.parse(row.data); } catch { continue; }
+			const text = row.data;
+			if (strip(task)) {
+				// Only a row written as canonical JSON (FleetStore.encodeTask of a queued task) is re-encoded.
+				exact(text, canonicalJson);
+				row.data = canonicalJson(task);
+				rowsChanged = true;
+			}
+		}
+	if (rowsChanged) {
+		exact(state, (value) => JSON.stringify(value));
+		state = JSON.stringify(tables);
+	}
+	let stdout = run.stdout;
+	const pretty = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+	let parsed: unknown;
+	try { parsed = JSON.parse(stdout); } catch { parsed = undefined; }
+	if (parsed !== null && typeof parsed === "object") {
+		let changed = false;
+		for (const task of Array.isArray(parsed) ? parsed : [parsed]) changed = strip(task) || changed;
+		if (changed) {
+			exact(stdout, pretty);
+			stdout = pretty(parsed);
+		}
+	}
+	return { ...run, stdout, state, stripped, left };
+}
 function cases(ids: Record<string, string>, perPhase: number): string[][] {
 	const keys = (phase: string) => Array.from({ length: Math.min(perPhase, 2) }, (_, i) => `${phase}-${i}`);
 	const read: string[][] = [
@@ -98,10 +156,20 @@ for (const perPhase of [0, 1, 2])
 	test.skipIf(!baseTree)(`every existing command, ${perPhase} task(s) per phase: exit, stdout, stderr and resulting database equal the production base`, async () => {
 		const base = seed(perPhase);
 		const list = cases(base.ids, perPhase);
+		let placements = 0;
 		for (const args of list) {
-			const [old, now] = await Promise.all([cli(baseTree!, base, "base", args), cli(root, base, "patched", args)]);
+			const [rawOld, rawNow] = await Promise.all([cli(baseTree!, base, "base", args), cli(root, base, "patched", args)]);
+			const { stripped: oldStripped, left: oldLeft, ...old } = allowPlacement(rawOld);
+			const { stripped, left, ...now } = allowPlacement(rawNow);
+			// The base never writes or prints the field; this tree only on never-admitted queued rows and summaries.
+			expect({ args, oldStripped, oldLeft, left }).toEqual({ args, oldStripped: 0, oldLeft: 0, left: 0 });
+			if (stripped) expect(args.at(-1)).toBe("reconsider");
+			placements += stripped;
 			expect({ args, ...now }).toEqual({ args, ...old });
 		}
+		// Positive: with queued tasks, queue reconsider records and prints the placement of each queued task it rejects.
+		if (perPhase) expect(placements).toBeGreaterThanOrEqual(2 * Math.min(perPhase, 2));
+		else expect(placements).toBe(0);
 	}, 600_000);
 
 test.skipIf(!baseTree)("help: the base help text plus only the new task dispose and tasks --disposition lines", async () => {

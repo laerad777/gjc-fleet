@@ -7,7 +7,7 @@ import { DISPOSITION_KINDS, operatorRunPayload, type FleetStore } from "./store"
 import type { ResourceSample } from "./admission";
 import { submitPlacement } from "./index";
 import type { HealthOutcome, NodeHealthAccess } from "./node-health-gate";
-import { digest, executionOutcome, FleetError } from "./core";
+import { digest, executionOutcome, FleetError, placementView } from "./core";
 import { collectedTaskIds } from "./work-unit";
 
 /**
@@ -144,8 +144,12 @@ export function compactTask(store: FleetStore, task: TaskState, now = Date.now()
 	// A disposed task gets one extra column, and a task flagged stalled or finished_unobserved one more (last);
 	// every other row is unchanged.
 	const marker = progressMarker(task, now);
+	// A never-admitted queued task with a placement record gets one extra column: waiting="..." or unplaceable="...".
+	const placement = placementView(task);
 	return [task.id.slice(0, 12), task.phase, task.nodeId ?? "-", JSON.stringify(task.input.key), age,
-		executionOutcome(task) ?? "-", ...(task.disposition ? [dispositionMarker(task.disposition)] : []), ...(marker ? [marker] : [])].join("\t");
+		executionOutcome(task) ?? "-", ...(task.disposition ? [dispositionMarker(task.disposition)] : []),
+		...(task.withdrawal ? ["withdrawn(operator,never-started)"] : []),
+		...(placement ? [`${placement.verdict}=${JSON.stringify(placement.summary)}`] : []), ...(marker ? [marker] : [])].join("\t");
 }
 /** Compact marker of a disposition: always says it is an operator record, never verification. */
 export function dispositionMarker(disposition: TaskDisposition): string {

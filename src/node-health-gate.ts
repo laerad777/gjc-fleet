@@ -1,6 +1,6 @@
 import type { NodeConfig, TaskInput, TaskRecord } from "./contracts";
 import { DEFAULT_ADMISSION_POLICY, type AdmissionPolicy, type ResourceSample } from "./admission";
-import { digest, FleetError, selectNode, subjectNodeId, validateNode } from "./core";
+import { digest, FleetError, reconsiderCandidates, selectNode, subjectNodeId, validateNode } from "./core";
 import { BOOTSTRAP_PROBE_ALLOWANCE_MS, bootstrapPlan, goodObservation, type HealthDecision, type HealthObservation, type NodeHealthHistory, type RecordResult } from "./node-health";
 import { coordinatorProbe, preflightPlacement, type PlacementReport, type PlacementStore, type PreflightOptions, type ReservationResources } from "./placement-preflight";
 import { brokerSessionListObservable, probeBrokerSessionList, sshSerialized } from "./dashboard";
@@ -340,7 +340,7 @@ export async function reconsiderEnforced(fleet: Fleet, sample: () => Promise<Rea
 	if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("queue_limit_1_to_100");
 	const timeoutMs = validTimeout(options.timeoutMs ?? 10_000);
 	const store = fleet.store;
-	const candidates = store.taskStates().filter(task => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held).slice(0, limit);
+	const candidates = reconsiderCandidates(store.taskStates(), limit, (task) => isRoleTask(task) && workUnitState(store) !== "on");
 	const results = [];
 	for (const candidate of candidates) {
 		// Same rule as the ungated pass: a role task while the work-unit switch is not on stays queued and is reported.

@@ -2,7 +2,7 @@ export { FleetStore } from "./store";
 import { Fleet } from "./fleet";
 import type { TaskInput } from "./contracts";
 import type { AdmissionPolicy, ResourceSample } from "./admission";
-import { digest, FleetError } from "./core";
+import { digest, FleetError, reconsiderCandidates } from "./core";
 import { preflightPlacement, type PreflightOptions } from "./placement-preflight";
 import { reconsiderEnforced, submitEnforced } from "./node-health-gate";
 import { inputOptions, isRoleTask, workUnitState } from "./work-unit";
@@ -53,7 +53,9 @@ export async function reconsiderQueue(
 	if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("queue_limit_1_to_100");
 	const store = fleet.store;
 	// Metadata only (M2): a damaged or large result of another task never stops or slows admission.
-	const candidates = store.taskStates().filter(task => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held).slice(0, limit);
+	// Unplaceable tasks never take the slots of waiting ones but are still re-checked (core.reconsiderCandidates);
+	// the ones this pass skips below are never re-checked, so they cannot hold the re-check slots.
+	const candidates = reconsiderCandidates(store.taskStates(), limit, (task) => isRoleTask(task) && workUnitState(store) !== "on");
 	const results = [];
 	for (const candidate of candidates) {
 		// A role task while the work-unit switch is not on stays queued and is reported; it never blocks the pass.
