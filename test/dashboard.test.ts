@@ -334,3 +334,18 @@ test("a resource stream that keeps sampling is not killed", async () => {
 		streams.stop();
 	}
 });
+
+test("eventsByTask returns for every task exactly what events(taskId) returns (one grouped read for the dashboard)", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-dash-events-"));
+	const store = new FleetStore(join(dir, "fleet.sqlite"));
+	const input = (key: string) => ({ schemaVersion: 1, key, caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} }) as any;
+	const ids = ["one", "two", "three"].map((key) => store.submit(input(key)).id);
+	const grouped = store.eventsByTask();
+	for (const id of ids) {
+		expect(store.events(id).length).toBeGreaterThan(0);
+		expect(grouped.get(id)).toEqual(store.events(id));
+	}
+	expect([...grouped.keys()].sort()).toEqual([...ids].sort());
+	store.close();
+	await rm(dir, { recursive: true, force: true });
+});

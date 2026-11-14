@@ -4555,6 +4555,26 @@ export class FleetStore {
 			}));
 	}
 	/**
+	 * Every task's events in one read, grouped by task and ordered by sequence: the same rows and shape as
+	 * `events(taskId)` for each task. For callers that need the events of ALL tasks (the dashboard snapshot):
+	 * `audit` has no task_id index, so one `events()` call per task is one full table scan per task.
+	 */
+	eventsByTask(): Map<string, AuditEvent[]> {
+		const grouped = new Map<string, AuditEvent[]>();
+		const rows = this.db
+			.query<{ sequence: number; task_id: string; kind: string; at: string; data: string }, []>(
+				"SELECT sequence, task_id, kind, at, data FROM audit WHERE task_id IS NOT NULL ORDER BY sequence",
+			)
+			.all();
+		for (const row of rows) {
+			const event: AuditEvent = { sequence: row.sequence, taskId: row.task_id, kind: row.kind, at: row.at, data: JSON.parse(row.data) };
+			const list = grouped.get(row.task_id);
+			if (list) list.push(event);
+			else grouped.set(row.task_id, [event]);
+		}
+		return grouped;
+	}
+	/**
 	 * Consistent local snapshot of the whole database (every table: tasks,
 	 * operations, audit, nodes, resource-return leases and node blocks, the
 	 * result switch and fence) plus, when the snapshot has externalised

@@ -796,7 +796,9 @@ export function getDashboardState(
 	const gating = health && store.nodeHealthGating().enabled ? gatingView(store) : undefined;
 	const allTasks = store.taskStates();
 	const allNodes = store.nodes();
-	const projected = allTasks.map((task) => projectTask(task, store.events(task.id), store.resourceReturnStatus(task.id)));
+	// One grouped audit read for all tasks (audit has no task_id index: a per-task read is a full scan each).
+	const events = store.eventsByTask();
+	const projected = allTasks.map((task) => projectTask(task, events.get(task.id) ?? [], store.resourceReturnStatus(task.id)));
 	projected.sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""));
 	const visible = projected.filter((task) => task.phase !== "archived");
 	const archived = projected.filter((task) => task.phase === "archived");
