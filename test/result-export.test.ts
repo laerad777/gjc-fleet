@@ -375,12 +375,21 @@ test("review 17aa5da6 F1: a DEST that appears after the last check refuses EXPOR
 	expect([loser?.name, loser?.code]).toEqual(["FleetError", "EXPORT_DEST_EXISTS"]);
 	expect(loser!.message).not.toContain("staging-");
 	expect(await readFile(join(taken, "RESULT.md"), "utf8")).toBe("winner");
-	// A file at DEST is never replaced either.
-	const file = join(dir, "file");
-	writeFileSync(file, "other");
-	const overFile = refusal(file);
-	expect([overFile?.name, overFile?.code]).toEqual(["FleetError", "EXPORT_DEST_EXISTS"]);
-	expect(await readFile(file, "utf8")).toBe("other");
+	// POSIX: a file at DEST is never replaced either. (Windows rename replaces a file with the directory: the documented limit.)
+	if (process.platform !== "win32") {
+		const file = join(dir, "file");
+		writeFileSync(file, "other");
+		const overFile = refusal(file);
+		expect([overFile?.name, overFile?.code]).toEqual(["FleetError", "EXPORT_DEST_EXISTS"]);
+		expect(await readFile(file, "utf8")).toBe("other");
+	} else {
+		// Windows: a directory at DEST is never replaced, even an empty one.
+		const empty = join(dir, "empty");
+		mkdirSync(empty);
+		const overEmpty = refusal(empty);
+		expect([overEmpty?.name, overEmpty?.code]).toEqual(["FleetError", "EXPORT_DEST_EXISTS"]);
+		expect(readdirSync(empty)).toEqual([]);
+	}
 	// A free DEST is published; a failure that is not "DEST exists" (missing parent) stays the original error.
 	expect(refusal(join(dir, "free"))).toBeUndefined();
 	expect(await readFile(join(dir, "free", "RESULT.md"), "utf8")).toBe("final");

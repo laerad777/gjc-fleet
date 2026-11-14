@@ -73,8 +73,9 @@ function patterns(values: string[] | undefined, flag: string): string[] {
 /**
  * Move the finished staging directory to DEST. A rename refused because something appeared at DEST after the last
  * check (a concurrent export of the same DEST, or any other writer) is the EXPORT_DEST_EXISTS refusal, never a raw
- * OS error carrying the staging path. Known limit (POSIX rename semantics): an EMPTY directory created at DEST in
- * that window is replaced by the export; a file or a non-empty directory is not.
+ * OS error carrying the staging path. Known limits, both only for something created at DEST after the caller's last
+ * absent() check (rename has no no-replace form here): on POSIX an EMPTY directory is replaced by the export (a file
+ * or a non-empty directory is not); on Windows a FILE is replaced by the export (a directory, empty or not, is not).
  */
 export function publishStaging(staging: string, dest: string): void {
 	try {

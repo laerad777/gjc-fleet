@@ -224,6 +224,8 @@ state-converting store method and none writes `tasks.data`. The codes it throws 
   collection inside `Fleet.result` keeps its own rows).
   - R: `absent` (ENOENT only) and the DEST parent probe (ENOENT/ENOTDIR only: `EXPORT_DEST_PARENT`); every other
     error is rethrown.
+  - R: `publishStaging`: a failed final rename is reclassified as `EXPORT_DEST_EXISTS` only when DEST now exists;
+    otherwise the original error is rethrown. No row is written.
   - R: staging cleanup, then rethrow: the private staging directory is removed and the error propagates unchanged.
   - N: `exportCommand` prints a `FleetError` as one stdout JSON line `{ok:false,taskId,code,error}` (exit 1) and
     rethrows every other error to the top-level stderr line.
