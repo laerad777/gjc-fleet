@@ -263,6 +263,18 @@ SDK 원 tuple close는 fresh list 없이 지원되지만 check/dispatch가 별�
 
 기존 역할 없는 작업은 `deliverable TASK_ID --legacy-report PATH --sha256 HEX --role review|report --actor NAME --reason TEXT`로 작업 하나씩 운영자 분류할 수 있습니다(PATH는 루트 `report-<uuid>.md` 또는 `fleet-review/report.md`이고 manifest의 유일한 항목, OS 사용자·호스트 기록, 별도 집계 `reportsClassified`, "운영자 분류 · 보고서 · 검증 아님"). sha 바인딩은 바이트 동일성만 증명하며 누가 보고서를 읽었다는 뜻이 아닙니다. `workunits disable --reason TEXT`는 아직 시작하지 않은 역할 작업이 있으면 거절합니다. rollback 전에도 같은 확인(그 작업 취소)이 필요합니다. 기록은 남고 꺼진 동안 화면에는 나오지 않습니다. 표만 있고 행이 없으면 inconsistent로 역할 제출과 기록을 거절하지만 조회는 됩니다.
 
+### 결과 파일 내보내기 (`export`)
+
+```sh
+bun src/cli.ts --db .local/fleet.sqlite export TASK_ID /absolute/NEW_DIR [--include GLOB]... [--require GLOB]...
+```
+
+- 작업의 **하나뿐인 수집 결과**에서 파일을 꺼내 새 디렉터리 `NEW_DIR`에 쓰고 `fleet-export.json`(작업·attempt·노드·repoId·baseCommit·outputHead, `manifestDigest`, `manifestStatus`(수집된 manifest의 상태이며 이후의 작업 검증 상태가 아님), 파일별 경로·바이트 수·SHA-256)을 함께 남깁니다. `manifestDigest`는 `tasks`/`show`가 보여 주는 저장 결과 digest와 같습니다.
+- 저장된 결과가 있으면 노드에 연결하지 않습니다(노드가 꺼져 있어도, 작업공간이 바뀌거나 사라져도 같은 바이트). 없으면 먼저 일반 `result TASK_ID` 수집을 한 번 수행하므로 그 거절(`RESULT_NOT_READY`: 권위 있는 실행 종료 전, `ARCHIVED_TASK` 등)을 그대로 따릅니다. 영수증 없는 원래 검증기의 `TEST_UNKNOWN`과 노드 쪽 거절은 `result`와 같이 code 없는 stderr JSON으로 나옵니다. 그래서 레인이 아직 쓰는 중인 사본은 내보낼 수 없고, 같은 작업의 모든 export는 같은 바이트입니다. 처분(`task dispose`)된 작업은 `result`와 같이 저장 결과가 있어도 `ARCHIVED_TASK`로 거절합니다.
+- `--include`(없으면 모든 파일)와 `--require`는 수집 경로에 대한 Bun.Glob 패턴입니다(`*`는 `/`를 넘지 않음, `review/**`는 하위 전체). `!`로 시작하는 패턴(부정)은 `INVALID_INPUT`으로 거절합니다. `--require` 패턴마다 파일이 하나 이상 맞아야 하며 맞는 파일은 항상 내보냅니다. 삭제된 경로는 내보내지 않습니다.
+- 거절은 stdout 한 줄 JSON `{ok:false, taskId, code, error}`와 종료 1입니다: `EXPORT_DEST_EXISTS`(대상이 이미 있음: 수집 전 확인, 그리고 내보내는 동안 같은 대상에 다른 export 등이 먼저 쓴 경우. 단 POSIX에서는 그 사이에 만들어진 **빈** 디렉터리는 rename 규칙상 이 export로 교체됩니다), `EXPORT_DEST_PARENT`, `TASK_NOT_FOUND`, `EXPORT_REQUIRED_MISSING`(맞지 않은 패턴 목록), `EXPORT_PATH_CONFLICT`(수집 파일이 `fleet-export.json` 경로를 씀), `EXPORT_WRITE_MISMATCH`, 그리고 code가 있는 수집 거절(`RESULT_NOT_READY`, `ARCHIVED_TASK` 등). 전송 실패 등 그 밖의 오류는 stderr JSON입니다. 어떤 실패에서도 `NEW_DIR`은 만들어지지 않습니다: 같은 부모 아래 비공개(0700/0600) 임시 디렉터리에 쓰고 다시 읽어 SHA-256을 확인한 뒤에만 이름을 바꿉니다.
+- DB에는 수집이 필요할 때의 일반 결과 저장 외에 아무것도 쓰지 않습니다. `--read-only`에서는 거절됩니다. **검증도 성공도 아닙니다**: phase·verified는 그대로입니다. 바이트 검사로 작업을 닫으려면 `fleet-export.json`의 SHA-256으로 `result TASK_ID ARGV.json`을 실행합니다(저장된 수집 결과와 같은 바이트이므로 이른 사본 때문에 실패할 수 없습니다). 그렇지 않으면 `task dispose`로 기록합니다.
+
 ## 선택한 변경과 정확한 객체 전송
 
 `input preview`는 명시한 파일만 현재 커밋과 비교해 생성·수정·삭제·실행 모드·바이너리 바이트를 묶습니다. `includeObjects:true`이면 정확한 커밋과 현재 tree/blob만 포함하고 부모 이력·다른 커밋·선택하지 않은 dirty 파일은 보내지 않습니다. 파일 1024개, 전송 및 실제 펼쳐지는 입력은 최대 16MiB로 제한하며, 경로 혼동·비밀 파일·symlink·gitlink·무결성 실패는 거절합니다.

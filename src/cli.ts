@@ -41,6 +41,13 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   answer TASK_ID ANSWER.json    exact fresh workflow binding, never auto-approve
   ordinary TASK_ID              retained ordinary candidates, NOT answer authority
   result TASK_ID [ARGV.json]     retrieve bound bytes; optionally run explicit test
+  export TASK_ID DEST [--include GLOB]... [--require GLOB]...
+                                copy files of the task's ONE collected result (stored: no node contact; else
+                                the normal result collection, settled tasks only) into the new directory
+                                DEST with fleet-export.json (SHA-256s, manifestDigest). --require: refused
+                                (EXPORT_REQUIRED_MISSING) unless each pattern matches. DEST is never created
+                                on a refusal; when no result is stored the normal collection runs and is
+                                saved first, as result does. Never verification or success
   events TASK_ID                task-bound audit facts
   observability                 coherent local gauges, safe logs and coverage (not remote live)
   backup NEW_DESTINATION        consistent DB + NEW_DESTINATION.results; restore both together
@@ -593,6 +600,10 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		}
 		const { Fleet } = await import("./fleet");
 		const fleet = new Fleet(store, { localNodeId, progress });
+		if (command === "export") {
+			const { exportCommand } = await import("./result-export");
+			return await exportCommand(fleet, args);
+		}
 		if (command === "daemon") {
 			if (first !== "run") throw new Error("usage_daemon_run_or_status");
 			if (resourcesFile) throw new Error("daemon_requires_fresh_measurement");

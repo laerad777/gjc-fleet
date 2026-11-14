@@ -220,6 +220,13 @@ state-converting store method and none writes `tasks.data`. The codes it throws 
   - N: `deliverableCommand` prints a `DeliverableUnavailable` as `outcome: "unavailable"` (exit 1) and rethrows
     every other error. Nothing is written or converted: `recordDeliverable` wrote no record and the task is
     unchanged, so there is no row to carry a diagnostic; the outcome is unknown, never a rejection or a success.
+- **result-export.ts** (`export TASK_ID DEST`): nothing is converted and no row is written by these sites (a
+  collection inside `Fleet.result` keeps its own rows).
+  - R: `absent` (ENOENT only) and the DEST parent probe (ENOENT/ENOTDIR only: `EXPORT_DEST_PARENT`); every other
+    error is rethrown.
+  - R: staging cleanup, then rethrow: the private staging directory is removed and the error propagates unchanged.
+  - N: `exportCommand` prints a `FleetError` as one stdout JSON line `{ok:false,taskId,code,error}` (exit 1) and
+    rethrows every other error to the top-level stderr line.
 - **store.ts**:
   - R: DB path/create, migration rollback, open failure, reserve timing, backup checks.
   - N: telemetry (clock, durations, rollback, refused-audit write, enqueue origin, backup fd close).
