@@ -349,3 +349,20 @@ test("eventsByTask returns for every task exactly what events(taskId) returns (o
 	store.close();
 	await rm(dir, { recursive: true, force: true });
 });
+
+test("bulk reads used by the dashboard equal the per-task reads: resourceReturnStatuses(states) and heldCharges(states)", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-dash-bulk-"));
+	const store = new FleetStore(join(dir, "fleet.sqlite"));
+	store.putNode(node("A", dir));
+	const active = activeOn(store, "A", "bulk-held");
+	const input = (key: string) => ({ schemaVersion: 1, key, caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} }) as any;
+	store.submit(input("bulk-queued"));
+	const states = store.taskStates();
+	const bulk = store.resourceReturnStatuses(states);
+	for (const task of states) expect(bulk.get(task.id)).toEqual(store.resourceReturnStatus(task.id));
+	expect([...store.heldCharges(states)]).toEqual([...store.heldCharges()]);
+	expect(store.heldCharges(states).get("A")?.length).toBe(1);
+	expect(active).toBeDefined();
+	store.close();
+	await rm(dir, { recursive: true, force: true });
+});

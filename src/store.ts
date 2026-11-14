@@ -1871,7 +1871,7 @@ export class FleetStore {
 		});
 	}
 	/** Held tasks per node with their latest reservation time and whether a session exists yet. */
-	heldCharges(): Map<string, HeldCharge[]> {
+	heldCharges(states: readonly TaskState[] = this.taskStates()): Map<string, HeldCharge[]> {
 		const out = new Map<string, HeldCharge[]>();
 		const reservedAt = new Map(
 			this.db
@@ -1880,7 +1880,7 @@ export class FleetStore {
 				.map((row) => [row.task_id, Date.parse(row.at)] as const)
 				.filter(([, at]) => Number.isFinite(at)),
 		);
-		for (const task of this.taskStates()) {
+		for (const task of states) {
 			if (!task.held || !task.nodeId) continue;
 			const list = out.get(task.nodeId) ?? [];
 			// A missing or unparsable time counts as "after the sample" so it is always charged.
@@ -2431,10 +2431,36 @@ export class FleetStore {
 	resourceReturnStatus(taskId: string): ResourceReturnStatus | undefined {
 		const confirmed = this.getOperation(taskId, "resource-return-confirmed");
 		const released = this.getOperation(taskId, "resource-return-override");
+		return this.returnStatus(confirmed, released, () => this.taskState(taskId)?.nodeId ?? null);
+	}
+	/**
+	 * `resourceReturnStatus` for many tasks from task states the caller already holds: one read of the two
+	 * operation kinds instead of two task-row reads per task. Same value per task as `resourceReturnStatus(id)`.
+	 */
+	resourceReturnStatuses(states: readonly Pick<TaskState, "id" | "attemptId" | "nodeId">[]): Map<string, ResourceReturnStatus> {
+		const byAttempt = new Map<string, { confirmed?: OperationIntent; released?: OperationIntent }>();
+		const rows = this.db
+			.query<{ attempt_id: string; kind: string; data: string }, []>("SELECT attempt_id, kind, data FROM operations WHERE kind IN ('resource-return-confirmed','resource-return-override')")
+			.all();
+		for (const row of rows) {
+			const entry = byAttempt.get(row.attempt_id) ?? {};
+			if (row.kind === "resource-return-confirmed") entry.confirmed = JSON.parse(row.data);
+			else entry.released = JSON.parse(row.data);
+			byAttempt.set(row.attempt_id, entry);
+		}
+		const out = new Map<string, ResourceReturnStatus>();
+		for (const task of states) {
+			const entry = task.attemptId ? byAttempt.get(task.attemptId) : undefined;
+			const status = entry ? this.returnStatus(entry.confirmed, entry.released, () => task.nodeId ?? null) : undefined;
+			if (status) out.set(task.id, status);
+		}
+		return out;
+	}
+	private returnStatus(confirmed: OperationIntent | undefined, released: OperationIntent | undefined, nodeId: () => string | null): ResourceReturnStatus | undefined {
 		if (confirmed) return { state: "returned", observedGone: true, observed: String((confirmed.payload as any)?.observed), afterOperatorRelease: Boolean(released) };
 		if (!released) return undefined;
 		const p = released.payload as any;
-		return { state: "released_by_operator_unconfirmed", observedGone: false, possiblyRunningOnNode: true, statement: OPERATOR_RELEASE_STATEMENT, operator: String(p.operator), reason: String(p.reason), nodeId: p.nodeId ?? this.taskState(taskId)?.nodeId ?? null, sessionId: p.sessionId ?? null, at: p.at ?? null };
+		return { state: "released_by_operator_unconfirmed", observedGone: false, possiblyRunningOnNode: true, statement: OPERATOR_RELEASE_STATEMENT, operator: String(p.operator), reason: String(p.reason), nodeId: p.nodeId ?? nodeId(), sessionId: p.sessionId ?? null, at: p.at ?? null };
 	}
 	getOperation(taskId: string, kind: string): OperationIntent | undefined {
 		text(kind);

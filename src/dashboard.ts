@@ -798,7 +798,8 @@ export function getDashboardState(
 	const allNodes = store.nodes();
 	// One grouped audit read for all tasks (audit has no task_id index: a per-task read is a full scan each).
 	const events = store.eventsByTask();
-	const projected = allTasks.map((task) => projectTask(task, events.get(task.id) ?? [], store.resourceReturnStatus(task.id)));
+	const returns = store.resourceReturnStatuses(allTasks);
+	const projected = allTasks.map((task) => projectTask(task, events.get(task.id) ?? [], returns.get(task.id)));
 	projected.sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""));
 	const visible = projected.filter((task) => task.phase !== "archived");
 	const archived = projected.filter((task) => task.phase === "archived");
@@ -808,7 +809,7 @@ export function getDashboardState(
 
 	// Same rule the CLI applies at submit time, evaluated on the live stream sample.
 	const now = Date.now();
-	const held = resources ? store.heldCharges() : new Map<string, HeldCharge[]>();
+	const held = resources ? store.heldCharges(allTasks) : new Map<string, HeldCharge[]>();
 	const admissionView = (n: (typeof allNodes)[number]) => {
 		if (!resources) return null;
 		const latest = resources(n.id);
