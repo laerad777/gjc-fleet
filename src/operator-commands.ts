@@ -1,8 +1,8 @@
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
-import type { TaskInput, TaskRecord, TaskState, Phase, OperationIntent, OperationLease } from "./contracts";
+import type { DispositionKind, TaskDisposition, TaskInput, TaskRecord, TaskState, Phase, OperationIntent, OperationLease } from "./contracts";
 import type { Fleet } from "./fleet";
-import { operatorRunPayload, type FleetStore } from "./store";
+import { DISPOSITION_KINDS, operatorRunPayload, type FleetStore } from "./store";
 import type { ResourceSample } from "./admission";
 import { submitPlacement } from "./index";
 import type { HealthOutcome, NodeHealthAccess } from "./node-health-gate";
@@ -80,7 +80,7 @@ export function taskExit(task: TaskState): number {
 	return task.result?.executionTerminal && task.result.status === "failed" ? operatorExit.failed : operatorExit.ok;
 }
 
-export interface TaskFilters { phases?: Phase[]; node?: string; keyPrefix?: string; since?: number; compact: boolean }
+export interface TaskFilters { phases?: Phase[]; node?: string; keyPrefix?: string; since?: number; dispositions?: DispositionKind[]; compact: boolean }
 const sinceIso = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d{1,3})?(?:Z|[+-](\d\d):(\d\d))$/;
 function parseSince(value: string): number {
 	const m = sinceIso.exec(value);
@@ -101,7 +101,7 @@ export function parseTaskFilters(args: string[]): TaskFilters {
 		if (seen.has(flag)) throw new Error("duplicate_tasks_filter");
 		seen.add(flag);
 		if (flag === "--compact") { filters.compact = true; continue; }
-		if (!["--phase", "--node", "--key-prefix", "--since"].includes(flag)) throw new Error("unknown_tasks_filter");
+		if (!["--phase", "--node", "--key-prefix", "--since", "--disposition"].includes(flag)) throw new Error("unknown_tasks_filter");
 		// A value-taking flag always consumes the next argument, so values may start with "--".
 		const value = args[++i];
 		if (!value) throw new Error("tasks_filter_value_required");
@@ -109,6 +109,10 @@ export function parseTaskFilters(args: string[]): TaskFilters {
 			const values = value.split(",");
 			if (values.some(p => !phases.includes(p as Phase))) throw new Error("invalid_task_phase");
 			filters.phases = values as Phase[];
+		} else if (flag === "--disposition") {
+			const values = value.split(",");
+			if (values.some(k => !DISPOSITION_KINDS.includes(k as DispositionKind))) throw new Error("invalid_task_disposition");
+			filters.dispositions = values as DispositionKind[];
 		} else if (flag === "--node") filters.node = value;
 		else if (flag === "--key-prefix") filters.keyPrefix = value;
 		else filters.since = parseSince(value);
@@ -127,14 +131,21 @@ export function filterTaskStates<T extends TaskState>(store: FleetStore, tasks: 
 	return tasks.filter(task => (!filters.phases || filters.phases.includes(task.phase)) &&
 		(!filters.node || task.nodeId === filters.node) &&
 		(filters.keyPrefix === undefined || task.input.key.startsWith(filters.keyPrefix)) &&
+		(!filters.dispositions || (task.disposition !== undefined && filters.dispositions.includes(task.disposition.kind))) &&
 		(filters.since === undefined || (submittedAt(store, task.id) ?? -Infinity) >= filters.since));
 }
 export function compactTask(store: FleetStore, task: TaskState, now = Date.now()): string {
 	const at = submittedAt(store, task.id);
 	const age = at === undefined ? "?" : `${Math.max(0, Math.floor((now - at) / 1000))}s`;
 	// Escape control characters and whitespace in operator-supplied keys; never print prompts.
+	// A disposed task gets one extra column; every other row is unchanged.
 	return [task.id.slice(0, 12), task.phase, task.nodeId ?? "-", JSON.stringify(task.input.key), age,
-		executionOutcome(task) ?? "-"].join("\t");
+		executionOutcome(task) ?? "-", ...(task.disposition ? [dispositionMarker(task.disposition)] : [])].join("\t");
+}
+/** Compact marker of a disposition: always says it is an operator record, never verification. */
+export function dispositionMarker(disposition: TaskDisposition): string {
+	const detail = disposition.kind === "deployed" ? `:${disposition.commit}` : disposition.kind === "review-recorded" ? `:${disposition.verdict}` : disposition.kind === "superseded" ? `:by=${disposition.supersededBy!.slice(0, 12)}` : "";
+	return `disposed=${disposition.kind}${detail}(operator-record,not-verified)`;
 }
 
 export interface RunOptions {

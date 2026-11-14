@@ -81,7 +81,7 @@ Kinds:
 
 | site | event | source/phase |
 |---|---|---|
-| every `Store.transaction` refusal (incl. unblock, override, claimResourceReturnClose, archive, operator run, reservation, and a store error inside any transaction) | refused | Store.transaction/record |
+| every `Store.transaction` refusal (incl. unblock, override, claimResourceReturnClose, archive, dispose (its pre-observation check and its write, action `dispose`), operator run, reservation, and a store error inside any transaction) | refused | Store.transaction/record |
 
 ### store.ts / result-store.ts: result store (driven in `test/result-store-diagnostic.test.ts`)
 
@@ -154,7 +154,8 @@ state-converting store method and none writes `tasks.data`. The codes it throws 
   - R: none.
 - **dashboard.ts** (18 catches) and **onboarding.ts** (10): N. These are read-only probes, child-process cleanup, readiness report codes, enrollment rollback with rethrow, and CLI stderr. They hold no task state.
 - **fleet.ts**:
-  - R: archive session query.
+  - R: archive session query (`Fleet.archiveObservation`, shared by `archive` and `dispose`).
+  - N: `disposeBatch` per-item catch: report only. A refusal made inside a `Store.transaction` (`checkDisposition`, `dispose`) was already recorded as its `refused` row. The Fleet-side refusals of `Fleet.dispose` (`TASK_NOT_FOUND`, `DISPOSE_INPUT`, the `ARCHIVE_NODE` registry checks, and `ARCHIVE_TRANSPORT` / `ARCHIVE_OUTPUT_LIMIT` / `ARCHIVE_QUERY` from `archiveObservation`) are thrown outside any transaction and are not recorded, exactly as for `task archive`. A non-Fleet error (for example an unparsable node listing) converts nothing, is not recorded, and is reported by class only.
   - G: `diagnose`, `claimed` guards.
   - R: connect close-then-rethrow, close-step labelling, inspect timing.
   - N: read-only late-receipt check.
@@ -283,3 +284,12 @@ No catch site, event kind, source, phase, error class or code was added, moved o
   node's transport limit (`nodeRpcTimeoutMs`). Its bound (1..600000) is unchanged; the observation limit never exceeds 600000.
 - A request refused because a request with a different limit is pending on the same connection is recorded with the
   existing `transport:too_many_requests` code (certainty `before_send`: nothing was written).
+
+## Change in the task-dispose lane
+
+- `task dispose` (`Fleet.dispose`, `Fleet.disposeBatch`, `FleetStore.checkDisposition`, `FleetStore.dispose`) adds no catch site that converts. Every refusal it can persist is a `Store.transaction` refusal (action `dispose`), so it records the store.ts **D** row above with the refusal's own code. The new codes are in the code table: `fleet:dispose_conflict`, `fleet:dispose_input`, `fleet:dispose_not_terminal`, `fleet:dispose_phase`, `fleet:dispose_resource_unproven`, `fleet:dispose_return_in_progress`, `fleet:dispose_row_form`, `fleet:dispose_superseder`. The archive codes it shares (`fleet:archive_live_session`, `fleet:archive_evidence`, ...) are unchanged.
+- Not persisted, by design (N, the same as the Fleet-side checks of `task archive`): every refusal thrown by `Fleet.dispose` before `FleetStore.checkDisposition` / `FleetStore.dispose` runs, namely input/usage validation (`DISPOSE_INPUT`, including a malformed `--batch` list), `TASK_NOT_FOUND`, the `ARCHIVE_NODE` registry checks, and the session-listing failures of `archiveObservation` (`ARCHIVE_TRANSPORT`, `ARCHIVE_OUTPUT_LIMIT`, `ARCHIVE_QUERY`, and a non-Fleet error such as an unparsable listing); and every `--dry-run` refusal (a dry run writes nothing at all). The operator sees each of them as the command's error (or the batch item's `code`).
+- Driven under the guard in `test/dispose.test.ts` (live session and conflicting disposition: `refused` with `fleet:archive_live_session` / `fleet:dispose_conflict`, no violation).
+- `Store.archive` itself is unchanged in behaviour: its observation checks moved verbatim into `archiveObservationChecks`, which `dispose` also runs.
+- A disposition never releases a reservation and never judges a session listing for one. A task that still holds its reservation is refused with `DISPOSE_RESOURCE_UNPROVEN` in the pre-observation check (a `Store.transaction` refusal, recorded; with `--node-retired` too), before the node is contacted, and stays held exactly as the resource-return rules leave it; `return TASK_ID` (or the audited `return-override`) releases it, then the task can be disposed.
+- After a disposition the result path is closed: `Fleet.result` (collect or `--test`) refuses a disposed task with the existing code `ARCHIVED_TASK` before any node contact. A `result` that was already in flight when the disposition committed is refused at its write instead: `Store.saveResult`, `Store.recordVerification`, the `verify-test` / `result-test` claims, the `result-test` receipt (`recordOperationReceipt`) and `Store.verifyResult` all refuse a disposed task with `ARCHIVED_TASK` inside their existing `Store.transaction`, so the refusal is recorded (`refused`, action `saveResult` etc.) and nothing is written onto the disposed row; the node effect that already ran (collect or the verifier command) is not undone and its output is not retained. `Fleet.result` keeps its existing catch (`recordResultValidationRejected`, source `Fleet.result`) and the CLI exits non-zero. No new code and no new catch site.

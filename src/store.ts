@@ -23,6 +23,8 @@ import { hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type {
 	AuditEvent,
+	DispositionKind,
+	DispositionRequest,
 	Json,
 	LateReceipt,
 	NodeConfig,
@@ -32,6 +34,7 @@ import type {
 	Phase,
 	SessionAuthority,
 	TaskInput,
+	TaskDisposition,
 	TaskRecord,
 	TaskState,
 } from "./contracts";
@@ -546,6 +549,56 @@ export type OperatorReleaseListing =
 	| { kind: "foreign_incarnation"; indexSeq: number }
 	| { kind: "unverifiable_without_authority"; indexSeq: number; live: boolean | null; activity: string | null }
 	| { kind: "unavailable"; error: string };
+/** What each disposition records, and what it does not: an operator record, never Fleet verification or success. */
+export const DISPOSITION_STATEMENT: Readonly<Record<DispositionKind, string>> = {
+	deployed: "Operator record: the operator states this work landed in the recorded commit. Fleet cannot see the code repository and verified neither the commit, the result nor any deployment. Not succeeded.",
+	superseded: "Operator record: a later task supersedes this one; its result is discarded unverified. Not succeeded.",
+	"review-recorded": "Operator record of a review verdict; nothing to deploy. Fleet verified nothing. Not succeeded.",
+	discarded: "Operator record: discarded unverified (for example a rehearsal). Not succeeded.",
+};
+export const DISPOSITION_KINDS = Object.keys(DISPOSITION_STATEMENT) as DispositionKind[];
+/** Upper bounds of operator-supplied disposition text (characters). */
+export const DISPOSITION_LIMITS = { reason: 2000, subject: 500, actor: 200, taskId: 200 } as const;
+const dispositionFields: Readonly<Record<DispositionKind, readonly string[]>> = {
+	deployed: ["commit"],
+	superseded: ["supersededBy"],
+	"review-recorded": ["subject", "verdict"],
+	discarded: [],
+};
+function boundedText(value: unknown, limit: number): value is string {
+	return typeof value === "string" && value.trim().length > 0 && value.length <= limit && !value.includes("\0");
+}
+/**
+ * The exact accepted form of a disposition request (DISPOSE_INPUT otherwise): exactly the fields of its
+ * kind, bounded text, a 7-40 hex commit (stored lower-case; recorded, never verified).
+ */
+export function normaliseDisposition(value: unknown): DispositionRequest {
+	demand(value !== null && typeof value === "object" && !Array.isArray(value), "DISPOSE_INPUT", "Disposition request object required");
+	const request = value as Record<string, unknown>;
+	const kind = request.kind as DispositionKind;
+	demand(typeof kind === "string" && Object.hasOwn(dispositionFields, kind), "DISPOSE_INPUT", "Disposition kind must be deployed, superseded, review-recorded or discarded");
+	const allowed = new Set(["kind", "reason", "nodeRetired", ...dispositionFields[kind]]);
+	demand(Object.keys(request).every((key) => allowed.has(key) && request[key] !== undefined), "DISPOSE_INPUT", "Only the fields of this disposition kind are accepted");
+	demand(dispositionFields[kind].every((key) => Object.hasOwn(request, key)), "DISPOSE_INPUT", "Every field of this disposition kind is required");
+	demand(boundedText(request.reason, DISPOSITION_LIMITS.reason), "DISPOSE_INPUT", "A nonempty reason of at most 2000 characters is required");
+	if (Object.hasOwn(request, "nodeRetired"))
+		demand(boundedText(request.nodeRetired, DISPOSITION_LIMITS.reason), "DISPOSE_INPUT", "A nonempty node-retired reason of at most 2000 characters is required");
+	if (kind === "deployed")
+		demand(typeof request.commit === "string" && /^[0-9a-fA-F]{7,40}$/.test(request.commit), "DISPOSE_INPUT", "--commit must be 7-40 hexadecimal characters");
+	if (kind === "superseded") demand(boundedText(request.supersededBy, DISPOSITION_LIMITS.taskId), "DISPOSE_INPUT", "--by must name a task");
+	if (kind === "review-recorded") {
+		demand(boundedText(request.subject, DISPOSITION_LIMITS.subject), "DISPOSE_INPUT", "A nonempty subject of at most 500 characters is required");
+		demand(request.verdict === "clean" || request.verdict === "not-clean", "DISPOSE_INPUT", "--verdict must be clean or not-clean");
+	}
+	return {
+		kind,
+		reason: request.reason as string,
+		...(kind === "deployed" ? { commit: (request.commit as string).toLowerCase() } : {}),
+		...(kind === "superseded" ? { supersededBy: request.supersededBy as string } : {}),
+		...(kind === "review-recorded" ? { subject: request.subject as string, verdict: request.verdict as "clean" | "not-clean" } : {}),
+		...(Object.hasOwn(request, "nodeRetired") ? { nodeRetired: request.nodeRetired as string } : {}),
+	};
+}
 export const OPERATOR_RELEASE_STATEMENT = "Released by operator: the session was NOT observed gone and may still be running on the node. It stays reported as possibly running until a later fresh listing shows it gone.";
 export type ResourceReturnStatus =
 	| { state: "returned"; observedGone: true; observed: string; afterOperatorRelease: boolean }
@@ -1128,7 +1181,7 @@ export class FleetStore {
 	 * what code without this feature writes, canonicalJson(task).
 	 * Switch on: a result already stored inline stays inline (only
 	 * migrateResults moves it) and an archived task's result is never
-	 * externalised; any other result is externalised, and the first such row
+	 * externalised (a disposed one's only by migrateResults); any other result is externalised, and the first such row
 	 * takes the one-way ladder step v2 -> v3 in this same transaction.
 	 * Switch off after the step: new results are stored inline again; a result
 	 * already externalised stays externalised (and readable).
@@ -1175,7 +1228,8 @@ export class FleetStore {
 				}
 			}
 			if (!known) {
-				if (task.phase === "archived") return canonicalJson(task);
+				// A disposed task's inline result stays eligible for the explicit migrateResults step.
+				if (task.phase === "archived" && !(migrate && task.disposition)) return canonicalJson(task);
 				if (!on) {
 					demand(!migrate, "RESULT_STORE_OFF", RESULT_STORE_OFF_MESSAGE);
 					return canonicalJson(task);
@@ -1227,7 +1281,7 @@ export class FleetStore {
 			eligibleBytes: 0,
 			migrated: 0,
 			alreadyExternal: 0,
-			/** Inline results of archived tasks: never externalised. */
+			/** Inline results of archived tasks without a disposition: never externalised. */
 			archived: 0,
 			failed: [] as { taskId: string; code: string; message: string }[],
 		};
@@ -1240,7 +1294,7 @@ export class FleetStore {
 			const scanned = select.get(id);
 			const parsed = scanned ? JSON.parse(scanned.data) : undefined;
 			if (!parsed || !Object.hasOwn(parsed, "resultManifest")) continue;
-			if (parsed.phase === "archived") {
+			if (parsed.phase === "archived" && !parsed.disposition) {
 				report.archived++;
 				continue;
 			}
@@ -1253,7 +1307,7 @@ export class FleetStore {
 					if (!row) return "alreadyExternal" as const;
 					const legacy = JSON.parse(row.data);
 					if (!Object.hasOwn(legacy, "resultManifest")) return "alreadyExternal" as const;
-					if (legacy.phase === "archived") return "archived" as const;
+					if (legacy.phase === "archived" && !legacy.disposition) return "archived" as const;
 					const encoded = this.encodeTask(legacy, true);
 					demand(
 						canonicalJson(this.decodeTask(encoded)) === canonicalJson(legacy),
@@ -2412,6 +2466,7 @@ export class FleetStore {
 			).get(taskId, task.attemptId ?? "", kind, operationId);
 			demand(row && task.attemptId, "OPERATION_BINDING", "Exact original task, attempt and claim required");
 			const intent: OperationIntent = JSON.parse(row.data);
+			demand(!(kind === "result-test" && task.disposition), "ARCHIVED_TASK", "A disposed task is an operator record; a late result-test receipt is never recorded onto it");
 			demand(
 				intent.taskId === taskId && intent.attemptId === task.attemptId &&
 				intent.kind === kind && intent.id === operationId && intent.key === intent.id &&
@@ -2710,6 +2765,7 @@ export class FleetStore {
 					"CANCEL_PENDING",
 					"Cancellation fences other effect claims",
 				);
+				demand(!((kind === "result-test" || kind === "verify-test") && task.disposition), "ARCHIVED_TASK", "A disposed task is an operator record; it is never tested");
 				if (kind === "result-test") {
 					const manifest = task.resultManifest as any;
 					demand(claimOnly && task.result?.executionTerminal && (!task.held || this.deferTerminalRelease) && manifest?.status === "not_run" && Array.isArray(manifest.tests) && manifest.tests.length === 0, "NOT_TERMINAL", "Verification upgrade requires settled immutable unverified artifact");
@@ -3119,6 +3175,27 @@ export class FleetStore {
 			// its operator release route (the refused claim is never replayed).
 			demand(["blocked_unknown", "cancel_unknown", "failed"].includes(task.phase) || this.retainedPreparationRefusal(taskId),
 				"ARCHIVE_PHASE", "Only unknown or failed tasks may be archived");
+			this.archiveObservationChecks(task, evidence);
+			task.archivedFrom = { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}),
+				...(task.result !== undefined ? { result: task.result } : {}) };
+			task.archivedAt = new Date().toISOString();
+			task.archiveActor = actor;
+			task.archiveEvidenceDigest = evidenceDigest;
+			task.phase = "archived";
+			if (task.held) this.audit("released", { attemptId: task.attemptId ?? null, cause: "archived" }, taskId);
+			task.held = false;
+			this.audit("archived", { archivedFrom: task.archivedFrom as unknown as Json,
+				archivedAt: task.archivedAt, actor, evidenceDigest, observation: {nodeId: evidence.nodeId, capturedAt: evidence.capturedAt, command: evidence.command, rawResponseDigest: evidence.rawResponseDigest}, request: evidence.request }, taskId);
+			return this.save(task);
+		});
+	}
+	/**
+	 * What `task archive` checks on its fresh Fleet session observation (operator-run lease, evidence
+	 * freshness and completeness, create outcome, live original session). The one copy: archive and
+	 * dispose both run it. Reads row metadata only.
+	 */
+	private archiveObservationChecks(task: TaskState, evidence: any): void {
+			const taskId = task.id;
 			const run = this.getOperation(taskId, "operator-run");
 			demand(!(run && run.receipt === undefined && run.lease && run.lease.expiresAt > Date.now()),
 				"ARCHIVE_IN_PROGRESS", "An operator run still holds this task's start lease");
@@ -3157,18 +3234,104 @@ export class FleetStore {
 				// unrecorded id; a differing sessionId does not prove it unrelated.
 				demand(!(session.live && paths.length === 0), "ARCHIVE_EVIDENCE", "Live session without any locating path cannot be proven unrelated");
 			}
-			task.archivedFrom = { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}),
-				...(task.result !== undefined ? { result: task.result } : {}) };
-			task.archivedAt = new Date().toISOString();
-			task.archiveActor = actor;
-			task.archiveEvidenceDigest = evidenceDigest;
-			task.phase = "archived";
-			if (task.held) this.audit("released", { attemptId: task.attemptId ?? null, cause: "archived" }, taskId);
-			task.held = false;
-			this.audit("archived", { archivedFrom: task.archivedFrom as unknown as Json,
-				archivedAt: task.archivedAt, actor, evidenceDigest, observation: {nodeId: evidence.nodeId, capturedAt: evidence.capturedAt, command: evidence.command, rawResponseDigest: evidence.rawResponseDigest}, request: evidence.request }, taskId);
-			return this.save(task);
-		});
+	}
+	/**
+	 * Refusals of a disposition that need no node observation. Returns true when the task already
+	 * carries exactly this disposition by this actor (an idempotent repeat). Row metadata only.
+	 */
+	private dispositionPrecheck(task: TaskState, request: DispositionRequest, actor: string): boolean {
+		if (task.phase === "archived") {
+			demand(task.disposition, "DISPOSE_CONFLICT", "Task was archived without a disposition; a disposition is never added to an archived task");
+			demand(task.disposition.requestDigest === digest(request as unknown as Json) && task.disposition.actor === actor,
+				"DISPOSE_CONFLICT", "Task already carries a different disposition or actor; a disposition is never overwritten");
+			return true;
+		}
+		demand(task.phase === "completed_unverified", "DISPOSE_PHASE", "Only completed_unverified tasks may be disposed");
+		demand(task.result?.executionTerminal === true, "DISPOSE_NOT_TERMINAL",
+			"Execution end is not confirmed; the attempt keeps its slot until a terminal observation releases it");
+		if (task.nodeId) {
+			const pass = this.resourceReturnNode(task.nodeId);
+			demand(!(pass && pass.expires > Date.now()), "DISPOSE_RETURN_IN_PROGRESS", "A resource-return pass holds this task's node; retry after it ends");
+		}
+		// A disposition never releases a reservation and never judges a session listing for one: a held
+		// task leaves its reservation only through resource return (or its audited operator override).
+		demand(task.held !== true, "DISPOSE_RESOURCE_UNPROVEN",
+			`Task ${task.id} still holds its node reservation and a disposition never releases one; run 'return ${task.id}' first (or the audited 'return-override ${task.id} JSON'), then dispose`);
+		if (request.kind === "superseded") {
+			const seen = new Set<string>([task.id]);
+			let next = this.taskState(request.supersededBy!);
+			demand(next && next.id !== task.id, "DISPOSE_SUPERSEDER", "--by must name an existing different task");
+			// Never a cycle: a chain of superseded-by records always ends at a task that is not superseded.
+			while (next?.disposition?.kind === "superseded") {
+				const by = next.disposition.supersededBy!;
+				demand(!seen.has(by), "DISPOSE_SUPERSEDER", "Superseding task is itself superseded by this task (cycle)");
+				seen.add(next.id);
+				next = this.taskState(by);
+			}
+		}
+		return false;
+	}
+	/**
+	 * Pre-observation check of a disposition, before the node is contacted. True: already disposed exactly
+	 * so. Writes nothing on success; a refusal is recorded like every Store.transaction refusal, except
+	 * for a dry run, which writes nothing at all.
+	 */
+	checkDisposition(taskId: string, request: DispositionRequest, actor: string, dryRun = false): boolean {
+		request = normaliseDisposition(request);
+		demand(boundedText(actor, DISPOSITION_LIMITS.actor), "DISPOSE_INPUT", "A nonempty actor of at most 200 characters is required");
+		const body = () => this.dispositionPrecheck(this.requireTaskState(taskId), request, actor);
+		return dryRun ? this.db.transaction(body).deferred() : this.transaction("dispose", taskId, body);
+	}
+	/**
+	 * Audited operator disposition of a completed_unverified task, through the archive machinery:
+	 * the same observation checks, archivedFrom and actor/evidence digest as archive. It never releases a
+	 * reservation: a held task is refused (DISPOSE_RESOURCE_UNPROVEN) until resource return releases it. The row's stored result (inline manifest or externalised reference) is carried over
+	 * byte-identical: the result is never decoded, verified, rehydrated, re-encoded, externalised or
+	 * deleted, and a row whose stored text is not canonical is refused rather than rewritten. With
+	 * dryRun nothing is written (no refusal record either) and the planned record is returned.
+	 */
+	dispose(taskId: string, request: DispositionRequest, token: object | undefined, actor: string, dryRun = false): {
+		task: TaskState; outcome: "disposed" | "already_disposed" | "would_dispose"; releasedReservation: false; disposition: Omit<TaskDisposition, "at"> & { at?: string };
+	} {
+		request = normaliseDisposition(request);
+		demand(boundedText(actor, DISPOSITION_LIMITS.actor), "DISPOSE_INPUT", "A nonempty actor of at most 200 characters is required");
+		const body = () => {
+			const task = this.requireTaskState(taskId);
+			if (this.dispositionPrecheck(task, request, actor))
+				return { task, outcome: "already_disposed" as const, releasedReservation: false, disposition: task.disposition! };
+			demand(token, "ARCHIVE_AUTHORITY", "Trusted Fleet archive observation required");
+			const evidence = consumeArchiveObservation(token, this, task);
+			this.archiveObservationChecks(task, evidence);
+			const raw = this.db.query<DataRow, [string]>("SELECT data FROM tasks WHERE id=?").get(taskId)!;
+			const row = JSON.parse(raw.data);
+			demand(canonicalJson(row) === raw.data, "DISPOSE_ROW_FORM", "Stored task row is not in canonical form; it is never rewritten here");
+			const planned = { ...request, actor, requestDigest: digest(request as unknown as Json), statement: DISPOSITION_STATEMENT[request.kind], verifiedByFleet: false as const };
+			const releasedReservation = false as const;
+			if (dryRun) return { task, outcome: "would_dispose" as const, releasedReservation, disposition: planned };
+			// Bound to the disposition too: `task archive` never takes a disposed task as its own archive.
+			const evidenceDigest = digest({nodeId: evidence.nodeId, request: evidence.request, disposition: planned.requestDigest});
+			const disposition: TaskDisposition = { ...planned, at: new Date().toISOString() };
+			// Only these row keys change; every other key, the stored result included, is carried as parsed.
+			const changed = {
+				archivedFrom: { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}),
+					...(task.result !== undefined ? { result: task.result } : {}) },
+				archivedAt: disposition.at,
+				archiveActor: actor,
+				archiveEvidenceDigest: evidenceDigest,
+				phase: "archived" as const,
+				held: false,
+				disposition,
+			};
+			this.audit("archived", { archivedFrom: changed.archivedFrom as unknown as Json,
+				archivedAt: changed.archivedAt, actor, evidenceDigest, observation: {nodeId: evidence.nodeId, capturedAt: evidence.capturedAt, command: evidence.command, rawResponseDigest: evidence.rawResponseDigest}, request: evidence.request,
+				disposition: disposition as unknown as Json }, taskId);
+			const updated = canonicalJson({ ...row, ...changed } as unknown as Json);
+			const changes = this.db.query("UPDATE tasks SET data=? WHERE id=? AND data=?").run(updated, taskId, raw.data).changes;
+			demand(changes === 1, "DISPOSE_ROW_FORM", "Task row changed during disposition");
+			return { task: { ...task, ...changed }, outcome: "disposed" as const, releasedReservation, disposition };
+		};
+		if (dryRun) return this.db.transaction(body).deferred();
+		return this.transaction("dispose", taskId, body);
 	}
 	private attachSession(
 		taskId: string,
@@ -3728,6 +3891,8 @@ export class FleetStore {
 		return this.transaction("saveResult", taskId, () => {
 			nonemptyEvidence(manifest);
 			const task = this.requireTask(taskId);
+			// A collection that was in flight when a disposition committed never lands on the disposed record.
+			demand(!task.disposition, "ARCHIVED_TASK", "A disposed task is an operator record; a late collected result is never saved onto it");
 			demand(
 				task.attemptId,
 				"NO_ATTEMPT",
@@ -3767,6 +3932,7 @@ export class FleetStore {
 	recordVerification(taskId: string, receipt: Json): TaskRecord {
 		return this.transaction("recordVerification", taskId, () => {
 			const task = this.requireTask(taskId);
+			demand(!task.disposition, "ARCHIVED_TASK", "A disposed task is an operator record; a late verifier receipt is never recorded onto it");
 			demand(
 				task.result?.executionTerminal,
 				"NOT_TERMINAL",
@@ -3896,6 +4062,7 @@ export class FleetStore {
 		return this.transaction("verifyResult", taskId, () => {
 			canonicalJson(evidence);
 			const task = this.requireTask(taskId);
+			demand(!task.disposition, "ARCHIVED_TASK", "A disposed task is an operator record; it is never verified");
 			demand(
 				task.result?.executionTerminal,
 				"NOT_TERMINAL",

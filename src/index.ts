@@ -85,7 +85,8 @@ export type { HealthProbe, HealthObservation, HealthPolicy, NodeHealth, HealthDe
 export type { ReserveResources } from "./store";
 export { ClawhipControl, controlBinding, validateControlCommand, clawhipControlCli } from "./clawhip-control";
 export type { ControlBinding, ControlCommand, ControlPolicy, ControlExecutor, ControlReceipt } from "./clawhip-control";
-export { Fleet, validateResult } from "./fleet";
+export { Fleet, validateResult, DISPOSE_BATCH_LIMIT } from "./fleet";
+export type { DisposeResult, DisposeBatchItem } from "./fleet";
 export {
 	classifyReport,
 	DeliverableUnavailable,

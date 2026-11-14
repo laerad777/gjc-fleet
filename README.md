@@ -79,6 +79,28 @@ API는 `await new Fleet(store).archive(id, {notes?, operatorOverride?, noSession
 
 sessionId도 create 결과 receipt도 없으면 `--operator-override never_started --reason '실행하지 않았음을 확인한 근거'` 또는 `--operator-override create_outcome_unknown_operator_confirmed --reason '생성 결과 불명에 대한 운영자 확인 근거'`를 명시해야 합니다. 등록 노드가 없으면 자동 허용하지 않으며 `--operator-override node_retired --reason '노드 퇴역 확인 근거'` 경로만 허용합니다. 이 퇴역 예외는 원격 조회가 불가능하다는 운영자 책임의 행정 판단이지 세션 부재의 기술적 증명이 아닙니다. 어떤 경로에서도 작업의 비어 있지 않은 원래 nodeId가 필수입니다. schema/user_version 2로 구 writer 재열기를 차단하고 archived phase 변경 trigger로 이미 열린 구 writer의 상태 복귀도 차단합니다. 구 schema 1 DB의 첫 쓰기 열기는 트랜잭션으로 metadata만 이관하며 기존 이력은 유지합니다. 신뢰 경계는 등록된 SDK 실행 파일/SSH와 운영자 권한이며 악의적인 transport 자체나 DB 직접 변조는 방어 대상이 아닙니다.
 
+### 검증되지 않은 완료 작업의 운영자 처분 (`task dispose`)
+
+`completed_unverified`(실행 종료가 확정된 것)에는 지금까지 `result TASK_ID ARGV.json`(노드에서 결과를 다시 수집하고 운영자 명령이 통과하면 succeeded) 말고 닫는 경로가 없었습니다. `task dispose`는 그 대신 **운영자 기록**을 남기고 작업을 기존 종결 상태 `archived`로 옮깁니다. Fleet 검증이 아니며 작업을 succeeded로 만들지 않습니다.
+
+```sh
+bun src/cli.ts task dispose TASK_ID --as deployed --commit SHA --reason TEXT
+bun src/cli.ts task dispose TASK_ID --as superseded --by OTHER_TASK_ID --reason TEXT
+bun src/cli.ts task dispose TASK_ID --as review-recorded --subject TEXT --verdict clean|not-clean --reason TEXT
+bun src/cli.ts task dispose TASK_ID --as discarded --reason TEXT
+#   각 형태에 [--node-retired REASON] [--actor NAME] [--dry-run]
+bun src/cli.ts task dispose --batch ITEMS.json [--actor NAME] [--dry-run]
+bun src/cli.ts tasks --disposition deployed[,superseded,review-recorded,discarded] [--compact]
+```
+
+- `deployed`는 운영자가 "이 작업은 커밋 SHA로 반영됐다"고 **진술한 기록**입니다. Fleet는 코드 저장소를 볼 수 없으므로 커밋(7-40자리 16진수, 소문자로 저장)을 기록만 하고 검증하지 않습니다. `superseded`의 `--by`는 존재하는 다른 작업이어야 하며(상태 무관) 대체 관계가 순환하면 거절합니다. `review-recorded`는 배포할 것이 없는 검토 판정, `discarded`는 리허설 등 미검증 폐기입니다. 모든 기록에 고정 문구 `statement`(예: "Operator record: ... Not succeeded.")와 `verifiedByFleet: false`가 붙고 `show`, `tasks`(JSON의 `disposition`, `--compact`의 추가 마지막 열 `disposed=KIND...(operator-record,not-verified)`), 대시보드 보관 이력("배포됨으로 기록 · 운영자 기록, Fleet 미검증" 등)이 같은 뜻으로 표시합니다.
+- 기존 archive 경로를 그대로 씁니다. `archivedFrom`에 원래 phase·사유·결과 참조(settlement 포함)를 보존하고, archive와 똑같이 작업의 기록된 SDK transport로 읽기 전용 `sdk session list --scope all --json`(broker 자동시작 차단)을 한 번 조회해 archive와 **같은 코드**로 검사합니다. 원래 세션이 살아 있으면(idle 포함, idle 세션은 먼저 `return`으로 반환) `ARCHIVE_LIVE_SESSION`, 목록이 불완전하면 `ARCHIVE_EVIDENCE`, 진행 중인 `run` lease는 `ARCHIVE_IN_PROGRESS`로 거절합니다. 처분은 예약을 절대 해제하지 않고 예약 해제를 위해 세션 목록을 판단하지도 않습니다. 아직 예약을 잡고 있는 작업(예: deferTerminalRelease 허브의 반환 대기)은 목록과 `--node-retired` 여부와 관계없이 노드 조회 전에 `DISPOSE_RESOURCE_UNPROVEN`으로 거절하고 예약은 기존 resource return 규칙대로 그대로 남습니다. 먼저 `return TASK_ID`(세션이 사라졌음을 증명)나 감사되는 `return-override TASK_ID JSON`으로 예약을 반환한 뒤 처분합니다. 실행 종료가 확정되지 않은 `completed_unverified`는 슬롯을 계속 잡으므로 `DISPOSE_NOT_TERMINAL`, 해당 노드에 resource-return pass가 진행 중이면 `DISPOSE_RETURN_IN_PROGRESS`, 다른 phase는 `DISPOSE_PHASE`로 노드 조회 전에 거절합니다. 등록에서 제거된 노드의 작업은 `--node-retired REASON`(archive의 `node_retired` 예외와 같은 운영자 행정 판단)이 필요합니다.
+- 결과 본문은 읽지도, 다시 수집하지도, 다시 쓰지도, externalise하거나 지우지도 않습니다. 처분이 커밋될 때 이미 진행 중이던 `result`/`result --test`는 쓰기 단계(`saveResult`, 검증 receipt, `verify-test`/`result-test` claim과 receipt, `verifyResult`)에서 `ARCHIVED_TASK`로 거절되어 `refused`로 기록되고 종료 코드는 0이 아니며, 처분된 row에는 아무것도 쓰지 않습니다(노드에서 이미 실행된 수집·검증 명령은 되돌리지 않고 그 출력도 보존하지 않습니다). row에 저장된 결과(inline manifest 또는 externalised 참조)는 바이트 그대로 옮겨지며 blob은 열지 않습니다. 저장 row가 canonical 형식이 아니면 다시 쓰지 않고 `DISPOSE_ROW_FORM`으로 거절합니다. 그래서 result store switch가 켜진 v2 DB에서도 externalised 쓰기, ladder 단계, `user_version` 변경이 일어나지 않습니다(처분 없이 archive된 작업은 `migrate results`가 옮기지 않지만, 처분된 작업의 inline 결과는 처분 전과 똑같이 명시적 `migrate results --apply`의 대상입니다).
+- 같은 actor의 같은 요청 재실행은 노드를 다시 조회하지 않고 `already_disposed`를 돌려주며 아무것도 쓰지 않습니다. 다른 처분·사유·actor, 또는 처분 없이 archive된 작업은 `DISPOSE_CONFLICT`로 거절하고 덮어쓰지 않습니다. 처분된 작업에 대한 `task archive`는 `ARCHIVE_CONFLICT`입니다. 감사 이력에는 `archived` 이벤트 하나에 `disposition`(종류·필드·actor·시각·요청 digest)이 남습니다. Store 단계의 거절은 다른 Store 거절처럼 `refused`(Store.transaction/record 진단)로 남습니다. 단 `task archive`와 같이 Store transaction 전에 Fleet에서 나는 거절(`DISPOSE_INPUT`, `TASK_NOT_FOUND`, `ARCHIVE_NODE` 등록 검사, 세션 조회 실패 `ARCHIVE_TRANSPORT`/`ARCHIVE_OUTPUT_LIMIT`/`ARCHIVE_QUERY`와 해석할 수 없는 목록)은 기록되지 않고 명령 오류(batch에서는 항목의 `code`)로만 보고됩니다. `--dry-run`은 거절을 포함해 아무것도 쓰지 않고 수행될 내용을 출력합니다.
+- `--batch`는 `[{"taskId","as","reason","commit"|"by"|"subject"+"verdict","nodeRetired"?}]`(최대 500개, CLI 플래그와 같은 이름) 목록입니다. 형식 오류나 중복 taskId 같은 사용법 오류가 하나라도 있으면 아무것도 적용하지 않고 종료 1입니다. 그 외에는 항목마다 독립적으로 적용하고 `{ok,dryRun,total,refused,items:[{ok,taskId,outcome,code?,message?}]}`를 출력하며, 거절된 항목이 있어도 나머지를 계속하고 전부 성공일 때만 0을 반환합니다.
+- 처분된 작업은 archived이므로 같은 caller/key의 `run`/`run --wait`는 보관 작업과 똑같이 4(`failed`)로 보고만 하고 다시 시작하지 않으며, `watch --all-active`는 관측하지 않습니다.
+- API: `await fleet.dispose(id, {kind, reason, commit?|supersededBy?|subject?+verdict?, nodeRetired?}, actor = "operator", {dryRun?})`, `await fleet.disposeBatch(items, actor, {dryRun?})`.
+
 ```sh
 gjc --version
 gjc sdk diagnostics broker --json --timeout-ms 3000
@@ -154,7 +176,7 @@ bun src/cli.ts return-unblock NODE_ID .local/approval.json
 
 ```sh
 bun src/cli.ts --local-node-id local run .local/task.json [--wait]
-bun src/cli.ts tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--compact]
+bun src/cli.ts tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--disposition K[,K]] [--compact]
 bun src/cli.ts watch --all-active [--interval MS] [--max-polls N]
 ```
 
