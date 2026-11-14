@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
-import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readAnchored, readAnchoredFile } from "./safe-reader";
-import { canonicalJson } from "./core";
+import { canonicalJson, REVIEW_BRANCH } from "./core";
 
 export const sha256 = (data: string | Uint8Array) =>
 	createHash("sha256").update(data).digest("hex");
@@ -42,6 +42,7 @@ export async function run(
 	cwd: string,
 	maxBytes = 4 * 1024 * 1024,
 	env?: Record<string, string | undefined>,
+	stdin?: string,
 ): Promise<{ argv: string[]; exit: number; stdout: string; stderr: string }> {
 	if (
 		!argv.length ||
@@ -51,7 +52,7 @@ export async function run(
 	const child = Bun.spawn(argv, {
 		cwd,
 		...(env ? { env: { ...process.env, ...env } } : {}),
-		stdin: "ignore",
+		stdin: stdin === undefined ? "ignore" : Buffer.from(stdin, "utf8"),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -159,6 +160,7 @@ async function git(
 	repo: string,
 	args: string[],
 	untrusted: string[],
+	stdin?: string,
 ): Promise<string> {
 	const r = await run(
 		[
@@ -175,6 +177,7 @@ async function git(
 		repo,
 		4 * 1024 * 1024,
 		isolatedGitEnvironment(repo),
+		stdin,
 	);
 	if (r.exit !== 0) throw new Error("git_failed");
 	return args[0] === "diff" ? r.stdout : r.stdout.trimEnd();
@@ -199,6 +202,10 @@ export interface PreparationInput {
 	repo: string;
 	baseCommit: string;
 	workspaceRoot: string;
+	/** Work-unit role task (R7): the base tree must not track anything under fleet-review/. */
+	reviewDirAbsent?: true;
+	/** Work-unit review task: the ref named exactly `refs/heads/<reviewBranch>` must point at `baseCommit`. */
+	reviewBranch?: string;
 }
 const checked = Symbol("checkedPreparation");
 /** A preparation that passed checkPreparation; `repo` is canonical. */
@@ -245,6 +252,15 @@ export async function checkPreparation(
 		input.baseCommit
 	)
 		throw new Error("base_commit_mismatch");
+	if (input.reviewBranch !== undefined) {
+		if (!REVIEW_BRANCH.test(input.reviewBranch)) throw new Error("invalid_identity");
+		// Exact, case-sensitive refname from the ref listing (loose and packed alike): rev-parse would resolve a
+		// case variant through a case-insensitive file system.
+		const wanted = "refs/heads/" + input.reviewBranch + " " + input.baseCommit;
+		// Only the named ref (and refs under it) is listed, never every branch, so the output cap is never reached.
+		const refs = await git(repo, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/" + input.reviewBranch], trees);
+		if (!refs.split("\n").includes(wanted)) throw new Error("review_branch_mismatch");
+	}
 	// No checkout filters, fsmonitor or hooks may run during source preparation.
 	const filters = await run(
 		[
@@ -274,6 +290,8 @@ export async function checkPreparation(
 		if (name === ".fleet-identity.json")
 			throw new Error("reserved_identity_path");
 		if (excluded(name)) throw new Error("excluded_input:" + name);
+		if (input.reviewDirAbsent && name.split("/")[0]!.normalize("NFC").toLowerCase() === "fleet-review")
+			throw new Error("role_base_has_review_dir");
 		if (leaves.has(name)) throw new Error("case_collision");
 		leaves.add(name);
 		const components = name.split("/");
@@ -389,6 +407,70 @@ export interface ResultManifest {
 	}[];
 	tests: TestEvidence[];
 	status: "verified" | "tests_failed" | "not_run";
+}
+/**
+ * Work-unit review evidence, never part of a result manifest (the node's `provenance` action). Deny by default:
+ * any git failure (including "not an ancestor") is false. True only when this workspace's HEAD is still `head`,
+ * `head` is a proper descendant of baseCommit, and EVERY commit in baseCommit..head is unreachable from every
+ * ref (`refs/*`), from the HEAD and the per-worktree refs (`refs/worktree/*`, `refs/bisect/*`, …) of every
+ * other worktree of the repository, and from the reflogs of the repository's refs and main-worktree HEAD. A
+ * commit that nothing ever referenced (or that only another linked worktree's reflog names, or that was
+ * imported without a ref, such as FETCH_HEAD) cannot be told apart from a new one.
+ * The other worktrees are the admin entries of the common dir (a directory listing, never a capped git output),
+ * passed to git as `^worktrees/<name>/HEAD` on stdin (never argv): their number is not bounded by either limit.
+ * Their per-worktree refs are always loose files under `<entry>/refs/` (a directory listing too), passed the
+ * same way as `^worktrees/<name>/<ref>`.
+ * This workspace must be a linked worktree of the repository, and the repository root must be its main worktree
+ * (not itself a linked worktree); anything else is false.
+ */
+/** The loose refs under one admin entry's `refs/` (per-worktree refs are never packed); none when it has no `refs/`. */
+async function perWorktreeRefs(entry: string, dir = "refs"): Promise<string[]> {
+	let entries;
+	try {
+		entries = await readdir(`${entry}/${dir}`, { withFileTypes: true });
+	} catch (e: any) {
+		// Only a missing top-level refs/ means "no per-worktree refs"; anything else fails the proof (false).
+		if (dir === "refs" && e?.code === "ENOENT") return [];
+		throw e;
+	}
+	const refs: string[] = [];
+	for (const e of entries) {
+		const name = `${dir}/${e.name}`;
+		if (e.isDirectory()) refs.push(...(await perWorktreeRefs(entry, name)));
+		else refs.push(name);
+	}
+	return refs;
+}
+export async function outputHeadCreated(identity: WorkspaceIdentity, head: string): Promise<boolean> {
+	if (typeof head !== "string" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head) || head === identity.baseCommit) return false;
+	try {
+		const trees = workspaceTrees(identity);
+		if ((await git(identity.path, ["rev-parse", "HEAD"], trees)) !== head) return false;
+		await git(identity.path, ["merge-base", "--is-ancestor", identity.baseCommit, head], trees);
+		// Both paths from git itself, in one path form: this workspace's admin entry must be <common>/worktrees/<name>.
+		const [ownDir, ownCommon, extra] = (await git(identity.path, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], trees)).split("\n");
+		// The repository root must be the main worktree (its git dir is the common dir): ^HEAD, --single-worktree
+		// --reflog and the admin entries below cover only that layout. A linked-worktree root is false.
+		const [repoDir, common, repoExtra] = (await git(identity.repo, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], trees)).split("\n");
+		if (repoExtra !== undefined || !common || repoDir !== common) return false;
+		const admin = `${common}/worktrees/`;
+		if (extra !== undefined || ownCommon !== common || !ownDir?.startsWith(admin)) return false;
+		const own = ownDir.slice(admin.length);
+		if (!own || own.includes("/")) return false;
+		const others = (await readdir(admin, { withFileTypes: true })).filter((e) => e.isDirectory() && e.name !== own).map((e) => e.name);
+		if (others.some((name) => /[\r\n]/.test(name))) return false;
+		const otherRefs: string[] = [];
+		for (const name of others) for (const ref of await perWorktreeRefs(admin + name)) otherRefs.push(`worktrees/${name}/${ref}`);
+		if (otherRefs.some((ref) => /[\r\n]/.test(ref))) return false;
+		const range = await git(identity.repo, ["rev-list", "--count", head, "--not", identity.baseCommit], trees);
+		// Run in the repository itself: --single-worktree keeps this workspace's own HEAD reflog out of --reflog.
+		// ^HEAD there is the main worktree's HEAD; every other linked worktree's HEAD and per-worktree refs come on stdin.
+		const negatives = ["^HEAD", ...others.map((name) => `^worktrees/${name}/HEAD`), ...otherRefs.map((ref) => `^${ref}`)].join("\n") + "\n";
+		const outside = await git(identity.repo, ["rev-list", "--count", "--single-worktree", "--stdin", head, "--not", identity.baseCommit, "--glob=refs/*", "--reflog"], trees, negatives);
+		return /^[1-9][0-9]*$/.test(range) && outside === range;
+	} catch {
+		return false;
+	}
 }
 export async function collectResult(
 	identity: WorkspaceIdentity,

@@ -6,6 +6,7 @@ import { canonicalJson, digest, receiptlessUnverifiable } from "./core";
 import type { TaskRecord } from "./contracts";
 import { Fleet, retainedResult } from "./fleet";
 import { FleetStore } from "./store";
+import { isRoleTask } from "./work-unit";
 
 export interface ControlBinding {
 	taskId: string;
@@ -196,6 +197,8 @@ export class ClawhipControl {
 		check(!unresolved && (!task.held || deferTerminalRelease) && task.sessionId && task.turnId && task.result?.executionTerminal, "Unsettled execution; observation only");
 		// Deterministic refusal up front: a receipt-less settlement is never verified.
 		check(!receiptlessUnverifiable(task.result), "Execution ended without a runtime receipt; never verified");
+		// Work-unit R10: collect always tests; a role task is refused here, before any claim, never left unknown.
+		check(!isRoleTask(task), "Role task: collect it with `fleet result TASK_ID` (no tests); never through clawhip collect");
 	}
 	/** One bounded invocation, no background loop and no replay, even under a different key.
 	 * Timeout cannot cancel a possibly forwarded Fleet operation: late results are ignored. */

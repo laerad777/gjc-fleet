@@ -7,6 +7,7 @@ import type { ResourceSample } from "./admission";
 import { submitPlacement } from "./index";
 import type { HealthOutcome, NodeHealthAccess } from "./node-health-gate";
 import { digest, executionOutcome, FleetError } from "./core";
+import { collectedTaskIds } from "./work-unit";
 
 /**
  * THE operator exit-code contract of `run`, `run --wait` and `watch --all-active`: the only definition.
@@ -305,7 +306,11 @@ export async function watchTasks(fleet: Fleet, options: WatchOptions): Promise<n
 		return exit;
 	};
 	for (let poll = 0; poll < maxPolls; poll++) {
-		if (options.allActive) for (const task of store.taskStates()) if (active.has(task.phase)) watched.add(task.id);
+		if (options.allActive) {
+			// Work-unit Step 1: a collected report needs no watching (switch off: the set is empty).
+			const collected = collectedTaskIds(store);
+			for (const task of store.taskStates()) if (active.has(task.phase) && !collected.has(task.id)) watched.add(task.id);
+		}
 		for (const id of watched) {
 			if (codes.has(id)) continue;
 			// Metadata only (M2): the watch decision never reads a result body; one damaged result cannot stop the watch.

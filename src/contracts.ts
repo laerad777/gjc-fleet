@@ -57,6 +57,8 @@ export interface TaskInput {
 		operations?: string[];
 	};
 	preferences?: string[];
+	/** Work-unit Step 1: accepted only while the work-unit switch is on (validateTaskInput). */
+	workUnit?: { role: "report" } | { role: "review"; subject: { taskId: string; branch: string } };
 	approvalContract?: ApprovalContract;
 	inputPackage?: InputPackage;
 }

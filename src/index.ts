@@ -5,6 +5,7 @@ import type { AdmissionPolicy, ResourceSample } from "./admission";
 import { digest, FleetError } from "./core";
 import { preflightPlacement, type PreflightOptions } from "./placement-preflight";
 import { reconsiderEnforced, submitEnforced } from "./node-health-gate";
+import { inputOptions, isRoleTask, workUnitState } from "./work-unit";
 
 /** Public asynchronous admission: readiness never substitutes for resource reservation. */
 export async function submitPlacement(
@@ -18,7 +19,7 @@ export async function submitPlacement(
 	const store = fleet.store;
 	const report = await preflightPlacement(input, store.nodes(), store.taskStates(), {
 		...resources, held: store.heldCharges(), now: Date.now(),
-	}, options);
+	}, { ...options, ...inputOptions(store, input) });
 	if (digest(input) !== report.inputDigest ||
 		digest(Object.fromEntries(store.nodes().map(node => [node.id, digest(node)]))) !== digest(report.nodeDigests))
 		throw new Error("placement_changed_during_preflight");
@@ -41,10 +42,15 @@ export async function reconsiderQueue(
 	const candidates = store.taskStates().filter(task => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held).slice(0, limit);
 	const results = [];
 	for (const candidate of candidates) {
+		// A role task while the work-unit switch is not on stays queued and is reported; it never blocks the pass.
+		if (isRoleTask(candidate) && workUnitState(store) !== "on") {
+			results.push(store.task(candidate.id)!);
+			continue;
+		}
 		const samples = await sample();
 		const report = await preflightPlacement(candidate.input, store.nodes(), store.taskStates(), {
 			samples, held: store.heldCharges(), now: Date.now(),
-		}, options);
+		}, { ...options, ...inputOptions(store, candidate.input) });
 		if (digest(Object.fromEntries(store.nodes().map(node => [node.id, digest(node)]))) !== digest(report.nodeDigests))
 			throw new Error("placement_changed_during_preflight");
 		const ready = new Set(report.nodes.filter(node => node.ready).map(node => node.nodeId));
@@ -80,6 +86,19 @@ export type { ReserveResources } from "./store";
 export { ClawhipControl, controlBinding, validateControlCommand, clawhipControlCli } from "./clawhip-control";
 export type { ControlBinding, ControlCommand, ControlPolicy, ControlExecutor, ControlReceipt } from "./clawhip-control";
 export { Fleet, validateResult } from "./fleet";
+export {
+	classifyReport,
+	DeliverableUnavailable,
+	deliverableViews,
+	disableWorkUnits,
+	enableWorkUnits,
+	recordDeliverable,
+	ROLE_PROMPT_INSTRUCTION,
+	ROLE_REPORT_PATH,
+	workUnitState,
+	workUnitStatus,
+} from "./work-unit";
+export type { DeliverableRecord, DeliverableView, WorkUnitSwitchState } from "./work-unit";
 export { SDK_UI_APPROVAL_CONTRACT } from "./approval";
 export { SdkUiApprovalBackend } from "./sdk-ui";
 export type {

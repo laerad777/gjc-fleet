@@ -9,6 +9,8 @@ import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
 import { NodeHealthHistory } from "./node-health";
 import type { NodeHealthAccess } from "./node-health-gate";
+import { deliverableCommand, workUnitsCommand } from "./work-unit-cli";
+import { deliverableField, deliverableViews } from "./work-unit";
 import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, filterTaskStates, operatorExit, parseTaskFilters, runTask, watchTasks } from "./operator-commands";
 
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
@@ -53,6 +55,18 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 rows/unreferenced/temporary
   results gc [--apply]          dry-run; --apply removes unreferenced blobs and abandoned temporaries
   rollback                      permanently suppress local new admissions/effect claims
+  workunits status              work-unit switch on/off/inconsistent and deliverable record counts
+  workunits enable --reason TEXT
+                                audited switch ON: role tasks (input "workUnit": {"role": "review"|"report"},
+                                prompt naming fleet-review/report.md) are accepted; a collected report is
+                                recorded as a deliverable fact. Never a verification; phase stays unverified
+  workunits disable --reason TEXT
+                                audited switch OFF; refused while a role task has not started. Records stay
+  deliverable TASK_ID           record a role task's collected report (local DB only, no node contact)
+  deliverable TASK_ID --legacy-report PATH --sha256 HEX --role review|report --actor NAME --reason TEXT
+                                Step 1b: operator classification of one role-less task whose only collected
+                                file is PATH (report-<uuid>.md or fleet-review/report.md) with that SHA-256;
+                                proves byte identity, not that anyone read the report. Never a verification
   cancel TASK_ID                exact fresh exclusively owned ephemeral session abort and close
   stop TASK_ID                  legacy single-shot coordinator stop (session id only; prefer return)
   return TASK_ID...             settled-session resource return: fresh exact listing, then at most one
@@ -459,6 +473,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			let value: unknown;
 			// An operator release is shown as possibly still running until a fresh listing shows it gone; a
 			// held attempt whose prepare the node provably refused before send is shown with its typed refusal.
+			// Work-unit Step 1: undefined while the switch is not on, so the views stay exactly as without it.
+			const deliverables = command === "tasks" || command === "show" ? deliverableViews(store) : undefined;
 			const view = (task: TaskRecord, stored?: ResultListing) => {
 				const resourceReturn = store.resourceReturnStatus(task.id);
 				const refused = store.retainedPreparationRefusal(task.id);
@@ -467,6 +483,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					...summary(task, stored),
 					...(refused ? { preparationRefusal: { operationId: refused.id, attemptId: refused.attemptId, code: refusalCode(refusal), certainty: refusal.certainty } } : {}),
 					...(resourceReturn ? { resourceReturn } : {}),
+					...deliverableField(deliverables, task.id),
 				};
 			};
 			if (command === "tasks") {
@@ -498,6 +515,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			);
 			return 0;
 		}
+		if (command === "workunits") return workUnitsCommand(store, args);
+		if (command === "deliverable") return await deliverableCommand(store, args);
 		if (command === "migrate") {
 			if (first !== "results" || args.length > 3 || (args.length === 3 && args[2] !== "--apply"))
 				throw new Error("usage_migrate_results_apply");

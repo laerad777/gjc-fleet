@@ -5,6 +5,7 @@ import type { ResourceSample } from "./admission";
 import { digest, FleetError, selectNode } from "./core";
 import { type Fleet, lateReceiptWatched } from "./fleet";
 import { preflightPlacement } from "./placement-preflight";
+import { inputOptions } from "./work-unit";
 import { leaseLive } from "./operator-commands";
 import { type ReturnConnection, returnHistory, returnResources } from "./resource-return";
 import { DAEMON_STATUS_LIMIT, type FleetStore, type SchedulingRow } from "./store";
@@ -709,6 +710,8 @@ export class FleetDaemon {
 				this.defer(id, Date.now());
 				const report = await preflightPlacement(state.input, measured, tasks, { samples, held: heldCharges, now: Date.now() }, {
 					...(this.options.localNodeId ? { localNodeId: this.options.localNodeId } : {}),
+					// The work-unit switch state, read as every other placement caller reads it: a role task validates.
+					...inputOptions(this.store, state.input),
 					nodeCall: async (nodeId, probe) => {
 						const out = await this.placementCall(measured.find((node) => node.id === nodeId)!, probe);
 						if (out === undefined) throw new FleetError("NODE_BUSY", "node gate busy or no call allowed now");

@@ -4,7 +4,8 @@ import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { NodeConfig, TaskInput, TaskRecord, TaskState, Selection } from "./contracts";
 import type { AdmissionContext, ResourceSample, AdmissionPolicy } from "./admission";
-import { digest, FleetError, selectNode, validateNode, validateTaskInput } from "./core";
+import { digest, FleetError, selectNode, validateNode, validateTaskInput, type WorkUnitSwitchState } from "./core";
+import { inputOptions, type WorkUnitAccess } from "./work-unit";
 import { nodeOperation, answer, oneShot, type OperationProgress } from "./node";
 import { validateInputPackage } from "./inputs";
 import { nodeRpc, type StdioRpc } from "./rpc";
@@ -50,6 +51,8 @@ export interface PreflightOptions {
 	 * Default: probe directly (both probes overlap).
 	 */
 	nodeCall?: <T>(nodeId: string, probe: () => Promise<T>) => Promise<T>;
+	/** Work-unit switch state read by the caller (src/work-unit.ts inputOptions); default off. */
+	workUnits?: WorkUnitSwitchState;
 }
 const pass = (code: string): ReadinessCheck => ({ ok: true, code, action: "none" });
 const fail = (code: string, action: string): ReadinessCheck => ({ ok: false, code, action });
@@ -154,7 +157,7 @@ export async function coordinatorProbe(node: NodeConfig, timeoutMs: number): Pro
  * A green report means prerequisites, NOT remote execution or provider readiness proven.
  */
 export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], tasks: readonly TaskState[], admission: AdmissionContext, options: PreflightOptions = {}): Promise<PlacementReport> {
-	validateTaskInput(input);
+	validateTaskInput(input, options.workUnits === undefined ? {} : { workUnits: options.workUnits });
 	if (input.inputPackage) validateInputPackage(input.inputPackage);
 	for (const node of nodes) validateNode(node);
 	if (new Set(nodes.map(node => node.id)).size !== nodes.length) throw new Error("duplicate_node_id");
@@ -240,6 +243,7 @@ export interface PlacementStore {
 	reserve(id: string, resources: ReservationResources): TaskRecord;
 	/** The stored node-health switch (FleetStore); a store without it never gates. */
 	nodeHealthGating?(): { enabled: boolean };
+	workUnitAccess(): WorkUnitAccess;
 }
 /**
  * What the store receives for one reservation: hub samples plus, with the node-health switch on, the
@@ -264,7 +268,7 @@ export async function reservePlacement(store: PlacementStore, id: string, resour
 	const task = store.task(id);
 	if (!task) throw new Error("task_not_found");
 	if (task.attemptId) throw new Error("placement_already_reserved");
-	const report = await preflightPlacement(task.input, store.nodes(), store.taskStates(), { ...resources, held: store.heldCharges(), now: Date.now() }, options);
+	const report = await preflightPlacement(task.input, store.nodes(), store.taskStates(), { ...resources, held: store.heldCharges(), now: Date.now() }, { ...options, ...inputOptions(store, task.input) });
 	if (digest(store.task(id)?.input) !== report.inputDigest || digest(Object.fromEntries(store.nodes().map(node => [node.id, digest(node)]))) !== digest(report.nodeDigests)) throw new Error("placement_changed_during_preflight");
 	const readyIds = new Set(report.nodes.filter(node => node.ready).map(node => node.nodeId));
 	const samples = new Map([...resources.samples].filter(([nodeId]) => readyIds.has(nodeId)));

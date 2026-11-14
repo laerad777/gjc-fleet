@@ -98,6 +98,22 @@ calls a state-converting store method itself. The codes it throws are in the cod
 | `resultListing` (`results check`, `results gc` dry-run, writable) with a result directory that is not plain | refused | Store.transaction/record (FleetError, fleet:result_integrity) |
 | blob publication failing inside a saveResult/migrate transaction with a non-Fleet error (I/O, `directory_flush_*`); same writer, not driven (no deterministic fault seam) | refused | Store.transaction/record (Error, unclassified: class only) |
 
+### work-unit.ts: deliverable records (driven in `test/work-unit.test.ts`)
+
+Every work-unit refusal is a `Store.transaction` refusal, so it records the row above; no work-unit code calls a
+state-converting store method and none writes `tasks.data`. The codes it throws are in the code table
+(`fleet:work_unit_switch_inconsistent`, `fleet:work_unit_role_tasks_pending`, `fleet:classification_mismatch`,
+`fleet:non_fleet_commit`, `fleet:verification_conflict`, `fleet:invalid_input`, `fleet:dispatch_disabled`). `ROLE_NO_TESTS` and
+`ROLE_PROMPT_CONTRACT` are thrown before any transaction (a plain refusal, as `RESULT_NOT_READY` is).
+
+| site | event | source/phase (errorClass, code) |
+|---|---|---|
+| `enableWorkUnits` / `disableWorkUnits` refused (invalid actor/reason, inconsistent switch, unexpected schema, role tasks not started, rollback entered) | refused | Store.transaction/record (FleetError, fleet:invalid_input / fleet:work_unit_switch_inconsistent / fleet:work_unit_role_tasks_pending / fleet:dispatch_disabled) |
+| `recordDeliverable` (`deliverable TASK_ID`, path b/c) refused: a different record exists, or a Step 1b classification mismatch (classified inside the transaction) | refused | Store.transaction/record (FleetError, fleet:verification_conflict / fleet:classification_mismatch) |
+| `store.submit` of a role input while the switch is inconsistent | refused | Store.transaction/record (FleetError, fleet:work_unit_switch_inconsistent) |
+| `store.submit` of a role input with an input package, or of a review without a valid `subject` | refused | Store.transaction/record (FleetError, fleet:invalid_input) |
+| `store.submit` of a review whose baseCommit is not the commit its subject Fleet task made, or whose subject result was saved without the node's separate creation proof (its `output_head_created` audit row) (`assertFleetCommit`; reads the subject row and its `output_head_created` / `output_head_unproven` audit rows, never a result blob; the message names the recorded unproven reason, or that no proof was asked) | refused | Store.transaction/record (FleetError, fleet:non_fleet_commit) |
+
 ## N: conversions without a diagnostic by design (the guard allows exactly these)
 
 | site | why |
@@ -146,6 +162,13 @@ calls a state-converting store method itself. The codes it throws are in the cod
   - G: a failed release of an unsent verifier claim (telemetry only; the claim then stays and the task reports TEST_UNKNOWN, never a rerun).
   - G: `condition` (condition diagnostics never throw), and a failed verification-conflict record (telemetry only; the conflict is still thrown and recorded as `result_validation_rejected`).
 - **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others; it also stops after a start that settled `failed` by a create refusal (recorded by the `create_refused` row), leaving the other candidates queued.
+  - N: `Fleet.outputHeadProof` (work-unit switch on, role-less task, first collection only): a failed or refused
+    `provenance` query converts nothing (the result is saved and returned as without it). Its outcome is recorded
+    in the same `saveResult` transaction as an `output_head_unproven` audit row with a fixed reason
+    (`node_refused` = typed before_send refusal, `node_failed` = anything else) and the deny-by-default
+    `failureDiagnostic` (Fleet.result/call); a `{created:false}` reply is `not_created`, any other reply
+    `reply_invalid`. Never asked again; a later review submit names the reason in its NON_FLEET_COMMIT refusal.
+- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others.
 - **operator-commands.ts**:
   - N: lease liveness probe, lease renew and lease release.
   - N: run claim refused, start under rollback, receipt race (the refusals themselves are `Store.transaction` refusals).
@@ -161,6 +184,20 @@ calls a state-converting store method itself. The codes it throws are in the cod
   - N: a failed write of that `resource_return_refused` record (report only, counted as telemetry once per call: all refusals of a call are one write). A failure inside the write's transaction is already the `Store.transaction` `refused` row of `recordResourceReturnRefused` (store.ts row above); READ_ONLY or a failed `BEGIN` writes nothing.
 - **result-store.ts** (result store, rebase lane): R: `entry` (ENOENT/ENOTDIR only), `syncDirectory` (EINVAL/ENOTSUP only), `entries`/`ensureDirectory`/`read` (rethrow as RESULT_INTEGRITY), publication rename race (rethrow unless a concurrent publisher won). N: `verifyReferenced` (corrupt list, report only), `listEntries` size probe (report only).
 - **store.ts** (result store, rebase lane): R: `fileIdentity` (ENOENT only), `decodeTask` (rethrow as RESULT_INTEGRITY), backup cleanup then rethrow. N: `deadBackupStaging` (unreadable owner record or live pid = not provably dead), `backupResultsRemoval` (unreadable = never removed), backup leftover/cleanup probes, `migrateResults` per-row report (the refusal itself is the `Store.transaction` row), `resultInventory` row report. Both stdout reports carry only a code and the fixed text chosen by that code (`failed[].message`, `rows[].problem`), never text from the error. The migrate report code is read only from the prototype chain and own data properties (no getter or Proxy trap runs): a Fleet error keeps its own code (texts for `RESULT_INTEGRITY`, `RESULT_STORE_OFF`, `SCHEMA_VERSION`, `MIGRATION_NOT_APPLIED`; any other Fleet code: generic "row not migrated" text); a bun:sqlite error (own `name` `SQLiteError`, own `SQLITE_*` code) is `DB_BUSY` (BUSY/LOCKED), `DB_FULL`, `DB_CONSTRAINT` or `DB_ERROR`; an Error with an own OS code is `RESULT_DIR_DENIED` (EACCES/EPERM/EROFS), `RESULT_DIR_FULL` (ENOSPC/EDQUOT) or `RESULT_DIR_ERROR`; anything else is `STORE_ERROR` ("Error not classified further"). These report codes are not FleetError codes and are not stored. `rows[].problem` is the integrity text only for Fleet's own RESULT_INTEGRITY, otherwise a generic "could not be read" text.
+- **work-unit.ts** (work-unit Step 1/1b):
+  - N: `recordInSave` SAVEPOINT catch inside `saveResult`: rolls back only its own savepoint, so the evidence save
+    commits exactly as without work units (R9); no row, no audit, nothing converted. `deliverable TASK_ID` records later.
+  - N: `recordCached` (cached branch of `result ID`): best effort, never changes the reply; nothing written.
+  - R: `recordDeliverable` rethrows Fleet refusals; any other error (SQLite, I/O) becomes `DeliverableUnavailable`
+    (CLI `outcome: "unavailable"`, never a rejection or a success). A v3 `RESULT_INTEGRITY` read is `not_ready`.
+  - N: `principal` (unreadable OS user is recorded as `unknown`).
+  - N: `fileFact` `TextDecoder` catch: a report that is not valid UTF-8 is the classification
+    `report_rejected`/`report_not_utf8` (a fact about the collected bytes, stored as the record's reason), not a
+    failure; the decoder error carries nothing else, so no diagnostic is recorded and no task state changes.
+- **work-unit-cli.ts** (`deliverable TASK_ID`):
+  - N: `deliverableCommand` prints a `DeliverableUnavailable` as `outcome: "unavailable"` (exit 1) and rethrows
+    every other error. Nothing is written or converted: `recordDeliverable` wrote no record and the task is
+    unchanged, so there is no row to carry a diagnostic; the outcome is unknown, never a rejection or a success.
 - **store.ts**:
   - R: DB path/create, migration rollback, open failure, reserve timing, backup checks.
   - N: telemetry (clock, durations, rollback, refused-audit write, enqueue origin, backup fd close).

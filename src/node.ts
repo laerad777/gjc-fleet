@@ -3,13 +3,14 @@ import { mkdir, realpath, lstat, appendFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { TransportError } from "./rpc";
 import { applyInput, importRepository, validateInputPackage } from "./inputs";
-import { validateNode, canonicalJson, demand, object } from "./core";
+import { validateNode, canonicalJson, demand, object, REVIEW_BRANCH } from "./core";
 import type { NodeConfig } from "./contracts";
 import {
 	checkPreparation,
 	materializeWorkspace,
 	collectResult,
 	gitProgram,
+	outputHeadCreated,
 	testWorkspace,
 	readOwnedFile,
 	type WorkspaceIdentity,
@@ -143,6 +144,7 @@ function classify(
 		[
 			"workspace_identity_mismatch",
 			"base_commit_mismatch",
+			"review_branch_mismatch",
 			"prepared_head_mismatch",
 		].includes(message)
 	)
@@ -172,7 +174,7 @@ function classify(
 	)
 		category = "invalid_request";
 	else if (
-		/^(unsafe_relative_path|unsafe_artifact|unsafe_artifact_path|unsafe_artifact_root|unsafe_artifact_parent|artifact_unavailable_or_unsafe|unsafe_windows_root|unsafe_windows_artifact|root_symlink|repository_symlink_forbidden|workspace_root_symlink_forbidden|reserved_identity_path|case_collision)$/.test(
+		/^(unsafe_relative_path|unsafe_artifact|unsafe_artifact_path|unsafe_artifact_root|unsafe_artifact_parent|artifact_unavailable_or_unsafe|unsafe_windows_root|unsafe_windows_artifact|root_symlink|repository_symlink_forbidden|workspace_root_symlink_forbidden|reserved_identity_path|role_base_has_review_dir|case_collision)$/.test(
 			message,
 		) ||
 		/^(excluded_input|excluded_result|unsupported_tree_entry):/.test(message)
@@ -234,7 +236,7 @@ async function operate(
 		"Configured node platform does not match this helper process",
 	);
 	object(request);
-	if (!["prepare", "preflight", "test", "collect"].includes(request.action))
+	if (!["prepare", "preflight", "test", "collect", "provenance"].includes(request.action))
 		throw new Error("unsupported_node_operation");
 	// `preflight` runs exactly the checks `prepare` runs before its first effect, then stops.
 	// It never calls started(): every outcome it reports is a proven before_send fact.
@@ -252,11 +254,15 @@ async function operate(
 					"repoId",
 					"baseCommit",
 					"inputPackage",
+					"reviewDirAbsent",
+					"reviewBranch",
 				].includes(k),
 			),
 			"INVALID_INPUT",
 			"Unexpected preparation field",
 		);
+		demand(p.reviewDirAbsent === undefined || p.reviewDirAbsent === true, "INVALID_INPUT", "Unexpected preparation field");
+		demand(p.reviewBranch === undefined || (p.reviewDirAbsent === true && typeof p.reviewBranch === "string" && REVIEW_BRANCH.test(p.reviewBranch)), "INVALID_INPUT", "Unexpected preparation field");
 		demand(
 			p.nodeId === node.id &&
 				typeof p.repoId === "string" &&
@@ -379,6 +385,9 @@ async function operate(
 		started();
 		return await testWorkspace(identity, request.argv);
 	}
+	// Work-unit review evidence, read only and outside every result manifest: deny by default.
+	if (request.action === "provenance")
+		return { created: await outputHeadCreated(identity, request.head) };
 	throw new Error("unsupported_node_operation");
 }
 const correlated = new Set<string>(["internal", "executed_reply_failed"]);

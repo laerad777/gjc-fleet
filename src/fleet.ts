@@ -34,6 +34,7 @@ import {
 	type ReceiptlessCandidate,
 } from "./execution";
 import { validateInputPackage } from "./inputs";
+import { inputOptions, isRoleTask, type OutputHeadProof, recordCached, workUnitState } from "./work-unit";
 import {
 	sha256,
 	safeRelative,
@@ -384,7 +385,7 @@ export class Fleet {
 	}
 	/** Submit and admit. Pass measured `resources` to bound admission by node headroom (the CLI always does). */
 	submit(input: TaskInput, resources?: Parameters<FleetStore["reserve"]>[1]) {
-		validateTaskInput(input);
+		validateTaskInput(input, inputOptions(this.store, input));
 		this.requireApprovalBackend(input);
 		if (input.inputPackage !== undefined)
 			validateInputPackage(input.inputPackage);
@@ -501,14 +502,15 @@ export class Fleet {
 	}
 	async start(id: string): Promise<TaskRecord> {
 		let task = this.task(id);
-		validateTaskInput(task.input);
-		this.requireApprovalBackend(task.input);
-		if (
+		const ended =
 			task.phase === "blocked_unknown" ||
 			task.phase === "cancel_unknown" ||
-			task.result?.executionTerminal
-		)
-			return task;
+			task.result?.executionTerminal;
+		// An admitted role task that already ended is returned as is, whatever the work-unit switch is now.
+		if (!(ended && isRoleTask(task)))
+			validateTaskInput(task.input, inputOptions(this.store, task.input));
+		this.requireApprovalBackend(task.input);
+		if (ended) return task;
 		let failureContext: FailureContext | undefined;
 		let retainedRefusal: FleetError | undefined;
 		// Diagnostic step only: advanced before each action and never cleared, so the step that
@@ -543,6 +545,10 @@ export class Fleet {
 					...(task.input.inputPackage
 						? { inputPackage: task.input.inputPackage as any }
 						: {}),
+					// Work-unit R7: the node refuses before any effect a base tree that tracks fleet-review/.
+					...(isRoleTask(task) ? { reviewDirAbsent: true as const } : {}),
+					// Work-unit review: the node refuses before any effect unless this branch's head is baseCommit.
+					...(task.input.workUnit?.role === "review" ? { reviewBranch: task.input.workUnit.subject.branch } : {}),
 				};
 				step = { source: "Fleet.start.prepare", phase: "claim" };
 				const op = this.store.claimOperation(id, "prepare", input);
@@ -1565,6 +1571,8 @@ export class Fleet {
 		testArgv?: string[],
 	): Promise<ResultManifest> {
 		const task = this.task(id);
+		// Work-unit Step 1: a role task delivers a report, never a test receipt (before any claim).
+		demand(testArgv === undefined || !isRoleTask(task), "ROLE_NO_TESTS", "Role tasks are collected by `result TASK_ID` without ARGV; their report is never tested or verified");
 		demand(
 			task.workspace && task.sessionId && task.turnId,
 			"RESULT_NOT_READY",
@@ -1589,6 +1597,8 @@ export class Fleet {
 		const identity = task.workspace as unknown as WorkspaceIdentity;
 		if (task.resultManifest) {
 			validateResult(identity, task.resultManifest);
+			// Work-unit Step 1 (b): best effort for a role task collected earlier; never changes this reply.
+			if (isRoleTask(task)) recordCached(this.store, task, validateResult);
 			let cached = withResultTest(task, task.resultManifest as unknown as ResultManifest, this.store.getOperation(id, "result-test"));
 			if (testArgv && cached.status === "not_run")
 				cached = await this.upgradeResult(task, cached, testArgv);
@@ -1660,9 +1670,35 @@ export class Fleet {
 			tests,
 		});
 		validateResult(identity, result);
-		this.store.saveResult(id, result as any);
+		// Work-unit review evidence: a separate read-only node query, kept outside the manifest and every digest.
+		// Asked only while the switch is on; switch off: no query and no row, exactly as without work units.
+		const proof = !isRoleTask(task) && workUnitState(this.store) === "on" ? await this.outputHeadProof(task, identity, result.outputHead) : undefined;
+		this.store.saveResult(id, result as any, proof);
 		this.acceptResult(id, result);
 		return result;
+	}
+	/**
+	 * Deny by default: any refusal, failure or reply other than exactly `{created: true}` is not proven, and the
+	 * reason (with a diagnostic for a failure) is saved with the result as its `output_head_unproven` row.
+	 */
+	private async outputHeadProof(task: TaskRecord, identity: WorkspaceIdentity, head: string): Promise<OutputHeadProof> {
+		let reply: unknown;
+		try {
+			reply = await this.node(task, { action: "provenance", identity, head });
+		} catch (error) {
+			// N (docs/failure-diagnostics.md): not a conversion; the reason and diagnostic are recorded by saveResult.
+			const refused = error instanceof NodeReplyError && error.certainty === "before_send";
+			return { created: false, reason: refused ? "node_refused" : "node_failed", diagnostic: this.diagnose(error, { source: "Fleet.result", phase: "call" }) };
+		}
+		const is = (value: Json) => {
+			try {
+				return canonicalJson(reply as Json) === canonicalJson(value);
+			} catch {
+				return false;
+			}
+		};
+		if (is({ created: true })) return { created: true };
+		return { created: false, reason: is({ created: false }) ? "not_created" : "reply_invalid" };
 	}
 	private async upgradeResult(task: TaskRecord, cached: ResultManifest, argv: string[]): Promise<ResultManifest> {
 		const id = task.id;

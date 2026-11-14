@@ -12,6 +12,7 @@ import { canonicalJson, digest, FleetError, observationDigest } from "../src/cor
 import { preflightPlacement } from "../src/placement-preflight";
 import { getDashboardState } from "../src/dashboard";
 import type { NodeConfig } from "../src/contracts";
+import { enableWorkUnits, ROLE_PROMPT_INSTRUCTION } from "../src/work-unit";
 import { headroom } from "./admission-fixture";
 import { repositoryFixture } from "./fixtures/coordinator";
 import { activeOn, fakeBroker, fakeCoordinator, input, node, reserveOn, settledOn } from "./fixtures/daemon";
@@ -206,6 +207,37 @@ test("F1: a queue pass reserves nothing (capacity-1 node): the operator's next a
 	const reconsidered = await reconsiderQueue(fleet, async () => new Map([[n.id, one()]]), { localNodeId: n.id });
 	expect(reconsidered.map((t) => t.id)).toEqual([queued.id]);
 	expect(store.task(queued.id)).toMatchObject({ phase: "queued", held: false });
+}, 30_000);
+
+test("review F1 (work units on): a queue pass checks a queued role task ahead of a role-less one; neither fails the pass", async () => {
+	const repo = await repositoryFixture("fleet-daemon-role-");
+	cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
+	const store = new FleetStore(join(repo.dir, "fleet.sqlite"));
+	cleanups.push(() => store.close());
+	const state = join(repo.dir, "coordinator.json");
+	writeFileSync(state, JSON.stringify({ calls: [] }));
+	const n: NodeConfig = { id: "local", os: process.platform, arch: process.arch, roots: { repo: repo.repo }, workspaceRoot: repo.workspaceRoot, enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: [], operations: [], transport: { command: process.execPath, args: [join(import.meta.dir, "fixtures/coordinator.ts"), state] } };
+	store.putNode(n);
+	const fleet = new Fleet(store, { localNodeId: n.id });
+	enableWorkUnits(store, { actor: "operator", reason: "daemon role task" });
+	const task = (key: string, extra: object = {}) => ({ schemaVersion: 1, key, caller: "controlled", repoId: "repo", baseCommit: repo.baseCommit, prompt: key, required: {}, ...extra });
+	const role = fleet.submit(task("role", { prompt: "Report on the change. " + ROLE_PROMPT_INSTRUCTION, workUnit: { role: "report" } }) as any, { samples: new Map() });
+	const plain = fleet.submit(task("plain") as any, { samples: new Map() });
+	expect([role.phase, plain.phase]).toEqual(["queued", "queued"]);
+	const d = new FleetDaemon(fleet, { ...fast, localNodeId: n.id, sample: async () => {
+		const s = headroom([n.id], 2).samples.get(n.id)!;
+		s.disks![0]!.path = repo.workspaceRoot;
+		return s;
+	} });
+	d.acquire();
+	cleanups.push(() => { try { store.releaseDaemonLease(d.owner); } catch {} });
+	await d.cycle();
+	await until(() => (d.status() as any).queue.lastPassAt !== null, 20_000);
+	const queue = (d.status() as any).queue;
+	expect(queue.lastError).toBeNull();
+	expect(queue.admissible.map((a: any) => a.taskId).sort()).toEqual([role.id, plain.id].sort());
+	// Read-only: neither task is reserved.
+	for (const id of [role.id, plain.id]) expect([store.task(id)!.phase, store.task(id)!.attemptId]).toEqual(["queued", undefined]);
 }, 30_000);
 
 test("a queued task no node can admit is deferred without any node call, with bounded backoff", async () => {

@@ -123,7 +123,45 @@ export function canonicalJson(value: unknown): string {
 export function digest(value: unknown): string {
 	return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
-export function validateTaskInput(value: unknown): asserts value is TaskInput {
+/** Work-unit switch state (src/work-unit.ts), read by the caller in its own snapshot. */
+export type WorkUnitSwitchState = "off" | "on" | "inconsistent";
+/** The fixed report contract path of a role task (work-unit Step 1). */
+export const ROLE_REPORT_PATH = "fleet-review/report.md";
+/** The first line a review report must start with; the prompt of a review task must name it. */
+export const REVIEW_VERDICT_PREFIX = "VERDICT:";
+/** A branch name as a plain `refs/heads/` component list (a subset of git check-ref-format). */
+export const REVIEW_BRANCH = /^(?![-.])(?!.*\.\.)(?!.*\/\/)(?!.*\/[-.])(?!.*\.lock(?:\/|$))[A-Za-z0-9._/-]{1,200}(?<![/.])$/;
+/**
+ * `options.workUnits` defaults to "off": exactly the validation of code without work units (the key
+ * `workUnit` is an unexpected field). Only with "on" is `workUnit` accepted: `{role: "report"}`, or
+ * `{role: "review", subject: {taskId, branch}}` whose prompt also names the verdict line; never with an
+ * input package (its files would be collected as the role task's own output). "inconsistent" refuses any
+ * role input. Whether the subject is a Fleet commit is checked against the store by FleetStore.submit.
+ */
+export function validateTaskInput(value: unknown, options: { workUnits?: WorkUnitSwitchState } = {}): asserts value is TaskInput {
+	if ((options.workUnits === "on" || options.workUnits === "inconsistent") && value !== null && typeof value === "object" && Object.hasOwn(value, "workUnit")) {
+		demand(Buffer.byteLength(canonicalJson(value)) <= 32 * 1024 * 1024, "INVALID_INPUT", "Task input exceeds total byte limit");
+		object(value);
+		demand(options.workUnits === "on", "WORK_UNIT_SWITCH_INCONSISTENT", "Work-unit switch is inconsistent (table without its single row or with an unexpected schema); role tasks are refused");
+		const { workUnit, ...rest } = value;
+		validateTaskInput(rest);
+		object(workUnit);
+		demand(workUnit.role === "review" || workUnit.role === "report", "INVALID_INPUT", "workUnit.role must be review or report");
+		demand(rest.inputPackage === undefined, "INVALID_INPUT", "A role task never carries an input package: its files would be collected as the role task's own output");
+		demand((rest.prompt as string).includes(ROLE_REPORT_PATH), "ROLE_PROMPT_CONTRACT", `A role task's prompt must tell the agent to write its report to ${ROLE_REPORT_PATH} and change nothing else`);
+		if (workUnit.role === "report") {
+			keys(workUnit, ["role"]);
+			return;
+		}
+		keys(workUnit, ["role", "subject"]);
+		const subject = workUnit.subject;
+		object(subject);
+		keys(subject, ["taskId", "branch"]);
+		demand(typeof subject.taskId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(subject.taskId), "INVALID_INPUT", "workUnit.subject.taskId must name the Fleet task whose commit is reviewed");
+		demand(typeof subject.branch === "string" && REVIEW_BRANCH.test(subject.branch), "INVALID_INPUT", "workUnit.subject.branch must be a plain branch name");
+		demand((rest.prompt as string).includes(REVIEW_VERDICT_PREFIX), "ROLE_PROMPT_CONTRACT", `A review task's prompt must tell the agent to start its report with "${REVIEW_VERDICT_PREFIX} CLEAN" or "${REVIEW_VERDICT_PREFIX} NOT CLEAN"`);
+		return;
+	}
 	demand(
 		Buffer.byteLength(canonicalJson(value)) <= 32 * 1024 * 1024,
 		"INVALID_INPUT",

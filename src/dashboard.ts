@@ -6,6 +6,7 @@ import { executionOutcome } from "./core";
 import { diagnosticErrorClass } from "./diagnostic";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 import type { NodeHealthHistory } from "./node-health";
+import { type DeliverableView, withDeliverables } from "./work-unit";
 
 declare const Bun: any;
 
@@ -104,6 +105,8 @@ export interface NodeProbe {
 }
 
 export interface DashboardTask {
+	/** Work-unit switch on only: the task's append-only deliverable record (never a verification). */
+	deliverable?: DeliverableView;
 	id: string;
 	key: string;
 	/** First line of the task prompt. */
@@ -239,7 +242,13 @@ export interface DashboardState {
 	};
 	pipeline: {
 		stages: Array<{ key: string; label: string; inFlight: number; reached: number }>;
-		outcome: { succeeded: number; unverified: number; unsettled: number; troubled: number; cancelled: number; approval: number };
+		outcome: {
+			succeeded: number; unverified: number; unsettled: number; troubled: number; cancelled: number; approval: number;
+			/** Work-unit switch on only: report_collected tasks (never verified) taken out of `unverified`. */
+			reportsCollected?: number;
+			/** Work-unit switch on only: Step 1b operator-classified reports (never verified). */
+			reportsClassified?: number;
+		};
 	};
 	gjcRuntime: GjcRuntimeStatus;
 	nodes: DashboardNode[];
@@ -849,7 +858,8 @@ export function getDashboardState(
 	const unsettled = allTasks.filter(provisional).length;
 	const count = (phases: Phase[]) => allTasks.filter((t) => phases.includes(t.phase)).length;
 	const daemon = store.daemonStatus();
-	return {
+	// Work-unit Step 1: switch not on ⇒ the very same object; on ⇒ `deliverable` fields and report counts.
+	return withDeliverables(store, allTasks, {
 		generatedAt: new Date().toISOString(),
 		live: resources !== undefined,
 		summary: {
@@ -888,7 +898,7 @@ export function getDashboardState(
 		archivedTasks: archived,
 		...(daemon ? { daemon } : {}),
 		...(gating ? { nodeHealth: gating } : {}),
-	};
+	});
 }
 
 const SAMPLE_MS = 2_000;

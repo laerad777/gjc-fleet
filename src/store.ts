@@ -55,6 +55,7 @@ import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type R
 import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic, prototypeChain } from "./diagnostic";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
 import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "./result-store";
+import { assertFleetCommit, fleetCommitSubject, inputOptions, isRoleTask, OUTPUT_HEAD_CREATED, OUTPUT_HEAD_UNPROVEN, type OutputHeadProof, recordInSave, type WorkUnitAccess } from "./work-unit";
 import { NODE_HEALTH_TABLE } from "./node-health";
 
 /** Hub samples for resource admission plus the caller-side node-health gate's inputs. */
@@ -1616,7 +1617,7 @@ export class FleetStore {
 			"submit",
 			undefined,
 			() => {
-				validateTaskInput(input);
+				validateTaskInput(input, inputOptions(this, input));
 				const inputDigest = digest(input);
 				knownInputDigest = inputDigest;
 				const existing = this.db
@@ -1634,6 +1635,7 @@ export class FleetStore {
 					return task;
 				}
 				this.assertDispatchEnabled();
+				if (input.workUnit?.role === "review") assertFleetCommit(input, fleetCommitSubject(this.db, input.workUnit.subject.taskId));
 				const task: TaskRecord = {
 					id: randomUUID(),
 					input: JSON.parse(canonicalJson(input)),
@@ -3716,7 +3718,13 @@ export class FleetStore {
 			return this.save(task);
 		});
 	}
-	saveResult(taskId: string, manifest: Json): TaskRecord {
+	/**
+	 * `proof`: the node's separate provenance outcome for this manifest's outputHead (work-unit review evidence).
+	 * Kept out of the manifest and every digest: its own `output_head_created` audit row, or an
+	 * `output_head_unproven` row with the reason (and diagnostic) when it was asked and not obtained, written only
+	 * with the first save. Undefined (switch off, role task): no row, exactly as without work units.
+	 */
+	saveResult(taskId: string, manifest: Json, proof?: OutputHeadProof): TaskRecord {
 		return this.transaction("saveResult", taskId, () => {
 			nonemptyEvidence(manifest);
 			const task = this.requireTask(taskId);
@@ -3735,8 +3743,26 @@ export class FleetStore {
 			}
 			task.resultManifest = manifest;
 			this.audit("result_saved", { digest: digest(manifest) }, taskId);
-			return this.save(task);
+			const head = (manifest as { outputHead?: unknown }).outputHead;
+			if (proof !== undefined && typeof head === "string") {
+				if (proof.created === true) this.audit(OUTPUT_HEAD_CREATED, { outputHead: head }, taskId);
+				else this.audit(OUTPUT_HEAD_UNPROVEN, { outputHead: head, reason: proof.reason, ...this.diagnosticData(proof.diagnostic) }, taskId);
+			}
+			const saved = this.save(task);
+			// Work-unit Step 1 (a): role tasks only; under its own savepoint, never able to undo this save.
+			if (isRoleTask(saved)) recordInSave(this.workUnitAccess(), saved, manifest);
+			return saved;
 		});
+	}
+	/** Narrow access for src/work-unit.ts: its own tables, the audit writer and the refusal-audited transaction. */
+	workUnitAccess(): WorkUnitAccess {
+		return {
+			db: this.db,
+			readOnly: this.readOnly,
+			transaction: (action, taskId, body) => this.transaction(action, taskId, body),
+			audit: (kind, value, taskId) => this.audit(kind, value, taskId),
+			dispatchDisabled: () => this.dispatchStatus().disabled,
+		};
 	}
 	recordVerification(taskId: string, receipt: Json): TaskRecord {
 		return this.transaction("recordVerification", taskId, () => {
