@@ -58,7 +58,9 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   return TASK_ID...             settled-session resource return: fresh exact listing, then at most one
                                 durable idle-only close fenced by the recorded generation/incarnation;
                                 never replays an unanswered close; endpoint_stale is re-listed and is
-                                not_ours only for another incarnation; exit 0 only if all returned
+                                not_ours only for another incarnation; exit 0 only if all returned.
+                                Collected custody (result TASK_ID) first for every attempt; a refused
+                                report keeps reason and adds refusal (not_settled, custody_missing, ...)
   return-override TASK_ID JSON  audited operator release of an unprovable held reservation
                                 ({"operator","reason"} required); takes one fresh listing, sends no close,
                                 releases at most once; refused if the listing shows the session gone,

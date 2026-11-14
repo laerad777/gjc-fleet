@@ -26,6 +26,7 @@ export const CONVERTING_EVENTS = [
 	"create_refused",
 	"verification_conflict",
 	"verification_owner_gone",
+	"resource_return_refused",
 ] as const;
 /** resource_return_unknown reasons that are observations (no error, no refusal) and carry no diagnostic by design. */
 export const OBSERVATION_REASONS: ReadonlySet<string> = new Set([
@@ -38,7 +39,7 @@ const NO_SESSION_LISTING = "no_recorded_session_or_node";
 
 type Args = unknown[];
 /** State-converting store methods: position of the diagnostic argument and when one is required. */
-const METHODS: Record<string, { index: number; required?: (args: Args) => boolean }> = {
+const METHODS: Record<string, { index: number; required?: (args: Args) => boolean; each?: (value: unknown) => unknown[] }> = {
 	markUnknown: { index: 3 },
 	markObservationUnknown: { index: 4 },
 	markBlocked: { index: 2 },
@@ -52,6 +53,7 @@ const METHODS: Record<string, { index: number; required?: (args: Args) => boolea
 	recordResourceReturnUnknown: { index: 2, required: (a) => !OBSERVATION_REASONS.has(a[1] as string) },
 	recordResourceReturnOutcome: { index: 4, required: (a) => a[1] === "resource_return_unknown" && !OBSERVATION_REASONS.has(a[2] as string) },
 	blockResourceReturnNode: { index: 4 },
+	recordResourceReturnRefused: { index: 0, each: (value) => (Array.isArray(value) ? value.map((r: any) => r?.diagnostic) : [undefined]) },
 	overrideResourceReturn: { index: 3, required: (a) => (a[2] as any)?.kind === "unavailable" && (a[2] as any)?.error !== NO_SESSION_LISTING },
 };
 
@@ -129,7 +131,7 @@ export function installDiagnosticGuard(Store: { prototype: any }): DiagnosticGua
 		proto[name] = function (this: unknown, ...args: Args) {
 			if (on() && (rule.required?.(args) ?? true)) {
 				checked.calls++;
-				if (!valid(args[rule.index])) violate(`call ${name}(${JSON.stringify(args[1] ?? null)}) without a valid diagnostic`);
+				if (!(rule.each?.(args[rule.index]) ?? [args[rule.index]]).every(valid)) violate(`call ${name}(${JSON.stringify(args[1] ?? null)}) without a valid diagnostic`);
 			}
 			return original.apply(this, args);
 		};

@@ -287,7 +287,7 @@ describe("structured node refusal of a run's prepare", () => {
 		const w = await refusalWorld("return-refusal");
 		await w.breakSource();
 		expect((await caught(new Fleet(w.store).start(w.taskId()))).code).toBe(REFUSAL);
-		const refused = [{ taskId: w.taskId(), state: "refused", reason: "settlement_custody_or_ownership_missing" }];
+		const refused = [{ taskId: w.taskId(), state: "refused", reason: "settlement_custody_or_ownership_missing", refusal: "not_settled" }];
 		expect(await returnResources(w.store, [w.taskId()], { paceMs: 0 })).toEqual(refused);
 		expect((await caught(operatorReleaseResource(w.store, w.taskId(), { operator: "op", reason: "r" }))).code).toBe("RETURN_NOT_SETTLED");
 		expect(w.charges()).toBe(1);

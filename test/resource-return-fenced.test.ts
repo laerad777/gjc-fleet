@@ -282,7 +282,7 @@ test("F2 expired lease takeover never lists unrelated legacy stop tasks (no auth
 	expect(f.store.resourceReturnNode("node")).toBeNull();
 	// The un-provable legacy tasks themselves are reported per task, without blocking the node.
 	const r = await returnResources(f.store, [legacy.id, reused.id], { connect: b.connect, paceMs: 0 });
-	expect(r).toEqual([{ taskId: legacy.id, state: "refused", reason: "original_session_authority_missing" }, { taskId: reused.id, state: "not_ours", reason: "session_id_reused_by_foreign_incarnation" }]);
+	expect(r).toEqual([{ taskId: legacy.id, state: "refused", reason: "original_session_authority_missing", refusal: "authority_missing" }, { taskId: reused.id, state: "not_ours", reason: "session_id_reused_by_foreign_incarnation" }]);
 	expect(b.closes).toHaveLength(0);
 	expect(f.store.resourceReturnNode("node")).toBeNull();
 });

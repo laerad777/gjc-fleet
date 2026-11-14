@@ -67,6 +67,7 @@ Kinds:
 
 | site | event | source/phase |
 |---|---|---|
+| per-id eligibility refusal (`returnResources`, before any read or close; report `state: "refused"` with its `refusal` code). Never written again while the task has an identical `resource_return_refused` row (same attempt, session, code and diagnostic), however many audit rows came in between, alternating refusals included. All refusals of one call are written in one transaction after the per-id loop | resource_return_refused (`reason` = the refusal code) | ResourceReturn.precondition/precondition (the precondition's own Fleet code, e.g. `fleet:return_custody_missing`, `fleet:result_digest`, `fleet:test_evidence`, `fleet:result_integrity`; a non-Fleet error is its class with `unclassified`) |
 | operator release with a failing listing | resource_return_operator_override | ResourceReturn.connect/call, ResourceReturn.release_listing/call |
 | per-task pass catch | resource_return_unknown | ResourceReturn.precondition/precondition, connect/call, list/call, list/validate, close/precondition, close/claim, close/record, record/record |
 | close claim refused by a block written meanwhile (`RETURN_NODE_BLOCKED`) | resource_return_unknown (node_blocked_by_*) | ResourceReturn.close/claim |
@@ -106,6 +107,7 @@ calls a state-converting store method itself. The codes it throws are in the cod
 | resource-return.ts operator release of a task with no recorded session/node (`no_recorded_session_or_node`) | listing unavailable by precondition, not by a failure |
 | fleet.ts `Fleet.inspect`: a reported execution failure without proof of end, held as `completed_unverified` (not terminal) with reason `execution_failure_reported_end_unproven` (`observation` event) | an observation of the node's own report, not a Fleet error or refusal; nothing is settled or released |
 | fleet.ts `Fleet.inspect`: a durable failed receipt of the exact command settles `failed` (`observation` + `released`) | a settlement by proof, like a terminal observation |
+| resource-return.ts per-id refusal of an id whose task row was not loaded (`task_not_found`; a blank or invalid id, `unclassified`) | no task row to record on; report only. Only a loaded row, or a row whose externalised manifest is damaged (`custody_invalid`), is recorded |
 
 ## NA
 
@@ -155,7 +157,8 @@ calls a state-converting store method itself. The codes it throws are in the cod
 - **resource-return.ts**:
   - R: operator-release gone check.
   - G: `diagnose`, `noted`, and the diagnostic-only lookup of a competing close claim.
-  - N: per-id eligibility (report only) and the listing after an operator release (report only).
+  - D: per-id eligibility (now `resource_return_refused`, row above; an id whose task row was not loaded stays report only). N: the listing after an operator release (report only).
+  - N: a failed write of that `resource_return_refused` record (report only, counted as telemetry once per call: all refusals of a call are one write). A failure inside the write's transaction is already the `Store.transaction` `refused` row of `recordResourceReturnRefused` (store.ts row above); READ_ONLY or a failed `BEGIN` writes nothing.
 - **result-store.ts** (result store, rebase lane): R: `entry` (ENOENT/ENOTDIR only), `syncDirectory` (EINVAL/ENOTSUP only), `entries`/`ensureDirectory`/`read` (rethrow as RESULT_INTEGRITY), publication rename race (rethrow unless a concurrent publisher won). N: `verifyReferenced` (corrupt list, report only), `listEntries` size probe (report only).
 - **store.ts** (result store, rebase lane): R: `fileIdentity` (ENOENT only), `decodeTask` (rethrow as RESULT_INTEGRITY), backup cleanup then rethrow. N: `deadBackupStaging` (unreadable owner record or live pid = not provably dead), `backupResultsRemoval` (unreadable = never removed), backup leftover/cleanup probes, `migrateResults` per-row report (the refusal itself is the `Store.transaction` row), `resultInventory` row report. Both stdout reports carry only a code and the fixed text chosen by that code (`failed[].message`, `rows[].problem`), never text from the error. The migrate report code is read only from the prototype chain and own data properties (no getter or Proxy trap runs): a Fleet error keeps its own code (texts for `RESULT_INTEGRITY`, `RESULT_STORE_OFF`, `SCHEMA_VERSION`, `MIGRATION_NOT_APPLIED`; any other Fleet code: generic "row not migrated" text); a bun:sqlite error (own `name` `SQLiteError`, own `SQLITE_*` code) is `DB_BUSY` (BUSY/LOCKED), `DB_FULL`, `DB_CONSTRAINT` or `DB_ERROR`; an Error with an own OS code is `RESULT_DIR_DENIED` (EACCES/EPERM/EROFS), `RESULT_DIR_FULL` (ENOSPC/EDQUOT) or `RESULT_DIR_ERROR`; anything else is `STORE_ERROR` ("Error not classified further"). These report codes are not FleetError codes and are not stored. `rows[].problem` is the integrity text only for Fleet's own RESULT_INTEGRITY, otherwise a generic "could not be read" text.
 - **store.ts**:
@@ -189,6 +192,22 @@ stdout/stderr, database row, dashboard state/page or `ui` producer stderr line (
 | store.ts `reserveInternal` checks of `exclusions` / `healthWarning` | N | Caller-argument checks before the transaction (`INVALID_INPUT`, nothing read or written, no `refused` row), the same pattern as main's bounded-outcome check in `recordPreparationReevaluation`. Only the gate supplies these arguments. |
 | cli.ts `node-health gating on` refused while nodes are unstable | N | Operator-command precondition (exit 1 with a preview); no task state, no audit row. |
 | audit kind `node_health_warning` (pinned dispatch onto an unstable node, switch on) | N | An observation written in the reservation transaction, not a converting event; not in `CONVERTING_EVENTS`. |
+## Change in the held-return lane (src)
+
+- The per-id eligibility catch of `returnResources` converted a refusal into a report only. It now also records
+  `resource_return_refused` with the stable refusal code (`not_settled`, `custody_missing`, `custody_invalid`,
+  `custody_binding_mismatch`, `authority_missing`, `ownership_missing`, `cancel_pending`, `unclassified`) and the
+  classified diagnostic. Anything thrown while a collected manifest is validated, and a damaged externalised manifest
+  found while loading the task, is `custody_invalid`. The record reads row metadata only (so a damaged result does not
+  prevent it) and is never written again while the task has an identical `resource_return_refused` row, however many
+  audit rows came in between (other events and other refusals in between do not count). All refusals of one call are
+  recorded in one write transaction after the per-id loop, so a held write lock costs the call at most one busy wait.
+  The identical-refusal lookup is one scan of the audit table per call (audit has no task index); no index or other
+  schema object is added. A refusal row does not move the dashboard `lastEventAt` of the task; it is shown in the
+  task timeline and counts in the `observability()` newest-100 audit window. The
+  report keeps its earlier `reason` values and gains `refusal`. The guard lists `recordResourceReturnRefused` and
+  `resource_return_refused`, and `catch-site-behaviour.test.ts` drives the row.
+- No new Fleet code and no change to which attempts may be closed: custody first for every attempt, as before.
 
 ## Change in fix lane e5723b8a (src)
 

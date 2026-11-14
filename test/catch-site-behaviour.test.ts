@@ -17,7 +17,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { NodeConfig } from "../src/contracts";
+import type { Json, NodeConfig } from "../src/contracts";
 import { FleetError, digest, observationDigest } from "../src/core";
 import { diagnosticPhases, diagnosticSources } from "../src/diagnostic";
 import { Fleet, VERIFIER_OWNER_BOUND_MS } from "../src/fleet";
@@ -226,6 +226,28 @@ function testEvidence(task: any, f: Fx, argv: string[]) {
 	const at = new Date(T0).toISOString();
 	return { cwd: (task.workspace ?? identity(task, f)).path, argv, exit: 0, stdout: "", stderr: "", stdoutDigest: sha256(""), stderrDigest: sha256(""), startedAt: at, endedAt: at };
 }
+
+/** Store-level settled attempt without custody, with authority. The evidence is the shape Fleet.inspect records: the
+ * exact public turn and the exact runtime receipt, failed (exact failed receipt) by default, else terminal_ok. Both
+ * are refused by eligibility before any read: custody first for every attempt. */
+function uncollectedTask(f: Fx, status: "failed" | "completed_unverified" = "failed") {
+	const s = f.store;
+	const task = s.reserve(s.submit(taskInput()).id);
+	const id = identity(task, f);
+	s.setWorkspace(task.id, id);
+	const create = s.claimOperation(task.id, "create", { cwd: id.path })!;
+	s.recordSession(task.id, SESSION, true, { operationId: create.id, ephemeral: true, cwd: id.path });
+	s.recordSessionAuthority(task.id, { sessionId: SESSION, cwd: id.path, endpointGeneration: 1, endpointIncarnation: INC });
+	s.recordTurn(task.id, TURN);
+	const delivery = { runtime_command_id: "runtime-command-1", runtime_turn_id: "runtime-turn-1", prompt_acknowledged: true, queued: false };
+	const receipt: Record<string, Json> = status === "failed"
+		? { status: "failed", receiptState: "present", terminalAt: 1_763_000_000_000, outcome: { kind: "failed", code: "prompt_failed", provenance: "agent_failed", message: "controlled failure" } }
+		: { status: "terminal_ok", receiptState: "present", terminalAt: 1_763_000_000_000, outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" } };
+	const evidence = { publicTurn: { ok: true, turn: { session_id: SESSION, turn_id: TURN, status: status === "failed" ? "failed" : "completed", delivery } }, execution: { kind: "prompt", commandId: "runtime-command-1", turnId: "runtime-turn-1", ...receipt } };
+	const body = { sessionId: SESSION, turnId: TURN, status, terminal: true, evidence };
+	s.observe(task.id, { eventId: "terminal-" + task.id, digest: observationDigest(body), ...body });
+	return s.task(task.id)!;
+}
 type Session = { live: boolean; terminal: boolean; busy?: boolean; gone?: boolean; inc?: string };
 type CloseMode = "ok" | "legacy" | "suspect" | "unknown" | "listed_stale" | "busy" | "hang";
 /** Controlled resource-return port. Thrown answers carry the public refusal envelope; `answered` returns it. */
@@ -404,6 +426,16 @@ const scenarios: Record<string, () => Promise<Built>> = {
 	},
 	"return/one": async () => {
 		const f = fixture({ defer: true }); const t = settledTask(f);
+		return { f, ids: [t.id], target: () => returnPass(f, [t.id]) };
+	},
+	/** An exact failed receipt without custody: refused by eligibility before any read. */
+	"return/failed_turn": async () => {
+		const f = fixture({ defer: true }); const t = uncollectedTask(f);
+		return { f, ids: [t.id], target: () => returnPass(f, [t.id]) };
+	},
+	/** A completed (not failed) attempt without custody: refused by eligibility before any read. */
+	"return/refused_custody": async () => {
+		const f = fixture({ defer: true }); const t = uncollectedTask(f, "completed_unverified");
 		return { f, ids: [t.id], target: () => returnPass(f, [t.id]) };
 	},
 	"return/invalid_listing": async () => {
@@ -616,6 +648,11 @@ const rows: Row[] = [
 	{ site: "resource-return.ts operator release with a failing listing -> override", cases: [
 		{ name: "connect", scenario: "release/live", fault: "rr.connect#1", expect: ["resource_return_operator_override ResourceReturn.connect/call TransportError"] },
 		{ name: "listing", scenario: "release/live", fault: "rr.list#1", expect: ["resource_return_operator_override ResourceReturn.release_listing/call TransportError"] },
+	] },
+	{ site: "resource-return.ts per-id eligibility refusal -> resource_return_refused", cases: [
+		{ name: "completed attempt without custody", scenario: "return/refused_custody", expect: ["resource_return_refused ResourceReturn.precondition/precondition FleetError"] },
+		{ name: "store error during eligibility (ownership read)", scenario: "return/one", fault: "store.cancellationOwnership#1", expect: ["resource_return_refused ResourceReturn.precondition/precondition Error"] },
+		{ name: "exact failed receipt without custody (custody first for every attempt)", scenario: "return/failed_turn", expect: ["resource_return_refused ResourceReturn.precondition/precondition FleetError"] },
 	] },
 	{ site: "resource-return.ts per-task pass catch -> resource_return_unknown", cases: [
 		{ name: "precondition (cancellation ownership)", scenario: "return/one", fault: "store.cancellationOwnership#2", expect: [RU("ResourceReturn.precondition/precondition")] },

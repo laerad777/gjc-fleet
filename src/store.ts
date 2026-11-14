@@ -2206,6 +2206,39 @@ export class FleetStore {
 	recordResourceReturnUnknown(taskId: string, reason: string, diagnostic?: FailureDiagnostic): void {
 		this.recordResourceReturnOutcome(taskId, "resource_return_unknown", reason, null, diagnostic);
 	}
+	/** Audit-only record of the tasks refused by resource-return eligibility in one return call,
+	 * before any read or close: per task the stable refusal code plus the classified diagnostic. Never
+	 * releases anything. Row metadata only, so a task whose externalised result is damaged is still
+	 * recorded. All refusals of the call are recorded in one write transaction, so a held write lock
+	 * costs the call at most one busy wait. A refusal identical to ANY resource_return_refused row of
+	 * the same task (same attempt, session, code and diagnostic) is never written again, however many
+	 * audit rows came in between: the lookup reads every resource_return_refused row of these tasks
+	 * (one scan of the audit table per call, no schema object). Returns the number of rows written. */
+	recordResourceReturnRefused(refusals: readonly { taskId: string; refusal: string; diagnostic?: FailureDiagnostic }[]): number {
+		if (refusals.length === 0) return 0;
+		return this.transaction("recordResourceReturnRefused", refusals.length === 1 ? refusals[0]!.taskId : undefined, () => {
+			const ids = [...new Set(refusals.map((r) => r.taskId))];
+			const seen = new Set<string>();
+			for (const row of this.db
+				.query<{ task_id: string; data: string }, [string]>("SELECT task_id, data FROM audit WHERE kind='resource_return_refused' AND task_id IN (SELECT value FROM json_each(?))")
+				.all(JSON.stringify(ids))) {
+				const { observability: _attributes, ...previous } = JSON.parse(row.data);
+				seen.add(row.task_id + "\n" + canonicalJson(previous));
+			}
+			let written = 0;
+			for (const { taskId, refusal, diagnostic } of refusals) {
+				text(refusal);
+				const task = this.requireTaskState(taskId);
+				const data: Record<string, Json> = { attemptId: task.attemptId ?? null, sessionId: task.sessionId ?? null, reason: refusal, replay: false, ...this.diagnosticData(diagnostic) };
+				const key = taskId + "\n" + canonicalJson(data);
+				if (seen.has(key)) continue;
+				seen.add(key);
+				this.audit("resource_return_refused", data, taskId, task);
+				written++;
+			}
+			return written;
+		});
+	}
 	/** Audit-only outcome of one return attempt; never releases or settles anything. */
 	recordResourceReturnOutcome(taskId: string, kind: "resource_return_unknown" | "resource_return_not_ours" | "resource_return_session_busy", reason: string, detail: Json = null, diagnostic?: FailureDiagnostic): void {
 		this.transaction("recordResourceReturnOutcome", taskId, () => {

@@ -24,6 +24,9 @@ export interface ReturnReport {
 	taskId: string;
 	state: ReturnState;
 	reason?: string;
+	/** Only on state "refused": the stable code of the eligibility precondition that failed
+	 * (REFUSAL_CODES). `reason` keeps its earlier values unchanged for existing callers. */
+	refusal?: RefusalCode;
 }
 /** Bounded number of idle-fenced close claims per attempt (only pre-effect refusals advance it). */
 export const MAX_CLOSE_ATTEMPTS = 5;
@@ -43,17 +46,53 @@ export async function connectResourceReturn(node: NodeConfig): Promise<ReturnCon
 	};
 }
 
-function eligible(store: FleetStore, task: TaskRecord): void {
+/** Which eligibility check was running when it threw: classification of the refusal only. */
+type EligibilityStage = { at: "load" | "settlement" | "custody" | "ownership" };
+/** Custody (a validated collected manifest bound to the exact attempt) is required before any
+ * close, for every attempt this path accepts: it requires a recorded turn (`turnId`) and a
+ * terminal settlement, so a turn ran and the node may hold its uncollected work (a failed or
+ * deadline-exceeded turn included). The only releases without custody are the cases proven to
+ * have run no turn, and they are not on this path: `archive` (`never_started`, or a retained
+ * before-send preparation refusal). */
+function eligible(store: FleetStore, task: TaskRecord, stage: EligibilityStage = { at: "settlement" }): void {
+	stage.at = "settlement";
 	demand(task.result?.executionTerminal && task.attemptId && task.sessionId && task.turnId && task.workspace && task.nodeSnapshot, "RETURN_NOT_SETTLED", "Exact authoritative terminal attempt required");
 	demand(task.resultManifest, "RETURN_CUSTODY_MISSING", "Collected result custody required before any close");
+	stage.at = "custody";
 	validateResult(task.workspace as unknown as WorkspaceIdentity, task.resultManifest);
 	const identity = (task.resultManifest as any).identity;
 	demand(identity.taskId === task.id && identity.attemptId === task.attemptId && identity.nodeId === task.nodeId && identity.inputDigest === task.inputDigest, "RETURN_CUSTODY_BINDING", "Collected bytes must belong to exact task attempt");
+	stage.at = "ownership";
 	demand(store.getOperation(task.id, "session-authority"), "RETURN_AUTHORITY_MISSING", "Original session authority required");
 	store.cancellationOwnership(task.id);
 	demand(!store.getOperation(task.id, "cancel"), "RETURN_CANCEL_PENDING", "Cancellation owns retirement");
 }
+/** Earlier report reasons, unchanged for existing callers. */
 const refusalReasons: Record<string, string> = { RETURN_AUTHORITY_MISSING: "original_session_authority_missing", RETURN_CANCEL_PENDING: "cancellation_owns_retirement" };
+/** Stable per-precondition refusal codes of the return report (`refusal`) and the stored refusal. */
+export const REFUSAL_CODES = ["task_not_found", "not_settled", "custody_missing", "custody_invalid", "custody_binding_mismatch", "authority_missing", "ownership_missing", "cancel_pending", "unclassified"] as const;
+export type RefusalCode = (typeof REFUSAL_CODES)[number];
+const PRECONDITION_CODES: Record<string, RefusalCode> = {
+	TASK_NOT_FOUND: "task_not_found",
+	RETURN_NOT_SETTLED: "not_settled",
+	RETURN_CUSTODY_MISSING: "custody_missing",
+	RETURN_CUSTODY_BINDING: "custody_binding_mismatch",
+	RETURN_AUTHORITY_MISSING: "authority_missing",
+	CANCEL_UNSUPPORTED: "ownership_missing",
+	RETURN_CANCEL_PENDING: "cancel_pending",
+};
+/** Refusal code of an eligibility failure. Anything thrown while the collected manifest is being
+ * validated (any RESULT_* or TEST_EVIDENCE code, an unsafe path, a malformed shape) is
+ * `custody_invalid`, as is a damaged externalised manifest found while loading the task
+ * (RESULT_INTEGRITY). Only a failure outside every precondition is `unclassified`. */
+function refusalOf(error: unknown, stage: EligibilityStage): RefusalCode {
+	const code = error instanceof FleetError ? error.code : "";
+	const named = PRECONDITION_CODES[code];
+	if (named) return named;
+	if (stage.at === "custody") return "custody_invalid";
+	if (stage.at === "load" && code === "RESULT_INTEGRITY") return "custody_invalid";
+	return "unclassified";
+}
 
 function exactAuthority(store: FleetStore, task: TaskRecord): SessionAuthority {
 	const value = store.getOperation(task.id, "session-authority")!.payload as any;
@@ -240,18 +279,39 @@ export async function returnResources(store: FleetStore, ids: string[], options:
 	demand(ids.length <= max && new Set(ids).size === ids.length, "RETURN_BOUNDS", "Explicit unique bounded task IDs required");
 	const reports: ReturnReport[] = [];
 	const groups = new Map<string, TaskRecord[]>();
+	const refused: { taskId: string; refusal: RefusalCode; error: unknown }[] = [];
 	for (const id of ids) {
+		const stage: EligibilityStage = { at: "load" };
+		let loaded = false;
 		try {
 			const task = store.task(id);
 			demand(task, "TASK_NOT_FOUND", "Task not found");
+			loaded = true;
 			const status = store.resourceReturnStatus(task.id);
 			if (status?.state === "returned" && status.afterOperatorRelease) { reports.push({ taskId: id, state: "returned", reason: RELEASED_GONE }); continue; }
-			if (status?.state !== UNCONFIRMED) eligible(store, task);
+			if (status?.state !== UNCONFIRMED) eligible(store, task, stage);
 			const group = groups.get(task.nodeId!) ?? [];
 			group.push(task); groups.set(task.nodeId!, group);
 		} catch (error) {
 			const code = error instanceof FleetError ? error.code : "";
-			reports.push({ taskId: id, state: "refused", reason: refusalReasons[code] ?? "settlement_custody_or_ownership_missing" });
+			const refusal = refusalOf(error, stage);
+			// Stored with its classified diagnostic, only for an id whose task row was loaded: a returned
+			// task, or a row whose externalised manifest is damaged (load-stage `custody_invalid`). A blank,
+			// invalid or unknown id, or any other load failure, has no row to record on: report only.
+			if (loaded || refusal === "custody_invalid") refused.push({ taskId: id, refusal, error });
+			reports.push({ taskId: id, state: "refused", reason: refusalReasons[code] ?? "settlement_custody_or_ownership_missing", refusal });
+		}
+	}
+	// All refusals of this call in one write transaction, before any node pass.
+	if (refused.length > 0) {
+		try {
+			store.recordResourceReturnRefused(refused.map(({ taskId, refusal, error }) => ({ taskId, refusal, diagnostic: diagnose(error, { source: "ResourceReturn.precondition", phase: "precondition" }) })));
+		} catch {
+			// N (docs/failure-diagnostics.md): the reports still carry the refusals and nothing is
+			// released either way. A failure inside the write's transaction is already recorded by the store
+			// as its own `refused` Store.transaction/record row with a diagnostic; READ_ONLY or a failed
+			// BEGIN records nothing. Every failure of this write is counted as telemetry, once per call.
+			store.noteTelemetryFailure();
 		}
 	}
 	for (const [nodeId, tasks] of groups) {

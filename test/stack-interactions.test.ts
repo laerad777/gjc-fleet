@@ -157,7 +157,7 @@ describe("B returns an A-settled task like any other settled task", () => {
 				// The only listing so far is Fleet.start's original authority capture.
 				expect(await w.lists()).toHaveLength(1);
 				// Custody first, exactly as for any settled task: no read, no close before collection.
-				expect(await w.ret()).toEqual([{ taskId: w.id, state: "refused", reason: "settlement_custody_or_ownership_missing" }]);
+				expect(await w.ret()).toEqual([{ taskId: w.id, state: "refused", reason: "settlement_custody_or_ownership_missing", refusal: "custody_missing" }]);
 				expect(await w.lists()).toHaveLength(1);
 				expect(await w.closes()).toHaveLength(0);
 				expect((await w.fleet.result(w.id)).status).toBe("not_run");

@@ -11,7 +11,9 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
  *   becomes terminal and the index advances. Before answering it records whether the
  *   close claim with key K was already durable in the Fleet DB (`durableBeforeSend`);
  * - `sdk session list --scope all --json` (archive evidence) from `state.session`;
- * - `sdk ... query turn.result` (late-receipt check) from `state.execution`.
+ * - `sdk ... query turn.result` (late-receipt check) from `state.execution`. Test barrier: while
+ *   `<statePath>.gate` exists the query announces itself in `<statePath>.gate.waiting` and waits
+ *   (bounded, no reply on timeout), then answers from the state file as it is at release.
  * Every invocation is logged as one JSON line.
  */
 export interface StackSdkState {
@@ -70,4 +72,12 @@ if (argv[0] === "sdk" && argv[1] === "session" && argv[2] === "raw" && op === "s
 log({ op: "query", argv, input });
 if (argv[3] !== "query" || argv[argv.indexOf("--query") + 1] !== "turn.result" || state.executionFails)
 	reply({ type: "error", ok: false, error: "controlled_route_refused" }, 1);
+const gate = statePath + ".gate";
+if (existsSync(gate)) {
+	writeFileSync(gate + ".waiting", String(process.pid));
+	const until = Date.now() + 8000;
+	while (existsSync(gate) && Date.now() < until) await Bun.sleep(10);
+	if (existsSync(gate)) reply({ type: "error", ok: false, error: "controlled_gate_timeout" }, 1);
+	state.execution = JSON.parse(readFileSync(statePath, "utf8")).execution;
+}
 reply({ type: "query_response", ok: true, result: { kind: "prompt", commandId: input.commandId, turnId: input.turnId, ...state.execution } });

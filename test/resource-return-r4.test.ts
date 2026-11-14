@@ -207,7 +207,7 @@ test("N1 override of a task without recorded authority is allowed only as unconf
 	const f = fixture(1, { authority: false });
 	const id = f.ids[0]!;
 	const b = broker(f.store);
-	expect((await returnResources(f.store, [id], { connect: b.connect, paceMs: 0 }))[0]).toEqual({ taskId: id, state: "refused", reason: "original_session_authority_missing" });
+	expect((await returnResources(f.store, [id], { connect: b.connect, paceMs: 0 }))[0]).toEqual({ taskId: id, state: "refused", reason: "original_session_authority_missing", refusal: "authority_missing" });
 	b.sessions.get("session-node-0")!.activity = "active";
 	await expect(operatorReleaseResource(f.store, id, ops, { connect: b.connect })).rejects.toMatchObject({ code: "OVERRIDE_SESSION_RUNNING" });
 	b.sessions.get("session-node-0")!.activity = "idle";

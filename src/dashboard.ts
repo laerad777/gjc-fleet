@@ -749,7 +749,8 @@ function projectTask(task: TaskState, events: AuditEvent[], resourceReturn: Reso
 		stages,
 		stageIndex,
 		submittedAt: events[0]?.at,
-		lastEventAt: events.at(-1)?.at,
+		// An audit-only return refusal is not task progress: it never moves the task's last event.
+		lastEventAt: events.filter((event) => event.kind !== "resource_return_refused").at(-1)?.at,
 		selection,
 		timeline,
 	};
