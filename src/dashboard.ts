@@ -221,7 +221,7 @@ export interface DashboardState {
 	summary: {
 		totalNodes: number;
 		healthyNodes: number;
-		/** Held attempts whose end is not proven: RUNNING phases plus provisional completions (= the two counts below plus plain running). */
+		/** Tasks in a RUNNING phase (preparing, dispatching, active). Provisional completions are counted in unsettledTasks, not here. */
 		activeTasks: number;
 		/** completed_unverified tasks without executionTerminal proof: not running, not settled. */
 		unsettledTasks: number;

@@ -43,7 +43,7 @@ bun run build
 | 그 밖의 공개 턴 `completed`/`cancelled`/`superseded` | 불완전 | `completed_unverified`(executionTerminal false) | 유지 | unsettledTasks 중 `provisionalTasks` |
 | 그 밖 | 무관 | `active` | 유지 | activeTasks |
 
-`activeTasks`는 실제 실행 중 phase(preparing·dispatching·active)인 작업 수입니다. 끝났다는 증거가 없어 슬롯을 쥔 채 남은 작업은 `unsettledTasks`로 따로 세며 `provisionalTasks`·`failureReportedTasks`는 그 안의 내역입니다. 끝났다는 증거가 없는 실패 보고는 `failed`로도, 미검증 결과(`pipeline.outcome.unverified`)로도 세지 않으며 대시보드에 "실패 보고됨 · 종료 미확인"으로 표시합니다. 같은 오류라도 위 두 실패 행 중 하나가 성립하면 그 poll에서 `failed`로 정산합니다. 보고된 실패의 reason은 실패를 보고하지 않는 관측이나 정산이 오면 지워집니다.
+`activeTasks`는 실제 실행 중 phase(preparing·dispatching·active)인 작업 수입니다. 종료 증거 없이 슬롯을 쥔 `completed_unverified` 작업은 `unsettledTasks`로 따로 세며(`approval_required`는 여기에 포함되지 않음) `provisionalTasks`·`failureReportedTasks`는 그 안의 내역입니다. 끝났다는 증거가 없는 실패 보고는 `failed`로도, 미검증 결과(`pipeline.outcome.unverified`)로도 세지 않으며 대시보드에 "실패 보고됨 · 종료 미확인"으로 표시합니다. 같은 오류라도 위 두 실패 행 중 하나가 성립하면 그 poll에서 `failed`로 정산합니다. 보고된 실패의 reason은 실패를 보고하지 않는 관측이나 정산이 오면 지워집니다.
 
 구 트리가 쓴 `completed_unverified`·held·executionTerminal false 행은 읽기만으로 바뀌지 않습니다. 다음 정상 `poll`이 이 표로 다시 판정하며, 확정에는 여전히 위 증거가 필요합니다.
 

@@ -1,6 +1,6 @@
 .gjc/
 .local/
-node_modules/
+node_modules
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
