@@ -1,5 +1,5 @@
 import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks } from "./admission";
-import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskProgress, TaskRecord, TaskState } from "./contracts";
+import type { AuditEvent, DispositionKind, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskProgress, TaskRecord, TaskState } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
 import { executionOutcome } from "./core";
@@ -26,8 +26,13 @@ const RUNNING: Phase[] = ["preparing", "dispatching", "active"];
 const TROUBLE: Phase[] = ["failed", "blocked_unknown", "cancel_unknown"];
 const TASK_LIMIT = 40;
 const DISPOSITION_TEXT_LIMIT = 200;
-function dispositionSummary(d: NonNullable<TaskRecord["disposition"]>): NonNullable<DashboardTask["disposition"]> {
-	const cut = (text: string) => (text.length > DISPOSITION_TEXT_LIMIT ? text.slice(0, DISPOSITION_TEXT_LIMIT - 1) + "…" : text);
+/** The dashboard's bounded view of a stored disposition. */
+export function dispositionSummary(d: NonNullable<TaskRecord["disposition"]>): NonNullable<DashboardTask["disposition"]> {
+	// Cut on code points, never inside a surrogate pair.
+	const cut = (text: string) => {
+		const points = Array.from(text);
+		return points.length > DISPOSITION_TEXT_LIMIT ? points.slice(0, DISPOSITION_TEXT_LIMIT - 1).join("") + "…" : text;
+	};
 	return {
 		kind: d.kind,
 		...(d.commit ? { commit: d.commit } : {}),
@@ -137,9 +142,11 @@ export interface DashboardTask {
 	reason?: string;
 	archivedFrom?: TaskRecord["archivedFrom"];
 	archivedAt?: string;
-	/** Present only for a task archived by `task dispose`: an operator record, never Fleet verification. */
-	/** Bounded summary of an operator disposition (the full record stays in `show`): texts cut to 200 characters; no statement, no request digest. */
-	disposition?: { kind: string; commit?: string; supersededBy?: string; subject?: string; verdict?: string; reason: string; actor: string; at: string; verifiedByFleet: false };
+	/**
+	 * Present only for a task archived by `task dispose`: an operator record, never Fleet verification.
+	 * A bounded summary (the full record stays in `show`): texts cut to 200 characters; no statement, no request digest.
+	 */
+	disposition?: { kind: DispositionKind; commit?: string; supersededBy?: string; subject?: string; verdict?: string; reason: string; actor: string; at: string; verifiedByFleet: false };
 	resultStatus?: string;
 	/** Current execution outcome (core.executionOutcome); resultStatus is the last observation only. */
 	outcome: string | null;

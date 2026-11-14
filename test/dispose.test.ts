@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { canonicalJson, digest } from "../src/core";
 import { DISPOSE_BATCH_LIMIT, Fleet } from "../src/fleet";
 import { FleetStore, DISPOSITION_STATEMENT } from "../src/store";
-import { getDashboardState, renderDashboardHtml } from "../src/dashboard";
+import { dispositionSummary, getDashboardState, renderDashboardHtml } from "../src/dashboard";
 import { watchTasks } from "../src/operator-commands";
 import type { Phase } from "../src/contracts";
 import { installDiagnosticGuard } from "./diagnostic-guard";
@@ -717,4 +717,17 @@ test.skipIf(!legacyTree)("rows written by the bc98149 tree (FLEET_LEGACY_TREE) d
 	const check = Bun.spawnSync([process.execPath, "-e", `const { FleetStore } = await import(${JSON.stringify(join(legacyTree!, "src", "store.ts"))}); const s = new FleetStore(${JSON.stringify(f.db)}); console.log(JSON.stringify(s.tasks().filter(t => t.disposition).map(t => t.phase))); s.close();`], { stdout: "pipe", stderr: "pipe" });
 	expect(check.exitCode).toBe(0);
 	expect(JSON.parse(check.stdout.toString())).toEqual(["archived", "archived"]);
+});
+
+test("review 3123b12a P3: the dashboard summary of a disposition cuts long texts to 200 code points with an ellipsis and never splits a surrogate pair", () => {
+	const base = { kind: "review-recorded", verdict: "clean", actor: "operator", at: "2026-11-14T00:00:00.000Z", requestDigest: "d".repeat(64), statement: "Operator record", verifiedByFleet: false } as const;
+	const long = dispositionSummary({ ...base, reason: "r".repeat(2000), subject: "s".repeat(500) } as any);
+	expect([Array.from(long.reason).length, long.reason.endsWith("…"), Array.from(long.subject!).length, long.subject!.endsWith("…")]).toEqual([200, true, 200, true]);
+	const exact = dispositionSummary({ ...base, reason: "r".repeat(200) } as any);
+	expect(exact.reason).toBe("r".repeat(200));
+	const astral = dispositionSummary({ ...base, reason: "😀".repeat(300) } as any);
+	expect(Array.from(astral.reason).length).toBe(200);
+	expect(astral.reason).toBe("😀".repeat(199) + "…");
+	expect(astral).not.toHaveProperty("statement");
+	expect(renderDashboardHtml()).not.toContain("d.statement");
 });
