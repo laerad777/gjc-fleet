@@ -50,6 +50,7 @@ import {
 	receiptlessUnverifiable,
 	selectNode,
 	sendRefusals,
+	subjectNodeId,
 	text,
 	validateNode,
 	validateObservation,
@@ -62,6 +63,7 @@ import { PROGRESS_EPISODE_COALESCE_SECONDS, PROGRESS_PHASES, type ProgressRead, 
 import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "./result-store";
 import { assertFleetCommit, fleetCommitSubject, inputOptions, isRoleTask, OUTPUT_HEAD_CREATED, OUTPUT_HEAD_UNPROVEN, type OutputHeadProof, recordInSave, type WorkUnitAccess } from "./work-unit";
 import { NODE_HEALTH_TABLE } from "./node-health";
+import { assertSubject, subjectLinks } from "./subject";
 
 /** Hub samples for resource admission plus the caller-side node-health gate's inputs. */
 export interface ReserveResources {
@@ -1689,6 +1691,8 @@ export class FleetStore {
 					.get(input.caller, input.key);
 				if (existing) {
 					const task = this.decodeTask(existing.data);
+					// The only way an input can name itself: its caller/key already identifies the subject task.
+					demand(input.subject?.taskId !== task.id, "SUBJECT_SELF", "A task cannot be its own subject: this caller/key identifies the subject task");
 					demand(
 						task.inputDigest === inputDigest,
 						"KEY_CONFLICT",
@@ -1698,6 +1702,7 @@ export class FleetStore {
 				}
 				this.assertDispatchEnabled();
 				if (input.workUnit?.role === "review") assertFleetCommit(input, fleetCommitSubject(this.db, input.workUnit.subject.taskId));
+				assertSubject(this.db, input);
 				const task: TaskRecord = {
 					id: randomUUID(),
 					input: JSON.parse(canonicalJson(input)),
@@ -1765,6 +1770,10 @@ export class FleetStore {
 			.query<DataRow, []>(`SELECT ${STATE_COLUMN} AS data FROM tasks ORDER BY rowid`)
 			.all()
 			.map((row) => JSON.parse(row.data));
+	}
+	/** `show` fields of the subject linkage (src/subject.ts); {} for an unlinked task. */
+	subjectLinks(task: Pick<TaskState, "id" | "input">, options: { reviews: boolean }): Record<string, Json> {
+		return subjectLinks(this.db, task, options);
 	}
 	/** One task without its result (see taskStates). */
 	taskState(id: string): TaskState | undefined {
@@ -1943,10 +1952,11 @@ export class FleetStore {
 				this.enqueueOrigins.delete(taskId);
 				const now = Date.now();
 				const policy = resources?.policy ?? DEFAULT_ADMISSION_POLICY;
+				const states = this.taskStates();
 				const selection = selectNode(
 					task.input,
 					this.nodes().filter((node) => !excluded.has(node.id)),
-					this.taskStates(),
+					states,
 					resources
 						? {
 								samples: resources.samples,
@@ -1955,6 +1965,7 @@ export class FleetStore {
 								policy,
 							}
 						: undefined,
+					subjectNodeId(task.input, states),
 				);
 				selection.exclusions = [
 					...[...excluded].map(([nodeId, reasons]) => ({ nodeId, reasons })),

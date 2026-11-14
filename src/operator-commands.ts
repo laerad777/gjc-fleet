@@ -81,7 +81,7 @@ export function taskExit(task: TaskState): number {
 	return task.result?.executionTerminal && task.result.status === "failed" ? operatorExit.failed : operatorExit.ok;
 }
 
-export interface TaskFilters { phases?: Phase[]; node?: string; keyPrefix?: string; since?: number; dispositions?: DispositionKind[]; compact: boolean }
+export interface TaskFilters { phases?: Phase[]; node?: string; keyPrefix?: string; since?: number; dispositions?: DispositionKind[]; subject?: string; compact: boolean }
 const sinceIso = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d{1,3})?(?:Z|[+-](\d\d):(\d\d))$/;
 function parseSince(value: string): number {
 	const m = sinceIso.exec(value);
@@ -102,7 +102,7 @@ export function parseTaskFilters(args: string[]): TaskFilters {
 		if (seen.has(flag)) throw new Error("duplicate_tasks_filter");
 		seen.add(flag);
 		if (flag === "--compact") { filters.compact = true; continue; }
-		if (!["--phase", "--node", "--key-prefix", "--since", "--disposition"].includes(flag)) throw new Error("unknown_tasks_filter");
+		if (!["--phase", "--node", "--key-prefix", "--since", "--disposition", "--subject"].includes(flag)) throw new Error("unknown_tasks_filter");
 		// A value-taking flag always consumes the next argument, so values may start with "--".
 		const value = args[++i];
 		if (!value) throw new Error("tasks_filter_value_required");
@@ -114,7 +114,8 @@ export function parseTaskFilters(args: string[]): TaskFilters {
 			const values = value.split(",");
 			if (values.some(k => !DISPOSITION_KINDS.includes(k as DispositionKind))) throw new Error("invalid_task_disposition");
 			filters.dispositions = values as DispositionKind[];
-		} else if (flag === "--node") filters.node = value;
+		} else if (flag === "--subject") filters.subject = value;
+		else if (flag === "--node") filters.node = value;
 		else if (flag === "--key-prefix") filters.keyPrefix = value;
 		else filters.since = parseSince(value);
 	}
@@ -133,6 +134,7 @@ export function filterTaskStates<T extends TaskState>(store: FleetStore, tasks: 
 		(!filters.node || task.nodeId === filters.node) &&
 		(filters.keyPrefix === undefined || task.input.key.startsWith(filters.keyPrefix)) &&
 		(!filters.dispositions || (task.disposition !== undefined && filters.dispositions.includes(task.disposition.kind))) &&
+		(filters.subject === undefined || task.input.subject?.taskId === filters.subject) &&
 		(filters.since === undefined || (submittedAt(store, task.id) ?? -Infinity) >= filters.since));
 }
 export function compactTask(store: FleetStore, task: TaskState, now = Date.now()): string {

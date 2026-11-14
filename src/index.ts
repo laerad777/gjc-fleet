@@ -149,9 +149,12 @@ export {
 	nodeRpcTimeoutMs,
 	observationDigest,
 	selectNode,
+	SUBJECT_PATH_MAX_BYTES,
+	subjectNodeId,
 	validateNode,
 	validateTaskInput,
 } from "./core";
+export { assertSubject, SUBJECT_REVIEWS_SHOWN, subjectLinks } from "./subject";
 export { nodeRpc, StdioRpc, TransportError } from "./rpc";
 export {
 	discoverOrdinary,

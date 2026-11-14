@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { NodeConfig, TaskInput, TaskRecord, TaskState, Selection } from "./contracts";
 import type { AdmissionContext, ResourceSample, AdmissionPolicy } from "./admission";
-import { digest, FleetError, selectNode, validateNode, validateTaskInput, type WorkUnitSwitchState } from "./core";
+import { digest, FleetError, selectNode, subjectNodeId, validateNode, validateTaskInput, type WorkUnitSwitchState } from "./core";
 import { inputOptions, type WorkUnitAccess } from "./work-unit";
 import { nodeOperation, answer, oneShot, type OperationProgress } from "./node";
 import { validateInputPackage } from "./inputs";
@@ -151,6 +151,14 @@ export async function coordinatorProbe(node: NodeConfig, timeoutMs: number): Pro
 	} finally { rpc?.close(); }
 }
 
+const SUBJECT_NODE_ACTION = "The subject's node is excluded by subject.otherNode; register or enable another node.";
+/** No node configuration resolves `subject_node`, so it carries its own action (alone, or after the generic one). */
+function eligibilityAction(reasons: string[]): string {
+	const generic = "Resolve node enablement, platform, repository allowlist and required operations.";
+	if (!reasons.includes("subject_node")) return generic;
+	return reasons.length === 1 ? SUBJECT_NODE_ACTION : `${generic} ${SUBJECT_NODE_ACTION}`;
+}
+
 /**
  * Fail-closed automatic candidate preparation. Resource admission remains the existing selectNode
  * algorithm, including held-task charges; input.required and preferences are never rewritten.
@@ -169,14 +177,16 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 	nodes = structuredClone(nodes);
 	tasks = structuredClone(tasks);
 	admission = structuredClone(admission);
+	// subject.otherNode: the subject's node is hard-ineligible (`subject_node`) and never probed.
+	const subjectNode = subjectNodeId(input, tasks);
 	const checkedAt = Date.now();
 	const readiness: NodeReadiness[] = [];
 	// Bound active transports regardless of registry size; each host's independent checks overlap.
 	for (const node of nodes) {
-		const hard = selectNode(input, [node], tasks).exclusions[0]?.reasons ?? [];
+		const hard = selectNode(input, [node], tasks, undefined, subjectNode).exclusions[0]?.reasons ?? [];
 		const modelReasons = hard.filter(reason => reason.startsWith("model"));
 		const otherReasons = hard.filter(reason => !reason.startsWith("model"));
-		const resource = selectNode(input, [node], tasks, admission).exclusions[0]?.reasons.filter(reason => !hard.includes(reason)) ?? [];
+		const resource = selectNode(input, [node], tasks, admission, subjectNode).exclusions[0]?.reasons.filter(reason => !hard.includes(reason)) ?? [];
 		const model = modelReasons.length ? fail(modelReasons.join("+"), "Configure an eligible model/profile on this node and verify provider access separately.") : pass("model_declared_only_execution_unverified");
 		const skipped = fail("hard_ineligible_probe_skipped", "Resolve hard eligibility before probing this node.");
 		const probe = async () => {
@@ -210,7 +220,7 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 			}
 		}
 		const checks = {
-			eligibility: otherReasons.length ? fail(otherReasons.join("+"), "Resolve node enablement, platform, repository allowlist and required operations.") : pass("eligible"),
+			eligibility: otherReasons.length ? fail(otherReasons.join("+"), eligibilityAction(otherReasons)) : pass("eligible"),
 			source: probed.source,
 			workspace: probed.workspace,
 			coordinator: probed.coordinator,
@@ -222,14 +232,14 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 	// A slow host must not make an earlier host's now-expired sample admissible.
 	admission = { ...admission, now: Math.max(admission.now, Date.now()) };
 	for (const node of nodes) {
-		const hard = selectNode(input, [node], tasks).exclusions[0]?.reasons ?? [];
-		const reasons = selectNode(input, [node], tasks, admission).exclusions[0]?.reasons.filter(reason => !hard.includes(reason)) ?? [];
+		const hard = selectNode(input, [node], tasks, undefined, subjectNode).exclusions[0]?.reasons ?? [];
+		const reasons = selectNode(input, [node], tasks, admission, subjectNode).exclusions[0]?.reasons.filter(reason => !hard.includes(reason)) ?? [];
 		const row = readiness.find(row => row.nodeId === node.id)!;
 		row.checks.resources = reasons.length ? fail(reasons.join("+"), "Refresh node resource measurements or wait for measured headroom.") : pass("resources_admissible");
 		row.ready = Object.values(row.checks).every(check => check.ok);
 	}
 	const readyIds = new Set(readiness.filter(node => node.ready).map(node => node.nodeId));
-	const selection = selectNode(input, nodes.filter(node => readyIds.has(node.id)), tasks, admission);
+	const selection = selectNode(input, nodes.filter(node => readyIds.has(node.id)), tasks, admission, subjectNode);
 	for (const node of readiness.filter(node => !node.ready)) selection.exclusions.push({ nodeId: node.nodeId, reasons: Object.entries(node.checks).filter(([, check]) => !check.ok).map(([stage, check]) => stage + ":" + check.code) });
 	return { inputDigest: digest(input), nodeDigests: Object.fromEntries(nodes.map(node => [node.id, digest(node)])), checkedAt, nodes: readiness, selection };
 }

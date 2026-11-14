@@ -10,6 +10,7 @@ import type {
 	TaskInput,
 	TaskResult,
 	TaskState,
+	TaskSubject,
 } from "./contracts";
 import { type AdmissionContext, resourceReasons, unmeasuredTasks } from "./admission";
 
@@ -143,6 +144,7 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		demand(Buffer.byteLength(canonicalJson(value)) <= 32 * 1024 * 1024, "INVALID_INPUT", "Task input exceeds total byte limit");
 		object(value);
 		demand(options.workUnits === "on", "WORK_UNIT_SWITCH_INCONSISTENT", "Work-unit switch is inconsistent (table without its single row or with an unexpected schema); role tasks are refused");
+		demand(!Object.hasOwn(value, "subject"), "INVALID_INPUT", "A role task (workUnit) never carries a subject: a work-unit review names its commit in workUnit.subject");
 		const { workUnit, ...rest } = value;
 		validateTaskInput(rest);
 		object(workUnit);
@@ -179,6 +181,7 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		"preferences",
 		"approvalContract",
 		"inputPackage",
+		"subject",
 	]);
 	demand(
 		value.schemaVersion === 1,
@@ -213,6 +216,7 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		if (field in value.required) text(value.required[field]);
 	if ("operations" in value.required) strings(value.required.operations);
 	if ("preferences" in value) strings(value.preferences);
+	if ("subject" in value) validateSubject(value.subject);
 	if ("approvalContract" in value)
 		demand(
 			value.approvalContract === SDK_UI_APPROVAL_CONTRACT,
@@ -248,6 +252,43 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 			"Input package must match exact repository/base and explicit digest-bound authorization",
 		);
 	}
+}
+/** Byte bound of `subject.path` (a collected manifest path; PATH_MAX of the common hub/node OSs). */
+export const SUBJECT_PATH_MAX_BYTES = 4096;
+/**
+ * Shape of `subject` (step 2): exact keys; taskId a Fleet task id; path a normalized relative POSIX path
+ * as collection records it (no absolute or drive path, no backslash, no control character, no empty, `.`
+ * or `..` segment); sha256 64 lowercase hex; otherNode a boolean. The store checks the subject task.
+ */
+function validateSubject(subject: unknown): asserts subject is TaskSubject {
+	object(subject);
+	keys(subject, ["taskId", "path", "sha256", "otherNode"]);
+	demand(typeof subject.taskId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(subject.taskId), "INVALID_INPUT", "subject.taskId must name the Fleet task whose stored result is reviewed");
+	const path = subject.path;
+	demand(
+		typeof path === "string" &&
+			path.length > 0 &&
+			Buffer.byteLength(path) <= SUBJECT_PATH_MAX_BYTES &&
+			path.isWellFormed() &&
+			!path.startsWith("/") &&
+			!/^[A-Za-z]:/.test(path) &&
+			!path.includes("\\") &&
+			!/[\x00-\x1f\x7f]/.test(path) &&
+			path.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+		"INVALID_INPUT",
+		`subject.path must be a normalized relative path of at most ${SUBJECT_PATH_MAX_BYTES} bytes without traversal`,
+	);
+	demand(typeof subject.sha256 === "string" && /^[a-f0-9]{64}$/.test(subject.sha256), "INVALID_INPUT", "subject.sha256 must be 64 lowercase hex characters");
+	if ("otherNode" in subject) demand(typeof subject.otherNode === "boolean", "INVALID_INPUT", "subject.otherNode must be a boolean");
+}
+/**
+ * The node a task with `subject.otherNode: true` must not be placed on: the subject task's node, read from
+ * `tasks` (a task's node never changes once reserved, and a collected subject always has one).
+ */
+export function subjectNodeId(input: TaskInput, tasks: readonly Pick<TaskState, "id" | "nodeId">[]): string | undefined {
+	if (input.subject?.otherNode !== true) return undefined;
+	const id = input.subject.taskId;
+	return tasks.find((task) => task.id === id)?.nodeId;
 }
 /** Bounds of a node's configured per-call Coordinator transport timeout (`transport.timeoutMs`). */
 export const NODE_RPC_TIMEOUT_MIN_MS = 5_000;
@@ -500,6 +541,8 @@ export function selectNode(
 	nodes: NodeConfig[],
 	tasks: readonly TaskState[],
 	admission?: AdmissionContext,
+	/** subjectNodeId(input, ...): excluded with reason `subject_node`. */
+	subjectNode?: string,
 ): Selection {
 	// No slot limits: a node's new work is bounded only by measured resource headroom.
 	// Without an admission context (in-process callers and tests) only the hard filters apply.
@@ -528,6 +571,7 @@ export function selectNode(
 			reasons.push("model_profile_unavailable");
 		if (input.required.nodeId && input.required.nodeId !== node.id)
 			reasons.push("manual_node_mismatch");
+		if (subjectNode !== undefined && node.id === subjectNode) reasons.push("subject_node");
 		for (const operation of input.required.operations ?? [])
 			if (!node.operations.includes(operation))
 				reasons.push(`operation_unavailable:${operation}`);

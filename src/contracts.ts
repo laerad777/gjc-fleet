@@ -59,8 +59,20 @@ export interface TaskInput {
 	preferences?: string[];
 	/** Work-unit Step 1: accepted only while the work-unit switch is on (validateTaskInput). */
 	workUnit?: { role: "report" } | { role: "review"; subject: { taskId: string; branch: string } };
+	/** Subject linkage (step 2): the reviewed file of another task's stored result; never with workUnit. */
+	subject?: TaskSubject;
 	approvalContract?: ApprovalContract;
 	inputPackage?: InputPackage;
+}
+/**
+ * One file of another task's STORED result manifest, checked by FleetStore.submit. `otherNode: true` keeps
+ * this task off the subject's node (selectNode reason `subject_node`). The input itself is the only state.
+ */
+export interface TaskSubject {
+	taskId: string;
+	path: string;
+	sha256: string;
+	otherNode?: boolean;
 }
 
 export type Phase =

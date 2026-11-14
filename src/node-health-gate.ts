@@ -1,6 +1,6 @@
 import type { NodeConfig, TaskInput, TaskRecord } from "./contracts";
 import { DEFAULT_ADMISSION_POLICY, type AdmissionPolicy, type ResourceSample } from "./admission";
-import { digest, FleetError, selectNode, validateNode } from "./core";
+import { digest, FleetError, selectNode, subjectNodeId, validateNode } from "./core";
 import { BOOTSTRAP_PROBE_ALLOWANCE_MS, bootstrapPlan, goodObservation, type HealthDecision, type HealthObservation, type NodeHealthHistory, type RecordResult } from "./node-health";
 import { coordinatorProbe, preflightPlacement, type PlacementReport, type PlacementStore, type PreflightOptions, type ReservationResources } from "./placement-preflight";
 import { brokerSessionListObservable, probeBrokerSessionList, sshSerialized } from "./dashboard";
@@ -215,7 +215,8 @@ async function probeForDecision(store: Pick<PlacementStore, "nodes" | "taskState
 	let error: HealthFailure | undefined;
 	let stage: HealthFailureStage = "history_open";
 	// Exactly the nodes the preflight probes: hard-eligible for this input (a pin probes only its node).
-	const nodes = store.nodes().filter(node => !(selectNode(input, [node], store.taskStates()).exclusions[0]?.reasons.length));
+	const states = store.taskStates();
+	const nodes = store.nodes().filter(node => !(selectNode(input, [node], states, undefined, subjectNodeId(input, states)).exclusions[0]?.reasons.length));
 	let reach: Awaited<ReturnType<typeof probeReach>>[] = [];
 	try {
 		history = access.history();
@@ -282,7 +283,8 @@ function enforce(input: TaskInput, report: PlacementReport, store: Pick<Placemen
 		}
 	}
 	const exclusions = report.selection.exclusions;
-	report.selection = selectNode(input, store.nodes().filter(node => readyIds.has(node.id)), store.taskStates(), { ...resources, held: store.heldCharges(), now: Date.now() });
+	const states = store.taskStates();
+	report.selection = selectNode(input, store.nodes().filter(node => readyIds.has(node.id)), states, { ...resources, held: store.heldCharges(), now: Date.now() }, subjectNodeId(input, states));
 	report.selection.exclusions.push(...exclusions);
 	const reservation: ReservationResources = {
 		samples: new Map([...resources.samples].filter(([nodeId]) => readyIds.has(nodeId))),

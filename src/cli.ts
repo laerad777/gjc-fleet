@@ -35,7 +35,10 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--disposition K[,K]] [--compact]
                                 durable local state, no remote mutation; JSON unless --compact; lists
                                 only where a result is stored
+                                --subject TASK_ID: only tasks whose input subject names TASK_ID
   show TASK_ID                  durable local state, no remote mutation; reads and verifies the result
+                                subject linkage: "subject" (with that task's phase); show TASK_ID --reviews
+                                adds "reviews" (newest 100; scans every task row, so opt-in)
   poll TASK_ID                  public exact-turn observation and questions; a receipt-less failed
                                 settlement keeps a read-only late-receipt check for 24 h
   answer TASK_ID ANSWER.json    exact fresh workflow binding, never auto-approve
@@ -547,7 +550,9 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				if (!task) throw new Error("task_not_found");
 				// Diagnostic of the event that set the current reason, display only; never an input to any decision.
 				const cause = store.reasonDiagnostic(task.id);
-				value = { ...view(task), ...(cause ? { failureDiagnostic: { event: cause.event, sequence: cause.sequence, ...cause.diagnostic } } : {}) };
+				// Subject linkage: absent on an unlinked task, so its view is unchanged. `reviews` scans every
+				// tasks row, so only `show TASK_ID --reviews` reads them; plain show stays a per-task read.
+				value = { ...view(task), ...store.subjectLinks(task, { reviews: args.slice(2).includes("--reviews") }), ...(cause ? { failureDiagnostic: { event: cause.event, sequence: cause.sequence, ...cause.diagnostic } } : {}) };
 			}
 			console.log(JSON.stringify(value, null, 2));
 			return 0;

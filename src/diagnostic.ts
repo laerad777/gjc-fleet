@@ -115,6 +115,8 @@ const fleetErrorCodes = [
 	"UNKNOWN_EXECUTION", "UNSAFE_DB_PATH", "VERIFICATION_CONFLICT", "WORKSPACE_BINDING", "WORKSPACE_CONFLICT",
 	// Work-unit Step 1/1b (src/work-unit.ts, core.ts validateTaskInput).
 	"CLASSIFICATION_MISMATCH", "NON_FLEET_COMMIT", "ROLE_NO_TESTS", "ROLE_PROMPT_CONTRACT", "WORK_UNIT_ROLE_TASKS_PENDING", "WORK_UNIT_SWITCH_INCONSISTENT",
+	// Subject linkage (src/subject.ts, FleetStore.submit).
+	"SUBJECT_FILE_MISMATCH", "SUBJECT_NODE_PINNED", "SUBJECT_NOT_COLLECTED", "SUBJECT_NOT_FOUND", "SUBJECT_SELF",
 ] as const;
 const transportText = {
 	transport_exited: "Transport process exited",

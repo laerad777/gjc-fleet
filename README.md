@@ -157,7 +157,7 @@ bun src/cli.ts node drain local
 bun src/cli.ts --local-node-id local submit .local/task.json
 bun src/cli.ts --local-node-id local start TASK_ID
 bun src/cli.ts --local-node-id local queue reconsider 10
-bun src/cli.ts show TASK_ID
+bun src/cli.ts show TASK_ID [--reviews]
 bun src/cli.ts poll TASK_ID
 bun src/cli.ts events TASK_ID
 bun src/cli.ts --local-node-id local result TASK_ID .local/test-argv.json
@@ -182,7 +182,7 @@ bun src/cli.ts return-unblock NODE_ID .local/approval.json
 
 ```sh
 bun src/cli.ts --local-node-id local run .local/task.json [--wait]
-bun src/cli.ts tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--disposition K[,K]] [--compact]
+bun src/cli.ts tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--disposition K[,K]] [--subject ID] [--compact]
 bun src/cli.ts watch --all-active [--interval MS] [--max-polls N]
 ```
 
@@ -209,6 +209,17 @@ Aggregation over several tasks (most severe first): 3 > 8 > 4 > 6 > 5 > 9 > 7 > 
 - Coordinator 호출 한도: 연결 handshake(initialize/tools/list)와 효과가 있는 호출은 노드의 `transport.timeoutMs`(5000..600000ms 정수, 생략하면 POSIX 30000ms·win32 120000ms, `nodeRpcTimeoutMs`)를 그대로 씁니다. 읽기 전용 관측 호출(`read_turn`, `list_questions`)만 `nodeObservationTimeoutMs` = max(그 값, OS 하한)으로 묶습니다. OS 하한은 win32 180000ms(실행 중 turn의 `read_turn`이 Windows 노드에서 37–53초, 이전 표본 28–62초), POSIX 30000ms입니다(기본값 POSIX 노드는 이전과 같고, `transport.timeoutMs`가 30000 미만인 POSIX 노드의 읽기는 30000으로 올라갑니다). 별도 설정 키는 없고, 관측 한도도 `transport.timeoutMs`로만 올립니다. `transport.timeoutMs`는 노드 identity(digest)의 일부입니다. `workspaceTransport`가 있는 원격 노드는 대상 host의 NODE_CONFIG에도 같은 값을 넣어야 placement probe가 통과하고(아니면 `workspace_transport_unverified`), 어느 쪽이든 그 키를 넣기 전에 대상 helper를 이 키를 아는 버전으로 먼저 올려야 합니다. 이 키를 모르는 이전 binary로 되돌리기 전에는 모든 노드 row에서 키를 빼고 `node add`로 다시 등록하세요(그 binary는 placement에서 모든 노드를 거절하고 그 노드의 갱신도 거절합니다). 한 연결에서 한도가 다른 요청은 겹치지 않습니다. 어느 한도가 끝나도 연결 전체가 실패하므로, 다른 한도의 요청이 진행 중이면 새 요청은 아무것도 쓰기 전에 `too_many_requests`(before_send)로 거절됩니다. Fleet의 호출은 순차라 이 경로에 닿지 않습니다. 관측 한도가 끝난 읽기는 strict poll에서 `blocked_unknown`(원 시도 유지), tolerant poll에서 `OBSERVATION_UNAVAILABLE`(작업 불변)이며, 어떤 전송도 다시 보내지 않습니다. clawhip `run`의 실행 deadline은 최대 120000ms라 win32 노드의 최악 시간(strict inspect = handshake 2×120초 + 읽기 2×180초 = 600초, start = 4×120초 = 480초)을 덮지 못합니다. 그때 clawhip은 Fleet가 아직 진행 중인 호출을 `unknown`(observation only, replay prohibited)으로 기록하고 다시 보내지 않으므로, 그런 노드의 결과는 `poll`/`watch`로 확인하세요.
 - `archived`(`task archive`)는 종결 상태입니다. 같은 caller/key의 `run`/`run --wait`는 새 admission·예약·시작 없이 그 작업을 4로 보고하고, `watch --all-active`는 archived 작업을 관측하지 않으며, 관측 중이던 작업이 다른 주체에 의해 archived가 되면 그 상태 줄과 4로 보고합니다. `tasks --phase archived`로 필터할 수 있고 기본 `tasks` 출력은 기존처럼 archived를 포함합니다. archive는 살아 있는(만료 전) `operator-run` 시작 lease가 있는 작업을 `ARCHIVE_IN_PROGRESS`로 거절하고, archived 작업의 lease는 다시 잡거나 갱신하지 않으며, 늦게 실패한 관측 읽기도 archived 작업을 바꾸지 않습니다.
 - steer 명령은 없습니다. 현재 공개 계약에 원래 turn CAS와 읽기 전용 결과 조회가 없어서 안전하게 구현할 수 없습니다. archived 작업을 포함해 어떤 작업에도 steer를 보내지 않습니다.
+
+### 리뷰 대상 연결 (`subject`)
+
+작업 입력에 `"subject": {"taskId": "IMPL_ID", "path": "fix.patch", "sha256": "HEX", "otherNode": true}`를 넣으면 이 작업이 다른 작업의 **저장된 결과**의 파일 하나를 대상으로 한다는 연결이 남습니다. 상태는 입력 그 자체입니다: 입력 digest에 묶이고 caller/key로 중복 제거되며, 표·열·schema 변경·migration은 없습니다. `taskId`는 Fleet 작업 ID, `path`는 수집 결과에 기록된 정규화된 상대 경로(절대·드라이브 경로, `\`, 제어 문자, 빈·`.`·`..` 구간 금지, 최대 4096바이트), `sha256`은 소문자 16진수 64자, `otherNode`는 boolean이며 그 밖의 키는 `INVALID_INPUT`입니다. `workUnit`과 함께 쓰면 스위치와 관계없이 `INVALID_INPUT`입니다.
+
+- 새 작업의 `submit` 트랜잭션 안에서 대상 작업의 저장된 manifest(인라인 또는 externalised skeleton, blob은 열지 않음)와 비교합니다. 대상 없음 `SUBJECT_NOT_FOUND`, 저장된 결과 없음 `SUBJECT_NOT_COLLECTED`(제출이 수집을 일으키지 않으므로 먼저 `result`로 수집), 경로 없음·삭제된 항목·다른 SHA-256은 `SUBJECT_FILE_MISMATCH`, 입력의 caller/key가 대상 작업 자신을 가리키면 `SUBJECT_SELF`입니다. `otherNode:true`인데 `required.nodeId`가 대상 작업의 노드이면 영원히 배치될 수 없으므로 `SUBJECT_NODE_PINNED`로 바로 거절합니다. 같은 caller/key의 같은 입력 반복은 다시 검사하지 않고 같은 작업을 돌려줍니다.
+- `otherNode:true`이면 `selectNode`가 대상 작업의 노드를 `subject_node` 사유로 제외하고 `selection` 감사에 남깁니다(`reserve`, `submit`/`run`의 preflight는 그 노드를 조사하지 않음, node-health gate). 다른 노드가 없으면 `no_eligible_node`로 대기합니다. 데몬은 `preflightPlacement`가 고른 노드만 `status.queue.admissible`에 게시하므로, 대상 작업의 노드만 측정된 경우 그 작업을 admissible로 게시하지 않고 그 노드를 조사하지도 않습니다(preflight `eligibility: subject_node`). 다만 데몬의 사전 필터는 이 사유를 보지 않으므로 그런 작업은 due pass마다 preflight된 뒤 연기됩니다(비용만, 연기 backoff로 제한).
+- `show REVIEW_ID`는 `subject`(입력 값 + 대상 작업의 현재 `phase`, `nodeId`)를 보입니다. `show IMPL_ID --reviews`는 `reviews: [{taskId, phase, nodeId, path, sha256, resultDigest}]`(최근 제출 100개, 최신 순, 넘치면 `reviewsOmitted`; `resultDigest`는 `tasks`가 그 작업에 보이는 `resultManifest.digest`와 같고, 미수집이거나 `tasks`가 digest 대신 값을 보이는 falsy 결과이면 null)를 보입니다. 리뷰를 찾으려면 모든 작업 행의 JSON을 읽어야 하므로(색인은 schema 변경) `--reviews`가 없는 `show`는 리뷰를 찾지 않고 이전처럼 그 작업만 읽습니다. 연결이 없는 작업의 출력은 이전과 같습니다. `tasks --subject ID`는 대상이 ID인 작업만 보여 주며(개수 제한 없음) `--compact`, `--read-only`에서도 동작합니다.
+- 대상 작업을 나중에 `task archive`나 `task dispose`해도 연결은 그대로 읽힙니다. 행은 지워지지 않고 입력은 바뀌지 않으므로 `show`의 `phase`만 `archived`로 바뀌고 `reviews`도 그대로입니다. 저장된 manifest는 보관 후에도 남으므로 보관된 작업을 대상으로 한 새 제출도 같은 검사를 거쳐 받아들입니다. 이 연결은 판정·검증이 아니고, 노드에 접속하지 않으며, 대상 파일 바이트를 리뷰 작업에 보내지도 않습니다.
+- 이 트리가 쓴 DB는 schema가 같아 이전 트리에서도 열리고, 조회(`tasks`, `show`)는 입력의 `subject`를 그대로 보여 줍니다. 그러나 이전 트리는 `subject` 키를 모르므로 그런 작업의 `start`/`run`/preflight를 `INVALID_INPUT`(Unexpected field)으로 거절합니다. 그래서 **시작되지 않은 대기 `subject` 작업이 하나라도 있으면** 이전 트리의 `queue reconsider`는 그 작업의 preflight에서 통째로 실패하고(행 순서상 그 뒤의 대기 작업은 연결이 없어도 재검토되지 않음, 매 실행마다 반복), 데몬 queue pass도 같은 지점에서 그 pass를 중단합니다(`queue_pass_failed`).
+- **롤백 전 단계:** 이 트리에서 `tasks --phase queued`의 JSON 중 `input.subject`가 있는 작업이 하나도 남지 않을 때까지 그 작업들을 시작시킵니다(`queue reconsider` 또는 `start TASK_ID`; 대상 노드 말고 배치될 노드가 없으면 다른 노드를 등록·활성화). 시작되지 않은 대기 작업을 없애는 명령은 없습니다: `task archive`는 배치된 failed/unknown 작업만(대기 작업은 `ARCHIVE_NODE`), `task dispose`는 `completed_unverified` 작업만 받습니다. 그런 작업이 남아 있으면 롤백하지 않습니다.
 
 ### 데몬: `daemon run` / `daemon status`
 
