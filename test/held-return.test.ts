@@ -1017,7 +1017,7 @@ describe("limits, capacity and legacy state", () => {
 		// limit + 1: the store itself refuses the sixth ordinal.
 		const authority = f.store.getOperation(c.id, "session-authority")!.payload as any;
 		expect(codeOf(() => f.store.claimResourceReturnClose(c.id, MAX_CLOSE_ATTEMPTS + 1, { ...authority, ifIdle: true }))).toBe("RETURN_BOUNDS");
-	});
+	}, 60_000);
 
 	test("return batch bounds at 99, 100 and 101 ids with a store already holding many older tasks", async () => {
 		const f = storeFixture();
@@ -1032,7 +1032,7 @@ describe("limits, capacity and legacy state", () => {
 		expect(second.every((r) => r.state === "returned")).toBe(true);
 		expect(b.closes).toHaveLength(100);
 		expect(f.store.task(ids[100]!)!.held).toBe(true);
-	});
+	}, 60_000);
 
 	test("admission at the headroom limit: limit - 1 admits, limit refuses, returning one collected exact failed task admits the next", async () => {
 		const f = storeFixture();

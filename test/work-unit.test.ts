@@ -1048,6 +1048,23 @@ describe("review fx-5f110277 findings F1-F5", () => {
 		expect(out.map((t) => [t.id, t.phase])).toEqual([[role.id, "queued"], [plain.id, "queued"]]);
 		for (const id of [role.id, plain.id]) expect([store.task(id)!.phase, store.task(id)!.attemptId]).toEqual(["queued", undefined]);
 	});
+	test("merge review 033ebb50 F1: with node-health gating ON a role task goes through the same work-unit rules (no INVALID_INPUT; not-on switch keeps it queued, unsampled)", async () => {
+		const { store } = fresh();
+		enable(store);
+		dbOf(store).exec("CREATE TABLE IF NOT EXISTS node_health_gating (id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), operator TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL)");
+		dbOf(store).exec("INSERT INTO node_health_gating(enabled, operator, reason, at) VALUES (1, 'operator', 'both switches on', 1)");
+		expect(store.nodeHealthGating().enabled).toBe(true);
+		const role = store.submit(reviewInput(store, "gated-role") as any);
+		// Both switches on: the gated pass validates the role input with the switch state instead of throwing 'Unexpected field'.
+		await reconsiderQueue(new Fleet(store), async () => new Map());
+		expect([store.task(role.id)!.phase, store.task(role.id)!.attemptId]).toEqual(["queued", undefined]);
+		// Work-unit switch no longer on: the role task is reported and stays queued without being sampled or preflighted.
+		dbOf(store).exec("DELETE FROM work_unit_switch");
+		const considered: number[] = [];
+		const out = await reconsiderQueue(new Fleet(store), async () => (considered.push(1), new Map()));
+		expect(considered).toHaveLength(0);
+		expect(out.map((t) => [t.id, t.phase])).toEqual([[role.id, "queued"]]);
+	});
 	test("F4: the branch check is an exact, case-sensitive refname match, loose and packed alike", async () => {
 		const f = await repositoryFixture("wu-f4-");
 		dirs.push(f.dir);

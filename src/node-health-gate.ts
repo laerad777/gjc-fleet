@@ -6,6 +6,7 @@ import { coordinatorProbe, preflightPlacement, type PlacementReport, type Placem
 import { brokerSessionListObservable, probeBrokerSessionList, sshSerialized } from "./dashboard";
 import { diagnosticErrorClass, type DiagnosticErrorClass } from "./diagnostic";
 import type { Fleet } from "./fleet";
+import { inputOptions, isRoleTask, workUnitState } from "./work-unit";
 
 /**
  * Node health in scheduling, behind the operator switch stored in the fleet DB (`node_health_gating`,
@@ -310,7 +311,7 @@ export async function submitEnforced(fleet: Fleet, input: TaskInput, resources: 
 	const store = fleet.store;
 	const probed = await probeForDecision(store, input, options.nodeHealth, () => resources.samples, resources.policy, validTimeout(options.timeoutMs ?? 10_000));
 	const fresh = { samples: probed.samples, policy: resources.policy };
-	const report = await preflightPlacement(input, store.nodes(), store.taskStates(), { ...fresh, held: store.heldCharges(), now: Date.now() }, options);
+	const report = await preflightPlacement(input, store.nodes(), store.taskStates(), { ...fresh, held: store.heldCharges(), now: Date.now() }, { ...options, ...inputOptions(store, input) });
 	if (digest(input) !== report.inputDigest || nodeDigests(store) !== digest(report.nodeDigests)) throw new Error("placement_changed_during_preflight");
 	const gate = enforce(input, report, store, fresh, probed);
 	const task = fleet.submit(input, gate.reservation);
@@ -324,7 +325,7 @@ export async function reserveEnforced(store: PlacementStore, id: string, resourc
 	if (task.attemptId) throw new Error("placement_already_reserved");
 	const probed = await probeForDecision(store, task.input, options.nodeHealth, () => resources.samples, resources.policy, validTimeout(options.timeoutMs ?? 10_000));
 	const fresh = { samples: probed.samples, policy: resources.policy };
-	const report = await preflightPlacement(task.input, store.nodes(), store.taskStates(), { ...fresh, held: store.heldCharges(), now: Date.now() }, options);
+	const report = await preflightPlacement(task.input, store.nodes(), store.taskStates(), { ...fresh, held: store.heldCharges(), now: Date.now() }, { ...options, ...inputOptions(store, task.input) });
 	if (digest(store.task(id)?.input) !== report.inputDigest || nodeDigests(store) !== digest(report.nodeDigests)) throw new Error("placement_changed_during_preflight");
 	const gate = enforce(task.input, report, store, fresh, probed);
 	const reserved = store.reserve(id, gate.reservation);
@@ -340,10 +341,15 @@ export async function reconsiderEnforced(fleet: Fleet, sample: () => Promise<Rea
 	const candidates = store.taskStates().filter(task => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held).slice(0, limit);
 	const results = [];
 	for (const candidate of candidates) {
+		// Same rule as the ungated pass: a role task while the work-unit switch is not on stays queued and is reported.
+		if (isRoleTask(candidate) && workUnitState(store) !== "on") {
+			results.push(store.task(candidate.id)!);
+			continue;
+		}
 		const probed = await probeForDecision(store, candidate.input, options.nodeHealth, sample, undefined, timeoutMs);
 		const report = await preflightPlacement(candidate.input, store.nodes(), store.taskStates(), {
 			samples: probed.samples, held: store.heldCharges(), now: Date.now(),
-		}, options);
+		}, { ...options, ...inputOptions(store, candidate.input) });
 		if (nodeDigests(store) !== digest(report.nodeDigests)) throw new Error("placement_changed_during_preflight");
 		const gate = enforce(candidate.input, report, store, { samples: probed.samples }, probed);
 		const { policy: _policy, ...queued } = gate.reservation;

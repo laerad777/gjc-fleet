@@ -162,14 +162,13 @@ state-converting store method and none writes `tasks.data`. The codes it throws 
   - G: a failed result refusal record (telemetry only).
   - G: a failed release of an unsent verifier claim (telemetry only; the claim then stays and the task reports TEST_UNKNOWN, never a rerun).
   - G: `condition` (condition diagnostics never throw), and a failed verification-conflict record (telemetry only; the conflict is still thrown and recorded as `result_validation_rejected`).
-- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others; it also stops after a start that settled `failed` by a create refusal (recorded by the `create_refused` row), leaving the other candidates queued.
   - N: `Fleet.outputHeadProof` (work-unit switch on, role-less task, first collection only): a failed or refused
     `provenance` query converts nothing (the result is saved and returned as without it). Its outcome is recorded
     in the same `saveResult` transaction as an `output_head_unproven` audit row with a fixed reason
     (`node_refused` = typed before_send refusal, `node_failed` = anything else) and the deny-by-default
     `failureDiagnostic` (Fleet.result/call); a `{created:false}` reply is `not_created`, any other reply
     `reply_invalid`. Never asked again; a later review submit names the reason in its NON_FLEET_COMMIT refusal.
-- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others.
+- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others; it also stops after a start that settled `failed` by a create refusal (recorded by the `create_refused` row), leaving the other candidates queued.
 - **operator-commands.ts**:
   - N: lease liveness probe, lease renew and lease release.
   - N: run claim refused, start under rollback, receipt race (the refusals themselves are `Store.transaction` refusals).
@@ -230,6 +229,7 @@ stdout/stderr, database row, dashboard state/page or `ui` producer stderr line (
 | store.ts `reserveInternal` checks of `exclusions` / `healthWarning` | N | Caller-argument checks before the transaction (`INVALID_INPUT`, nothing read or written, no `refused` row), the same pattern as main's bounded-outcome check in `recordPreparationReevaluation`. Only the gate supplies these arguments. |
 | cli.ts `node-health gating on` refused while nodes are unstable | N | Operator-command precondition (exit 1 with a preview); no task state, no audit row. |
 | audit kind `node_health_warning` (pinned dispatch onto an unstable node, switch on) | N | An observation written in the reservation transaction, not a converting event; not in `CONVERTING_EVENTS`. |
+
 ## Change in the held-return lane (src)
 
 - The per-id eligibility catch of `returnResources` converted a refusal into a report only. It now also records
