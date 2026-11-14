@@ -438,6 +438,19 @@ export function validateObservation(
 	}
 }
 /**
+ * The CURRENT execution outcome of a task, derived from its state. Receipts rows and `result.status` are
+ * point-in-time records of the observation that produced them (frozen once terminal; verification and
+ * archiving never append or rewrite one), so no reader may present them as current state on their own.
+ * null: never observed; unsettled: no terminal proof (any last observation is history only).
+ */
+export function executionOutcome(task: { result?: TaskResult }): string | null {
+	const result = task.result;
+	if (!result) return null;
+	if (!result.executionTerminal) return "unsettled";
+	if (result.verified) return "verified";
+	return result.status;
+}
+/**
  * A receipt-less settlement is never verified or collected for verification, unless
  * an operator explicitly accepted a genuine late terminal_ok receipt for the same turn.
  */

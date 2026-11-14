@@ -27,6 +27,42 @@ export function nodeRpc(node: Pick<NodeConfig, "os" | "transport">, timeoutMs?: 
 }
 /** Read-only Coordinator tools; their calls are bounded by the observation limit of the client. */
 export const OBSERVATION_TOOLS: ReadonlySet<string> = new Set(["gjc_coordinator_read_turn", "gjc_coordinator_list_questions"]);
+/**
+ * What a refused `gjc_coordinator_start_session` (create) call proves, by refusal reason. Deny-by-default:
+ * only a reason listed here as `failed_before_effect` proves that no session exists for the call, so the
+ * attempt may settle as failed and release its reservation. Every other reason, a bare `tool_refused`
+ * without a reason, and every non-refusal transport failure stays `unknown` (held, never re-sent).
+ *
+ * - `spawn_failed`: the Broker observed that the agent process could not be spawned and the Coordinator
+ *   forwards that primary code verbatim (with its lifecycle diagnostic) only when no session identity was
+ *   produced; recorded production evidence (ACCEPTANCE/UPSTREAM: Oracle e6101635/fad740ef, missing
+ *   provider credentials, no SID and no SEND) matches.
+ * - `broker_compensation_unobserved`: the Coordinator's broad wrapper for ANY unobserved primary error,
+ *   possibly after a session was created and a compensating close was attempted; proves nothing.
+ */
+export const CREATE_REFUSAL_CLASSES: Readonly<Record<string, "failed_before_effect" | "unknown">> = Object.freeze({
+	spawn_failed: "failed_before_effect",
+	broker_compensation_unobserved: "unknown",
+});
+/**
+ * Class of a thrown create failure. `failed_before_effect` requires a tool refusal whose reply is an explicit
+ * `ok:false` refusal carrying that exact reason and no session identity at all.
+ */
+export function classifyCreateRefusal(error: unknown): { class: "failed_before_effect" | "unknown"; reason?: string } {
+	if (!(error instanceof TransportError)) return { class: "unknown" };
+	const match = /^tool_refused:([a-zA-Z0-9_:.-]{1,128})$/.exec(error.code);
+	if (!match) return { class: "unknown" };
+	const reason = match[1]!;
+	const reply = error.publicResponse as any;
+	const exact =
+		typeof reply === "object" && reply !== null && !Array.isArray(reply) &&
+		reply.ok === false &&
+		reply.error?.code === reason &&
+		reply.session === undefined && reply.session_id === undefined && reply.sessionId === undefined &&
+		reply.error?.session_id === undefined && reply.error?.sessionId === undefined;
+	const known = Object.hasOwn(CREATE_REFUSAL_CLASSES, reason) ? CREATE_REFUSAL_CLASSES[reason]! : "unknown";
+	return { class: exact ? known : "unknown", reason };
+}
 /** Authenticated local process or an explicitly configured SSH stdio command; no shell or PTY. */
 export class StdioRpc {
 	private child: ReturnType<typeof Bun.spawn>;

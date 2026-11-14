@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { FleetStore, refusalCode, type ResultListing } from "./store";
-import { digest, nodeRpcTimeoutMs } from "./core";
+import { digest, executionOutcome, nodeRpcTimeoutMs } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
@@ -654,7 +654,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 						nodeId: task.nodeId ?? null,
 						turnStatus: publicTurn?.turn?.status ?? null,
 						questions: questionCount,
-						resultStatus: task.result?.status ?? null,
+						resultStatus: executionOutcome(task),
 					};
 					const currentDigest = digest(stateObj);
 					if (currentDigest !== lastDigest) {

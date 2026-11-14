@@ -580,6 +580,48 @@ export function lateReceiptObservation(
 	};
 }
 
+/**
+ * Held reason of a turn whose failure was REPORTED (public turn `failed`, runtime record `failed`, a failed
+ * runtime outcome or a runtime error object) while nothing proves the turn is over: no durable receipt and
+ * no confirmed receipt-less end. The attempt stays held and provisional (`completed_unverified`, not
+ * executionTerminal) with this visible reason; it is never counted as failed or as unverified output.
+ * Cleared as soon as an observation no longer reports a failure or settles.
+ */
+export const EXECUTION_FAILURE_REPORTED = "execution_failure_reported_end_unproven";
+
+/**
+ * A durable FAILED runtime receipt of the exact original command that the normal path accepts
+ * (`settledExecution`), delivered as this turn's acknowledged, dequeued runtime command. The runtime has
+ * recorded the command as over and failed; a present receipt is final, so no other receipt can follow.
+ * This settles the attempt as `failed` even when the success-oriented terminal predicate (agent_end final
+ * response, live idle SDK view) does not hold, because a failed turn typically has no agent_end.
+ */
+export function failedExecutionReceipt(publicTurn: any, execution: any): boolean {
+	const delivery = publicTurn?.turn?.delivery;
+	return Boolean(
+		execution?.kind === "prompt" &&
+			execution.status === "failed" &&
+			settledExecution(execution) &&
+			delivery?.prompt_acknowledged === true &&
+			delivery.queued === false &&
+			label(delivery.runtime_command_id) &&
+			execution.commandId === delivery.runtime_command_id &&
+			label(delivery.runtime_turn_id) &&
+			execution.turnId === delivery.runtime_turn_id,
+	);
+}
+
+/** Some party reported this turn as failed. On its own this proves neither that the turn is over nor its outcome. */
+export function failureReported(publicTurn: any, execution: any): boolean {
+	const error = execution?.error;
+	return (
+		publicTurn?.turn?.status === "failed" ||
+		execution?.status === "failed" ||
+		execution?.outcome?.kind === "failed" ||
+		(typeof error === "object" && error !== null && !Array.isArray(error) && Object.keys(error).length > 0)
+	);
+}
+
 export function settledExecution(value: any): boolean {
 	return Boolean(
 		value &&

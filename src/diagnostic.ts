@@ -148,6 +148,9 @@ const conditionText = {
 	close_answer_endpoint_stale: "Close answer was endpoint stale; session still listed",
 	close_attempts_exhausted: "Bounded close attempts exhausted; not closed",
 	resource_return_node_blocked: "Node blocked for resource-return closes; not closed",
+	create_refused_before_effect: "Create refused before any session existed; attempt failed",
+	verification_conflict: "Verifier request conflicts with retained evidence; final",
+	verification_owner_gone: "Verifier claim owner gone without receipt; not rerun",
 } as const;
 export type DiagnosticCondition = keyof typeof conditionText;
 

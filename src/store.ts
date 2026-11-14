@@ -53,9 +53,18 @@ import {
 } from "./core";
 import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "./admission";
 import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic, prototypeChain } from "./diagnostic";
+import { EXECUTION_FAILURE_REPORTED } from "./execution";
 import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "./result-store";
 
 type DataRow = { data: string };
+/** Visible held reason of a task whose verifier request conflicts with its retained verifier evidence. */
+export const VERIFICATION_CONFLICT_REASON = "verification_conflict";
+/** Visible reason of a task whose verifier claim lost its owner without a receipt (never rerun). */
+export const VERIFICATION_OUTCOME_UNKNOWN_REASON = "verification_outcome_unknown";
+/** Retained verifier argv digests kept in one conflict record (receipt, manifest tests, result-test, verify-test). */
+const VERIFICATION_RETAINED_DIGESTS = 8;
+/** Distinct conflicting requested argv digests recorded (and audited) per attempt; later new ones are only rejected. */
+export const VERIFICATION_RECORDED_REQUESTS = 8;
 /**
  * A task row without either result form, computed by SQLite. SQLite still reads and JSON-parses each
  * full row natively (in this process), so memory follows the largest single row, not the total result size.
@@ -1918,15 +1927,18 @@ export class FleetStore {
 	beginOperation(taskId: string, kind: string, payload: Json): OperationIntent {
 		return this.operation(taskId, kind, payload, false)!;
 	}
+	/** `owner`: the claimer's identity lease, kept only on a verifier claim (verify-test, result-test) so a
+	 * later caller can tell a live concurrent verifier from a claim whose owner is gone. Never in the digest. */
 	claimOperation(
 		taskId: string,
 		kind: string,
 		payload: Json,
+		owner?: OperationLease,
 	): OperationIntent | null {
-		return this.operation(taskId, kind, payload, true);
+		return this.operation(taskId, kind, payload, true, owner);
 	}
-	claimResultTest(taskId: string, argv: string[]): OperationIntent | null {
-		return this.claimOperation(taskId, "result-test", resultTestBinding(this.requireTask(taskId), argv));
+	claimResultTest(taskId: string, argv: string[], owner?: OperationLease): OperationIntent | null {
+		return this.claimOperation(taskId, "result-test", resultTestBinding(this.requireTask(taskId), argv), owner);
 	}
 	private hasTable(name: string): boolean {
 		return Boolean(this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
@@ -2337,6 +2349,7 @@ export class FleetStore {
 			this.db.query("UPDATE operations SET data=? WHERE task_id=? AND attempt_id=? AND kind=? AND id=?")
 				.run(canonicalJson(intent), taskId, task.attemptId, kind, operationId);
 			this.audit("operation_receipt", { operationId, kind, digest: digest(receipt) }, taskId);
+			if (this.clearOwnerGone(task, kind, operationId)) this.save(task);
 			return intent;
 		});
 	}
@@ -2369,6 +2382,7 @@ export class FleetStore {
 			);
 			this.db.query("DELETE FROM operations WHERE task_id=? AND attempt_id=? AND kind=? AND id=?")
 				.run(taskId, task.attemptId!, kind, operationId);
+			if (this.clearOwnerGone(task, kind, operationId)) this.save(task);
 			this.audit(
 				"operation_claim_released",
 				{ operationId, kind, digest: intent.digest, cause: "verifier_not_sent", ...this.diagnosticData(diagnostic) },
@@ -2585,7 +2599,14 @@ export class FleetStore {
 		kind: string,
 		payload: Json,
 		claimOnly: boolean,
+		owner?: OperationLease,
 	): OperationIntent | null {
+		if (owner !== undefined) {
+			demand(["verify-test", "result-test"].includes(kind), "INVALID_INPUT", "Only a verifier claim carries an owner lease");
+			text(owner.owner);
+			text(owner.host);
+			demand(Number.isSafeInteger(owner.pid) && owner.pid > 0 && Number.isSafeInteger(owner.expiresAt), "INVALID_INPUT", "Lease requires pid and expiry");
+		}
 		let reused = false;
 		const failureAttributes: Record<string, Json> = {};
 		const result = this.transaction(
@@ -2657,6 +2678,7 @@ export class FleetStore {
 					attemptId: task.attemptId!,
 					kind,
 					payload: JSON.parse(canonicalJson(payload)),
+					...(owner ? { lease: { owner: owner.owner, pid: owner.pid, host: owner.host, expiresAt: owner.expiresAt } } : {}),
 				};
 				this.db
 					.query(
@@ -3187,9 +3209,16 @@ export class FleetStore {
 		observation: Observation,
 		pollSequence?: number,
 		recordUnchanged = true,
+		heldReason?: typeof EXECUTION_FAILURE_REPORTED,
 	): TaskRecord {
 		return this.transaction("observe", taskId, () => {
 			validateObservation(observation);
+			demand(
+				heldReason === undefined ||
+					(heldReason === EXECUTION_FAILURE_REPORTED && !observation.terminal && observation.status === "completed_unverified"),
+				"INVALID_INPUT",
+				"A held reason belongs only to a non-terminal active observation",
+			);
 			const task = this.requireTask(taskId);
 			const encoded = canonicalJson(observation);
 			const previous = this.db
@@ -3242,7 +3271,9 @@ export class FleetStore {
 					return task;
 				}
 				task.pollApplied = pollSequence;
-				if (!recordUnchanged && this.appliedUnchanged(task, observation)) return this.save(task);
+				// Unchanged also requires the held reason to stay as it is (it follows the latest applied observation).
+				const reasonUnchanged = heldReason !== undefined ? Boolean(task.reason) : task.reason !== EXECUTION_FAILURE_REPORTED;
+				if (!recordUnchanged && reasonUnchanged && this.appliedUnchanged(task, observation)) return this.save(task);
 			}
 			this.db
 				.query("INSERT INTO receipts(event_id,task_id,data) VALUES (?,?,?)")
@@ -3320,6 +3351,11 @@ export class FleetStore {
 					task,
 				);
 			if (recoveredRead) delete task.reason;
+			// The reported-failure reason follows the latest applied observation; it never replaces another reason.
+			if (heldReason !== undefined) {
+				// An empty reason (written by older trees) is no reason.
+				if (!task.reason) task.reason = heldReason;
+			} else if (task.reason === EXECUTION_FAILURE_REPORTED) delete task.reason;
 			task.result = {
 				status: observation.status,
 				evidence: observation.evidence,
@@ -3475,6 +3511,43 @@ export class FleetStore {
 			.map((row) => JSON.parse(row.data) as Record<string, Json>)
 			.filter((data) => data.attemptId === (task.attemptId ?? null));
 	}
+	/**
+	 * Settle an attempt whose exact create claim was refused with a reason that proves no session exists
+	 * (classified by the caller, see rpc.ts CREATE_REFUSAL_CLASSES): the claim keeps the refusal as its
+	 * immutable receipt, the task becomes `failed` (executionTerminal, never verifiable) and its reservation is
+	 * released once, also in a deferTerminalRelease store (there is no session to return). Nothing is re-sent.
+	 * Returns undefined, changing nothing, unless the task is exactly that held, session-less, uncancelled
+	 * attempt with that unreceipted create claim; the caller then records the outcome as unknown.
+	 */
+	settleCreateRefusal(taskId: string, operationId: string, code: string, diagnostic?: FailureDiagnostic): TaskRecord | undefined {
+		return this.transaction("settleCreateRefusal", taskId, () => {
+			text(operationId);
+			demand(/^tool_refused:[a-zA-Z0-9_:.-]{1,128}$/.test(code), "INVALID_INPUT", "Bounded create refusal code required");
+			const task = this.requireTask(taskId);
+			const create = this.getOperation(taskId, "create");
+			if (
+				task.phase === "archived" || !task.attemptId || !task.held || task.sessionId || task.turnId ||
+				task.result?.executionTerminal || this.getOperation(taskId, "cancel") ||
+				!create || create.id !== operationId || create.receipt !== undefined
+			)
+				return undefined;
+			const refusal = { code, class: "failed_before_effect" };
+			create.receipt = { createRefusal: refusal };
+			this.db.query("UPDATE operations SET data=? WHERE id=? AND task_id=? AND attempt_id=? AND kind='create'")
+				.run(canonicalJson(create as unknown as Json), create.id, taskId, task.attemptId);
+			const before = task.phase;
+			task.phase = "failed";
+			task.reason = code;
+			task.result = { status: "failed", evidence: { createRefusal: { operationId, ...refusal } }, executionTerminal: true, verified: false };
+			task.held = false;
+			this.audit("create_refused", { operationId, code, class: "failed_before_effect", ...this.diagnosticData(diagnostic) }, taskId);
+			// An overlapping start may have recorded this attempt as unknown meanwhile; the refusal resolves it.
+			if (before === "blocked_unknown")
+				this.audit("unknown_reconciled", { before, after: task.phase, cause: "create_refused_before_effect" }, taskId);
+			this.audit("released", { attemptId: task.attemptId, cause: "create_refused_before_effect" }, taskId);
+			return this.save(task);
+		});
+	}
 	markBlocked(taskId: string, reason: string, diagnostic?: FailureDiagnostic): TaskRecord {
 		return this.block(taskId, reason, "blocked", undefined, undefined, diagnostic);
 	}
@@ -3622,8 +3695,100 @@ export class FleetStore {
 			}
 			task.testReceipt = receipt;
 			this.audit("verification_receipt", { digest: digest(receipt) }, taskId);
+			this.clearOwnerGone(task, "verify-test", intent!.id);
 			return this.save(task);
 		});
+	}
+	/**
+	 * Record, once per attempt and on the task itself, that a requested verifier argv conflicts with the
+	 * attempt's immutable retained verifier evidence. Retained evidence never changes, so the same request can
+	 * never succeed: the conflict is final at its first occurrence. Each distinct requested argv is audited once
+	 * as `verification_conflict` (at most VERIFICATION_RECORDED_REQUESTS per attempt, kept in
+	 * `recordedArgvDigests`); a repeat of a recorded request only advances count/lastAt (one bounded object per
+	 * task). Returns `first` (audited now), `repeat` (already audited; the caller audits nothing) or
+	 * `not_recorded` (nothing changed: archived task, no attempt, a request that IS retained evidence so this is
+	 * not a request-versus-retained conflict, or the bound is reached; the caller audits the rejection). A task
+	 * still waiting for its verifier gets the visible reason `verification_conflict` unless another reason is set.
+	 */
+	recordVerificationConflict(taskId: string, requestedArgv: string[], diagnostic?: FailureDiagnostic): "first" | "repeat" | "not_recorded" {
+		return this.transaction("verificationConflict", taskId, () => {
+			const task = this.requireTask(taskId);
+			if (task.phase === "archived" || !task.attemptId) return "not_recorded";
+			const argvs: unknown[] = [];
+			if (task.testReceipt !== undefined) argvs.push((task.testReceipt as any)?.argv);
+			for (const test of ((task.resultManifest as any)?.tests ?? []) as any[]) argvs.push(test?.argv);
+			const resultTest = this.getOperation(taskId, "result-test");
+			if (resultTest) argvs.push((resultTest.payload as any)?.argv);
+			const verifyTest = this.getOperation(taskId, "verify-test");
+			if (verifyTest) argvs.push((verifyTest.payload as any)?.argv);
+			const retained = [...new Set(argvs.filter((argv) => argv !== undefined).map((argv) => digest(argv as Json)))].sort();
+			const requestedArgvDigest = digest(requestedArgv as unknown as Json);
+			// Only a request that differs from every retained verifier argv conflicts with retained evidence; any other
+			// VERIFICATION_CONFLICT (a node reply for another argv, a receipt binding mismatch) is not recorded here.
+			if (retained.length === 0 || retained.includes(requestedArgvDigest)) return "not_recorded";
+			const retainedArgvDigests = retained.slice(0, VERIFICATION_RETAINED_DIGESTS);
+			const current = task.verification?.state === "conflict" && task.verification.attemptId === task.attemptId ? task.verification : undefined;
+			const recorded = current?.recordedArgvDigests ?? [];
+			const repeat = recorded.includes(requestedArgvDigest);
+			if (!repeat && recorded.length >= VERIFICATION_RECORDED_REQUESTS) return "not_recorded";
+			const at = new Date().toISOString();
+			// count and firstAt belong to the record (every recorded conflicting request of this attempt), so a
+			// repeat of any recorded request advances count and never resets firstAt.
+			task.verification = {
+				state: "conflict",
+				attemptId: task.attemptId,
+				requestedArgvDigest,
+				recordedArgvDigests: repeat ? recorded : [...recorded, requestedArgvDigest],
+				retainedArgvDigests,
+				count: Math.min((current?.count ?? 0) + 1, Number.MAX_SAFE_INTEGER),
+				firstAt: current?.firstAt ?? at,
+				lastAt: at,
+			};
+			if (!repeat)
+				this.audit("verification_conflict", {
+					attemptId: task.attemptId,
+					requestedArgvDigest: task.verification.requestedArgvDigest,
+					retainedArgvDigests,
+					final: true,
+					...this.diagnosticData(diagnostic),
+				}, taskId);
+			if (task.phase === "completed_unverified" && !task.reason) task.reason = VERIFICATION_CONFLICT_REASON;
+			this.save(task);
+			return repeat ? "repeat" : "first";
+		});
+	}
+	/**
+	 * Record that an unreceipted verifier claim of the current attempt has no live owner any more (the caller
+	 * proved it, see Fleet). Its test effect may or may not have run, and may still be running, so it is never
+	 * rerun and collection stays refused (TEST_UNKNOWN); recording it makes the outcome visible
+	 * (`verification_outcome_unknown`). Idempotent: audited once per claim.
+	 */
+	recordVerifierOwnerGone(taskId: string, kind: "verify-test" | "result-test", operationId: string, diagnostic?: FailureDiagnostic): TaskRecord {
+		return this.transaction("verifierOwnerGone", taskId, () => {
+			text(operationId);
+			const task = this.requireTask(taskId);
+			const intent = this.getOperation(taskId, kind);
+			demand(task.attemptId && intent?.id === operationId && intent.receipt === undefined && (kind !== "verify-test" || task.testReceipt === undefined),
+				"OPERATION_BINDING", "Exact unreceipted verifier claim of the current attempt required");
+			if (task.verification?.state === "owner_gone" && task.verification.operationId === operationId) return task;
+			if (task.phase === "archived") return task;
+			task.verification = { state: "owner_gone", attemptId: task.attemptId!, kind, operationId, at: new Date().toISOString() };
+			if (!task.reason || task.reason === VERIFICATION_CONFLICT_REASON) task.reason = VERIFICATION_OUTCOME_UNKNOWN_REASON;
+			this.audit("verification_owner_gone", { attemptId: task.attemptId!, kind, operationId, ...this.diagnosticData(diagnostic) }, taskId);
+			return this.save(task);
+		});
+	}
+	/**
+	 * The owner-gone record of exactly this claim is history once the claim resolves (its receipt is recorded, or
+	 * it is released as never sent): its owner was in fact alive. Clears that record and its visible reason
+	 * `verification_outcome_unknown` (never another reason). Mutates `task` only; true when it changed.
+	 */
+	private clearOwnerGone(task: TaskRecord, kind: string, operationId: string): boolean {
+		const record = task.verification;
+		if (task.phase === "archived" || record?.state !== "owner_gone" || record.kind !== kind || record.operationId !== operationId || record.attemptId !== task.attemptId) return false;
+		delete task.verification;
+		if (task.reason === VERIFICATION_OUTCOME_UNKNOWN_REASON) delete task.reason;
+		return true;
 	}
 	verifyResult(taskId: string, evidence: Json): TaskRecord {
 		return this.transaction("verifyResult", taskId, () => {
@@ -3652,6 +3817,8 @@ export class FleetStore {
 			task.result.verified = true;
 			task.result.verificationEvidence = evidence;
 			if (task.phase === "completed_unverified") task.phase = "succeeded";
+			// A conflict recorded earlier on this attempt is history now: the retained evidence verified it.
+			if (task.reason === VERIFICATION_CONFLICT_REASON) delete task.reason;
 			this.audit("result_verified", {}, taskId);
 			return this.save(task);
 		});
@@ -4088,6 +4255,13 @@ export class FleetStore {
 				};
 			})
 			.deferred();
+	}
+	/** When an operation intent was claimed (its `operation_intent` audit row), or undefined. */
+	operationClaimedAt(taskId: string, operationId: string): string | undefined {
+		const row = this.db
+			.query<{ at: string }, [string, string]>("SELECT at FROM audit WHERE task_id=? AND kind='operation_intent' AND json_extract(data,'$.id')=? ORDER BY sequence LIMIT 1")
+			.get(taskId, operationId);
+		return row?.at;
 	}
 	events(taskId: string): AuditEvent[] {
 		text(taskId);

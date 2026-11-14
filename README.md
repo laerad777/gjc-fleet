@@ -29,6 +29,46 @@ bun run build
 
 `bun src/cli.ts --db /absolute/own/fleet.sqlite task accept-late-receipt TASK_ID --reason '확인 근거'`(API `fleet.acceptLateReceipt(id, {reason}, actor)`)는 기록된 늦은 `terminal_ok`만 새 정확 조회로 같은 digest를 재확인한 뒤 `late_receipt_accepted`를 감사하고 `completed_unverified`로 옮깁니다. 성공은 이후 일반 검증기 `result TASK_ID ARGV.json`이 통과할 때만입니다. 늦은 `failed` receipt는 승인할 수 없습니다. 확정된 `failed` 작업은 기존 규칙대로 보관할 수 있고 `archivedFrom.result`에 settlement와 lateReceipt가 남습니다.
 
+### 정산 증거표: 증거 × receipt → phase / 예약 / 집계
+
+`poll`은 매 관측에서 아래 표로만 phase를 정합니다(위에서 아래로 첫 일치). "집계"는 대시보드 `summary`입니다. 보고된 실패(공개 턴 `failed`, runtime 기록 `failed`, failed outcome, 비어 있지 않은 runtime `error`, 예: `agent_error`, `prompt_deadline_exceeded`)는 그 자체로 턴이 끝났다는 증거도, 결과의 증거도 아닙니다.
+
+| 증거 | runtime receipt | phase | 예약 | 집계 |
+|---|---|---|---|---|
+| 대기 중 질문 | 무관 | `approval_required` | 유지 | activeTasks 아님 |
+| 연속 두 관측(≥60초) 동일 "끝남·receipt 없음" | missing/absent | `failed` (`result.settlement`, 24시간 늦은 영수증 관측) | 해제 1회 | failedTasks |
+| 정확한 command의 durable `failed` receipt(정상 경로가 인정하는 code/provenance, 확인된 전달 ID) | present, failed | `failed` (executionTerminal) | 해제 1회 | failedTasks |
+| 성공 terminal 조건(agent_end, live idle SDK, 완전한 질문 조회) | present 또는 일치 | 실행 상태 `failed`면 `failed`, 아니면 `completed_unverified` | 해제(`deferTerminalRelease`면 자원 반환까지 유지) | failedTasks / 미검증 |
+| 보고된 실패, 위 어느 것도 아님 | missing/absent/불완전 | `completed_unverified`(executionTerminal false), reason `execution_failure_reported_end_unproven` | 유지 | unsettledTasks 중 `failureReportedTasks` |
+| 그 밖의 공개 턴 `completed`/`cancelled`/`superseded` | 불완전 | `completed_unverified`(executionTerminal false) | 유지 | unsettledTasks 중 `provisionalTasks` |
+| 그 밖 | 무관 | `active` | 유지 | activeTasks |
+
+`activeTasks`는 실제 실행 중 phase(preparing·dispatching·active)인 작업 수입니다. 끝났다는 증거가 없어 슬롯을 쥔 채 남은 작업은 `unsettledTasks`로 따로 세며 `provisionalTasks`·`failureReportedTasks`는 그 안의 내역입니다. 끝났다는 증거가 없는 실패 보고는 `failed`로도, 미검증 결과(`pipeline.outcome.unverified`)로도 세지 않으며 대시보드에 "실패 보고됨 · 종료 미확인"으로 표시합니다. 같은 오류라도 위 두 실패 행 중 하나가 성립하면 그 poll에서 `failed`로 정산합니다. 보고된 실패의 reason은 실패를 보고하지 않는 관측이나 정산이 오면 지워집니다.
+
+구 트리가 쓴 `completed_unverified`·held·executionTerminal false 행은 읽기만으로 바뀌지 않습니다. 다음 정상 `poll`이 이 표로 다시 판정하며, 확정에는 여전히 위 증거가 필요합니다.
+
+### create 거절의 분류
+
+`gjc_coordinator_start_session` 거절(`tool_refused:<이유>`)은 이유 코드가 증명하는 것으로만 분류합니다(`src/rpc.ts` `CREATE_REFUSAL_CLASSES`, 목록에 없는 코드는 기본 `unknown`).
+
+| 이유 코드 | 분류 | 결과 |
+|---|---|---|
+| `spawn_failed` | `failed_before_effect`: 세션이 만들어지지 않았음 | create claim에 거절 receipt, phase `failed`(executionTerminal, 검증 불가), reason `tool_refused:spawn_failed`, 예약 해제 1회, `create_refused` 감사(진단 `condition:create_refused_before_effect`). 겹친 start가 그 사이 `blocked_unknown`으로 기록했다면 같은 트랜잭션에서 `unknown_reconciled`(`blocked_unknown` → `failed`, cause `create_refused_before_effect`)도 남김 |
+| `broker_compensation_unobserved` | `unknown`: 세션 생성 후 보상 close 여부를 모름 | 기존대로 `blocked_unknown`, 예약 유지, 재전송 없음 |
+| 그 밖, 이유 없는 `tool_refused`, 응답 본문이 `ok:false`+같은 code가 아니거나 세션 ID가 있는 거절 | `unknown` | 위와 같음 |
+
+작업공간은 지우지 않습니다(보관·정리 경로가 담당). `queue reconsider`는 create 거절로 `failed`가 된 start 뒤에 `blocked_unknown`과 같이 그 회차를 멈춥니다. 같은 노드가 모든 create를 거절해도 회차마다 한 작업만 실패하고 나머지 후보는 `queued`로 남습니다.
+
+### 검증 요청 충돌과 소유자 없는 검증 claim
+
+같은 attempt의 보존된 검증 증거(테스트 receipt, 캐시된 결과의 tests, result-test receipt)는 불변이므로 다른 ARGV 요청(`VERIFICATION_CONFLICT`)은 다시 시도해도 성공할 수 없습니다. 첫 충돌에 `task.verification`(`state:"conflict"`, 요청·보존 ARGV digest, count, 첫/마지막 시각)과 `verification_conflict` 감사(`final:true`)를 남기고, 검증 대기(`completed_unverified`) 작업의 비어 있는 reason을 `verification_conflict`로 둡니다. count와 첫 시각은 그 attempt에 기록된 모든 충돌 요청(반복 포함)을 셉니다. 이미 기록된 요청(attempt당 서로 다른 요청 ARGV digest 최대 8개, `recordedArgvDigests`)의 반복은 가장 최근 요청이 아니어도 count만 올리며 첫 시각을 바꾸지 않고 감사를 더 쓰지 않습니다. 기록하지 않는 경우(보관된 작업, 요청 ARGV가 보존된 증거 자체인 충돌(예: 노드 검증 응답의 ARGV가 다름), 8개를 넘는 새 요청)에는 아무것도 바꾸지 않고 `result_validation_rejected`만 남깁니다. 성공한 검증은 이 reason을 지웁니다.
+
+verify-test/result-test claim은 소유자 lease(owner, pid, host, 만료 = claim + 24시간 `VERIFIER_OWNER_BOUND_MS`)를 가집니다. receipt 없는 claim의 소유자가 확실히 없으면(lease 만료, 같은 호스트의 종료된 pid, 같은 프로세스의 끝난 호출, lease 없는 구 claim은 claim 후 24시간) `task.verification`(`state:"owner_gone"`)·reason `verification_outcome_unknown`·`verification_owner_gone` 감사를 한 번 남깁니다. 테스트는 다시 실행하지 않습니다. claim한 프로세스가 없어져도 승인된 테스트 프로세스는 계속 실행되며 작업공간에 쓸 수 있으므로, receipt 없는 verify-test가 있는 작업의 `result TASK_ID`는 계속 `TEST_UNKNOWN`으로 거절합니다(결과 manifest는 불변이므로 테스트가 쓰는 중인 작업공간을 회수해 고정하지 않습니다). 살아 있는 소유자의 claim은 `TEST_UNKNOWN`으로 거절합니다. 소유자가 없다고 판정된 바로 그 claim의 receipt가 나중에 기록되거나(`recordVerification`, `recordOperationReceipt`) 그 claim이 미전송으로 해제되면(`releaseUnsentClaim`) 소유자가 실제로 살아 있었던 것이므로 그 `owner_gone` 기록과 reason `verification_outcome_unknown`을 지웁니다(다른 reason은 그대로).
+
+### receipts는 시점 기록입니다
+
+`receipts` 테이블 행은 그것을 만든 관측의 시점 기록이며 현재 상태의 투영이 아닙니다. Fleet는 이를 event_id 중복 제거에만 읽고, 검증·보관·late receipt 기록은 행을 추가하거나 고치지 않습니다. 따라서 마지막 receipt 행이 phase와 다른 것은 정상입니다(예: 검증 성공 작업의 마지막 행은 `completed_unverified`). 현재 상태는 task의 `phase`·`held`와 `core.executionOutcome(task)`(관측 없음 null, 정산 증거 없음 `unsettled`, 검증됨 `verified`, 그 밖 정산된 `result.status`)입니다. `tasks` 마지막 열, `watch`의 `resultStatus`, 대시보드 작업의 `outcome`이 이 값을 씁니다. receipts로 정산하는 외부 도구는 task 행을 읽어야 합니다.
+
 ### 불명·실패 작업을 활성 화면에서 보관 이력으로 이동
 
 `bun src/cli.ts --db /absolute/own/fleet.sqlite task archive TASK_ID [--notes /absolute/notes.json]`은 `blocked_unknown`, `cancel_unknown`, `failed`와, 노드가 아무것도 실행하지 않았음을 입증한(`before_send`) 준비 거부가 현재 시도에 단독으로(그 시도를 시작한 `run`의 receipt 없는 `operator-run` claim만 함께 허용) 남아 보류 중인 `dispatching` 작업만 `archived`로 전환합니다. 후자는 그 거부의 운영자 해제 경로이며, 거부된 claim은 재전송되지 않고 보관 후에는 preflight도 보내지 않습니다. 실행을 취소하거나 세션을 종료하지 않습니다. 작업·결과·작업 의도·감사 기록을 삭제하지 않고 `archivedFrom`에 원래 상태·사유·결과를 보존하며, 보유 예약만 해제합니다. 활성 목록과 파이프라인 집계에서는 빠지고 대시보드의 접힌 보관 이력에서 확인할 수 있습니다.
@@ -98,7 +138,7 @@ bun src/cli.ts return-override TASK_ID .local/approval.json
 bun src/cli.ts return-unblock NODE_ID .local/approval.json
 ```
 
-`queue reconsider [LIMIT]` explicitly re-evaluates a snapshot of unattempted queued tasks (default 10, maximum 100). It measures resources again for each candidate, repeats submit's readiness checks and resource admission, and starts only reservations won by this caller. Missing/stale samples fail closed; `--resources` is subject to the same freshness checks. Task IDs, request keys and input digests are retained. Every selection is audited, and the pass stops after a start returns `blocked_unknown`. The library export is `reconsiderQueue(fleet, asyncSampleProvider, { localNodeId, limit })`; callers must supply fresh node samples, not a policy override. Repeated passes never replay existing attempts. Dashboard observation remains read-only: watching or refreshing a page does not authorize starting queued work.
+`queue reconsider [LIMIT]` explicitly re-evaluates a snapshot of unattempted queued tasks (default 10, maximum 100). It measures resources again for each candidate, repeats submit's readiness checks and resource admission, and starts only reservations won by this caller. Missing/stale samples fail closed; `--resources` is subject to the same freshness checks. Task IDs, request keys and input digests are retained. Every selection is audited, and the pass stops after a start returns `blocked_unknown` or settles `failed` by a create refusal. The library export is `reconsiderQueue(fleet, asyncSampleProvider, { localNodeId, limit })`; callers must supply fresh node samples, not a policy override. Repeated passes never replay existing attempts. Dashboard observation remains read-only: watching or refreshing a page does not authorize starting queued work.
 
 `test-argv.json`은 예를 들어 `["bun","test"]`처럼 직접 승인한 명령 배열입니다. shell 문자열로 실행하지 않습니다. 실행 종료가 입증되기 전에는 결과 테스트를 실행하지 않습니다. 결과에는 실제 argv, 종료 코드, 출력과 해시, 변경 파일 바이트와 해시, 패치가 포함됩니다. `not_run`은 테스트 성공이 아닙니다. 결과를 자동 적용하거나 실행하지 않습니다.
 

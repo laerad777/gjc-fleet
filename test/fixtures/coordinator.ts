@@ -31,6 +31,8 @@ export interface ControlledState {
 	hangMs?: number;
 	/** Delay every read_turn / list_questions reply by this many ms (a Coordinator reconciling a running turn). */
 	readDelayMs?: number;
+	/** Verbatim `isError` tool reply for start_session (a create refusal); no session is recorded. */
+	refuseStart?: Record<string, any>;
 }
 
 // Every commit and cleanup belongs to this canonical temporary directory, never upstream.
@@ -129,6 +131,10 @@ if (import.meta.main) {
 				let value: any;
 				switch (name) {
 					case "gjc_coordinator_start_session":
+						if (state.refuseStart) {
+							value = state.refuseStart;
+							break;
+						}
 						state.session = {
 							session_id: "controlled-session",
 							cwd: state.sessionCwdMismatch ? args.cwd + "-wrong" : args.cwd,
@@ -263,7 +269,7 @@ if (import.meta.main) {
 					(state.lose === "read" && name.endsWith("read_turn"));
 				// Persist the effect, then deliberately lose its response. No production retry is implied.
 				if (lost) process.exit(0);
-				result = { structuredContent: value };
+				result = { structuredContent: value, ...(state.refuseStart && name.endsWith("start_session") ? { isError: true } : {}) };
 			} else {
 				throw new Error("unsupported_controlled_method");
 			}

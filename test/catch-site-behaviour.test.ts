@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import type { NodeConfig } from "../src/contracts";
 import { FleetError, digest, observationDigest } from "../src/core";
 import { diagnosticPhases, diagnosticSources } from "../src/diagnostic";
-import { Fleet } from "../src/fleet";
+import { Fleet, VERIFIER_OWNER_BOUND_MS } from "../src/fleet";
 import { NodeReplyError, PREFLIGHT_PASSED } from "../src/node";
 import * as rr from "../src/resource-return";
 import { TransportError } from "../src/rpc";
@@ -36,7 +36,7 @@ const T0 = Date.parse("2026-11-12T10:00:00.000Z");
 const TIMEOUT = 60_000;
 
 // ---- controlled faults ----------------------------------------------------------------------------
-type ErrorKind = "transport" | "store" | "clock" | "node_refused" | "return_node_blocked" | "result_schema";
+type ErrorKind = "transport" | "store" | "clock" | "node_refused" | "return_node_blocked" | "result_schema" | "create_spawn_failed";
 const makeError: Record<ErrorKind, () => unknown> = {
 	clock: () => new Error("controlled clock fault"),
 	transport: () => new TransportError("transport_exited", "unknown"),
@@ -44,6 +44,8 @@ const makeError: Record<ErrorKind, () => unknown> = {
 	node_refused: () => new NodeReplyError({ ok: false, error: "root_denied", detail: "allowlist", certainty: "before_send" } as any),
 	return_node_blocked: () => new FleetError("RETURN_NODE_BLOCKED", "controlled"),
 	result_schema: () => new FleetError("RESULT_SCHEMA", "controlled"),
+	/** The exact public refusal envelope the rpc layer throws for an `isError` start_session reply. */
+	create_spawn_failed: () => new TransportError("tool_refused:spawn_failed", "unknown", "tool_refused:spawn_failed", { ok: false, error: { code: "spawn_failed", message: "spawn_failed" } }),
 };
 let armed = false;
 let plan: { seam: string; n: number; error: () => unknown } | null = null;
@@ -205,7 +207,7 @@ function taskInput(approval = false) {
 	return { schemaVersion: 1, key: "k" + taskSeq++, caller: "catch-site-behaviour", repoId: "repo", baseCommit: "a".repeat(40), prompt: "controlled prompt", required: {}, ...(approval ? { approvalContract: "sdk-ui-waiter-v1" } : {}) };
 }
 /** Store-level settled task with custody and authority (resource-return fixtures); no converting call. */
-function settledTask(f: Fx, sessionId = SESSION) {
+function settledTask(f: Fx, sessionId = SESSION, collect = true) {
 	const s = f.store;
 	const task = s.reserve(s.submit(taskInput()).id);
 	const id = identity(task, f);
@@ -216,8 +218,13 @@ function settledTask(f: Fx, sessionId = SESSION) {
 	s.recordTurn(task.id, TURN);
 	const body = { sessionId, turnId: TURN, status: "completed_unverified", terminal: true, evidence: { native: "settled" } };
 	s.observe(task.id, { eventId: "terminal-" + task.id, digest: observationDigest(body), ...body });
-	s.saveResult(task.id, manifest(s.task(task.id), f));
+	if (collect) s.saveResult(task.id, manifest(s.task(task.id), f));
 	return s.task(task.id)!;
+}
+/** Valid retained verifier evidence for `argv` in the task's workspace. */
+function testEvidence(task: any, f: Fx, argv: string[]) {
+	const at = new Date(T0).toISOString();
+	return { cwd: (task.workspace ?? identity(task, f)).path, argv, exit: 0, stdout: "", stderr: "", stdoutDigest: sha256(""), stderrDigest: sha256(""), startedAt: at, endedAt: at };
 }
 type Session = { live: boolean; terminal: boolean; busy?: boolean; gone?: boolean; inc?: string };
 type CloseMode = "ok" | "legacy" | "suspect" | "unknown" | "listed_stale" | "busy" | "hang";
@@ -381,6 +388,20 @@ const scenarios: Record<string, () => Promise<Built>> = {
 		f.now = T0 + 25 * 3600_000; // after the late-receipt window
 		return { f, ids: [t.id], target: () => fleet.result(t.id).catch((e: unknown) => e) };
 	},
+	/** A settled, uncollected task whose verify-test receipt retains another argv. */
+	"result/conflict": async () => {
+		const f = fixture(); const fleet = wireFleet(f); const t = settledTask(f, SESSION, false);
+		f.store.claimOperation(t.id, "verify-test", { argv: ["retained"] });
+		f.store.recordVerification(t.id, testEvidence(f.store.task(t.id), f, ["retained"]));
+		return { f, ids: [t.id], target: () => fleet.result(t.id, ["requested"]).catch((e: unknown) => e) };
+	},
+	/** An unleased (older-tree) verify-test claim of a settled task, past the owner bound. */
+	"result/owner_gone": async () => {
+		const f = fixture(); const fleet = wireFleet(f); const t = settledTask(f, SESSION, false);
+		f.store.claimOperation(t.id, "verify-test", { argv: ["lost"] });
+		f.now = Date.now() + VERIFIER_OWNER_BOUND_MS + 60_000;
+		return { f, ids: [t.id], target: () => fleet.result(t.id).catch((e: unknown) => e) };
+	},
 	"return/one": async () => {
 		const f = fixture({ defer: true }); const t = settledTask(f);
 		return { f, ids: [t.id], target: () => returnPass(f, [t.id]) };
@@ -507,6 +528,7 @@ const rows: Row[] = [
 		{ name: "connect", scenario: "start/plain", fault: "connect#1", expect: [U("Fleet.start.connect/call", "TransportError")] },
 		{ name: "create claim", scenario: "start/plain", fault: "store.claimOperation#2", expect: [U("Fleet.start.create/claim")] },
 		{ name: "create call", scenario: "start/plain", fault: "rpc.gjc_coordinator_start_session#1", expect: [U("Fleet.start.create/call", "TransportError")] },
+		{ name: "create refused, nothing created (spawn_failed) settles failed before effect", scenario: "start/plain", fault: "rpc.gjc_coordinator_start_session#1", error: "create_spawn_failed", expect: ["create_refused Fleet.start.create/call none"] },
 		{ name: "create record", scenario: "start/plain", fault: "store.recordSession#1", expect: [U("Fleet.start.create/record")] },
 		{ name: "create reply in another cwd", scenario: "start/plain", before: (f) => { f.createCwd = join(f.dir, "elsewhere"); }, expect: [U("Fleet.start.create/validate", "FleetError")] },
 		{ name: "authority precondition (retained intents read)", scenario: "start/ephemeral", fault: "store.getOperation#6", expect: [U("Fleet.start.authority/precondition")] },
@@ -586,6 +608,9 @@ const rows: Row[] = [
 	] },
 	{ site: "fleet.ts Fleet.result catch -> result_validation_rejected / node_operation_failure", cases: [
 		{ name: "collect refused by the node helper", scenario: "result/receiptless", fault: "node.collect#1", error: "node_refused", expect: ["node_operation_failure Fleet.result/validate TransportError"] },
+		{ name: "verifier request conflicting with the retained receipt (final, recorded once)", scenario: "result/conflict", expect: ["verification_conflict Fleet.result/validate none", "result_validation_rejected Fleet.result/validate FleetError"] },
+		{ name: "conflicting verifier request on an archived task (nothing recorded, the rejection is still audited)", scenario: "result/conflict", before: (f) => { f.store.db.query("UPDATE tasks SET data=json_set(data,'$.phase','archived')").run(); }, expect: ["result_validation_rejected Fleet.result/validate FleetError"] },
+		{ name: "unreceipted verifier claim whose owner is gone", scenario: "result/owner_gone", expect: ["verification_owner_gone Fleet.result/validate none"] },
 		{ name: "collect rejected by a Fleet check", scenario: "result/receiptless", fault: "node.collect#1", error: "result_schema", expect: ["result_validation_rejected Fleet.result/validate FleetError"] },
 	] },
 	{ site: "resource-return.ts operator release with a failing listing -> override", cases: [

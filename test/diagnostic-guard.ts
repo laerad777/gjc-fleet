@@ -23,6 +23,9 @@ export const CONVERTING_EVENTS = [
 	"resource_return_unknown",
 	"resource_return_blocked_by_node",
 	"resource_return_operator_override",
+	"create_refused",
+	"verification_conflict",
+	"verification_owner_gone",
 ] as const;
 /** resource_return_unknown reasons that are observations (no error, no refusal) and carry no diagnostic by design. */
 export const OBSERVATION_REASONS: ReadonlySet<string> = new Set([
@@ -43,6 +46,9 @@ const METHODS: Record<string, { index: number; required?: (args: Args) => boolea
 	cancellationUnknown: { index: 3 },
 	recordResultValidationRejected: { index: 2 },
 	recordPreparationReevaluation: { index: 4 },
+	settleCreateRefusal: { index: 3 },
+	recordVerificationConflict: { index: 2 },
+	recordVerifierOwnerGone: { index: 3 },
 	recordResourceReturnUnknown: { index: 2, required: (a) => !OBSERVATION_REASONS.has(a[1] as string) },
 	recordResourceReturnOutcome: { index: 4, required: (a) => a[1] === "resource_return_unknown" && !OBSERVATION_REASONS.has(a[2] as string) },
 	blockResourceReturnNode: { index: 4 },

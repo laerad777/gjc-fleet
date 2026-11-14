@@ -1,7 +1,9 @@
-import type { ArchiveEvidence, NodeConfig, TaskInput, TaskRecord, OperationIntent, Json } from "./contracts";
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import type { ArchiveEvidence, NodeConfig, TaskInput, TaskRecord, OperationIntent, OperationLease, Json } from "./contracts";
 import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
 import { FleetStore, resultTestBinding, type FailureContext } from "./store";
-import { conditionDiagnostic, type DiagnosticStep, type FailureDiagnostic, failureDiagnostic } from "./diagnostic";
+import { conditionDiagnostic, type DiagnosticCondition, type DiagnosticStep, type FailureDiagnostic, failureDiagnostic } from "./diagnostic";
 import {
 	canonicalJson,
 	demand,
@@ -12,13 +14,16 @@ import {
 	receiptlessUnverifiable,
 	validateTaskInput,
 } from "./core";
-import { nodeRpc, type StdioRpc, TransportError } from "./rpc";
+import { classifyCreateRefusal, nodeRpc, type StdioRpc, TransportError } from "./rpc";
 import { nodeOperation, oneShot, NodeReplyError, PREFLIGHT_PASSED } from "./node";
 import { discoverOrdinary } from "./ordinary";
 import {
 	abortOwnedSession,
 	closeOwnedSession,
 	confirmReceiptlessEnd,
+	EXECUTION_FAILURE_REPORTED,
+	failedExecutionReceipt,
+	failureReported,
 	LATE_RECEIPT_WINDOW_MS,
 	lateReceiptObservation,
 	type LateReceiptBinding,
@@ -36,6 +41,15 @@ import {
 	type WorkspaceIdentity,
 	type ResultManifest,
 } from "./workspace";
+
+/**
+ * Upper bound on how long the owner of a verifier claim (verify-test, result-test) is presumed alive when it
+ * cannot be checked (another host, or a claim written before owner leases existed). After it, an unreceipted
+ * claim's outcome is recorded as unknown; the test is never rerun.
+ */
+export const VERIFIER_OWNER_BOUND_MS = 24 * 60 * 60_000;
+/** Owners of verifier calls running in THIS process (a same-pid lease whose owner is absent here has ended). */
+const liveVerifierOwners = new Set<string>();
 
 export function validateTestEvidence(
 	identity: WorkspaceIdentity,
@@ -380,6 +394,14 @@ export class Fleet {
 	private diagnose(error: unknown, step: DiagnosticStep): FailureDiagnostic | undefined {
 		try {
 			return failureDiagnostic(error, step);
+		} catch {
+			return undefined;
+		}
+	}
+	/** Condition diagnostic (not caused by reading a thrown value). Never throws and never feeds a decision. */
+	private condition(step: DiagnosticStep, condition: DiagnosticCondition): FailureDiagnostic | undefined {
+		try {
+			return conditionDiagnostic(step, condition);
 		} catch {
 			return undefined;
 		}
@@ -762,6 +784,22 @@ export class Fleet {
 				this.store.recordResultValidationRejected(id, error.code, this.diagnose(error, step));
 				throw new FleetError(error.code, error.code);
 			}
+			// A create refusal that proves no session exists settles the attempt as failed before any effect.
+			if (
+				failureContext?.source === "Fleet.start.create" &&
+				failureContext.operationKind === "create" &&
+				failureContext.operationId &&
+				error instanceof TransportError &&
+				classifyCreateRefusal(error).class === "failed_before_effect"
+			) {
+				const settled = this.store.settleCreateRefusal(
+					id,
+					failureContext.operationId,
+					error.code,
+					this.condition(step, "create_refused_before_effect"),
+				);
+				if (settled) return settled;
+			}
 			return this.store.markUnknown(
 				id,
 				error instanceof TransportError
@@ -980,10 +1018,20 @@ export class Fleet {
 					)
 				: undefined;
 			const settledWithoutReceipt = receiptless?.confirmed === true;
+			// Evidence -> phase (README "Settlement evidence table"): a durable failed receipt of the exact
+			// command settles as failed even without the success-oriented terminal predicate; a REPORTED
+			// failure that nothing proves over stays held (provisional) with a visible reason; it is never failed.
+			const failedWithReceipt =
+				!pendingQuestion && !terminal && !settledWithoutReceipt &&
+				["completed", "failed"].includes(status) &&
+				execution !== undefined && failedExecutionReceipt(turn, execution);
+			const reportedFailure =
+				!pendingQuestion && !terminal && !settledWithoutReceipt && !failedWithReceipt &&
+				["completed", "failed"].includes(status) && failureReported(turn, execution);
 			step = { source: settledWithoutReceipt ? "Fleet.inspect.receiptless" : "Fleet.inspect.observe", phase: "validate" };
 			const phase = pendingQuestion
 				? "approval_required"
-				: settledWithoutReceipt
+				: settledWithoutReceipt || failedWithReceipt
 					? "failed"
 				: terminal
 					? status === "failed" || (execution as any)?.status === "failed"
@@ -996,7 +1044,7 @@ export class Fleet {
 				sessionId: task.sessionId,
 				turnId: task.turnId,
 				status: phase as any,
-				terminal: terminal || settledWithoutReceipt,
+				terminal: terminal || settledWithoutReceipt || failedWithReceipt,
 				evidence: {
 					publicTurn: turn,
 					questions,
@@ -1027,6 +1075,7 @@ export class Fleet {
 				},
 				pollSequence,
 				recordUnchanged,
+				reportedFailure ? EXECUTION_FAILURE_REPORTED : undefined,
 			);
 			setOutcome(
 				observed.pollApplied !== pollSequence
@@ -1446,11 +1495,24 @@ export class Fleet {
 		}
 	}
 	async result(id: string, testArgv?: string[]): Promise<ResultManifest> {
+		let argv: string[] | undefined;
 		try {
 			demand(testArgv === undefined || (Array.isArray(testArgv) && testArgv.length > 0 && typeof testArgv[0] === "string" && testArgv[0].length > 0 && testArgv.every(arg => typeof arg === "string" && !arg.includes("\0"))), "INVALID_INPUT", "Explicit verifier argv required");
-			return await this.resultValue(id, testArgv === undefined ? undefined : [...testArgv]);
+			argv = testArgv === undefined ? undefined : [...testArgv];
+			return await this.resultValue(id, argv);
 		} catch (error) {
-			if (error instanceof FleetError || error instanceof NodeReplyError) {
+			// Retained verifier evidence is immutable, so a conflicting request can never succeed: it is recorded
+			// on the task as final once; a repeat of an already recorded request only advances the record's count.
+			// Anything not recorded (archived task, not a request-versus-retained conflict, bound reached) is audited.
+			let repeatedConflict = false;
+			if (error instanceof FleetError && error.code === "VERIFICATION_CONFLICT" && argv) {
+				try {
+					repeatedConflict = this.store.recordVerificationConflict(id, argv, this.condition({ source: "Fleet.result", phase: "validate" }, "verification_conflict")) === "repeat";
+				} catch {
+					this.store.noteTelemetryFailure();
+				}
+			}
+			if ((error instanceof FleetError || error instanceof NodeReplyError) && !repeatedConflict) {
 				try {
 					this.store.recordResultValidationRejected(id, error.code, this.diagnose(error, { source: "Fleet.result", phase: "validate" }));
 				} catch {
@@ -1459,6 +1521,44 @@ export class Fleet {
 			}
 			throw error;
 		}
+	}
+	/** A verifier claimer's owner lease: this process, this host, bounded by VERIFIER_OWNER_BOUND_MS. */
+	private verifierLease(): OperationLease {
+		return { owner: randomUUID(), pid: process.pid, host: hostname(), expiresAt: this.clock() + VERIFIER_OWNER_BOUND_MS };
+	}
+	/**
+	 * Whether the owner of an unreceipted verifier claim is provably gone: its lease expired, or it was taken on
+	 * this host by a process that no longer exists, or by this process for a call that already ended. A claim
+	 * written before owner leases existed (no lease) is gone once VERIFIER_OWNER_BOUND_MS passed since its
+	 * recorded claim; until then its owner is unknown. Another host's live lease is trusted until it expires.
+	 */
+	private verifierOwnerGone(id: string, intent: OperationIntent): boolean {
+		const now = this.clock();
+		const lease = intent.lease;
+		if (!lease) {
+			const claimed = this.store.operationClaimedAt(id, intent.id);
+			const at = claimed === undefined ? Number.NaN : Date.parse(claimed);
+			return Number.isFinite(at) && now - at >= VERIFIER_OWNER_BOUND_MS;
+		}
+		if (!Number.isSafeInteger(lease.expiresAt) || now >= lease.expiresAt) return true;
+		if (lease.host !== hostname()) return false;
+		if (lease.pid === process.pid) return !liveVerifierOwners.has(lease.owner);
+		try {
+			process.kill(lease.pid, 0);
+			return false;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException)?.code === "ESRCH";
+		}
+	}
+	/**
+	 * An unreceipted verifier claim of the current attempt: a live owner is reported as TEST_UNKNOWN (a
+	 * concurrent verifier, never run twice); a gone owner is recorded once on the task (never rerun). A gone
+	 * claimer does not prove its admitted test process is gone, so the caller still refuses with TEST_UNKNOWN.
+	 */
+	private unreceiptedVerifier(id: string, kind: "verify-test" | "result-test", intent: OperationIntent): void {
+		const gone = this.verifierOwnerGone(id, intent);
+		if (!gone && intent.lease) throw new FleetError("TEST_UNKNOWN", "Verifier claim is held by a live owner; never run twice");
+		if (gone) this.store.recordVerifierOwnerGone(id, kind, intent.id, this.condition({ source: "Fleet.result", phase: "validate" }, "verification_owner_gone"));
 	}
 	private async resultValue(
 		id: string,
@@ -1512,35 +1612,47 @@ export class Fleet {
 				"VERIFICATION_CONFLICT",
 				"Requested command differs from the retained test receipt",
 			);
-		if (!task.testReceipt && this.store.getOperation(id, "verify-test"))
+		const verifier = task.testReceipt ? undefined : this.store.getOperation(id, "verify-test");
+		// The original test outcome is unknown and never rerun. Once its claimer is provably gone that is recorded
+		// on the task, but collection stays refused: the admitted test process may outlive its claimer and still
+		// write to the workspace, and the collected manifest is immutable.
+		if (verifier) {
+			this.unreceiptedVerifier(id, "verify-test", verifier);
 			throw new Error(
 				"TEST_UNKNOWN: original test outcome unavailable; never rerun",
 			);
+		}
 		if (testArgv && !task.testReceipt) {
 			this.requireWorkspaceRoute(task);
-			const op = this.store.claimOperation(id, "verify-test", {
-				argv: testArgv,
-			});
-			demand(
-				op,
-				"TEST_UNKNOWN",
-				"Test command already admitted; never rerun unknown effects",
-			);
-			let receipt: any;
+			const lease = this.verifierLease();
+			liveVerifierOwners.add(lease.owner);
 			try {
-				receipt = await this.node(task, {
-					action: "test",
-					identity,
+				const op = this.store.claimOperation(id, "verify-test", {
 					argv: testArgv,
-				});
-			} catch (error) {
-				// The node checks the workspace path and identity before it runs anything.
-				this.releaseUnsentVerifier(id, "verify-test", op.id, error, false);
-				throw error;
+				}, lease);
+				demand(
+					op,
+					"TEST_UNKNOWN",
+					"Test command already admitted; never rerun unknown effects",
+				);
+				let receipt: any;
+				try {
+					receipt = await this.node(task, {
+						action: "test",
+						identity,
+						argv: testArgv,
+					});
+				} catch (error) {
+					// The node checks the workspace path and identity before it runs anything.
+					this.releaseUnsentVerifier(id, "verify-test", op.id, error, false);
+					throw error;
+				}
+				validateTestEvidence(identity, receipt);
+				this.store.recordVerification(id, receipt as Json);
+				tests.push(receipt);
+			} finally {
+				liveVerifierOwners.delete(lease.owner);
 			}
-			validateTestEvidence(identity, receipt);
-			this.store.recordVerification(id, receipt as Json);
-			tests.push(receipt);
 		}
 		const result = await this.node(task, {
 			action: "collect",
@@ -1554,10 +1666,24 @@ export class Fleet {
 	}
 	private async upgradeResult(task: TaskRecord, cached: ResultManifest, argv: string[]): Promise<ResultManifest> {
 		const id = task.id;
+		const verifier = task.testReceipt === undefined ? this.store.getOperation(id, "verify-test") : undefined;
+		if (verifier && verifier.receipt === undefined) this.unreceiptedVerifier(id, "verify-test", verifier);
 		demand(!this.store.getOperation(id, "verify-test") && task.testReceipt === undefined, "TEST_UNKNOWN", "Original verifier already exists; never bypass its outcome");
-		demand(!this.store.getOperation(id, "result-test"), "TEST_UNKNOWN", "Original result-test outcome unavailable; never rerun");
+		const existing = this.store.getOperation(id, "result-test");
+		if (existing && existing.receipt === undefined) this.unreceiptedVerifier(id, "result-test", existing);
+		demand(!existing, "TEST_UNKNOWN", "Original result-test outcome unavailable; never rerun");
 		this.requireWorkspaceRoute(task);
-		const operation = this.store.claimResultTest(id, argv);
+		const lease = this.verifierLease();
+		liveVerifierOwners.add(lease.owner);
+		try {
+			return await this.leasedUpgrade(task, cached, argv, lease);
+		} finally {
+			liveVerifierOwners.delete(lease.owner);
+		}
+	}
+	private async leasedUpgrade(task: TaskRecord, cached: ResultManifest, argv: string[], lease: OperationLease): Promise<ResultManifest> {
+		const id = task.id;
+		const operation = this.store.claimResultTest(id, argv, lease);
 		demand(operation, "TEST_UNKNOWN", "Result-test already claimed; never rerun unknown effects");
 		const identity = cached.identity;
 		let before: any;

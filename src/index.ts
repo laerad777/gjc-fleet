@@ -61,6 +61,9 @@ export async function reconsiderQueue(
 		}
 		results.push(result);
 		if (result.phase === "blocked_unknown") break;
+		// A definite create refusal (settled failed, released) likely repeats on that node: stop the pass so the
+		// other candidates stay queued, as for blocked_unknown, instead of burning each one on the same refusal.
+		if (result.phase === "failed" && (result.result?.evidence as Record<string, unknown> | undefined)?.createRefusal !== undefined) break;
 	}
 	return results;
 }

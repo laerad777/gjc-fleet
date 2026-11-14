@@ -1,6 +1,8 @@
 import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks } from "./admission";
 import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskRecord, TaskState } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
+import { EXECUTION_FAILURE_REPORTED } from "./execution";
+import { executionOutcome } from "./core";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 
 declare const Bun: any;
@@ -113,6 +115,8 @@ export interface DashboardTask {
 	archivedFrom?: TaskRecord["archivedFrom"];
 	archivedAt?: string;
 	resultStatus?: string;
+	/** Current execution outcome (core.executionOutcome); resultStatus is the last observation only. */
+	outcome: string | null;
 	verified?: boolean;
 	/** Present when execution ended provably but WITHOUT a runtime receipt: a failure, never success. */
 	settlement?: ReceiptlessSettlement;
@@ -179,9 +183,14 @@ export interface DashboardState {
 	summary: {
 		totalNodes: number;
 		healthyNodes: number;
+		/** Held attempts whose end is not proven: RUNNING phases plus provisional completions (= the two counts below plus plain running). */
 		activeTasks: number;
 		/** completed_unverified tasks without executionTerminal proof: not running, not settled. */
 		unsettledTasks: number;
+		/** Part of unsettledTasks: phase completed_unverified WITHOUT terminal proof and no reported failure (public completion only; slot held). */
+		provisionalTasks: number;
+		/** Part of unsettledTasks: provisional with a reported but unproven failure (reason execution_failure_reported_end_unproven; slot held). */
+		failureReportedTasks: number;
 		queuedTasks: number;
 		succeededTasks: number;
 		failedTasks: number;
@@ -658,6 +667,7 @@ function projectTask(task: TaskState, events: AuditEvent[], resourceReturn: Reso
 		archivedFrom: task.archivedFrom,
 		archivedAt: task.archivedAt,
 		resultStatus: task.result?.status,
+		outcome: executionOutcome(task),
 		verified: task.result?.verified,
 		...(task.result?.settlement ? { settlement: task.result.settlement } : {}),
 		...(task.result?.lateReceipt ? { lateReceipt: task.result.lateReceipt } : {}),
@@ -771,6 +781,8 @@ export function getDashboardState(
 			healthyNodes: allNodes.filter((n) => n.enabled && n.reachable && n.sdkReady && n.modelReady && !n.draining).length,
 			activeTasks: count(RUNNING),
 			unsettledTasks: unsettled,
+			provisionalTasks: allTasks.filter((t) => provisional(t) && t.reason !== EXECUTION_FAILURE_REPORTED).length,
+			failureReportedTasks: allTasks.filter((t) => provisional(t) && t.reason === EXECUTION_FAILURE_REPORTED).length,
 			queuedTasks: count(["queued"]),
 			succeededTasks: count(["succeeded"]),
 			failedTasks: count(TROUBLE),

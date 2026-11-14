@@ -151,9 +151,36 @@ export interface TaskRecord {
 	workspace?: Json;
 	resultManifest?: Json;
 	testReceipt?: Json;
+	/**
+	 * Last recorded verifier outcome that is NOT a receipt, for the current attempt: a final conflict between a
+	 * requested verifier argv and the attempt's immutable retained verifier evidence, or a verifier claim whose
+	 * owner is gone without a receipt (never rerun). Bounded: one object per task, digests only.
+	 */
+	verification?: VerificationRecord;
 	pollIssued?: number;
 	pollApplied?: number;
 }
+export type VerificationRecord =
+	| {
+			state: "conflict";
+			attemptId: string;
+			requestedArgvDigest: string;
+			/** Distinct requested argv digests already audited for this attempt (bounded, see store.ts). */
+			recordedArgvDigests: string[];
+			/** Digests of every verifier argv retained for the attempt (receipt, cached manifest tests, result-test). */
+			retainedArgvDigests: string[];
+			/** Conflicting requests recorded for this attempt, repeats included; firstAt is the first of them. */
+			count: number;
+			firstAt: string;
+			lastAt: string;
+	  }
+	| {
+			state: "owner_gone";
+			attemptId: string;
+			kind: "verify-test" | "result-test";
+			operationId: string;
+			at: string;
+	  };
 /** A task row without its result: what scheduling, placement and listings need. */
 export type TaskState = Omit<TaskRecord, "resultManifest">;
 export interface OperationIntent {

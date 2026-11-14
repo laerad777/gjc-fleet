@@ -57,8 +57,11 @@ Kinds:
 | ordinary answer submit → `markUnknown` | unknown | Fleet.answer.submit/call |
 | `Fleet.cancel` catch → `cancellationUnknown` | cancel_unknown | Fleet.cancel.abort/call, abort/record, Fleet.cancel.close/claim, close/call, close/record |
 | condition: repeated cancel | cancel_unknown | Fleet.cancel.abort/claim (none; names the cancel claim when it can be read) |
+| `Fleet.start` catch: create refusal that proves no session exists (`src/rpc.ts` `CREATE_REFUSAL_CLASSES`: `spawn_failed`) → `settleCreateRefusal` (failed, released; an attempt an overlapping start already recorded as `blocked_unknown` also gets `unknown_reconciled` {before `blocked_unknown`, after `failed`, cause `create_refused_before_effect`} in the same transaction; every other refusal stays the `unknown` row above) | create_refused | Fleet.start.create/call (none; condition `create_refused_before_effect`) |
 | `Fleet.result` catch | result_validation_rejected / node_operation_failure | Fleet.result/validate |
 | `Fleet.result` verifier claim whose request provably never reached the node (proven before_send failure of the test request, or any failure of the read-only pre-verifier collect/compare of `result-test`): the exact unreceipted `verify-test`/`result-test` claim is released (`FleetStore.releaseUnsentClaim`) | operation_claim_released (not a converting event; carries the diagnostic of the failure) + the `Fleet.result` catch row above | Fleet.result/call |
+| `Fleet.result` catch: `VERIFICATION_CONFLICT` → `recordVerificationConflict` (first occurrence per attempt and requested argv, at most `VERIFICATION_RECORDED_REQUESTS` = 8 distinct requests per attempt; `task.verification.count` and `firstAt` cover every recorded conflicting request of the attempt, so a repeat of any recorded request only advances `count` and writes neither event; an archived task, a requested argv that is itself retained evidence (for example a node verifier reply for another argv) or a request past the bound records nothing and writes only result_validation_rejected) | verification_conflict, then result_validation_rejected | Fleet.result/validate (none; condition `verification_conflict`) |
+| condition: unreceipted verify-test / result-test claim whose owner is gone → `recordVerifierOwnerGone` (once per claim; collection of a task with an unreceipted verify-test still throws `TEST_UNKNOWN`, because the admitted test process may outlive its claimer; a later receipt of that exact claim, or its release as never sent, clears the record and its `verification_outcome_unknown` reason without a new event) | verification_owner_gone | Fleet.result/validate (none; condition `verification_owner_gone`) |
 
 ### resource-return.ts
 
@@ -101,6 +104,8 @@ calls a state-converting store method itself. The codes it throws are in the cod
 | resource-return.ts `listing_changed_between_observations`, `host_liveness_unproven`, `close_acknowledged_awaiting_terminal_listing` | observations, not an error or refusal |
 | resource-return.ts operator release whose fresh listing succeeded | an operator decision, not a failure |
 | resource-return.ts operator release of a task with no recorded session/node (`no_recorded_session_or_node`) | listing unavailable by precondition, not by a failure |
+| fleet.ts `Fleet.inspect`: a reported execution failure without proof of end, held as `completed_unverified` (not terminal) with reason `execution_failure_reported_end_unproven` (`observation` event) | an observation of the node's own report, not a Fleet error or refusal; nothing is settled or released |
+| fleet.ts `Fleet.inspect`: a durable failed receipt of the exact command settles `failed` (`observation` + `released`) | a settlement by proof, like a terminal observation |
 
 ## NA
 
@@ -137,7 +142,8 @@ calls a state-converting store method itself. The codes it throws are in the cod
   - N: read-only late-receipt check.
   - G: a failed result refusal record (telemetry only).
   - G: a failed release of an unsent verifier claim (telemetry only; the claim then stays and the task reports TEST_UNKNOWN, never a rerun).
-- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others.
+  - G: `condition` (condition diagnostics never throw), and a failed verification-conflict record (telemetry only; the conflict is still thrown and recorded as `result_validation_rejected`).
+- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others; it also stops after a start that settled `failed` by a create refusal (recorded by the `create_refused` row), leaving the other candidates queued.
 - **operator-commands.ts**:
   - N: lease liveness probe, lease renew and lease release.
   - N: run claim refused, start under rollback, receipt race (the refusals themselves are `Store.transaction` refusals).

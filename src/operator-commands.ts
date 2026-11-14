@@ -5,7 +5,7 @@ import type { Fleet } from "./fleet";
 import { operatorRunPayload, type FleetStore } from "./store";
 import type { ResourceSample } from "./admission";
 import { submitPlacement } from "./index";
-import { digest, FleetError } from "./core";
+import { digest, executionOutcome, FleetError } from "./core";
 
 /**
  * THE operator exit-code contract of `run`, `run --wait` and `watch --all-active`: the only definition.
@@ -132,7 +132,7 @@ export function compactTask(store: FleetStore, task: TaskState, now = Date.now()
 	const age = at === undefined ? "?" : `${Math.max(0, Math.floor((now - at) / 1000))}s`;
 	// Escape control characters and whitespace in operator-supplied keys; never print prompts.
 	return [task.id.slice(0, 12), task.phase, task.nodeId ?? "-", JSON.stringify(task.input.key), age,
-		task.result?.status ?? "-"].join("\t");
+		executionOutcome(task) ?? "-"].join("\t");
 }
 
 export interface RunOptions {

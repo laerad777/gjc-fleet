@@ -329,7 +329,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 	var RUN={preparing:1,dispatching:1,active:1},UNKNOWN={blocked_unknown:1,cancel_unknown:1};
 	var SETTLE={failed_without_receipt:['bad','실패 · 실행 영수증 없음'],ended_without_receipt:['bad','종료 · 실행 영수증 없음 · 성공 아님']};
 	function settleLabel(t){var s=SETTLE[t.settlement.kind]||['bad',t.settlement.kind];return t.lateReceipt?[s[0],s[1]+' · 늦은 영수증 '+t.lateReceipt.status]:s}
-	function phaseLabel(t){if(t.phase==='archived')return ['mute','보관됨'];if(t.settlement&&t.phase==='failed')return settleLabel(t);if(t.phase==='completed_unverified'&&!t.executionTerminal)return ['warn','종료 미확인 · 실행 슬롯 유지'];return PHASE[t.phase]||['info',t.phase]}
+	function phaseLabel(t){if(t.phase==='archived')return ['mute','보관됨'];if(t.settlement&&t.phase==='failed')return settleLabel(t);if(t.phase==='completed_unverified'&&!t.executionTerminal)return t.reason==='execution_failure_reported_end_unproven'?['warn','실패 보고됨 · 종료 미확인 · 실행 슬롯 유지']:['warn','종료 미확인 · 실행 슬롯 유지'];return PHASE[t.phase]||['info',t.phase]}
 	function settleRows(t){if(!t.settlement)return '';var s=t.settlement,l=t.lateReceipt,h='<dt>원인</dt><dd>'+esc(s.cause)+'</dd>';
 		if(l){h+='<dt>늦은 영수증</dt><dd>'+esc(l.status)+' · <span class="mono">'+esc(String(l.digest).slice(0,12))+'</span> · '+esc(l.observedAt)+' · 확정 결과 유지</dd>';
 			if(l.acceptance)h+='<dt>영수증 승인</dt><dd>'+esc(l.acceptance.actor)+' · '+esc(l.acceptance.reason)+' · 검증기 대기</dd>';}
@@ -390,7 +390,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		if(t.preferences.length)alloc+='<dt>선호</dt><dd>'+esc(t.preferences.join(' · '))+'</dd>';
 		var ids='<dt>키</dt><dd>'+esc(t.key)+'</dd><dt>작업</dt><dd class="mono">'+esc(t.id)+'</dd><dt>요청자</dt><dd>'+esc(t.caller)+'</dd>'+
 			(t.sessionId?'<dt>세션</dt><dd class="mono">'+esc(t.sessionId)+'</dd>':'')+(t.resourceReturn?'<dt>자원 반환</dt><dd>'+(t.resourceReturn.state==='returned'?'반환됨 · 최신 조회에서 세션 종료 확인':esc(RELEASED_UNCONFIRMED+' · 해제자 '+t.resourceReturn.operator+' · 사유 '+t.resourceReturn.reason))+'</dd>':'')+(t.turnId?'<dt>턴</dt><dd class="mono">'+esc(t.turnId)+'</dd>':'')+
-			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:t.settlement?esc(settleLabel(t)[1]):esc(t.resultStatus)+' · 미검증')+'</dd>':'')+settleRows(t)+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'');
+			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:t.settlement?esc(settleLabel(t)[1]):t.executionTerminal?esc(t.resultStatus)+' · 미검증':'마지막 관측 '+esc(t.resultStatus)+' · 종료 미확인')+'</dd>':'')+settleRows(t)+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'');
 		if(t.archivedFrom)ids+='<dt>보관 전 상태</dt><dd>'+esc(t.archivedFrom.phase)+'</dd><dt>원래 사유</dt><dd>'+esc(t.archivedFrom.reason||'없음')+'</dd>';
 		var tl=t.timeline.map(function(e){
 			var cls=KEYKIND[e.kind]?'key':e.kind==='blocked'||e.kind==='late_receipt_contradiction'||e.kind==='late_receipt_conflict'?'bad':'';
