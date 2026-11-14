@@ -338,11 +338,14 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 	var KIND={submitted:'접수',selection:'노드 선택',reserved:'노드 배정',operation_intent:'실행 의도 기록',workspace_recorded:'작업공간 준비',
 		session_recorded:'세션 생성',turn_recorded:'턴 시작',observation:'상태 관측',result_saved:'결과 회수',verification_receipt:'검증 실행',
 		result_verified:'검증 완료',released:'배정 해제',unknown:'상태 불명',unknown_reconciled:'불명 해소',blocked:'차단',cancel_requested:'취소 요청',
-		late_receipt_contradiction:'늦은 실행 영수증 · 확정 결과와 모순',late_receipt_conflict:'늦은 영수증 불일치',late_receipt_accepted:'늦은 영수증 승인 · 검증기 대기'};
+		late_receipt_contradiction:'늦은 실행 영수증 · 확정 결과와 모순',late_receipt_conflict:'늦은 영수증 불일치',late_receipt_accepted:'늦은 영수증 승인 · 검증기 대기',node_health_warning:'불안정 노드 고정 배정 경고'};
 	var KEYKIND={submitted:1,reserved:1,workspace_recorded:1,session_recorded:1,turn_recorded:1,result_saved:1,result_verified:1};
 	var STATE={working:['ok','작업 중'],waiting_answer:['warn','답변 대기'],waiting_permission:['warn','도구 권한 대기'],waiting_workflow:['warn','워크플로 입력 대기'],idle:['info','대기'],stale:['bad','응답 없음'],unknown:['','상태 확인 중'],ended:['','종료']};
 	var STATE_ORDER={waiting_workflow:0,waiting_answer:0,waiting_permission:1,working:2,stale:3,unknown:4,idle:5,ended:6};
-	var REASON={node_capacity:'슬롯 가득(이전 기록)',global_capacity:'전체 한도(이전 기록)',resources_unknown:'자원 측정 없음',resources_stale:'자원 측정 지연',cpu_busy:'CPU 바쁨',memory_low:'메모리 부족',disk_low:'디스크 부족',workspace_disk_unknown:'작업 디스크 미확인',disabled:'비활성',draining:'배출 중',unreachable:'연결 불가',sdk_not_ready:'SDK 미준비',model_not_ready:'모델 미준비'};
+	var REASON={node_capacity:'슬롯 가득(이전 기록)',global_capacity:'전체 한도(이전 기록)',resources_unknown:'자원 측정 없음',resources_stale:'자원 측정 지연',cpu_busy:'CPU 바쁨',memory_low:'메모리 부족',disk_low:'디스크 부족',workspace_disk_unknown:'작업 디스크 미확인',disabled:'비활성',draining:'배출 중',unreachable:'연결 불가',sdk_not_ready:'SDK 미준비',model_not_ready:'모델 미준비',
+		node_unstable:'노드 불안정',consecutive_observations:'안정 확인 관측 부족',decision_probe_required:'이번 결정의 실측 없음',no_history:'노드 건강 기록 없음'};
+	var HEALTH_DIM={reachable:'Coordinator 도달',brokerSessionListOk:'Broker 세션 목록',resourceSampleOk:'자원 실측'};
+	function reasonLabel(r){if(REASON[r])return REASON[r];if(HEALTH_DIM[r])return HEALTH_DIM[r]+' 실패 후 회복 중';if(String(r).indexOf('unobserved:')===0){var d=String(r).slice(11);return (HEALTH_DIM[d]||d)+' 미관측'}return r}
 	var STAGES=['접수','배정','준비','세션','실행','결과','검증'];
 
 	function hms(iso){var d=new Date(iso);return isNaN(d)?'':d.toTimeString().slice(0,8)}
@@ -383,7 +386,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		var sel=t.selection,alloc='';
 		if(sel){
 			alloc='<dt>선택</dt><dd>'+esc(sel.nodeId||'없음')+(sel.globalFull?' · 전체 한도 도달':'')+'</dd>';
-			alloc+='<dt>제외</dt><dd>'+(sel.exclusions.length?sel.exclusions.map(function(x){return esc(x.nodeId)+' ('+x.reasons.map(function(r){return esc(REASON[r]||r)}).join(', ')+')'}).join(' · '):'없음')+'</dd>';
+			alloc+='<dt>제외</dt><dd>'+(sel.exclusions.length?sel.exclusions.map(function(x){return esc(x.nodeId)+' ('+x.reasons.map(function(r){return esc(reasonLabel(r))}).join(', ')+')'}).join(' · '):'없음')+'</dd>';
 		}
 		var req=[];for(var k in t.required){var v=t.required[k];if(v!=null&&String(v)!=='')req.push(k+'='+(Array.isArray(v)?v.join(','):v))}
 		alloc+='<dt>필수 조건</dt><dd>'+(req.length?esc(req.join(' · ')):'없음')+'</dd>';
@@ -462,11 +465,15 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		var a=n.admission,adm;
 		var idle=n.heldNotRunning>0?' · 미반환 <b>'+n.heldNotRunning+'</b>':'';
 		if(!a)adm='<div class="adm"><i></i><span>자원 실측 꺼짐 · 배정 유지 <b>'+n.currentLoad+'</b>'+idle+'</span></div>';
-		else adm='<div class="adm '+(a.open?'open':'hold')+'"><i></i><span>'+(a.open?'<b>신규 배정 가능</b>':'<b>신규 배정 보류</b> · '+esc(a.reasons.map(function(r){return REASON[r]||r}).join(', ')))+' · 배정 유지 <b>'+n.currentLoad+'</b>'+idle+'</span></div>';
+		else adm='<div class="adm '+(a.open?'open':'hold')+'"><i></i><span>'+(a.open?'<b>신규 배정 가능</b>':'<b>신규 배정 보류</b> · '+esc(a.reasons.map(function(r){return reasonLabel(r)}).join(', ')))+' · 배정 유지 <b>'+n.currentLoad+'</b>'+idle+'</span></div>';
 		var state=!n.enabled?'비활성':n.draining?'배출 중':'';
 		var hold=n.holding.length?'<div class="hold">'+n.holding.map(function(t){var p=phaseLabel(t);return chip(p[0],t.key+' · '+p[1],RUN[t.phase]?'<span class="spin"></span>':'')}).join('')+'</div>':'';
 		var unconfirmed=(n.possiblyRunning||[]).length?'<div class="hold">'+n.possiblyRunning.map(function(t){return chip('warn',t.key+' · '+RELEASED_UNCONFIRMED)}).join('')+'</div>':'';
-		var ex=[];for(var r in n.exclusions)ex.push(esc(REASON[r]||r)+' ×'+n.exclusions[r]);
+		var ex=[];for(var r in n.exclusions)ex.push(esc(reasonLabel(r))+' ×'+n.exclusions[r]);
+		var h=n.health,nh='';
+		if(h)nh='<div class="adm nh '+(h.stable?'open':'hold')+'"><i></i><span>'+(h.stable?'<b>노드 안정</b>':'<b>노드 불안정</b> · '+esc(h.failingDimensions.map(reasonLabel).join(', ')))+' · 안정 관측 <b>'+h.consecutiveGood+'/'+h.required+'</b>'+
+			(h.lastFailure?' · 최근 실패 '+esc(ago(h.lastFailure.at)):'')+' · '+(h.gating==='enforce'?'자동 배정에 적용':'관측 전용 · 자동 배정에 미적용')+
+			((h.neverObservable||[]).length?' · <b>'+esc(h.neverObservable.map(function(d){return HEALTH_DIM[d]||d}).join(', '))+' 관측 불가</b> · 적용 시 자동 배정 영구 제외':'')+'</span></div>';
 		var p=n.probe,meta='';
 		if(p&&p.ok)meta+='<b>실측</b> '+esc(p.version||'')+(p.sessionsOk?' · 세션 '+p.liveSessions+' 활성 / '+p.totalSessions:p.sessionsError?' · 세션 조회 실패: '+esc(p.sessionsError):'')+'<br>';
 		else if(p&&p.error)meta+='<b>GJC</b> '+esc(p.error)+'<br>';
@@ -474,7 +481,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 			(n.modelProfiles.length?'<br><b>프로필</b> '+esc(n.modelProfiles.join(', ')):'')+(ex.length?'<br><b>배정 제외</b> '+ex.join(' · '):'');
 		return '<div class="glass nd rise" style="--i:'+i+'">'+
 			'<div class="nd-top"><div class="os">'+esc(OS[n.os]||n.os)+'</div><div style="min-width:0"><div class="node-id">'+esc(n.id)+'</div><div class="node-sub">'+esc(n.os)+' · '+esc(n.arch)+'</div></div>'+probeChip(n)+'</div>'+
-			adm+hold+unconfirmed+'<div data-res="'+esc(n.id)+'">'+resHtml(n)+'</div>'+
+			adm+nh+hold+unconfirmed+'<div data-res="'+esc(n.id)+'">'+resHtml(n)+'</div>'+
 			'<div class="stats"><div><b>'+n.assignedTotal+'</b><small>누적 배정</small></div><div><b>'+n.succeeded+'</b><small>'+PHASE.succeeded[1]+'</small></div><div><b>'+n.troubled+'</b><small>실패 / 상태 불명</small></div></div>'+
 			'<div class="meta">'+meta+'</div></div>';
 	}

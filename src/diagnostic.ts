@@ -250,6 +250,19 @@ export function failureDiagnostic(error: unknown, step: DiagnosticStep): Failure
 	};
 }
 
+/**
+ * Only the error class of a thrown value, by the same trap-free prototype-chain walk as
+ * `failureDiagnostic`. Never throws; reads no text from the value. Used by non-converting (N) sites
+ * that report a failure without persisting it (node-health gate).
+ */
+export function diagnosticErrorClass(error: unknown): DiagnosticErrorClass {
+	try {
+		return classify(error).errorClass;
+	} catch {
+		return "unclassified";
+	}
+}
+
 /** Diagnostic for a state change that was not caused by a thrown error (e.g. an existing claim). */
 export function conditionDiagnostic(step: DiagnosticStep, condition: DiagnosticCondition): FailureDiagnostic {
 	const code = known("condition:" + condition);

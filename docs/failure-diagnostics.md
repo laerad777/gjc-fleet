@@ -163,6 +163,33 @@ calls a state-converting store method itself. The codes it throws are in the cod
   - N: telemetry (clock, durations, rollback, refused-audit write, enqueue origin, backup fd close).
   - G: failure attributes, `diagnosticData`, `refusalDiagnostic`, a failed `result_validation_rejected` record.
 
+## Node-health sites (stacked node-health patch)
+
+The node-health patch adds **no D row**: none of its sites writes an unknown / blocked / cancel_unknown / refused /
+node-blocked / override record. With the operator switch off none of them runs on a scheduling path. With the switch
+on, a conversion reached through a gated decision is recorded by main's existing D row with the same event and
+diagnostic as with the switch off: a `Store.transaction` refusal inside the gated `reserve` / `submit` / `reserveQueued`
+(`refused` Store.transaction/record) and a node refusal or failure inside `Fleet.start` called by the gated operator run or
+queue reconsider (`node_operation_failure` / `unknown` Fleet.start.*). `test/node-health-diagnostics.test.ts` drives each
+row below under `test/diagnostic-guard.ts` for the whole file and compares the switch-on converting events with the
+switch-off ones. `test/node-health-secret.test.ts` plants a secret in the exception message at every gate stage (library
+faults, and database triggers that abort health writes with it) and checks that it appears in no API result, CLI
+stdout/stderr, database row, dashboard state/page or `ui` producer stderr line (review 102b71b4 F2/F3).
+
+| site | kind | why |
+|---|---|---|
+| node-health-gate.ts `probeForDecision` catch (history open/retain, decision probes, recording) and `enforce` per-node catch | N | Fails closed as a placement exclusion: automatic candidates get the durable selection reasons `node_unstable`, `node_health_unavailable`; the task stays `queued` with `no_eligible_node` (the same outcome as main's readiness exclusions, N); a pinned ready node is reserved with a `node_health_warning`. No unknown/blocked/refused record. Reported (never stored) only as `placement.nodeHealth.error` = `{code, stage, errorClass}`: fixed code `node_health_unavailable` (or `node_health_access_required` with stage `access`, errorClass `none`, when the caller supplies no access), the Fleet-defined stage (`history_open`, `history_retain`, `decision_probe`, `record`, `admit`) and the error class from `diagnosticErrorClass` (the same trap-free prototype-chain walk as `failureDiagnostic`). No message or other text from the error is returned, printed or stored. |
+| node-health-gate.ts `mirror` catch (bounded sidecar copy of a pinned warning) | N | Returned (never stored) as `healthWarningMirrorError` = `{code: "node_health_mirror_failed", stage: "mirror", errorClass}`, no error text; the reservation and its `node_health_warning` audit row are already committed by the store. |
+| node-health-gate.ts `reconsiderEnforced` catch around `Fleet.start` | R | Same code as main's `reconsiderQueue` (index.ts R): a typed node refusal is already recorded by the `Fleet.start` row; the pass stops, others rethrow. |
+| node-health-gate.ts `bootstrapNodeHealth` catch of `beginBootstrap` | N / R | `node_health_stable` → `skipped_stable` (a precondition, not a failure); anything else rethrows. |
+| node-health-gate.ts `probeReach` → placement-preflight `coordinatorProbe` | N | Readiness code `coordinator_unavailable` (placement-preflight.ts N), stored only as the health observation `reachable=false`. |
+| dashboard.ts `probeBrokerSessionList` catch | N | Health observation `brokerSessionListOk=false`; no task state. |
+| dashboard.ts `ui` producer (`observeHealth`) catch | N | Fixed-form stderr line `{"ok":false,"error":"node_health_observe_failed","errorClass":<diagnosticErrorClass>}` (no error text); the next tick is scheduled only when the switch read on in this tick (an unreadable switch stops the producer). |
+| node-health.ts `NodeHealthHistory` open (read-only and writable) catch | R | Close-then-rethrow. |
+| store.ts `reserveInternal` checks of `exclusions` / `healthWarning` | N | Caller-argument checks before the transaction (`INVALID_INPUT`, nothing read or written, no `refused` row), the same pattern as main's bounded-outcome check in `recordPreparationReevaluation`. Only the gate supplies these arguments. |
+| cli.ts `node-health gating on` refused while nodes are unstable | N | Operator-command precondition (exit 1 with a preview); no task state, no audit row. |
+| audit kind `node_health_warning` (pinned dispatch onto an unstable node, switch on) | N | An observation written in the reservation transaction, not a converting event; not in `CONVERTING_EVENTS`. |
+
 ## Change in fix lane e5723b8a (src)
 
 The guard found one site that converted without a diagnostic:

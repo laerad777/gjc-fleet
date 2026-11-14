@@ -9,6 +9,7 @@ import { nodeOperation, answer, oneShot, type OperationProgress } from "./node";
 import { validateInputPackage } from "./inputs";
 import { nodeRpc, type StdioRpc } from "./rpc";
 import { gitProgram, isolatedGitEnvironment, run } from "./workspace";
+import type { NodeHealthAccess } from "./node-health-gate";
 
 export interface ReadinessCheck {
 	ok: boolean;
@@ -37,6 +38,8 @@ export interface PlacementReport {
 	selection: Selection;
 }
 export interface PreflightOptions {
+	/** Used only when the node-health switch stored in the fleet DB is on (see node-health-gate.ts). */
+	nodeHealth?: NodeHealthAccess;
 	/** Explicit identity, NOT inferred from matching OS/arch (another Mac is not local). */
 	localNodeId?: string;
 	timeoutMs?: number;
@@ -132,7 +135,7 @@ async function workspaceProbe(node: NodeConfig, input: ReadinessInput, timeoutMs
 }
 
 /** Live tools/list verifies Coordinator reachability/capabilities ONLY. No create, prompt or model call. */
-async function coordinatorProbe(node: NodeConfig, timeoutMs: number): Promise<ReadinessCheck> {
+export async function coordinatorProbe(node: NodeConfig, timeoutMs: number): Promise<ReadinessCheck> {
 	let rpc: StdioRpc | undefined;
 	try {
 		rpc = nodeRpc(node, timeoutMs);
@@ -234,7 +237,20 @@ export interface PlacementStore {
 	nodes(): NodeConfig[];
 	taskStates(): TaskState[];
 	heldCharges(): AdmissionContext["held"];
-	reserve(id: string, resources: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy }): TaskRecord;
+	reserve(id: string, resources: ReservationResources): TaskRecord;
+	/** The stored node-health switch (FleetStore); a store without it never gates. */
+	nodeHealthGating?(): { enabled: boolean };
+}
+/**
+ * What the store receives for one reservation: hub samples plus, with the node-health switch on, the
+ * preflight/health exclusions (persisted verbatim in the selection audit) and the pinned health
+ * warning (persisted in the same transaction as the reservation it describes).
+ */
+export interface ReservationResources {
+	samples: ReadonlyMap<string, ResourceSample>;
+	policy?: AdmissionPolicy;
+	exclusions?: readonly { nodeId: string; reasons: readonly string[] }[];
+	healthWarning?: { nodeId: string; failingDimensions: readonly string[] };
 }
 /**
  * Integration: store.submit(input), then await reservePlacement(store, id, resources).
@@ -243,6 +259,8 @@ export interface PlacementStore {
  * Fleet.start(task.id) then performs actual workspace preparation and execution as usual.
  */
 export async function reservePlacement(store: PlacementStore, id: string, resources: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy }, options: PreflightOptions = {}) {
+	// Switch on: node-health enforcement. Off (default): the unchanged pre-feature body below.
+	if (store.nodeHealthGating?.().enabled) return (await import("./node-health-gate")).reserveEnforced(store, id, resources, options);
 	const task = store.task(id);
 	if (!task) throw new Error("task_not_found");
 	if (task.attemptId) throw new Error("placement_already_reserved");

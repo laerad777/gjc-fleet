@@ -4,6 +4,7 @@ import type { TaskInput } from "./contracts";
 import type { AdmissionPolicy, ResourceSample } from "./admission";
 import { digest, FleetError } from "./core";
 import { preflightPlacement, type PreflightOptions } from "./placement-preflight";
+import { reconsiderEnforced, submitEnforced } from "./node-health-gate";
 
 /** Public asynchronous admission: readiness never substitutes for resource reservation. */
 export async function submitPlacement(
@@ -12,6 +13,8 @@ export async function submitPlacement(
 	resources: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy },
 	options: PreflightOptions = {},
 ) {
+	// Switch on: node-health enforcement. Off (default): the unchanged pre-feature body below.
+	if (fleet.store.nodeHealthGating?.().enabled) return submitEnforced(fleet, input, resources, options);
 	const store = fleet.store;
 	const report = await preflightPlacement(input, store.nodes(), store.taskStates(), {
 		...resources, held: store.heldCharges(), now: Date.now(),
@@ -30,6 +33,7 @@ export async function reconsiderQueue(
 	sample: () => Promise<ReadonlyMap<string, ResourceSample>>,
 	options: PreflightOptions & { limit?: number } = {},
 ) {
+	if (fleet.store.nodeHealthGating?.().enabled) return reconsiderEnforced(fleet, sample, options);
 	const limit = options.limit ?? 10;
 	if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("queue_limit_1_to_100");
 	const store = fleet.store;
@@ -67,7 +71,12 @@ export async function reconsiderQueue(
 	}
 	return results;
 }
-export type { PreflightOptions, PlacementReport, NodeReadiness, ReadinessCheck, PlacementStore } from "./placement-preflight";
+export type { PreflightOptions, PlacementReport, NodeReadiness, ReadinessCheck, PlacementStore, ReservationResources } from "./placement-preflight";
+export { bootstrapNodeHealth, gatingPreview, observeNodeHealth, reconsiderEnforced, reserveEnforced, resourceObservation, submitEnforced } from "./node-health-gate";
+export type { BootstrapOptions, BootstrapOutcome, HealthGateDecision, HealthOutcome, HealthProbeOptions, NodeHealthAccess, ResourceEvidence } from "./node-health-gate";
+export { NodeHealthHistory, defaultHealthPolicy, healthPolicy, healthPolicyBounds, goodObservation, stepHealth, evaluateHealth, bootstrapPlan, WARNING_CAPACITY, TOMBSTONE_CAPACITY, ANCHOR_CAPACITY, BOOTSTRAP_PROBE_ALLOWANCE_MS, REMOVED_NODES_ROLLUP, NODE_HEALTH_TABLE, GATING_AUDIT_CAPACITY } from "./node-health";
+export type { HealthProbe, HealthObservation, HealthPolicy, NodeHealth, HealthDecision, HealthHistoryOptions, NodeHealthState, Anchor, ProbeInput, CountedBy, RecordResult, StepResult } from "./node-health";
+export type { ReserveResources } from "./store";
 export { ClawhipControl, controlBinding, validateControlCommand, clawhipControlCli } from "./clawhip-control";
 export type { ControlBinding, ControlCommand, ControlPolicy, ControlExecutor, ControlReceipt } from "./clawhip-control";
 export { Fleet, validateResult } from "./fleet";

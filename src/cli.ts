@@ -7,6 +7,8 @@ import { digest, executionOutcome, nodeRpcTimeoutMs } from "./core";
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
+import { NodeHealthHistory } from "./node-health";
+import type { NodeHealthAccess } from "./node-health-gate";
 import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, filterTaskStates, operatorExit, parseTaskFilters, runTask, watchTasks } from "./operator-commands";
 
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
@@ -66,6 +68,17 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 possibly running until a later fresh listing (return) shows it gone
   return-unblock NODE_ID JSON   audited operator clear of a node block after its GJC lifecycle
                                 ledger is repaired ({"operator","reason"})
+  node-health show [NODE_ID]    read-only: node stability, the selection gating switch, its audited
+                                changes and what switching on would exclude (also under --read-only)
+  node-health gating on [--force] JSON | gating off JSON
+                                audited operator switch ({"operator","reason"}), stored in this DB,
+                                default off. Off: submit, run, queue reconsider and reserve decide exactly
+                                as without node health and never probe or record. on is refused while any
+                                enabled node is not stable unless --force; it prints that preview
+  node-health bootstrap NODE_ID --reason TEXT
+                                explicit audited bootstrap: bounded real probes of one node
+                                (fresh resource sample per probe); exit 0 only when stable
+                                refused (node_health_gating_off) while gating is off
   task archive ID [--notes FILE] [--operator-override KIND --reason TEXT]
                   [--no-session-confirmation KIND --no-session-reason TEXT]
                                 query original node and archive failed/unknown task
@@ -107,8 +120,13 @@ No automatic retries, merge, push, deployment or service installation.
 Coordinator metadata cancellation is not execution cancellation.
 Rollback still permits observation and backup; already claimed/forwarded effects are not stopped.
 It is not a remote fence or proof that older snapshots/writers are safe.
---read-only permits only tasks, show, events, observability, node list, results status, results check
-and daemon status on an existing compatible DB.
+Node health shares this DB (node_health_* tables only; schema version and fleet_meta unchanged). Only ui (not
+--read-only) started with gating on records probes in the background (it stops once gating reads off), plus
+node-health bootstrap (refused while gating is off); with gating on, submit, run and queue reconsider also
+probe and record each decision.
+A sample is health evidence only when this process measured it.
+--read-only permits only tasks, show, events, observability, node list, results status, results check,
+daemon status and node-health show on an existing compatible DB.
 This is a local snapshot view, NOT live remote settlement or permission to replay work.
 ${exitCodeHelp()}
 `;
@@ -165,7 +183,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		(["show", "events", "watch"].includes(command!) && args.length >= 2) ||
 		(command === "node" && first === "list" && args.length === 2) ||
 		(command === "results" && (first === "check" || first === "status") && args.length === 2) ||
-		(command === "daemon" && first === "status" && args.length === 2);
+		(command === "daemon" && first === "status" && args.length === 2) ||
+		(command === "node-health" && first === "show");
 	if (readOnly && !metadata) throw new Error("READ_ONLY");
 	async function json(path: string | undefined) {
 		if (!path) throw new Error("json_file_required");
@@ -304,8 +323,14 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		}
 	}
 	const store = new FleetStore(db, cap, {
-		readOnly: readOnly || command === "observability" || (command === "daemon" && first === "status"),
+		readOnly:
+			readOnly ||
+			command === "observability" ||
+			(command === "daemon" && first === "status") ||
+			(command === "node-health" && first === "show"),
 	});
+	// The writable node-health history on this DB, opened only on first use (see nodeHealth).
+	let health: NodeHealthHistory | undefined;
 	try {
 		if (command === "daemon" && first === "status") {
 			if (args.length !== 2) throw new Error("usage_daemon_status");
@@ -340,6 +365,89 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			console.log(JSON.stringify(store.enterRollback(), null, 2));
 			return 0;
 		}
+		if (command === "node-health") {
+			const { bootstrapNodeHealth, gatingPreview } = await import("./node-health-gate");
+			if (first === "show" && args.length <= 3) {
+				// Read-only view: never creates a table, migrates or takes a write lock.
+				const view = new NodeHealthHistory(db, {}, { readOnly: true });
+				try {
+					const ids = second ? [second] : store.nodes().map((node) => node.id);
+					console.log(JSON.stringify({ gating: store.nodeHealthGating(), gatingAudit: view.selectionGatingAudit(), nodes: ids.map((id) => view.dimensions(id)), preview: gatingPreview(store.nodes(), view) }, null, 2));
+				} finally {
+					view.close();
+				}
+				return 0;
+			}
+			if (first === "gating" && (second === "on" || second === "off")) {
+				const force = second === "on" && args[3] === "--force";
+				const file = args[force ? 4 : 3];
+				if (!file || args.length !== (force ? 5 : 4)) throw new Error("usage_node_health");
+				const { gatingApproval } = await import("./node-health");
+				const approval = gatingApproval(await json(file));
+				const refuse = (preview: ReturnType<typeof gatingPreview>) => {
+					console.log(JSON.stringify({ ok: false, error: "node_health_not_stable", gating: store.nodeHealthGating(), preview }, null, 2));
+					return 1;
+				};
+				if (second === "on" && !force) {
+					// A refusal decided on the read-only view creates no table and writes nothing (review 5d0d5336 L2).
+					// The writable open can only make a node less stable (migration restarts state), so a node unstable
+					// here is unstable there too; the check is repeated on the writable history below.
+					const view = new NodeHealthHistory(db, {}, { readOnly: true });
+					let early: ReturnType<typeof gatingPreview>;
+					try {
+						early = gatingPreview(store.nodes(), view);
+					} finally {
+						view.close();
+					}
+					if (early.wouldBeExcluded.length) return refuse(early);
+				}
+				if (second === "off") {
+					// Already off (no switch table, no row, or an off row): print the current state and write
+					// nothing (no table, index, migration or row; review 55d3ca61 P2-1, r6 sweep).
+					const current = store.nodeHealthGating();
+					if (!current.enabled) {
+						console.log(JSON.stringify({ ok: true, gating: current, unchanged: true }, null, 2));
+						return 0;
+					}
+				}
+				health = new NodeHealthHistory(db);
+				if (second === "off") {
+					console.log(JSON.stringify({ ok: true, gating: health.setSelectionGating(false, approval) }, null, 2));
+					return 0;
+				}
+				// Switching on with nodes that are not stable would exclude them at once: refuse unless forced.
+				const preview = gatingPreview(store.nodes(), health);
+				if (preview.wouldBeExcluded.length && !force) return refuse(preview);
+				console.log(JSON.stringify({ ok: true, forced: force, gating: health.setSelectionGating(true, approval), preview }, null, 2));
+				return 0;
+			}
+			if (first === "bootstrap" && second && args.length === 5 && args[3] === "--reason" && args[4]) {
+				// Switch off writes nothing: refuse before the history is opened (no table, row or probe; review b7eb69c8 F1).
+				if (!store.nodeHealthGating().enabled) throw new Error("node_health_gating_off");
+				const node = store.nodes().find((candidate) => candidate.id === second);
+				if (!node) throw new Error("node_not_found");
+				health = new NodeHealthHistory(db);
+				const { sampleResourcesOnce } = await import("./dashboard");
+				const [result] = await bootstrapNodeHealth([node], health, { reason: args[4], sampleResources: async (target) => (await sampleResourcesOnce([target])).get(target.id) });
+				console.log(JSON.stringify({ ...result, health: health.dimensions(second) }, null, 2));
+				return result!.outcome === "stable" || result!.outcome === "skipped_stable" ? 0 : 1;
+			}
+			throw new Error("usage_node_health");
+		}
+		// Handed to every admission; used only when the stored node-health switch is on. Samples taken
+		// through it are stamped on receipt; recorded --resources files are never health evidence.
+		const nodeHealth: NodeHealthAccess = {
+			history: () => (health ??= new NodeHealthHistory(db)),
+			...(resourcesFile
+				? {}
+				: {
+						sample: async (stamp) => {
+							const { sampleResourcesOnce } = await import("./dashboard");
+							const nodes = store.nodes().filter((node) => node.enabled && !node.draining);
+							return nodes.length ? sampleResourcesOnce(nodes, undefined, stamp) : new Map();
+						},
+					}),
+		};
 		// The same local projection serves normal and read-only observation; no
 		// runtime adapter or Fleet is needed for metadata.
 		if (
@@ -462,7 +570,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				const { sampleResourcesOnce } = await import("./dashboard");
 				const nodes = store.nodes().filter(node => node.enabled && !node.draining);
 				return nodes.length ? sampleResourcesOnce(nodes) : new Map();
-			} });
+			}, nodeHealth });
 			console.log(JSON.stringify({ taskId: result.task.id, nodeId: result.task.nodeId ?? null, sessionId: result.task.sessionId ?? null,
 				phase: result.task.phase, operationId: result.operationId ?? null, reused: result.reused, placement: result.placement,
 				exit: result.code, outcome: exitOutcome(result.code) }));
@@ -491,7 +599,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				value = (await reconsiderQueue(fleet, async () => resourcesFile
 					? new Map(Object.entries(await json(resourcesFile)))
 					: sampleResourcesOnce(store.nodes().filter(node => node.enabled && !node.draining)),
-					{ localNodeId, limit: second === undefined ? 10 : Number(second) })).map((task) => summary(task));
+					{ localNodeId, limit: second === undefined ? 10 : Number(second), nodeHealth })).map((task) => summary(task));
 				break;
 			}
 			case "task":
@@ -556,8 +664,9 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					}
 					if (localNodeId && !store.nodes().some(node => node.id === localNodeId))
 						throw new Error("local_node_not_registered");
-					const placed = await submitPlacement(fleet, input, { samples }, { localNodeId });
-					value = { ...summary(placed.task), placement: placed.report };
+					const placed = await submitPlacement(fleet, input, { samples }, { localNodeId, nodeHealth });
+					// With the node-health switch on, the gate's decisions are shown with the report.
+					value = { ...summary(placed.task), placement: "health" in placed ? { ...placed.report, nodeHealth: placed.health } : placed.report };
 				}
 				break;
 			case "start":
@@ -616,7 +725,10 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					else if (args[i] === "--host" && args[i + 1]) host = String(args[++i]);
 					else if (args[i] === "--no-probe") probeNodes = false;
 				}
-				const server = startDashboardServer(store, port, host, { probeNodes });
+				// The long-lived hub producer records health only while the stored switch is on. Switch off,
+				// read-only or --no-probe: a read-only view that only displays (no table, row or probe).
+				health = new NodeHealthHistory(db, {}, { readOnly: readOnly || !probeNodes || !store.nodeHealthGating().enabled });
+				const server = startDashboardServer(store, port, host, { probeNodes, healthHistory: health });
 				console.log(JSON.stringify({ ok: true, url: `http://${host}:${server.port}` }));
 				// Run until a signal, then stop the server so its node resource streams are closed.
 				await new Promise<void>((resolve) => {
@@ -687,6 +799,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			return 1;
 		return 0;
 	} finally {
+		health?.close();
 		store.close();
 	}
 }

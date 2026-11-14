@@ -366,3 +366,134 @@ try {
 공개 루트는 `SdkUiApprovalBackend`와 `SdkUiAttachment`, `SdkUiDispatchContext`, `SdkUiRouter`, `SdkUiRouterOptions`, `SdkUiApprovalOptions` 타입을 내보냅니다. 애플리케이션이 기존 SDK의 Router factory를 명시적으로 공급하고 `new Fleet(store, { localNodeId: 'local', approvalBackends: [backend] })`로 등록합니다. 작업 입력의 `approvalContract: 'sdk-ui-waiter-v1'` 선택은 digest에 포함되며, 다른 계약과 알 수 없는 필드는 거절합니다. 이는 자동 승인이나 새 SDK 설치 경로가 아닙니다.
 
 `FleetStore.recordOperationReceipt(taskId, kind, operationId, receipt)`는 원래 task/attempt/claim에 귀속된 영속 증거만 보존합니다. 동일 receipt의 재기록만 허용하고 다른 값의 덮어쓰기는 거절합니다. rollback 후 이미 claim한 효과의 늦은 receipt는 보존할 수 있지만 새 효과 실행·슬롯 해제·원격 종료를 승인하지 않습니다. 읽기 전용 Store는 동일 receipt의 재기록도 거절합니다.
+
+### Node health: stability history and placement gate
+
+`NodeHealthHistory` (`src/node-health.ts`) is a durable history of real node probes, kept in the
+fleet DB itself. Its tables are all `node_health_*` and are created with
+`CREATE TABLE IF NOT EXISTS`; `user_version`, `application_id` and `fleet_meta` are never
+touched, so a fleet build without node health still opens, writes and backs up the same DB
+(rollback needs no migration; the extra tables are simply ignored).
+
+**The switch.** Node health takes part in scheduling only while the operator switch stored in
+the DB (`node_health_gating`, latest row) is on. It is off by default (no row), it is changed
+only by the audited `node-health gating on|off APPROVAL.json` command, and no environment
+variable, CLI flag default or config value turns it on. Every decision reads it once, first
+(`FleetStore.nodeHealthGating()`, a plain read; a missing table or row is off).
+
+```sh
+bun src/cli.ts node-health show [NODE_ID]                      # read-only; allowed with --read-only
+bun src/cli.ts node-health gating on APPROVAL.json             # {"operator":"…","reason":"…"}; audited
+bun src/cli.ts node-health gating on --force APPROVAL.json     # override the stability guard; audited like on, prints forced: true
+bun src/cli.ts node-health gating off APPROVAL.json            # already off: prints unchanged: true, writes nothing (no table, migration or row)
+bun src/cli.ts node-health bootstrap NODE_ID --reason TEXT     # switch off: refused (exit 1, node_health_gating_off), opens and writes nothing
+```
+
+**Switch off (default): scheduling is exactly main.** `submitPlacement`, `reservePlacement`,
+`reconsiderQueue`, pinned dispatch and operator `run` execute their unchanged pre-feature
+bodies: no history is opened, nothing is probed or recorded, no lock is taken, and the
+decisions, exclusions and audit events are identical to main for any node history. This is
+proven by `test/node-health-differential.test.ts` (randomized seeded workloads over seven
+nodes, replayed with no history and with empty, stable, mixed, recovering, random, corrupt,
+toggled histories and a concurrent producer, and against a pristine main tree via
+`FLEET_BASE_ROOT`; a negative control shows the harness detects the gate when it is on).
+History is produced only by the `ui` hub producer (not `--read-only`, not `--no-probe`, and only
+while the switch is on; one history, every enabled node every 20 s, stream samples stamped on
+receipt as evidence) and by an explicit `node-health bootstrap` (switch on only; while off it is
+refused with `node_health_gating_off` before the history is opened). A `ui` started with the switch
+off opens the history read-only: it creates no table, writes no row, probes nothing and schedules
+no producer. A running producer re-reads the switch every tick and stops for good once it reads
+off (or cannot read it); after `gating on`, (re)start `ui`. `ui --read-only` and `node-health show` open the history
+read-only (`query_only`); on a DB without the tables they show empty history and create
+nothing. While off, the dashboard (page, `/api/state`, websocket state) shows no node health at
+all: no `nodeHealth`, no `nodes[].health`, identical to the dashboard without node health;
+`node-health show` still reports the stored history and the switch.
+
+**Switch on.** Each decision (submit, reserve, each queue reconsider candidate, pinned
+dispatch, `run`) first probes every hard-eligible node (Coordinator tools/list, then the
+guarded Broker `sdk session list --attach-only`; nodes in parallel, each probe bounded by the
+preflight timeout, default 10 s), THEN takes fresh resource samples, records one observation per
+probed node, runs the unchanged preflight on the fresh samples, and excludes automatic
+candidates that are not stable (`node_unstable` plus the cause in the durable selection audit).
+The probes therefore add up to two timeouts of latency per decision, but they never age the
+samples admission judges. A pinned dispatch onto a ready but unstable node is reserved with a
+`node_health_warning` event in the same transaction. Results carry `health` (`mode: "enforce"`
+and the per-node decisions; the CLI shows it as `placement.nodeHealth`). A health error (a
+corrupt state row, `SQLITE_BUSY`, an unopenable history) never aborts the decision: it fails
+closed with `node_health_unavailable` (automatic candidates excluded, the task stays queued;
+a pinned ready node is still reserved with a warning). The result reports it as
+`nodeHealth.error` = `{code, stage, errorClass}` (fixed code, Fleet-defined stage, error class;
+never the error text, never stored); a failed sidecar copy of a pinned warning is reported the
+same way as `healthWarningMirrorError` (`node_health_mirror_failed`, stage `mirror`). Samples from `--resources` files are
+admission input only and never health success evidence. A resource-return node block
+(`return-unblock`) is a separate concept: it never marks a node unstable, and node health never
+blocks returns. Archived tasks keep their events and exclusions.
+
+**Switching on with little history: exactly what happens.**
+1. A node with no history is `no_history` and is not eligible for automatic selection. A node
+   with some history needs `consecutive` (3) counted probes, or `recoveryConsecutive` (5) after
+   any failure, before it is stable.
+2. If no enabled node is stable, every automatic decision excludes every node at once: the task
+   is queued (not failed) with each node's cause in its selection audit, and `queue reconsider`
+   admits it once a node becomes stable.
+3. Pinned dispatch (`required.nodeId`) onto a ready node still works, with a
+   `node_health_warning`.
+4. A node without a guarded `sdkTransport` (no `sdkTransport`, or an ssh one whose remote
+   command cannot be guarded) can never observe the Broker list dimension, so it can **never**
+   become stable (`unobserved:brokerSessionListOk`) and stays excluded from automatic selection
+   for as long as the switch is on, although main schedules it. `show`, the gating preview and
+   the dashboard mark it (`neverObservable`, "… 관측 불가 · 적용 시 자동 배정 영구 제외").
+5. Guard: `gating on` without `--force` is refused (exit 1, `node_health_not_stable`) while any
+   enabled, non-draining node is not stable, and prints the preview (per node `stable`,
+   `wouldBeExcluded`, `failingDimensions`, `consecutiveGood/required`, `neverObservable`, plus
+   `allExcluded`). With `--force` the switch is set anyway and the preview is printed with it.
+6. Getting to stable: nothing is recorded while the switch is off (`bootstrap` is refused and
+   `ui` does not produce), so a DB without earlier history needs `gating on --force`, then one
+   `node-health bootstrap NODE_ID` per node (4 probes / up to 130 s fresh, 6 / 210 s recovering);
+   automatic selection excludes the nodes that are not yet stable meanwhile. With the switch on, a `ui` started after `gating on` needs about 80 s (fresh) or 160 s
+   (after a failure) of producer probes. With the switch on, each CLI
+   decision also probes and records, but as a one-shot process it only counts under the
+   restart bound below (129 distinct processes for a fresh node), so do not rely on it.
+7. `gating off` restores main's decisions from the next decision on.
+
+**Rule.** A probe with any dimension `false` (Coordinator reachable, Broker session list, hub
+resource sample) resets the node: `count = 0`, and from then on `recoveryConsecutive` counted
+probes are needed. A good probe counts when it is the first after a reset, when its writer (one
+`NodeHealthHistory` instance) proves with its own monotonic clock that it is at least
+`spacingMs` (default 30 s) after one of its own probes since the last counted one, or when good
+probes from `restartFallbackWriters` (default 64) distinct writers were recorded since the last
+counted one. Every dimension must also have been observed `true` since the reset. Automatic
+admission additionally needs the decision's own probe (`decision_probe_required` otherwise).
+No cross-process elapsed time is ever used; time only grants credit, and a failure always
+resets. Wall time is display only.
+
+**Resource evidence reads no wall clock.** A hub sample is success evidence only when the
+receiving process stamped it with the history's own monotonic clock on receipt, and only while
+its monotonic age is within the admission policy's `maxSampleAgeMs`. The dashboard stamps each
+stream sample on receipt; the CLI stamps each fresh sample on receipt through the
+`sampleResourcesOnce` per-sample callback (never `--resources` files); bootstrap stamps its
+`sampleResources` result. A wall-stamped sample can only report a failure (`ok: false`). The
+unchanged base resource admission (`src/admission.ts`) still judges sample age with the wall
+clock; that check is admission input, not health evidence.
+
+**Bounds** (default policy). One long-lived writer at cadence `c` is stable after
+`1 + (need - 1) * ceil(30 s / c)` probes (60 s fresh, 120 s after a failure at `c` = 30 s; 80 s
+and 160 s at the `ui` cadence of 20 s), plus one cadence per count when other writers
+interleave. Under any restart pattern without a failure, a node is stable once good probes from
+`1 + (need - 1) * 64` distinct process lifetimes were recorded (129 fresh, 257 recovering;
+21.5 / 42.8 min at a 10 s crash loop). The single trust assumption is that a process's
+monotonic clock never runs faster than real time. A slow, frozen or backward clock, a restart
+or a copied database can only delay stability. Without a producer, an outage that falls
+between decisions is never observed: run `ui` as the producer before relying on the switch.
+
+**Operations.** While the switch is on, the `ui` producer sends two remote calls per enabled
+node every 20 s (a Coordinator tools/list and a Broker `sdk session list --scope all`), whether
+or not anyone is viewing, including Windows nodes; this load on real hosts is not measured. Both wait in the
+`ui`'s per-destination SSH queue, so they never overlap another login of this process to the
+same host (the Coordinator session holds the queue for its whole tools/list). A refused
+`gating on` is decided on the read-only history view and creates no table. The switch state
+lives in the DB: run `node-health gating off` before rolling back to a build without node
+health, otherwise the switch silently comes back on when this code is deployed again.
+
+Not exercised: real `performance.now()` behaviour across a host suspend or VM pause, real
+cross-host SQLite sharing, and the producer's probes against real hosts.

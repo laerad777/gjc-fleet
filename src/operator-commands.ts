@@ -5,6 +5,7 @@ import type { Fleet } from "./fleet";
 import { operatorRunPayload, type FleetStore } from "./store";
 import type { ResourceSample } from "./admission";
 import { submitPlacement } from "./index";
+import type { HealthOutcome, NodeHealthAccess } from "./node-health-gate";
 import { digest, executionOutcome, FleetError } from "./core";
 
 /**
@@ -140,13 +141,15 @@ export interface RunOptions {
 	sample: (store: FleetStore) => Promise<ReadonlyMap<string, ResourceSample>>;
 	/** Owner lease lifetime of the operator-run claim (renewed while starting). Default 60 s. */
 	leaseMs?: number;
+	/** Used by the admission only when the node-health switch stored in the fleet DB is on. */
+	nodeHealth?: NodeHealthAccess;
 }
 export interface RunResult {
 	task: TaskRecord;
 	code: number;
 	reused: boolean;
 	operationId?: string;
-	placement?: Awaited<ReturnType<typeof submitPlacement>>["report"];
+	placement?: Awaited<ReturnType<typeof submitPlacement>>["report"] & { nodeHealth?: HealthOutcome };
 }
 const defaultLeaseMs = 60_000;
 /** A lease is live until it expires, unless its holder is a process on this host that no longer exists. */
@@ -190,8 +193,9 @@ export async function runTask(fleet: Fleet, input: TaskInput, options: RunOption
 	let placement: RunResult["placement"];
 	let task = existing;
 	if (!task?.attemptId) {
-		const placed = await submitPlacement(fleet, input, { samples: await options.sample(store) }, { localNodeId: options.localNodeId });
-		placement = placed.report;
+		const placed = await submitPlacement(fleet, input, { samples: await options.sample(store) }, { localNodeId: options.localNodeId, ...(options.nodeHealth ? { nodeHealth: options.nodeHealth } : {}) });
+		// With the node-health switch on, the gate's decisions are shown with the report.
+		placement = "health" in placed ? { ...placed.report, nodeHealth: placed.health } : placed.report;
 		task = placed.task;
 		if (!task.attemptId) return { task, code: operatorExit.queued, reused, placement };
 	}

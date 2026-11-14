@@ -239,7 +239,8 @@ for (const perPhase of [0, 1, 2, 5]) {
 		});
 		expect(compared).toBe(list.length);
 		// Justified difference: the help text (no arguments, --help, help) documents the new results/migrate
-		// commands and the changed tasks/show/backup/--read-only behaviour; every other line is unchanged, in order.
+		// commands and the changed tasks/show/backup/--read-only behaviour, and the node-health commands and
+		// note (node stability history, switch off by default); every other line is unchanged, in order.
 		for (const args of [[], ["--help"], ["help"]]) {
 			const [old, now] = await pool([() => cli(oldTree!, base, "pristine", args), () => cli(root, base, "patched", args)]);
 			expect({ exit: now!.exit, stderr: now!.stderr }).toEqual({ exit: old!.exit, stderr: old!.stderr });
@@ -275,8 +276,24 @@ for (const perPhase of [0, 1, 2, 5]) {
 				"  results check                 verify every referenced result blob and externalised row; list missing/corrupt/",
 				"                                rows/unreferenced/temporary",
 				"  results gc [--apply]          dry-run; --apply removes unreferenced blobs and abandoned temporaries",
-				"--read-only permits only tasks, show, events, observability, node list, results status and results check",
-				"on an existing compatible DB.",
+				"  node-health show [NODE_ID]    read-only: node stability, the selection gating switch, its audited",
+				"                                changes and what switching on would exclude (also under --read-only)",
+				"  node-health gating on [--force] JSON | gating off JSON",
+				"                                audited operator switch ({\"operator\",\"reason\"}), stored in this DB,",
+				"                                default off. Off: submit, run, queue reconsider and reserve decide exactly",
+				"                                as without node health and never probe or record. on is refused while any",
+				"                                enabled node is not stable unless --force; it prints that preview",
+				"  node-health bootstrap NODE_ID --reason TEXT",
+				"                                explicit audited bootstrap: bounded real probes of one node",
+				"                                (fresh resource sample per probe); exit 0 only when stable",
+				"                                refused (node_health_gating_off) while gating is off",
+				"Node health shares this DB (node_health_* tables only; schema version and fleet_meta unchanged). Only ui (not",
+				"--read-only) started with gating on records probes in the background (it stops once gating reads off), plus",
+				"node-health bootstrap (refused while gating is off); with gating on, submit, run and queue reconsider also",
+				"probe and record each decision.",
+				"A sample is health evidence only when this process measured it.",
+				"--read-only permits only tasks, show, events, observability, node list, results status, results check,",
+				"daemon status and node-health show on an existing compatible DB.",
 			]);
 			expect(n.filter((line) => !added.includes(line))).toEqual(o.filter((line) => !removed.includes(line)));
 		}

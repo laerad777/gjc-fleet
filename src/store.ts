@@ -55,6 +55,17 @@ import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type R
 import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic, prototypeChain } from "./diagnostic";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
 import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "./result-store";
+import { NODE_HEALTH_TABLE } from "./node-health";
+
+/** Hub samples for resource admission plus the caller-side node-health gate's inputs. */
+export interface ReserveResources {
+	samples: ReadonlyMap<string, ResourceSample>;
+	policy?: AdmissionPolicy;
+	/** Nodes a caller-side gate (preflight, node health) excluded, with their exact reasons. */
+	exclusions?: readonly { nodeId: string; reasons: readonly string[] }[];
+	/** Pinned dispatch onto an unstable node: recorded atomically with the reservation it describes. */
+	healthWarning?: { nodeId: string; failingDimensions: readonly string[] };
+}
 
 type DataRow = { data: string };
 /** Visible held reason of a task whose verifier request conflicts with its retained verifier evidence. */
@@ -767,12 +778,13 @@ export class FleetStore {
 		const applicationId = this.db
 			.query<{ application_id: number }, []>("PRAGMA application_id")
 			.get()!.application_id;
+		// A fresh file, or one that only holds the node-health sidecar (opened first on a shared path).
 		demand(
 			applicationId === 0x47464c54 ||
 				(!this.readOnly &&
 					applicationId === 0 &&
 					version === 0 &&
-					tables.length === 0),
+					tables.every((table) => NODE_HEALTH_TABLE.test(table.name))),
 			"SCHEMA_VERSION",
 			"Refusing an unrelated database",
 		);
@@ -1825,17 +1837,27 @@ export class FleetStore {
 	 * Admit a task onto a node. With `resources`, a node is eligible only while its fresh sample shows
 	 * headroom (see admission.ts); there are no slot limits either way.
 	 */
-	reserve(
-		taskId: string,
-		resources?: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy },
-	): TaskRecord {
+	reserve(taskId: string, resources?: ReserveResources): TaskRecord {
 		return this.reserveInternal(taskId, resources);
 	}
 	private reserveInternal(
 		taskId: string,
-		resources?: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy },
+		resources?: ReserveResources,
 		eligible?: (task: TaskRecord) => boolean,
 	): TaskRecord {
+		const excluded = new Map<string, string[]>();
+		for (const row of resources?.exclusions ?? []) {
+			text(row?.nodeId);
+			demand(Array.isArray(row.reasons) && row.reasons.length > 0 && !excluded.has(row.nodeId), "INVALID_INPUT", "Exclusions need unique nodes and reasons");
+			for (const reason of row.reasons) text(reason);
+			excluded.set(row.nodeId, [...row.reasons]);
+		}
+		const warning = resources?.healthWarning;
+		if (warning) {
+			text(warning.nodeId);
+			demand(Array.isArray(warning.failingDimensions), "INVALID_INPUT", "Health warning needs failing dimensions");
+			for (const dimension of warning.failingDimensions) text(dimension);
+		}
 		const start = this.clock();
 		let outcome: "reserved" | "rejected" | "failed" | undefined;
 		try {
@@ -1859,7 +1881,7 @@ export class FleetStore {
 				const policy = resources?.policy ?? DEFAULT_ADMISSION_POLICY;
 				const selection = selectNode(
 					task.input,
-					this.nodes(),
+					this.nodes().filter((node) => !excluded.has(node.id)),
 					this.taskStates(),
 					resources
 						? {
@@ -1870,6 +1892,10 @@ export class FleetStore {
 							}
 						: undefined,
 				);
+				selection.exclusions = [
+					...[...excluded].map(([nodeId, reasons]) => ({ nodeId, reasons })),
+					...selection.exclusions,
+				];
 				this.audit(
 					"selection",
 					{
@@ -1900,6 +1926,13 @@ export class FleetStore {
 					taskId,
 					task,
 				);
+				if (warning && warning.nodeId === task.nodeId)
+					this.audit(
+						"node_health_warning",
+						{ nodeId: task.nodeId, pinned: true, failingDimensions: [...warning.failingDimensions] },
+						taskId,
+						task,
+					);
 				outcome = "reserved";
 				return this.save(task);
 			});
@@ -1914,7 +1947,7 @@ export class FleetStore {
 		}
 	}
 	/** Atomic eligibility check and reservation; only the winning caller receives the attempt. */
-	reserveQueued(taskId: string, resources: { samples: ReadonlyMap<string, ResourceSample> }): TaskRecord | undefined {
+	reserveQueued(taskId: string, resources: Omit<ReserveResources, "policy">): TaskRecord | undefined {
 		let selected = false;
 		const result = this.reserveInternal(taskId, resources, task => {
 			if (task.phase !== "queued" || task.attemptId || task.sessionId || task.held ||
@@ -1923,6 +1956,16 @@ export class FleetStore {
 			return true;
 		});
 		return selected ? result : undefined;
+	}
+	/**
+	 * The node-health selection gating switch (latest row of the additive `node_health_gating` table,
+	 * written only by `NodeHealthHistory.setSelectionGating`). A plain read on this connection: no
+	 * write lock, no table creation, also on a read-only store. No table or no row means off.
+	 */
+	nodeHealthGating(): { enabled: boolean; operator?: string; reason?: string; at?: number } {
+		if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_health_gating'").get()) return { enabled: false };
+		const row = this.db.query("SELECT enabled, operator, reason, at FROM node_health_gating ORDER BY id DESC LIMIT 1").get() as { enabled: number; operator: string; reason: string; at: number } | null;
+		return row ? { enabled: row.enabled === 1, operator: row.operator, reason: row.reason, at: row.at } : { enabled: false };
 	}
 	beginOperation(taskId: string, kind: string, payload: Json): OperationIntent {
 		return this.operation(taskId, kind, payload, false)!;
@@ -1940,7 +1983,7 @@ export class FleetStore {
 	claimResultTest(taskId: string, argv: string[], owner?: OperationLease): OperationIntent | null {
 		return this.claimOperation(taskId, "result-test", resultTestBinding(this.requireTask(taskId), argv), owner);
 	}
-	private hasTable(name: string): boolean {
+	hasTable(name: string): boolean {
 		return Boolean(this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
 	}
 	/** Pure read; an older read-only database without the table simply has no lease (null). */

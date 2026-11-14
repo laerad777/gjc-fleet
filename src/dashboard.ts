@@ -3,7 +3,9 @@ import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement,
 import { DASHBOARD_HTML } from "./dashboard-page";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
 import { executionOutcome } from "./core";
+import { diagnosticErrorClass } from "./diagnostic";
 import type { FleetStore, ResourceReturnStatus } from "./store";
+import type { NodeHealthHistory } from "./node-health";
 
 declare const Bun: any;
 
@@ -174,6 +176,42 @@ export interface DashboardNode {
 	probe: NodeProbe | null;
 	/** Latest streamed measurement; null when streaming is off or no sample has arrived yet. */
 	resources: NodeResources | null;
+	/** Node stability from the hub's health history (absent without one or with the switch off). Independent of
+	 * resource-return blocks: a node blocked for returns is not thereby unstable. */
+	health?: DashboardNodeHealth;
+}
+
+export interface DashboardNodeHealth {
+	/** `observe`: shown and recorded only, selection unchanged; `enforce`: gates automatic selection. */
+	gating: "observe" | "enforce";
+	stable: boolean;
+	failingDimensions: string[];
+	consecutiveGood: number;
+	required: number;
+	/** Display only: store wall time of the latest recorded probe and of the last failure. */
+	latestAt?: number;
+	lastFailure?: { at: number; dimensions: string[] };
+	/** Dimensions this node's configuration can never observe (no guarded sdkTransport): such a
+	 * node can never become stable, so switching gating on excludes it from automatic selection. */
+	neverObservable: string[];
+}
+
+function nodeHealthView(history: NodeHealthHistory, node: NodeConfig, gating: "observe" | "enforce"): DashboardNodeHealth {
+	const health = history.dimensions(node.id);
+	return {
+		gating,
+		neverObservable: brokerSessionListObservable(node) ? [] : ["brokerSessionListOk"],
+		stable: health.stable,
+		failingDimensions: health.failingDimensions,
+		consecutiveGood: health.consecutiveGood,
+		required: health.required,
+		...(health.latest ? { latestAt: health.latest.at } : {}),
+		...(health.lastFailure ? { lastFailure: { at: health.lastFailure.at, dimensions: health.lastFailure.dimensions } } : {}),
+	};
+}
+function gatingView(store: FleetStore): NonNullable<DashboardState["nodeHealth"]> {
+	const gating = store.nodeHealthGating();
+	return { gating: gating.enabled ? "enforce" : "observe", ...(gating.operator ? { operator: gating.operator, reason: gating.reason, at: gating.at } : {}) };
 }
 
 export interface DashboardState {
@@ -209,10 +247,26 @@ export interface DashboardState {
 	archivedTasks: DashboardTask[];
 	/** The `fleet daemon` owner lease and its published status; absent when no daemon row exists. */
 	daemon?: ReturnType<FleetStore["daemonStatus"]>;
+	/** Present only with a health history while the stored switch is on (`enforce`: the operator
+	 * switch gates automatic selection). Switch off: absent, and so is every nodes[].health. */
+	nodeHealth?: { gating: "observe" | "enforce"; operator?: string; reason?: string; at?: number };
 }
 
 /** One SSH connection per destination at a time; parallel logins to one host get refused. */
 const sshQueues = new Map<string, Promise<unknown>>();
+
+/**
+ * Runs `task` in the per-destination queue of the SSH command `cmd` (destination = every argument but
+ * the remote command), after every earlier call queued for that destination by this process. A
+ * command that is not `ssh` runs at once.
+ */
+export function sshSerialized<T>(cmd: string[], task: () => Promise<T>): Promise<T> {
+	if (cmd[0] !== "ssh") return task();
+	const destination = cmd.slice(0, -1).join("\u0000");
+	const next = (sshQueues.get(destination) ?? Promise.resolve()).then(task, task);
+	sshQueues.set(destination, next);
+	return next;
+}
 
 function run(
 	cmd: string[],
@@ -220,7 +274,6 @@ function run(
 	env?: Record<string, string | undefined>,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
 	if (cmd[0] !== "ssh") return spawnOnce(cmd, timeoutMs, env);
-	const destination = cmd.slice(0, -1).join("\u0000");
 	// Exit 255 is SSH's own connection failure, seen intermittently on back-to-back logins.
 	// Every command sent here is a read-only query, so one retry cannot duplicate an effect.
 	const attempt = async () => {
@@ -229,9 +282,7 @@ function run(
 		await new Promise((resolve) => setTimeout(resolve, 700));
 		return spawnOnce(cmd, timeoutMs, env);
 	};
-	const next = (sshQueues.get(destination) ?? Promise.resolve()).then(attempt, attempt);
-	sshQueues.set(destination, next);
-	return next;
+	return sshSerialized(cmd, attempt);
 }
 
 async function spawnOnce(
@@ -512,6 +563,25 @@ export interface ProbeCache {
 }
 const VERSION_TTL_MS = 60_000;
 
+/**
+ * Health observation of the Broker session list through the node's sdkTransport. `null` when it
+ * cannot be observed without risking a Broker autostart (no or unguarded sdkTransport): not a failure.
+ */
+/** Whether the Broker session list of this node can ever be observed (a guarded sdkTransport). */
+export function brokerSessionListObservable(node: NodeConfig): boolean {
+	return gjcInvocation(node, ["sdk", "session", "list", "--scope", "all", "--attach-only", "--json"])?.guarded === true;
+}
+export async function probeBrokerSessionList(node: NodeConfig, timeoutMs = 20_000): Promise<boolean | null> {
+	const list = gjcInvocation(node, ["sdk", "session", "list", "--scope", "all", "--attach-only", "--json"]);
+	if (!list?.guarded) return null;
+	try {
+		const result = await run(list.cmd, timeoutMs, list.env);
+		return result.code === 0 && parseSessions(result.stdout) !== undefined;
+	} catch {
+		return false;
+	}
+}
+
 export async function probeNode(node: NodeConfig, cache: ProbeCache = { titles: new Map() }): Promise<NodeProbe> {
 	const probe: NodeProbe = { nodeId: node.id, checkedAt: new Date().toISOString(), probed: false, ok: false };
 	const version = gjcInvocation(node, ["--version"]);
@@ -690,7 +760,11 @@ export function getDashboardState(
 	gjcStatus?: GjcRuntimeStatus,
 	probes: ReadonlyMap<string, NodeProbe> = new Map(),
 	resources?: (nodeId: string) => NodeResources | undefined,
+	health?: NodeHealthHistory,
 ): DashboardState {
+	// Switch off: nothing is observed or recorded, so nothing is shown; the state equals the state
+	// without node health (no nodeHealth, no nodes[].health; review 09e80a06 F1).
+	const gating = health && store.nodeHealthGating().enabled ? gatingView(store) : undefined;
 	const allTasks = store.taskStates();
 	const allNodes = store.nodes();
 	const projected = allTasks.map((task) => projectTask(task, store.events(task.id), store.resourceReturnStatus(task.id)));
@@ -765,6 +839,7 @@ export function getDashboardState(
 			exclusions,
 			probe,
 			resources: resources?.(n.id) ?? null,
+			...(health && gating ? { health: nodeHealthView(health, n, gating.gating) } : {}),
 		};
 	});
 
@@ -811,6 +886,7 @@ export function getDashboardState(
 		tasks: visible.slice(0, TASK_LIMIT),
 		archivedTasks: archived,
 		...(daemon ? { daemon } : {}),
+		...(gating ? { nodeHealth: gating } : {}),
 	};
 }
 
@@ -1170,6 +1246,12 @@ const NODE_PROBE_TTL_MS = 3_000;
  * frequent listing, so Windows nodes are probed less often.
  */
 const WINDOWS_PROBE_TTL_MS = 15_000;
+/**
+ * Node-health producer cadence. Below the 30 s spacing, so tick jitter never costs a count:
+ * every second probe proves spacing (default policy: stable 80 s after the first good probe,
+ * 160 s after a failure). Less often than the Windows session-list probe above.
+ */
+export const HEALTH_OBSERVE_MS = 20_000;
 
 /** Serve a stale value immediately and refresh in the background, so a request never waits on SSH. */
 function background<T>(ttlMs: number, load: () => Promise<T>): () => T | undefined {
@@ -1197,7 +1279,7 @@ export function startDashboardServer(
 	store: FleetStore,
 	port = 8080,
 	hostname = "127.0.0.1",
-	options: { probeNodes?: boolean } = {},
+	options: { probeNodes?: boolean; healthHistory?: NodeHealthHistory } = {},
 ) {
 	const runtime = background(RUNTIME_TTL_MS, probeGjcRuntime);
 	// One loader per node, so a slow host never delays the others' results.
@@ -1223,13 +1305,42 @@ export function startDashboardServer(
 	const live = options.probeNodes !== false;
 	const TOPIC = "fleet";
 	let server: any;
+	const health = options.healthHistory;
+	// Stream samples stamped on receipt with the history's monotonic clock: the producer's only
+	// resource success evidence (their age is judged by that clock, never by wall time).
+	const evidence = new Map<string, { sample: ResourceSample; mono: number }>();
 	const streams = live
 		? startResourceStreams(
 				() => store.nodes(),
-				(nodeId, resources) => server?.publish(TOPIC, JSON.stringify({ type: "resources", nodeId, resources })),
+				(nodeId, resources) => {
+					if (health) evidence.set(nodeId, health.stampSample({ ...resources, at: Date.now() } as ResourceSample));
+					server?.publish(TOPIC, JSON.stringify({ type: "resources", nodeId, resources }));
+				},
 			)
 		: undefined;
-	const snapshot = () => getDashboardState(store, runtime(), probes(), streams ? (nodeId) => streams.latest(nodeId) : undefined);
+	// The long-lived hub producer: one real probe per enabled node every HEALTH_OBSERVE_MS, never
+	// overlapping. It runs only while the stored selection gating switch is on: each tick re-reads it,
+	// and once it reads off (or cannot be read) the producer stops without probing, recording or
+	// scheduling again.
+	let healthTimer: ReturnType<typeof setTimeout> | undefined;
+	let healthStopped = false;
+	const observeHealth = async () => {
+		let on = false;
+		try {
+			on = store.nodeHealthGating().enabled;
+			if (!on) return;
+			const { observeNodeHealth } = await import("./node-health-gate");
+			health!.retainNodes(store.nodes().map((node) => node.id));
+			await observeNodeHealth(store.nodes(), health!, { resourceEvidence: (nodeId) => evidence.get(nodeId) });
+		} catch (error) {
+			// Fixed code and error class only (deny-by-default, docs/failure-diagnostics.md): no error text.
+			console.error(JSON.stringify({ ok: false, error: "node_health_observe_failed", errorClass: diagnosticErrorClass(error) }));
+		}
+		if (on && !healthStopped) healthTimer = setTimeout(observeHealth, HEALTH_OBSERVE_MS);
+	};
+	// A read-only view (ui --read-only) only displays; it never probes or records.
+	if (live && health && !health.readOnly) healthTimer = setTimeout(observeHealth, 0);
+	const snapshot = () => getDashboardState(store, runtime(), probes(), streams ? (nodeId) => streams.latest(nodeId) : undefined, health);
 	// Push the full state to connected browsers; nothing runs while nobody is watching.
 	const pushTimer = setInterval(() => {
 		if (server?.subscriberCount(TOPIC) > 0) server.publish(TOPIC, JSON.stringify({ type: "state", state: snapshot() }));
@@ -1270,6 +1381,8 @@ export function startDashboardServer(
 	const stopServer = server.stop.bind(server);
 	server.stop = (...args: unknown[]) => {
 		clearInterval(pushTimer);
+		healthStopped = true;
+		if (healthTimer) clearTimeout(healthTimer);
 		streams?.stop();
 		return stopServer(...args);
 	};
@@ -1284,6 +1397,8 @@ export function startDashboardServer(
 export async function sampleResourcesOnce(
 	nodes: NodeConfig[],
 	timeoutMs = 15_000,
+	/** Called on receipt of each sample (node-health evidence is stamped here, not when this returns). */
+	onSample?: (nodeId: string, sample: ResourceSample) => void,
 ): Promise<Map<string, ResourceSample>> {
 	const samples = new Map<string, ResourceSample>();
 	const counts = new Map<string, number>();
@@ -1295,7 +1410,9 @@ export async function sampleResourcesOnce(
 		() => nodes,
 		(nodeId, resources) => {
 			if (resources.ok) counts.set(nodeId, (counts.get(nodeId) ?? 0) + 1);
-			samples.set(nodeId, { ...resources, at: Date.now() } as ResourceSample);
+			const sample = { ...resources, at: Date.now() } as ResourceSample;
+			samples.set(nodeId, sample);
+			onSample?.(nodeId, sample);
 			if (!pending().length) finish();
 		},
 	);
@@ -1307,7 +1424,7 @@ export async function sampleResourcesOnce(
 		const sample = samples.get(node.id);
 		const enough = (counts.get(node.id) ?? 0) >= need(node);
 		if (!sample || !enough)
-			samples.set(node.id, { ok: false, at: Date.now(), error: sample?.error ?? "측정 시간 초과" });
+			samples.set(node.id, { ok: false, at: sample?.at ?? Date.now(), error: sample?.error ?? "측정 시간 초과" });
 	}
 	return samples;
 }
