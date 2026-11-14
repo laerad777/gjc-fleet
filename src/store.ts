@@ -35,6 +35,7 @@ import type {
 	SessionAuthority,
 	TaskInput,
 	TaskDisposition,
+	TaskProgress,
 	TaskRecord,
 	TaskState,
 } from "./contracts";
@@ -57,6 +58,7 @@ import {
 import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "./admission";
 import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic, prototypeChain } from "./diagnostic";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
+import { PROGRESS_EPISODE_COALESCE_SECONDS, PROGRESS_PHASES, type ProgressRead, type ProgressReading, progressHint, progressOrderToleranceMs, progressSettled, progressVerdict } from "./progress";
 import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "./result-store";
 import { assertFleetCommit, fleetCommitSubject, inputOptions, isRoleTask, OUTPUT_HEAD_CREATED, OUTPUT_HEAD_UNPROVEN, type OutputHeadProof, recordInSave, type WorkUnitAccess } from "./work-unit";
 import { NODE_HEALTH_TABLE } from "./node-health";
@@ -991,6 +993,10 @@ export class FleetStore {
 				}),
 			);
 	}
+	/** False for a --read-only store: observation paths then skip progress reads they could not record. */
+	get writable(): boolean {
+		return !this.readOnly;
+	}
 	/** One-way local control, not a remote fence or proof about older snapshots. */
 	dispatchStatus() {
 		const disabled = !!this.db
@@ -1257,6 +1263,8 @@ export class FleetStore {
 		return canonicalJson({ ...rest, resultExternal: stored } as unknown as Json);
 	}
 	private save(task: TaskRecord): TaskRecord {
+		// A settled task's progress record is never shown again (progressShown): drop it rather than keep it forever.
+		if (task.progress && progressSettled(task)) delete task.progress;
 		this.db
 			.query("UPDATE tasks SET data=? WHERE id=?")
 			.run(this.encodeTask(task), task.id);
@@ -3208,6 +3216,8 @@ export class FleetStore {
 			task.archiveActor = actor;
 			task.archiveEvidenceDigest = evidenceDigest;
 			task.phase = "archived";
+			// Lane progress is display only and never shown for an archived task: not retained.
+			delete task.progress;
 			if (task.held) this.audit("released", { attemptId: task.attemptId ?? null, cause: "archived" }, taskId);
 			task.held = false;
 			this.audit("archived", { archivedFrom: task.archivedFrom as unknown as Json,
@@ -3351,10 +3361,13 @@ export class FleetStore {
 			this.audit("archived", { archivedFrom: changed.archivedFrom as unknown as Json,
 				archivedAt: changed.archivedAt, actor, evidenceDigest, observation: {nodeId: evidence.nodeId, capturedAt: evidence.capturedAt, command: evidence.command, rawResponseDigest: evidence.rawResponseDigest}, request: evidence.request,
 				disposition: disposition as unknown as Json }, taskId);
-			const updated = canonicalJson({ ...row, ...changed } as unknown as Json);
+			// Lane progress is display only and never shown for an archived task: not retained (as archive).
+			const { progress: _rowProgress, ...kept } = row;
+			const updated = canonicalJson({ ...kept, ...changed } as unknown as Json);
 			const changes = this.db.query("UPDATE tasks SET data=? WHERE id=? AND data=?").run(updated, taskId, raw.data).changes;
 			demand(changes === 1, "DISPOSE_ROW_FORM", "Task row changed during disposition");
-			return { task: { ...task, ...changed }, outcome: "disposed" as const, releasedReservation, disposition };
+			const { progress: _taskProgress, ...rest } = task;
+			return { task: { ...rest, ...changed }, outcome: "disposed" as const, releasedReservation, disposition };
 		};
 		if (dryRun) return this.db.transaction(body).deferred();
 		return this.transaction("dispose", taskId, body);
@@ -3657,6 +3670,129 @@ export class FleetStore {
 		});
 		return applied === observation.digest;
 	}
+	/**
+	 * Persist one node-side progress read of a task's session (see src/progress.ts). Display and operator hint
+	 * only: touches nothing but the row's `progress` field and two audit kinds (progress_stalled when a stall
+	 * episode starts, progress_recovered when it ends). Never changes phase, hold, poll sequences, receipts or
+	 * claims, so it cannot fence, supersede or be superseded by an observation. The row is rewritten from its
+	 * stored JSON (never re-encoded through encodeTask), so it can never externalise or move a result.
+	 * An older read completing after a newer one, a repeated identical read, or a task that left its progress
+	 * phase, attempt or session meanwhile is ignored; a stored read issued beyond progressOrderToleranceMs after
+	 * this one is a hub clock step-back and is replaced. `settle` is true for exactly one recorder per
+	 * finished-but-unobserved transcript state of an `active` task (again only after settleRetrySeconds); a
+	 * blocked_unknown task is read and displayed only, and a caller that will not run the observation
+	 * (`options.settle` false) records no settle request.
+	 */
+	recordProgress(
+		taskId: string,
+		read: ProgressRead,
+		reading: ProgressReading,
+		diagnostic?: FailureDiagnostic,
+		options: { settle?: boolean } = {},
+	): { recorded: boolean; settle: boolean; progress?: TaskProgress } {
+		return this.transaction("recordProgress", taskId, () => {
+			text(taskId);
+			const row = this.db.query<DataRow, [string]>("SELECT data FROM tasks WHERE id=?").get(taskId);
+			if (!row) return { recorded: false, settle: false };
+			const stored = JSON.parse(row.data) as Record<string, any>;
+			const previous = stored.progress?.version === 1 ? (stored.progress as TaskProgress) : undefined;
+			if (
+				!PROGRESS_PHASES.includes(stored.phase) ||
+				stored.result?.executionTerminal ||
+				stored.attemptId !== read.attemptId ||
+				stored.sessionId !== read.sessionId
+			)
+				return { recorded: false, settle: false, ...(previous ? { progress: previous } : {}) };
+			const ahead = previous ? Date.parse(previous.readStartedAt) - read.startedAt : Number.NaN;
+			if (previous && ahead >= 0 && ahead <= progressOrderToleranceMs(read.config))
+				return { recorded: false, settle: false, progress: previous };
+			const iso = (ms: number) => new Date(ms).toISOString();
+			const observedAt = iso(read.observedAt);
+			const thresholds = { modelSeconds: read.config.modelStallSeconds, toolSeconds: read.config.toolStallSeconds };
+			let next: TaskProgress;
+			if (reading.ok) {
+				const verdict = progressVerdict(reading.kind, reading.idleSeconds, stored.phase, read.config, reading.pendingToolsUnknown === true);
+				next = {
+					version: 1,
+					verdict,
+					observedAt,
+					readStartedAt: iso(read.startedAt),
+					lastEntryKind: reading.kind,
+					...(reading.stopReason ? { lastStopReason: reading.stopReason } : {}),
+					...(reading.pendingToolsUnknown ? { pendingToolsUnknown: true as const } : {}),
+					lastProgressAt: iso(read.observedAt - reading.idleSeconds * 1000),
+					idleSeconds: reading.idleSeconds,
+					nodeWrittenAt: iso(reading.writtenAt * 1000),
+					nodeClockOffsetSeconds: reading.nodeNow - Math.floor(read.observedAt / 1000),
+					factObservedAt: observedAt,
+					thresholds,
+					hint: progressHint(verdict),
+				};
+			} else {
+				next = {
+					version: 1,
+					verdict: "unknown",
+					observedAt,
+					readStartedAt: iso(read.startedAt),
+					...(previous
+						? Object.fromEntries(
+								(["lastEntryKind", "lastStopReason", "pendingToolsUnknown", "lastProgressAt", "idleSeconds", "nodeWrittenAt", "nodeClockOffsetSeconds", "factObservedAt", "stall", "settle"] as const)
+									.filter((key) => previous[key] !== undefined)
+									.map((key) => [key, previous[key]]),
+							)
+						: {}),
+					thresholds,
+					hint: progressHint("unknown"),
+					...this.progressDiagnostic(diagnostic),
+				};
+			}
+			const event = (kind: "progress_stalled" | "progress_recovered", data: Record<string, Json>) =>
+				this.audit(kind, { ...data, lastEntryKind: next.lastEntryKind ?? null, idleSeconds: next.idleSeconds ?? null, lastProgressAt: next.lastProgressAt ?? null, nodeWrittenAt: next.nodeWrittenAt ?? null }, taskId);
+			// Stall/recover pairs are coalesced: a recovery is audited only once no new stall followed within
+			// PROGRESS_EPISODE_COALESCE_SECONDS, and a stall within it (or a new write that is stalled again by the
+			// next read) continues the open episode without an audit row.
+			const stall = previous?.stall;
+			const coalesceMs = PROGRESS_EPISODE_COALESCE_SECONDS * 1000;
+			const closed = (s: NonNullable<TaskProgress["stall"]>) => !!s.recovered && read.observedAt - Date.parse(s.recovered.at) > coalesceMs;
+			const recoveredEvent = (s: NonNullable<TaskProgress["stall"]>) =>
+				event("progress_recovered", { verdict: s.recovered!.verdict, previousVerdict: s.verdict, stalledSince: s.since, recoveredAt: s.recovered!.at, coalesced: s.coalesced ?? 0, cause: "transcript_progressed" });
+			if (next.verdict === "stalled_model" || next.verdict === "stalled_tool") {
+				if (stall && !closed(stall)) {
+					const again = !!stall.recovered || stall.nodeWrittenAt !== next.nodeWrittenAt;
+					const coalesced = (stall.coalesced ?? 0) + (again ? 1 : 0);
+					next.stall = { verdict: next.verdict, since: stall.since, nodeWrittenAt: next.nodeWrittenAt!, ...(coalesced ? { coalesced } : {}) };
+				} else {
+					if (stall) recoveredEvent(stall);
+					next.stall = { verdict: next.verdict, since: observedAt, nodeWrittenAt: next.nodeWrittenAt! };
+					event("progress_stalled", {
+						verdict: next.verdict,
+						thresholdSeconds: next.verdict === "stalled_tool" ? thresholds.toolSeconds : thresholds.modelSeconds,
+						hint: next.hint,
+					});
+				}
+			} else if (next.verdict !== "unknown" && stall) {
+				if (!stall.recovered) next.stall = { ...stall, recovered: { at: observedAt, verdict: next.verdict } };
+				else if (closed(stall)) recoveredEvent(stall);
+				else next.stall = stall;
+			}
+			let settle = false;
+			if (next.verdict === "finished_unobserved") {
+				const requested = previous?.settle;
+				if (requested && requested.nodeWrittenAt === next.nodeWrittenAt && read.observedAt - Date.parse(requested.requestedAt) < read.config.settleRetrySeconds * 1000)
+					next.settle = requested;
+				else if (options.settle !== false && stored.phase === "active") {
+					next.settle = { requestedAt: observedAt, nodeWrittenAt: next.nodeWrittenAt! };
+					settle = true;
+				} else if (requested) next.settle = requested;
+			}
+			stored.progress = next;
+			const changes = this.db
+				.query("UPDATE tasks SET data=? WHERE id=? AND data=?")
+				.run(canonicalJson(stored as Json), taskId, row.data).changes;
+			demand(changes === 1, "STORE_ERROR", "Progress row update was not applied");
+			return { recorded: true, settle, progress: next };
+		});
+	}
 	private failureAttributes(context?: FailureContext): Record<string, Json> {
 		try {
 			return safeFailureContext(context);
@@ -3674,6 +3810,10 @@ export class FleetStore {
 		} catch {}
 		this.noteTelemetryFailure();
 		return {};
+	}
+	private progressDiagnostic(diagnostic?: FailureDiagnostic): { diagnostic?: Json } {
+		const data = this.diagnosticData(diagnostic);
+		return data.failureDiagnostic ? { diagnostic: data.failureDiagnostic } : {};
 	}
 	private refusalDiagnostic(error: unknown): FailureDiagnostic | undefined {
 		try {
@@ -4442,6 +4582,40 @@ export class FleetStore {
 						),
 					})),
 				];
+				// Lane progress of tasks in a progress phase that have a record (absent without any: unchanged output).
+				const progressRows = this.db
+					.query<{ id: string; progress: string }, []>(
+						"SELECT id, json_extract(data,'$.progress') AS progress FROM tasks WHERE json_type(data,'$.progress') = 'object' AND json_extract(data,'$.phase') IN ('active','blocked_unknown') AND COALESCE(json_extract(data,'$.result.executionTerminal'),0) = 0 ORDER BY rowid",
+					)
+					.all()
+					.map((row) => ({ id: row.id, progress: JSON.parse(row.progress) as TaskProgress }));
+				const verdicts = ["progressing", "stalled_model", "stalled_tool", "finished_unobserved", "unknown"] as const;
+				const flagged = progressRows.filter((row) => ["stalled_model", "stalled_tool", "finished_unobserved"].includes(row.progress.verdict));
+				const progress = progressRows.length
+					? {
+							progress: {
+								scope: "persisted_last_node_read_per_task",
+								source: "node_transcript_file_time_and_last_entry_kind",
+								counts: Object.fromEntries(verdicts.map((verdict) => [verdict, progressRows.filter((row) => row.progress.verdict === verdict).length])),
+								flagged: flagged.slice(0, 100).map((row) => ({
+									taskId: row.id,
+									verdict: row.progress.verdict,
+									lastEntryKind: row.progress.lastEntryKind ?? null,
+									idleSeconds: row.progress.idleSeconds ?? null,
+									lastProgressAt: row.progress.lastProgressAt ?? null,
+									observedAt: row.progress.observedAt,
+									stalledSince: row.progress.stall && !row.progress.stall.recovered ? row.progress.stall.since : null,
+									hint: row.progress.hint,
+								})),
+								flaggedLimit: 100,
+								action: "detection_and_operator_hint_only_never_kill_close_resend_or_reassign",
+							},
+						}
+					: {};
+				const progressWarnings = (["stalled_model", "stalled_tool", "finished_unobserved"] as const).flatMap((verdict) => {
+					const n = flagged.filter((row) => row.progress.verdict === verdict).length;
+					return n ? [{ reason: verdict === "finished_unobserved" ? "progress_finished_unobserved" : "progress_" + verdict, count: n }] : [];
+				});
 				return {
 					scope: "persisted_local_snapshot",
 					collectedAt,
@@ -4541,12 +4715,14 @@ export class FleetStore {
 									},
 								]
 							: []),
+						...progressWarnings,
 					],
 					warningScope:
 						"operator_local_only_not_external_alert_delivery_not_remote_settlement",
 					logs,
 					// Only while a daemon lease row exists (running, or crashed and not yet taken over).
 					...(daemon ? { daemon } : {}),
+					...progress,
 				};
 			})
 			.deferred();

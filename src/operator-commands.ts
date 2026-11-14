@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
-import type { DispositionKind, TaskDisposition, TaskInput, TaskRecord, TaskState, Phase, OperationIntent, OperationLease } from "./contracts";
+import type { DispositionKind, Json, TaskDisposition, TaskInput, TaskProgress, TaskRecord, TaskState, Phase, OperationIntent, OperationLease } from "./contracts";
+import { progressFlagged, progressMarker } from "./progress";
 import type { Fleet } from "./fleet";
 import { DISPOSITION_KINDS, operatorRunPayload, type FleetStore } from "./store";
 import type { ResourceSample } from "./admission";
@@ -16,7 +17,7 @@ import { collectedTaskIds } from "./work-unit";
  * unknown outcome is never masked by a milder one. Code 1 aborts the command and is never aggregated.
  */
 export const exitCodes = [
-	{ code: 0, outcome: "ok", rank: 9, meaning: "started and acknowledged (turn recorded); with --wait or watch: authoritatively settled successful execution (not artifact verification); watch --all-active also exits 0 with an empty summary when no task was active, because only tasks seen active are watched (an already blocked_unknown task is not reported)" },
+	{ code: 0, outcome: "ok", rank: 9, meaning: "started and acknowledged (turn recorded); with --wait or watch: authoritatively settled successful execution (not artifact verification); watch --all-active also exits 0 with an empty summary when no task was active, because only tasks seen active are watched (an already blocked_unknown task is not in the summary and is never observed; while other tasks are watched it can get a display-only progress line)" },
 	{ code: 1, outcome: "error", rank: null, meaning: "usage, validation or unhandled error (JSON on stderr); once the global options parse, every error of run or watch --all-active (including --read-only refusal) also prints {ok:false,error,exit:1,outcome:\"error\"} as the last stdout line; a proven before_send node refusal of prepare is such an error with its typed node_refused code: the attempt stays held as a retained refusal (tasks/show preparationRefusal), and the next run, like start, re-checks it by side-effect-free preflight only (still refused or unavailable: error again, reason preparation_refusal_retained:*) or, once passed, prepares a fresh attempt" },
 	{ code: 2, outcome: "queued", rank: 8, meaning: "queued: no eligible node with measured headroom" },
 	{ code: 3, outcome: "blocked_unknown", rank: 1, meaning: "blocked_unknown: a dispatch or observation outcome is unknown; held, never replayed" },
@@ -138,14 +139,26 @@ export function compactTask(store: FleetStore, task: TaskState, now = Date.now()
 	const at = submittedAt(store, task.id);
 	const age = at === undefined ? "?" : `${Math.max(0, Math.floor((now - at) / 1000))}s`;
 	// Escape control characters and whitespace in operator-supplied keys; never print prompts.
-	// A disposed task gets one extra column; every other row is unchanged.
+	// A disposed task gets one extra column, and a task flagged stalled or finished_unobserved one more (last);
+	// every other row is unchanged.
+	const marker = progressMarker(task, now);
 	return [task.id.slice(0, 12), task.phase, task.nodeId ?? "-", JSON.stringify(task.input.key), age,
-		executionOutcome(task) ?? "-", ...(task.disposition ? [dispositionMarker(task.disposition)] : [])].join("\t");
+		executionOutcome(task) ?? "-", ...(task.disposition ? [dispositionMarker(task.disposition)] : []), ...(marker ? [marker] : [])].join("\t");
 }
 /** Compact marker of a disposition: always says it is an operator record, never verification. */
 export function dispositionMarker(disposition: TaskDisposition): string {
 	const detail = disposition.kind === "deployed" ? `:${disposition.commit}` : disposition.kind === "review-recorded" ? `:${disposition.verdict}` : disposition.kind === "superseded" ? `:by=${disposition.supersededBy!.slice(0, 12)}` : "";
 	return `disposed=${disposition.kind}${detail}(operator-record,not-verified)`;
+}
+/** The watch line of a progress record, only for stalled and finished_unobserved verdicts. */
+export function progressLine(entry: { taskId: string; progress: TaskProgress; settled?: boolean }): Record<string, Json> | undefined {
+	const p = entry.progress;
+	if (!progressFlagged(p)) return undefined;
+	return {
+		taskId: entry.taskId, observation: "progress", verdict: p.verdict, lastEntryKind: p.lastEntryKind ?? null,
+		idleSeconds: p.idleSeconds ?? null, lastProgressAt: p.lastProgressAt ?? null, nodeWrittenAt: p.nodeWrittenAt ?? null, hint: p.hint,
+		...(entry.settled !== undefined ? { observationTriggered: true } : {}),
+	};
 }
 
 export interface RunOptions {
@@ -310,6 +323,7 @@ export async function watchTasks(fleet: Fleet, options: WatchOptions): Promise<n
 	const watched = new Set<string>(options.ids ?? []);
 	const failures = new Map<string, number>();
 	const emitted = new Map<string, string>();
+	const progressEmitted = new Map<string, string>();
 	const codes = new Map<string, number>();
 	const finish = () => {
 		const exit = worstExit(codes.values());
@@ -346,6 +360,22 @@ export async function watchTasks(fleet: Fleet, options: WatchOptions): Promise<n
 				codes.set(id, taskExit(task));
 		}
 		if ([...watched].every(id => codes.has(id))) return finish();
+		// Lane progress of the tasks still watched (with --all-active: every task in a progress phase, which
+		// includes blocked_unknown): one read per node, rate-limited durably per task; an active finished_unobserved
+		// task that is still watched gets the normal observation (a blocked_unknown task, or one this watch already
+		// stopped, is display only). Emits a line only when a task becomes stalled/finished_unobserved.
+		try {
+			const live = [...watched].filter(id => !codes.has(id));
+			const refreshed = await fleet.refreshProgress(options.allActive ? undefined : live, { settle: live });
+			for (const entry of refreshed) {
+				const line = progressLine(entry);
+				const key = line ? digest({ verdict: line.verdict, nodeWrittenAt: line.nodeWrittenAt }) : "";
+				if (line && progressEmitted.get(entry.taskId) !== key) options.emit(line);
+				progressEmitted.set(entry.taskId, key);
+			}
+		} catch {
+			// Progress is display only; the watch itself goes on.
+		}
 		if (poll + 1 < maxPolls) await (options.sleep ?? (ms => Bun.sleep(ms)))(interval);
 	}
 	options.emit({ observation: "wait_limit", maxPolls });

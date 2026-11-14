@@ -36,6 +36,19 @@ import {
 import { validateInputPackage } from "./inputs";
 import { inputOptions, isRoleTask, type OutputHeadProof, recordCached, workUnitState } from "./work-unit";
 import {
+	entryKind,
+	PROGRESS_CLOCK_TOLERANCE_SECONDS,
+	progressSessionLimit,
+	type ProgressConfig,
+	progressConfig,
+	progressEligible,
+	progressOrderToleranceMs,
+	ProgressRouteError,
+	type ProgressReading,
+	readNodeProgress,
+	type SessionReading,
+} from "./progress";
+import {
 	sha256,
 	safeRelative,
 	excluded,
@@ -246,12 +259,17 @@ function lateReceiptBinding(task: TaskRecord): LateReceiptBinding {
 	);
 	return { sessionId: task.sessionId!, turnId: task.turnId!, runtimeCommandId: execution.commandId, runtimeTurnId: execution.turnId };
 }
+/** The archive binding: the task row except its progress record, which observation paths rewrite concurrently. */
+function archiveDigest(task: TaskState): string {
+	const { progress, ...rest } = task;
+	return digest(rest);
+}
 const archiveObservations = new WeakMap<object, { store: FleetStore; taskDigest: string; evidence: any }>();
 /** Consume only: callers cannot mint observations, replay them, or move them between tasks/stores. */
 export function consumeArchiveObservation(token: object, store: FleetStore, task: TaskRecord): any {
 	const observation = archiveObservations.get(token);
 	archiveObservations.delete(token);
-	demand(observation?.store === store && observation.taskDigest === digest(task), "ARCHIVE_AUTHORITY", "Trusted Fleet archive observation required");
+	demand(observation?.store === store && observation.taskDigest === archiveDigest(task), "ARCHIVE_AUTHORITY", "Trusted Fleet archive observation required");
 	return observation.evidence;
 }
 export interface DisposeResult {
@@ -294,6 +312,19 @@ export function disposeBatchRequests(items: unknown): { taskId: string; request:
 			throw error;
 		}
 	});
+}
+/** One session's node line -> the store's reading, plus the condition diagnostic of a failed one. */
+function classifyReading(line: SessionReading): { reading: ProgressReading; diagnostic?: FailureDiagnostic } {
+	const step: DiagnosticStep = { source: "Fleet.progress.read", phase: "validate" };
+	if (line.status === "missing") return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "transcript_missing") };
+	if (line.status === "ambiguous") return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "transcript_ambiguous") };
+	if (line.status === "unreadable") return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "transcript_unreadable") };
+	if (line.status !== "ok") return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "progress_reply_invalid") };
+	const age = line.nodeNow - line.mtime;
+	if (age < -PROGRESS_CLOCK_TOLERANCE_SECONDS)
+		return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "progress_clock_inconsistent") };
+	const { kind, stopReason, pendingToolsUnknown } = entryKind(line);
+	return { reading: { ok: true, kind, ...(stopReason ? { stopReason } : {}), ...(pendingToolsUnknown ? { pendingToolsUnknown } : {}), idleSeconds: Math.max(0, age), writtenAt: line.mtime, nodeNow: line.nodeNow } };
 }
 export class Fleet {
 	async archive(id: string, request: ArchiveEvidence = {}, actor = "operator"): Promise<TaskRecord> {
@@ -357,7 +388,7 @@ export class Fleet {
 			} finally { clearTimeout(timer); }
 		}
 		const token = {};
-		archiveObservations.set(token, { store: this.store, taskDigest: digest(task), evidence: { capturedAt, nodeId: task.nodeId, command, rawResponseDigest: sha256(raw), sessionList, request } });
+		archiveObservations.set(token, { store: this.store, taskDigest: archiveDigest(task), evidence: { capturedAt, nodeId: task.nodeId, command, rawResponseDigest: sha256(raw), sessionList, request } });
 		return token;
 	}
 	/**
@@ -419,9 +450,11 @@ export class Fleet {
 	private readonly approvalChannels = new Map<string, TaskApprovalChannel>();
 	private readonly localNodeId?: string;
 	private readonly clock: () => number;
+	readonly progressConfig: ProgressConfig;
 	constructor(readonly store: FleetStore, options: FleetOptions = {}) {
 		this.localNodeId = options.localNodeId;
 		this.clock = options.clock ?? Date.now;
+		this.progressConfig = progressConfig(options.progress);
 		for (const backend of options.approvalBackends ?? []) {
 			demand(backend.contract === "sdk-ui-waiter-v1" && !this.approvalBackends.has(backend.contract), "APPROVAL_CONTRACT", "Unsupported or duplicate approval backend");
 			this.approvalBackends.set(backend.contract, backend);
@@ -1230,6 +1263,104 @@ export class Fleet {
 		} finally {
 			rpc?.close();
 		}
+	}
+	/**
+	 * Lane progress for tasks in a progress phase (active, blocked_unknown) with a GJC session: ONE bounded,
+	 * read-only command per node for all of its due sessions (src/progress.ts), each result persisted by
+	 * store.recordProgress. Called by the existing observation paths (poll, watch, queue reconsider); it is not a
+	 * loop of its own. A task read less than minIntervalSeconds ago is skipped, so overlapping callers share one
+	 * durable rate limit; overlapping reads are ordered by their issue time and never touch poll sequences.
+	 * A failed read records verdict unknown with a deny-by-default diagnostic and changes nothing else.
+	 * With `settle` (default true) a finished_unobserved `active` task gets the normal tolerant observation
+	 * (inspect) once per finished transcript state; a blocked_unknown task is never observed here. `settle` as
+	 * an id list limits that observation to those tasks (every other task is read and displayed only). Nothing is
+	 * ever killed, closed, resent or reassigned.
+	 */
+	async refreshProgress(
+		ids?: readonly string[],
+		options: { settle?: boolean | readonly string[] } = {},
+	): Promise<Array<{ taskId: string; progress: NonNullable<TaskRecord["progress"]>; settled?: boolean }>> {
+		if (!this.store.writable) return [];
+		const config = this.progressConfig;
+		const settleIds = typeof options.settle === "object" ? new Set(options.settle) : undefined;
+		const settles = (id: string) => (settleIds ? settleIds.has(id) : options.settle !== false);
+		const now = this.clock();
+		// Only the named rows when ids are given (poll, single watch): never a scan of the whole tasks table.
+		const candidates = ids ? [...new Set(ids)].map((id) => this.store.taskState(id)).filter((task): task is TaskState => task !== undefined) : this.store.taskStates();
+		const due = candidates.filter((task) => {
+			if (!progressEligible(task)) return false;
+			const last = Date.parse(task.progress?.observedAt ?? "");
+			// |elapsed|: a record from the hub's own future (clock stepped back) is rate-limited too, not read every poll.
+			if (Number.isFinite(last) && Math.abs(now - last) < config.minIntervalSeconds * 1000) return false;
+			// A stored read issued up to the order tolerance in the hub's future would win over this read
+			// (store.recordProgress): not read until the clock passes it, so a step-back never reads every poll.
+			const ahead = Date.parse(task.progress?.readStartedAt ?? "") - now;
+			return !(ahead >= 0 && ahead <= progressOrderToleranceMs(config));
+		});
+		const groups = new Map<string, typeof due>();
+		for (const task of due) {
+			const node = task.nodeSnapshot!;
+			const key = digest({ id: node.id, os: node.os, route: node.sdkTransport ?? node.transport });
+			groups.set(key, [...(groups.get(key) ?? []), task]);
+		}
+		const recorded: Array<{ taskId: string; progress: NonNullable<TaskRecord["progress"]>; settle: boolean }> = [];
+		await Promise.all(
+			[...groups.values()].map(async (group) => {
+				// Least recently read first, so sessions beyond the per-command limit are read next time.
+				const batch = group
+					.sort((a, b) => (a.progress?.observedAt ?? "").localeCompare(b.progress?.observedAt ?? ""))
+					.slice(0, progressSessionLimit(group[0]!.nodeSnapshot!, config));
+				const node = batch[0]!.nodeSnapshot!;
+				const startedAt = this.clock();
+				let reply: Map<string, SessionReading> | undefined;
+				let failure: FailureDiagnostic | undefined;
+				try {
+					reply = await readNodeProgress(node, batch.map((task) => task.sessionId!), config);
+				} catch (error) {
+					failure =
+						error instanceof ProgressRouteError
+							? conditionDiagnostic({ source: "Fleet.progress.read", phase: "precondition" }, "progress_route_unavailable")
+							: (this.diagnose(error, { source: "Fleet.progress.read", phase: error instanceof TransportError && error.code === "progress_reply_invalid" ? "validate" : "call" }) ??
+								conditionDiagnostic({ source: "Fleet.progress.read", phase: "call" }, "progress_reply_invalid"));
+				}
+				const observedAt = this.clock();
+				for (const task of batch) {
+					const { reading, diagnostic } = reply
+						? classifyReading(reply.get(task.sessionId!)!)
+						: { reading: { ok: false } as ProgressReading, diagnostic: failure };
+					try {
+						const result = this.store.recordProgress(
+							task.id,
+							{ attemptId: task.attemptId!, sessionId: task.sessionId!, startedAt, observedAt, config },
+							reading,
+							diagnostic,
+							{ settle: settles(task.id) },
+						);
+						if (result.recorded && result.progress) recorded.push({ taskId: task.id, progress: result.progress, settle: result.settle });
+					} catch {
+						// The store already audited its refusal; progress is display only.
+						this.store.noteTelemetryFailure();
+					}
+				}
+			}),
+		);
+		const out: Array<{ taskId: string; progress: NonNullable<TaskRecord["progress"]>; settled?: boolean }> = [];
+		for (const entry of recorded) {
+			if (!entry.settle || !settles(entry.taskId)) {
+				out.push({ taskId: entry.taskId, progress: entry.progress });
+				continue;
+			}
+			// The normal observation path, tolerant: a failed read leaves the task exactly as it was.
+			let settled = false;
+			try {
+				const observed = await this.inspect(entry.taskId, { tolerateReadFailure: true });
+				settled = observed.task.result?.executionTerminal === true;
+			} catch {
+				// OBSERVATION_UNAVAILABLE or a strict-path failure already recorded by inspect itself.
+			}
+			out.push({ taskId: entry.taskId, progress: entry.progress, settled });
+		}
+		return out;
 	}
 	/**
 	 * Read-only late-receipt check of a receipt-less settled task (bounded window, see

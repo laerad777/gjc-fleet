@@ -34,7 +34,21 @@ export async function reconsiderQueue(
 	sample: () => Promise<ReadonlyMap<string, ResourceSample>>,
 	options: PreflightOptions & { limit?: number } = {},
 ) {
-	if (fleet.store.nodeHealthGating?.().enabled) return reconsiderEnforced(fleet, sample, options);
+	// Lane progress of running tasks (one read-only command per node, durably rate-limited per task). Detection
+	// only: it never observes a task (settle false), is never part of the admission decision, and runs after
+	// the node-health gated pass as well. A failed progress pass never fails the reconsider pass.
+	const refreshProgress = async () => {
+		try {
+			await fleet.refreshProgress(undefined, { settle: false });
+		} catch {
+			// Display only.
+		}
+	};
+	if (fleet.store.nodeHealthGating?.().enabled) {
+		const gated = await reconsiderEnforced(fleet, sample, options);
+		await refreshProgress();
+		return gated;
+	}
 	const limit = options.limit ?? 10;
 	if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("queue_limit_1_to_100");
 	const store = fleet.store;
@@ -75,6 +89,7 @@ export async function reconsiderQueue(
 		// other candidates stay queued, as for blocked_unknown, instead of burning each one on the same refusal.
 		if (result.phase === "failed" && (result.result?.evidence as Record<string, unknown> | undefined)?.createRefusal !== undefined) break;
 	}
+	await refreshProgress();
 	return results;
 }
 export type { PreflightOptions, PlacementReport, NodeReadiness, ReadinessCheck, PlacementStore, ReservationResources } from "./placement-preflight";

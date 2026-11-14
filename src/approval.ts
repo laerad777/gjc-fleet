@@ -1,3 +1,4 @@
+import type { ProgressConfig } from "./progress";
 import type { Json, SessionAuthority } from "./contracts";
 
 /** Explicitly selected before admission; never inferred from a missing gate page. */
@@ -97,4 +98,6 @@ export interface FleetOptions {
 	localNodeId?: string;
 	/** Fleet-local wall clock (ms) for observation spacing; defaults to Date.now. */
 	clock?: () => number;
+	/** Lane progress thresholds and read bounds (src/progress.ts PROGRESS_DEFAULTS). */
+	progress?: Partial<ProgressConfig>;
 }

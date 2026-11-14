@@ -1,9 +1,10 @@
 import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks } from "./admission";
-import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskRecord, TaskState } from "./contracts";
+import type { AuditEvent, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskProgress, TaskRecord, TaskState } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
 import { executionOutcome } from "./core";
 import { diagnosticErrorClass } from "./diagnostic";
+import { progressShown } from "./progress";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 import type { NodeHealthHistory } from "./node-health";
 import { type DeliverableView, withDeliverables } from "./work-unit";
@@ -73,6 +74,8 @@ export interface NodeSessionSummary {
 	title?: string;
 	/** Fleet task that recorded this session, when the hub DB knows it. */
 	taskId?: string;
+	/** That task's last recorded lane progress (see DashboardTask.progress). */
+	progress?: DashboardProgress;
 	taskKey?: string;
 	taskTitle?: string;
 }
@@ -147,6 +150,8 @@ export interface DashboardTask {
 	lateReceipt?: LateReceipt;
 	sessionId?: string;
 	turnId?: string;
+	/** Last recorded lane progress (node transcript read), with ages computed when this state was generated. */
+	progress?: DashboardProgress;
 	/** Settled-session resource return: returned only after a fresh listing showed the
 	 * session gone; an operator release without that is shown as possibly still running. */
 	resourceReturn?: ResourceReturnStatus;
@@ -165,6 +170,20 @@ export interface DashboardTask {
 		exclusions: Array<{ nodeId: string; reasons: string[] }>;
 	};
 	timeline: Array<{ at: string; kind: string; detail?: string; count?: number }>;
+}
+
+export type DashboardProgress = TaskProgress & {
+	/** generatedAt minus lastProgressAt (s): the per-session time since the last transcript write, current at every push. */
+	secondsSinceProgress: number | null;
+	/** generatedAt minus observedAt (s): how old the node read is. */
+	secondsSinceObserved: number | null;
+};
+function dashboardProgress(progress: TaskProgress, now: number): DashboardProgress {
+	const since = (iso: string | undefined) => {
+		const at = Date.parse(iso ?? "");
+		return Number.isFinite(at) ? Math.max(0, Math.floor((now - at) / 1000)) : null;
+	};
+	return { ...progress, secondsSinceProgress: since(progress.lastProgressAt), secondsSinceObserved: since(progress.observedAt) };
 }
 
 export interface DashboardNode {
@@ -709,6 +728,9 @@ function eventDetail(event: AuditEvent): string | undefined {
 			return typeof data.turnId === "string" ? data.turnId.slice(0, 13) : undefined;
 		case "unknown":
 			return [data.failure?.errorType, data.failure?.source].filter(Boolean).join(" · ") || undefined;
+		case "progress_stalled":
+		case "progress_recovered":
+			return [data.verdict, typeof data.idleSeconds === "number" ? `${data.idleSeconds}s` : undefined].filter(Boolean).join(" · ") || undefined;
 		case "unknown_reconciled":
 			return `${data.before} → ${data.after}`;
 		case "blocked":
@@ -771,6 +793,8 @@ function projectTask(task: TaskState, events: AuditEvent[], resourceReturn: Reso
 		...(task.result?.lateReceipt ? { lateReceipt: task.result.lateReceipt } : {}),
 		sessionId: task.sessionId,
 		turnId: task.turnId,
+		// Only while the task is in a progress phase: a settled task's record is a frozen last read.
+		...(task.progress && progressShown(task) ? { progress: dashboardProgress(task.progress, Date.now()) } : {}),
 		...(resourceReturn ? { resourceReturn } : {}),
 		required: task.input.required ?? {},
 		preferences: task.input.preferences ?? [],
@@ -841,7 +865,7 @@ export function getDashboardState(
 					...raw,
 					sessions: raw.sessions?.map((s) => {
 						const owner = sessionOwner.get(s.sessionId);
-						return owner ? { ...s, taskId: owner.id, taskKey: owner.key, taskTitle: owner.title } : s;
+						return owner ? { ...s, taskId: owner.id, taskKey: owner.key, taskTitle: owner.title, ...(owner.progress ? { progress: owner.progress } : {}) } : s;
 					}),
 				}
 			: null;

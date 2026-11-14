@@ -45,6 +45,7 @@ export const diagnosticSources = [
 	"ResourceReturn.record",
 	"ResourceReturn.release_listing",
 	"Store.transaction",
+	"Fleet.progress.read",
 ] as const;
 export type DiagnosticSource = (typeof diagnosticSources)[number];
 /** precondition: before any claim; claim: effect intent claim; call: awaiting the effect or read;
@@ -141,6 +142,12 @@ const transportText = {
 	node_output_limit: "Node helper output exceeded its limit",
 	node_refused: "Node helper refused before sending; nothing ran",
 	node_failed: "Node helper failed; effects unknown",
+	// Node-side progress read (src/progress.ts): read-only, never runs gjc.
+	progress_spawn_failed: "Progress read could not be started",
+	progress_timeout: "Progress read timed out",
+	progress_output_limit: "Progress read output exceeded its limit",
+	progress_exit: "Progress read exited unsuccessfully",
+	progress_reply_invalid: "Progress read reply was invalid",
 } as const;
 const conditionText = {
 	operation_already_claimed: "Effect intent already claimed; not replayed",
@@ -154,6 +161,12 @@ const conditionText = {
 	create_refused_before_effect: "Create refused before any session existed; attempt failed",
 	verification_conflict: "Verifier request conflicts with retained evidence; final",
 	verification_owner_gone: "Verifier claim owner gone without receipt; not rerun",
+	progress_route_unavailable: "No registered route to read progress on the node",
+	transcript_missing: "Session transcript not found on the node",
+	transcript_ambiguous: "More than one session transcript matched on the node",
+	transcript_unreadable: "Session transcript could not be read on the node",
+	progress_reply_invalid: "Progress reply line for the session was invalid",
+	progress_clock_inconsistent: "Transcript time is ahead of the node clock beyond tolerance",
 } as const;
 export type DiagnosticCondition = keyof typeof conditionText;
 

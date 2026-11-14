@@ -11,10 +11,12 @@ import { NodeHealthHistory } from "./node-health";
 import type { NodeHealthAccess } from "./node-health-gate";
 import { deliverableCommand, workUnitsCommand } from "./work-unit-cli";
 import { deliverableField, deliverableViews } from "./work-unit";
-import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, filterTaskStates, operatorExit, parseTaskFilters, runTask, watchTasks } from "./operator-commands";
+import { PROGRESS_MAX_SECONDS, progressShown } from "./progress";
+import { compactTask, exitCodeHelp, exitOutcome, filteredTasks, filterTaskStates, operatorExit, parseTaskFilters, progressLine, runTask, watchTasks } from "./operator-commands";
 
 const help = `GJC Fleet — independent local single-hub operator CLI (Bun)
-Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--local-node-id ID] [--read-only] COMMAND
+Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--local-node-id ID] [--read-only]
+       [--stall-model-seconds N] [--stall-tool-seconds N] COMMAND
   node add CONFIG.json          enroll explicit nonsecret node configuration; optional transport.timeoutMs
                                 (5000-600000) bounds each Coordinator call (default 30000, win32 120000);
                                 read_turn/list_questions use max(it, 30000; win32 180000). Part of the node
@@ -67,6 +69,13 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 Step 1b: operator classification of one role-less task whose only collected
                                 file is PATH (report-<uuid>.md or fleet-review/report.md) with that SHA-256;
                                 proves byte identity, not that anyone read the report. Never a verification
+  Lane progress: poll, watch, run --wait and queue reconsider also read each live session's transcript on
+  its node (one read-only command per node, at most once a minute per task) and record progress: stalled_model
+  after more than --stall-model-seconds (default 480) without a write while waiting for the model, stalled_tool
+  after more than --stall-tool-seconds (default 2400) while a tool runs, finished_unobserved (then the normal
+  observation runs). Shown by tasks --compact, show, observability and the dashboard. Detection only: Fleet
+  never kills, closes, resends or reassigns. An unreachable node adds up to its read deadline (POSIX 20 s,
+  win32 60 s) to each of these commands, queue reconsider included even when it admits nothing.
   cancel TASK_ID                exact fresh exclusively owned ephemeral session abort and close
   stop TASK_ID                  legacy single-shot coordinator stop (session id only; prefer return)
   return TASK_ID...             settled-session resource return: fresh exact listing, then at most one
@@ -183,6 +192,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 	let readOnly = false;
 	let resourcesFile: string | undefined;
 	let localNodeId: string | undefined;
+	const progress: { modelStallSeconds?: number; toolStallSeconds?: number } = {};
 	const args: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
 		if (argv[i] === "--db") {
@@ -203,6 +213,11 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			localNodeId = argv[++i]!;
 		} else if (argv[i] === "--read-only") {
 			readOnly = true;
+		} else if (argv[i] === "--stall-model-seconds" || argv[i] === "--stall-tool-seconds") {
+			const value = Number(argv[i + 1]);
+			if (!/^\d{1,9}$/.test(argv[i + 1] ?? "") || value < 1 || value > PROGRESS_MAX_SECONDS) throw new Error("stall_seconds_positive_integer_required");
+			progress[argv[i] === "--stall-model-seconds" ? "modelStallSeconds" : "toolStallSeconds"] = value;
+			i++;
 		} else args.push(argv[i]!);
 	}
 	if (!args.length || args[0] === "--help" || args[0] === "help") {
@@ -235,6 +250,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		const { inputPackage, ...withoutPackage } = input;
 		return {
 			...state,
+			// Lane progress only while the task is in a progress phase (a settled task's record is a frozen last read).
+			...(state.progress && !progressShown(state) ? { progress: undefined } : {}),
 			...(state.result
 				? {
 						result: {
@@ -575,7 +592,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			throw new Error("usage_results_status_enable_disable_check_or_gc_apply");
 		}
 		const { Fleet } = await import("./fleet");
-		const fleet = new Fleet(store, { localNodeId });
+		const fleet = new Fleet(store, { localNodeId, progress });
 		if (command === "daemon") {
 			if (first !== "run") throw new Error("usage_daemon_run_or_status");
 			if (resourcesFile) throw new Error("daemon_requires_fresh_measurement");
@@ -744,10 +761,17 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				break;
 			case "poll": {
 				const result = await fleet.inspect(first!);
+				// The poll just observed the turn; only progress is recorded here (no second observation).
+				let refreshed: Awaited<ReturnType<typeof fleet.refreshProgress>>[number] | undefined;
+				try {
+					refreshed = (await fleet.refreshProgress([first!], { settle: false })).find((entry) => entry.taskId === result.task.id);
+				} catch {
+					// Progress is display only: the poll result stands.
+				}
 				const publicTurn = result.publicTurn as any;
 				value = {
 					...result,
-					task: summary(result.task),
+					task: summary(refreshed ? { ...result.task, progress: refreshed.progress } : result.task),
 					...(publicTurn?.turn?.prompt
 						? {
 								publicTurn: {
@@ -815,6 +839,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					if (args[i] === "--interval" && args[i + 1]) interval = Number(args[++i]);
 				}
 				let lastDigest = "";
+				let lastProgress = "";
 				while (true) {
 					// Metadata only (M2): never reads the result body.
 					const task = store.taskState(first);
@@ -828,6 +853,17 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 							questionCount = (result.questions as any)?.questions?.length ?? 0;
 						} catch {
 							// read-only or offline inspect fallback
+						}
+						try {
+							// One line when the task becomes stalled or finished_unobserved; nothing otherwise.
+							for (const entry of await fleet.refreshProgress([first])) {
+								const shown = progressLine(entry);
+								const key = shown ? digest({ verdict: shown.verdict, nodeWrittenAt: shown.nodeWrittenAt }) : "";
+								if (shown && key !== lastProgress) console.log(JSON.stringify({ at: new Date().toISOString(), ...shown }));
+								lastProgress = key;
+							}
+						} catch {
+							// Progress is display only.
 						}
 					}
 					const stateObj = {

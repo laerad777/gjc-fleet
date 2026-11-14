@@ -159,6 +159,56 @@ export interface TaskResult {
 	settlement?: ReceiptlessSettlement;
 	lateReceipt?: LateReceipt;
 }
+export type TaskProgressVerdict = "progressing" | "stalled_model" | "stalled_tool" | "finished_unobserved" | "unknown";
+/** Kind of the last transcript entry: tool_running = assistant toolUse; awaiting_model = toolResult/user;
+ * assistant_final = assistant with any other stopReason; none = empty transcript; other = any other entry. */
+export type TaskProgressEntryKind = "tool_running" | "awaiting_model" | "assistant_final" | "other" | "none";
+/**
+ * Durable per-task lane progress, written only by Fleet's observation paths from one node-side read of the
+ * session transcript (file time and the last entry's role/stopReason, never its content). Display and
+ * operator hints only: it never changes phase, hold, claims or settlement, and never causes a kill, close,
+ * resend or reassignment. Rows written before this field existed simply lack it.
+ */
+export interface TaskProgress {
+	version: 1;
+	verdict: TaskProgressVerdict;
+	/** Hub clock: when the read that produced this record completed. */
+	observedAt: string;
+	/** Hub clock: when that read was issued; an older read never replaces a newer one. */
+	readStartedAt: string;
+	/** Facts of the last successful read (kept, with factObservedAt, when a later read fails). */
+	lastEntryKind?: TaskProgressEntryKind;
+	lastStopReason?: string;
+	/** The read window held no line fixing the open tool-call count (a long batch): the tool threshold applied. */
+	pendingToolsUnknown?: true;
+	/** Hub clock: observedAt minus the node-measured seconds since the last transcript write. */
+	lastProgressAt?: string;
+	/** Node clock minus transcript file time at the read, in seconds (never negative). */
+	idleSeconds?: number;
+	/** Node clock: transcript file time; identifies one transcript state across reads. */
+	nodeWrittenAt?: string;
+	/** Node clock minus hub clock at the read (display only). */
+	nodeClockOffsetSeconds?: number;
+	factObservedAt?: string;
+	thresholds: { modelSeconds: number; toolSeconds: number };
+	/**
+	 * Current stall episode: set when a task first becomes stalled. `recovered` marks a recovery not yet audited;
+	 * the episode is closed (and audited) once no new stall followed within PROGRESS_EPISODE_COALESCE_SECONDS,
+	 * and a stall within it continues the episode (`coalesced` counts those re-stalls).
+	 */
+	stall?: {
+		verdict: "stalled_model" | "stalled_tool";
+		since: string;
+		nodeWrittenAt: string;
+		recovered?: { at: string; verdict: TaskProgressVerdict };
+		coalesced?: number;
+	};
+	/** finished_unobserved observation already requested for this transcript state. */
+	settle?: { requestedAt: string; nodeWrittenAt: string };
+	hint: string;
+	/** Deny-by-default diagnostic of a failed read (verdict unknown). */
+	diagnostic?: Json;
+}
 export interface TaskRecord {
 	id: string;
 	input: TaskInput;
@@ -190,6 +240,7 @@ export interface TaskRecord {
 	verification?: VerificationRecord;
 	pollIssued?: number;
 	pollApplied?: number;
+	progress?: TaskProgress;
 }
 export type VerificationRecord =
 	| {

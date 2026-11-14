@@ -83,6 +83,24 @@ Kinds:
 |---|---|---|
 | every `Store.transaction` refusal (incl. unblock, override, claimResourceReturnClose, archive, dispose (its pre-observation check and its write, action `dispose`), operator run, reservation, and a store error inside any transaction) | refused | Store.transaction/record |
 
+### fleet.ts / progress.ts / store.ts: lane progress (driven in `test/progress.test.ts`, under the same guard)
+
+A failed node-side progress read is not a task conversion: phase, hold, reason and every claim stay as they were.
+It is recorded as the task's `progress` record with verdict `unknown` and that record's `diagnostic` (same
+deny-by-default normaliser). `store.recordProgress` is wrapped by `test/diagnostic-guard.ts`: a failed reading
+without a valid diagnostic is a violation. The `progress_stalled` / `progress_recovered` audit events are
+observations, not converting events, and carry no diagnostic.
+
+| site | record | source/phase (errorClass, code) |
+|---|---|---|
+| node has no registered route this hub can run (`ProgressRouteError`: no ssh head/args, OS mismatch, invalid or ambiguous (quoted/escaped embedded, or holding `&` `|` `<` `>`) agent dir, invalid session id, a win32 ssh remote command above 8000 characters) | progress.verdict unknown | Fleet.progress.read/precondition (none, condition:progress_route_unavailable) |
+| node command could not be spawned | progress.verdict unknown | Fleet.progress.read/call (TransportError, transport:progress_spawn_failed) |
+| node command past its deadline (posix 20 s, win32 60 s); its process group is killed | progress.verdict unknown | Fleet.progress.read/call (TransportError, transport:progress_timeout) |
+| stdout or stderr above 64 KiB | progress.verdict unknown | Fleet.progress.read/call (TransportError, transport:progress_output_limit) |
+| node command exit status not 0 | progress.verdict unknown | Fleet.progress.read/call (TransportError, transport:progress_exit) |
+| reply not one complete `FLEETPROGRESS` block, not UTF-8, or a line for an unrequested/duplicated session | progress.verdict unknown (every session of that read) | Fleet.progress.read/validate (TransportError, transport:progress_reply_invalid) |
+| conditions per session line: transcript missing, ambiguous, unreadable; malformed or absent line; transcript time more than 120 s ahead of the node clock | progress.verdict unknown (that session) | Fleet.progress.read/validate (none, condition:transcript_missing / transcript_ambiguous / transcript_unreadable / progress_reply_invalid / progress_clock_inconsistent) |
+
 ### store.ts / result-store.ts: result store (driven in `test/result-store-diagnostic.test.ts`)
 
 Every result-store conversion is a `Store.transaction` refusal, so it records the row above; no result-store code
@@ -138,6 +156,7 @@ state-converting store method and none writes `tasks.data`. The codes it throws 
   - N: operator run/watch error line on stdout, then rethrow (pre-existing B-I1).
   - R: fixed-code rethrow.
   - N: watch display fallback (a strict inspect failure was already recorded by `Fleet.inspect`).
+  - N: poll/watch progress refresh (display only; a failed read is already the progress record above).
   - N: top-level stderr line.
 - **daemon.ts** (`fleet daemon`, daemon lane). The daemon converts nothing itself: every conversion it causes is
   recorded by an existing row above, through `Fleet.inspect`, `returnResources` or a `Store.transaction`
@@ -159,6 +178,7 @@ state-converting store method and none writes `tasks.data`. The codes it throws 
   - G: `diagnose`, `claimed` guards.
   - R: connect close-then-rethrow, close-step labelling, inspect timing.
   - N: read-only late-receipt check.
+  - N: `refreshProgress`: a refused `recordProgress` (already a `Store.transaction` refusal, telemetry noted) and the tolerant settle `inspect` of an `active` finished_unobserved task (never a blocked_unknown one) (its own failures are recorded by the `Fleet.inspect` rows).
   - G: a failed result refusal record (telemetry only).
   - G: a failed release of an unsent verifier claim (telemetry only; the claim then stays and the task reports TEST_UNKNOWN, never a rerun).
   - G: `condition` (condition diagnostics never throw), and a failed verification-conflict record (telemetry only; the conflict is still thrown and recorded as `result_validation_rejected`).
@@ -168,11 +188,13 @@ state-converting store method and none writes `tasks.data`. The codes it throws 
     (`node_refused` = typed before_send refusal, `node_failed` = anything else) and the deny-by-default
     `failureDiagnostic` (Fleet.result/call); a `{created:false}` reply is `not_created`, any other reply
     `reply_invalid`. Never asked again; a later review submit names the reason in its NON_FLEET_COMMIT refusal.
-- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others; it also stops after a start that settled `failed` by a create refusal (recorded by the `create_refused` row), leaving the other candidates queued.
+- **index.ts**: R. The local backlog stops on a typed node refusal (recorded by the `Fleet.start` row) and rethrows others; it also stops after a start that settled `failed` by a create refusal (recorded by the `create_refused` row), leaving the other candidates queued. N: the queue-reconsider progress refresh (display only: `settle: false`, it never observes a task; it also runs after the node-health gated pass).
+- **progress.ts**: R: `runProgressCommand` maps every spawn/read/exit failure to a `progress_*` TransportError; `readNodeProgress` maps an invocation failure to `ProgressRouteError`. G: process-group kill and reader cancel after the read. N: `progressSessionLimit` probe; an invocation that does not fit is reported by the read as `progress_route_unavailable`.
 - **operator-commands.ts**:
   - N: lease liveness probe, lease renew and lease release.
   - N: run claim refused, start under rollback, receipt race (the refusals themselves are `Store.transaction` refusals).
   - N: watch after an abandoned tolerant read.
+  - N: watch progress refresh (display only).
   - R: lease take.
 - **placement-preflight.ts**: N for the readiness report codes, including `probe_deferred_node_busy` (only a
   `nodeCall` gate refusal typed `FleetError` `NODE_BUSY`; any other `nodeCall` rejection is rethrown, R). R

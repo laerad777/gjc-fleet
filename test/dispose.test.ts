@@ -224,6 +224,26 @@ test("a stored row that is not in canonical form is refused with DISPOSE_ROW_FOR
 	expect(store.events(id).filter((e) => e.kind === "refused").map((e) => (e.data as any).failureDiagnostic?.code)).toEqual(["fleet:dispose_row_form"]);
 });
 
+test("a completed_unverified task still carrying its lane progress record is disposed, and the record is dropped as task archive drops it", async () => {
+	const f = seed(root, 1);
+	const id = f.ids["completed-0"]!;
+	// The record a progress read left while the task was active: completed_unverified is not settled, so it is kept.
+	const progress = {
+		version: 1, verdict: "stalled_model", observedAt: "2027-01-15T08:00:00.010Z", readStartedAt: "2027-01-15T08:00:00.000Z",
+		lastEntryKind: "awaiting_model", idleSeconds: 900, thresholds: { modelSeconds: 480, toolSeconds: 2400 },
+		stall: { verdict: "stalled_model", since: "2027-01-15T08:00:00.010Z", nodeWrittenAt: "2027-01-15T07:45:00.000Z" }, hint: "stalled",
+	};
+	const raw = new Database(f.db);
+	try { raw.query("UPDATE tasks SET data=? WHERE id=?").run(canonicalJson({ ...JSON.parse(row(f, id)), progress }), id); } finally { raw.close(); }
+	const { store, fleet } = hub(f);
+	expect(store.taskState(id)!).toMatchObject({ phase: "completed_unverified", progress: { verdict: "stalled_model" } });
+	const done = await fleet.dispose(id, { kind: "discarded", reason: "rehearsal" });
+	expect(done).toMatchObject({ outcome: "disposed", phase: "archived", archivedFrom: "completed_unverified" });
+	expect(calls(f)).toBe(1);
+	expect("progress" in JSON.parse(row(f, id))).toBe(false);
+	expect(store.taskState(id)!.progress).toBeUndefined();
+});
+
 test("migrate results: a disposed task's inline result stays eligible and is moved by an explicit --apply; a plainly archived one is still skipped", async () => {
 	const f = seed(root, 2);
 	const { store, fleet } = hub(f);

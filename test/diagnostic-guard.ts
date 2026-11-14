@@ -55,6 +55,8 @@ const METHODS: Record<string, { index: number; required?: (args: Args) => boolea
 	blockResourceReturnNode: { index: 4 },
 	recordResourceReturnRefused: { index: 0, each: (value) => (Array.isArray(value) ? value.map((r: any) => r?.diagnostic) : [undefined]) },
 	overrideResourceReturn: { index: 3, required: (a) => (a[2] as any)?.kind === "unavailable" && (a[2] as any)?.error !== NO_SESSION_LISTING },
+	// A failed lane-progress read is recorded as verdict unknown; it must carry the read's diagnostic.
+	recordProgress: { index: 3, required: (a) => (a[2] as any)?.ok === false },
 };
 
 export type GuardEvent = { event: string; source?: string; phase?: string; errorClass?: string; code?: string; operationKind?: string; operationId?: string };
