@@ -50,7 +50,10 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 settlement keeps a read-only late-receipt check for 24 h
   answer TASK_ID ANSWER.json    exact fresh workflow binding, never auto-approve
   ordinary TASK_ID              retained ordinary candidates, NOT answer authority
-  result TASK_ID [ARGV.json]     retrieve bound bytes; optionally run explicit test
+  result TASK_ID [ARGV.json] [--select PATH]...
+                                retrieve bound bytes; optionally run explicit test. --select takes exact
+                                relative regular files, not globs; immutable selected-only custody and
+                                selected-path diff. Omit for unchanged full-workspace collection.
   export TASK_ID DEST [--include GLOB]... [--require GLOB]...
                                 copy files of the task's ONE collected result (stored: no node contact; else
                                 the normal result collection, settled tasks only) into the new directory
@@ -265,6 +268,9 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			? (Object.fromEntries(Object.entries({ ...task, resultManifest: "value" in stored ? stored.value : null }).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) as unknown as TaskRecord)
 			: task;
 		const { inputPackage, ...withoutPackage } = input;
+		const custodySummary = state.resultCustodyRequest?.paths
+			? { custody: { kind: "selected", paths: state.resultCustodyRequest.paths, selectionDigest: digest(state.resultCustodyRequest.paths) } }
+			: {};
 		return {
 			...state,
 			// Lane progress only while the task is in a progress phase (a settled task's record is a frozen last read).
@@ -287,10 +293,11 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					}
 				: {}),
 			...(stored && "digest" in stored
-				? { resultManifest: { digest: stored.digest, status: stored.status, files: stored.files, tests: stored.tests } }
+				? { resultManifest: { digest: stored.digest, status: stored.status, files: stored.files, tests: stored.tests, ...custodySummary } }
 				: state.resultManifest
 				? {
 						resultManifest: {
+							...custodySummary,
 							digest: digest(state.resultManifest),
 							status: (state.resultManifest as any).status,
 							files: (state.resultManifest as any).files?.length,
@@ -832,12 +839,23 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			case "ordinary":
 				value = await fleet.ordinary(first!);
 				break;
-			case "result":
+			case "result": {
+				const selectors: string[] = [];
+				let testFile: string | undefined;
+				for (let i = 2; i < args.length; i++) {
+					if (args[i] === "--select") {
+						if (!args[i + 1] || args[i + 1]!.startsWith("--")) throw new Error("selected_path_required");
+						selectors.push(args[++i]!);
+					} else if (args[i]!.startsWith("--") || testFile) throw new Error("invalid_result_arguments");
+					else testFile = args[i];
+				}
 				value = await fleet.result(
 					first!,
-					second ? await json(second) : undefined,
+					testFile ? await json(testFile) : undefined,
+					selectors.length ? selectors : undefined,
 				);
 				break;
+			}
 			case "cancel": {
 				const result = (await fleet.cancel(first!)) as { task: TaskRecord };
 				value = { ...result, task: summary(result.task) };

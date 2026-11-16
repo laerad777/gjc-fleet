@@ -193,6 +193,28 @@ bun src/cli.ts queue withdraw TASK_ID --reason "ILULI는 fleet-consolidate를 �
 
 결과 보관(custody)은 모든 시도에서 close 전 필수이며 예외가 없습니다. `return`이 받는 시도는 기록된 turn(`turnId`)과 종료 확정이 있으므로 turn이 실행됐고, 노드 worktree에 아직 회수되지 않은 작업이 있을 수 있습니다(실패·deadline 초과로 끝난 turn도 마찬가지이며 `result`는 실패한 시도도 수집합니다). 완료 턴, 정확한 `failed` receipt, receipt-less 확정 두 종류, late receipt, receipt 증거가 없는 이전 버전 기록 모두 먼저 `result TASK_ID`로 보관해야 하고, claim과 확정 transaction도 manifest를 다시 요구합니다. 보관 없이 슬롯을 돌려받는 것은 turn이 실행되지 않았음이 입증된 경우뿐이며 이것은 `return`이 아니라 기존 `archive` 경로입니다(세션 없음 `never_started` 분류, 또는 보존된 before-send preparation 거절). 거절 보고(`state:"refused"`)는 기존 `reason` 값을 그대로 두고 전제조건별 안정 코드 `refusal`(`task_not_found`, `not_settled`, `custody_missing`, `custody_invalid`, `custody_binding_mismatch`, `authority_missing`, `ownership_missing`, `cancel_pending`, `unclassified`)을 추가하며, 작업 행을 읽은 경우에만(빈·잘못된·없는 ID는 보고만) 같은 코드와 분류된 진단을 `resource_return_refused` 감사 이벤트로 저장합니다. 그 작업에 같은 거절(같은 시도·세션·코드·진단)의 `resource_return_refused` 행이 하나라도 있으면, 사이에 audit 행이 몇 개 쌓였든, 다른 이벤트나 다른 거절이 있었든(거절이 번갈아 바뀌어도) 다시 저장하지 않습니다. 한 번의 `return` 호출에서 나온 거절은 모두 노드 처리 전에 하나의 쓰기 transaction으로 저장하므로, 다른 writer가 쓰기 잠금을 쥐고 있어도 호출당 busy 대기는 최대 한 번(busy_timeout 10초)이며 그 경우 저장 실패는 보고를 바꾸지 않고 telemetry로 한 번 셉니다. 같은 거절인지 보는 조회는 호출당 한 번 audit 테이블을 scan하며(audit에는 task 색인이 없음), 새 색인이나 다른 schema 객체를 만들지 않습니다(open은 schema를 바꾸지 않습니다). `resource_return_refused` 행은 대시보드의 작업 `lastEventAt`(총 소요 시간)을 움직이지 않지만, 작업 timeline과 `observability`의 최근 audit 100행 창에는 나타나므로 거절이 많은 `return` 한 번(최대 100행)이 그 창의 이전 이벤트를 밀어낼 수 있습니다.
 
+### Explicit selected-output custody
+
+`result TASK_ID [ARGV.json] --select RESULT.md --select selection.patch` (API:
+`fleet.result(id, argv, ["RESULT.md", "selection.patch"])`) collects only exact relative
+regular-file names. This is **selected custody, not full-workspace custody**. The node
+branches before workspace diff/enumeration: unrelated large files, links and scratch
+trees are not visited. The manifest has `custody: {kind: "selected", paths,
+selectionDigest}`, a literal selected-path diff (not a whole-workspace diff), and the selected file bytes.
+Export records retain that custody label. Without `--select`, full-workspace collection
+is unchanged. Export's `--include`/`--require` remain post-collection filters, not custody selectors.
+
+The sorted selection is durably bound to the task's exact attempt before tests or node
+collection. Every later `result` request must repeat the same selection, including after
+a failed collection or process restart. A changed or absent selector is `RESULT_CONFLICT`;
+it never silently returns a broader/narrower cached manifest. Cached verification uses
+the same selection before and after the explicit verifier; it does not attest to the
+unselected workspace. Selected files must exist and satisfy the existing anchored
+regular-file, link/reparse, excluded-path, 4 MiB/file, 16 MiB total and 1024-file limits.
+Directories, globs, traversal, duplicate/case-alias selectors and missing/unsafe/oversized
+files fail the entire request; there is no skip or fallback. Select a patch file explicitly
+when a patch is a deliverable. This does not run a verifier unless ARGV is supplied.
+
 ### 운영자 명령: run, tasks 필터, watch --all-active
 
 ```sh

@@ -43,6 +43,7 @@ export interface ExportRecord {
 	manifestStatus: ResultManifest["status"];
 	manifestDigest: string;
 	patchDigest: string;
+	custody?: ResultManifest["custody"];
 	source: "stored" | "collected";
 	required: string[];
 	files: ExportedFile[];
@@ -55,6 +56,7 @@ export interface ExportSummary {
 	manifestDigest: string;
 	manifestStatus: ResultManifest["status"];
 	recordSha256: string;
+	custody?: ResultManifest["custody"];
 	files: ExportedFile[];
 }
 
@@ -159,6 +161,7 @@ export async function exportResult(fleet: Fleet, taskId: string, destination: st
 		manifestStatus: manifest.status,
 		manifestDigest: digest(manifest),
 		patchDigest: manifest.patchDigest,
+		...(manifest.custody ? { custody: manifest.custody } : {}),
 		source,
 		required,
 		files: files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
@@ -191,6 +194,7 @@ export async function exportResult(fleet: Fleet, taskId: string, destination: st
 		manifestDigest: record.manifestDigest,
 		manifestStatus: record.manifestStatus,
 		recordSha256: sha256(recordText),
+		...(manifest.custody ? { custody: manifest.custody } : {}),
 		files: record.files,
 	};
 }

@@ -37,6 +37,18 @@ export function excluded(path: string): boolean {
 			),
 		);
 }
+/** Exact portable relative regular-file names, never globs or aliases. Ordering is canonical. */
+export function validateSelectedOutputs(value: unknown): string[] {
+	if (!Array.isArray(value) || !value.length || value.length > 1024) throw new Error("invalid_selected_outputs");
+	const seen = new Set<string>();
+	for (const path of value) {
+		if (typeof path !== "string") throw new Error("invalid_selected_outputs");
+		safeRelative(path);
+		if (/[\[\]{}]/.test(path) || excluded(path) || path.toLowerCase() === ".fleet-identity.json" || seen.has(path.toLowerCase())) throw new Error("invalid_selected_outputs");
+		seen.add(path.toLowerCase());
+	}
+	return [...value].sort();
+}
 export async function run(
 	argv: string[],
 	cwd: string,
@@ -391,6 +403,8 @@ export interface TestEvidence {
 }
 export interface ResultManifest {
 	schemaVersion: 1;
+	/** Absent means full-workspace custody. Selected custody scopes the diff and bytes to these files. */
+	custody?: { kind: "selected"; paths: string[]; selectionDigest: string };
 	identity: WorkspaceIdentity;
 	outputHead: string;
 	producer: { platform: string; arch: string; bun: string };
@@ -475,7 +489,9 @@ export async function outputHeadCreated(identity: WorkspaceIdentity, head: strin
 export async function collectResult(
 	identity: WorkspaceIdentity,
 	tests: TestEvidence[],
+	selectedOutputs?: string[],
 ): Promise<ResultManifest> {
+	const selection = selectedOutputs === undefined ? undefined : validateSelectedOutputs(selectedOutputs);
 	const marker = JSON.parse(
 		(await readOwnedFile(identity.path, ".fleet-identity.json")).toString(),
 	);
@@ -483,6 +499,32 @@ export async function collectResult(
 		throw new Error("workspace_identity_mismatch");
 	const trees = workspaceTrees(identity);
 	const head = await git(identity.path, ["rev-parse", "HEAD"], trees);
+	// Branch before any workspace diff or enumeration. Only explicitly named regular files enter custody.
+	if (selection) {
+		let total = 0;
+		const files: ResultManifest["files"] = selection.map(path => {
+			const { bytes, mode } = readAnchoredFile(identity.path, path.split("/"), 4 * 1024 * 1024);
+			total += bytes.length;
+			if (total > 16 * 1024 * 1024) throw new Error("artifact_total_limit");
+			return { path, bytes: bytes.length, sha256: sha256(bytes), contentBase64: bytes.toString("base64"), deleted: false, mode, type: "regular" };
+		});
+		// One bounded diff, with literal pathspecs; never enumerate unrelated workspace outputs.
+		const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--binary", identity.baseCommit, "--", ...selection.map(path => ":(literal)" + path)];
+		const patch = await git(identity.path, diffArgs, trees);
+		if (await git(identity.path, ["rev-parse", "HEAD"], trees) !== head || await git(identity.path, diffArgs, trees) !== patch) throw new Error("result_changed_during_collection");
+		// Close custody after all asynchronous Git checks; untracked bytes are absent from the diff.
+		for (const file of files) {
+			const reread = readAnchoredFile(identity.path, file.path.split("/"), 4 * 1024 * 1024);
+			if (reread.mode !== file.mode || sha256(reread.bytes) !== file.sha256) throw new Error("result_changed_during_collection");
+		}
+		return {
+			schemaVersion: 1, identity, outputHead: head,
+			custody: { kind: "selected", paths: selection, selectionDigest: sha256(canonicalJson(selection)) },
+			producer: { platform: process.platform, arch: process.arch, bun: Bun.version },
+			patch, patchDigest: sha256(patch), files, tests,
+			status: !tests.length ? "not_run" : tests.every(t => t.exit === 0) ? "verified" : "tests_failed",
+		};
+	}
 	// Binary diff is bounded by run(); truncated command output is never accepted.
 	const patch = await git(identity.path, [
 		"diff",

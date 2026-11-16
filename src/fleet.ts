@@ -52,6 +52,7 @@ import {
 	sha256,
 	safeRelative,
 	excluded,
+	validateSelectedOutputs,
 	type WorkspaceIdentity,
 	type ResultManifest,
 } from "./workspace";
@@ -130,6 +131,10 @@ export function validateResult(
 	);
 	let total = 0;
 	const seen = new Set<string>();
+	if (value.custody !== undefined) {
+		const paths = validateSelectedOutputs(value.custody.paths);
+		demand(value.custody.kind === "selected" && canonicalJson(paths) === canonicalJson(value.custody.paths) && value.custody.selectionDigest === sha256(canonicalJson(paths)) && canonicalJson(value.files.map((f: any) => f.path)) === canonicalJson(paths) && value.files.every((f: any) => !f.deleted), "RESULT_BINDING", "Selected custody must contain exactly the requested regular files");
+	}
 	for (const file of value.files) {
 		safeRelative(file.path);
 		demand(
@@ -1736,12 +1741,12 @@ export class Fleet {
 			rpc.close();
 		}
 	}
-	async result(id: string, testArgv?: string[]): Promise<ResultManifest> {
+	async result(id: string, testArgv?: string[], selectedOutputs?: string[]): Promise<ResultManifest> {
 		let argv: string[] | undefined;
 		try {
 			demand(testArgv === undefined || (Array.isArray(testArgv) && testArgv.length > 0 && typeof testArgv[0] === "string" && testArgv[0].length > 0 && testArgv.every(arg => typeof arg === "string" && !arg.includes("\0"))), "INVALID_INPUT", "Explicit verifier argv required");
 			argv = testArgv === undefined ? undefined : [...testArgv];
-			return await this.resultValue(id, argv);
+			return await this.resultValue(id, argv, selectedOutputs === undefined ? undefined : validateSelectedOutputs(selectedOutputs));
 		} catch (error) {
 			// Retained verifier evidence is immutable, so a conflicting request can never succeed: it is recorded
 			// on the task as final once; a repeat of an already recorded request only advances the record's count.
@@ -1805,6 +1810,7 @@ export class Fleet {
 	private async resultValue(
 		id: string,
 		testArgv?: string[],
+		selectedOutputs?: string[],
 	): Promise<ResultManifest> {
 		const task = this.task(id);
 		// Work-unit Step 1: a role task delivers a report, never a test receipt (before any claim).
@@ -1833,8 +1839,10 @@ export class Fleet {
 			"Execution ended without a runtime receipt; results are collected only as unverified evidence, never tested or verified as success",
 		);
 		const identity = task.workspace as unknown as WorkspaceIdentity;
+		if (selectedOutputs || task.resultCustodyRequest) this.store.bindResultCustody(id, selectedOutputs ?? null);
 		if (task.resultManifest) {
 			validateResult(identity, task.resultManifest);
+			demand(canonicalJson((task.resultManifest as any).custody?.paths ?? null) === canonicalJson(selectedOutputs ?? null), "RESULT_CONFLICT", "Cached selector differs from request");
 			// Work-unit Step 1 (b): best effort for a role task collected earlier; never changes this reply.
 			if (isRoleTask(task)) recordCached(this.store, task, validateResult);
 			let cached = withResultTest(task, task.resultManifest as unknown as ResultManifest, this.store.getOperation(id, "result-test"));
@@ -1906,8 +1914,10 @@ export class Fleet {
 			action: "collect",
 			identity,
 			tests,
+			...(selectedOutputs ? { selectedOutputs } : {}),
 		});
 		validateResult(identity, result);
+		demand(canonicalJson((result as any).custody?.paths ?? null) === canonicalJson(selectedOutputs ?? null), "RESULT_BINDING", "Node returned different custody selection");
 		// Work-unit review evidence: a separate read-only node query, kept outside the manifest and every digest.
 		// Asked only while the switch is on; switch off: no query and no row, exactly as without work units.
 		const proof = !isRoleTask(task) && workUnitState(this.store) === "on" ? await this.outputHeadProof(task, identity, result.outputHead) : undefined;
@@ -1962,7 +1972,7 @@ export class Fleet {
 		const identity = cached.identity;
 		let before: any;
 		try {
-			before = await this.node(task, { action: "collect", identity, tests: [] });
+			before = await this.node(task, { action: "collect", identity, tests: [], ...(cached.custody ? { selectedOutputs: cached.custody.paths } : {}) });
 			validateResult(identity, before);
 			demand(artifactDigest(before) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: workspace no longer matches collected bytes");
 		} catch (error) {
@@ -1979,7 +1989,7 @@ export class Fleet {
 		}
 		validateTestEvidence(identity, test);
 		demand(canonicalJson((test as any).argv) === canonicalJson(argv), "VERIFICATION_CONFLICT", "Verifier receipt must match explicit argv");
-		const after = await this.node(task, { action: "collect", identity, tests: [] });
+		const after = await this.node(task, { action: "collect", identity, tests: [], ...(cached.custody ? { selectedOutputs: cached.custody.paths } : {}) });
 		validateResult(identity, after);
 		demand(artifactDigest(after) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: verifier changed collected artifact bytes");
 		this.store.recordOperationReceipt(id, "result-test", operation.id, { manifestDigest: digest(cached), beforeDigest: artifactDigest(before), afterDigest: artifactDigest(after), test: test as Json });

@@ -37,7 +37,9 @@ export interface ControlledState {
 
 // Every commit and cleanup belongs to this canonical temporary directory, never upstream.
 export async function repositoryFixture(prefix: string) {
-	const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+	// Git for Windows bounds $GIT_DIR even with core.longpaths. Keep private fixture
+	// basenames short under deeply nested workspace-local TEMP roots; mkdtemp owns uniqueness.
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? prefix.slice(0, 2) : prefix)));
 	const repo = join(dir, "repo");
 	await mkdir(repo);
 	async function git(...args: string[]) {

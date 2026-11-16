@@ -223,6 +223,8 @@ export interface TaskProgress {
 }
 export interface TaskRecord {
 	id: string;
+	/** Immutable collection request for this exact attempt, persisted before node contact. */
+	resultCustodyRequest?: { attemptId: string; paths: string[] | null };
 	input: TaskInput;
 	inputDigest: string;
 	nodeId?: string;
