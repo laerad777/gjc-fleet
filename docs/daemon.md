@@ -118,19 +118,28 @@ can never be a node id. The row holds `{owner, pid, host, startedAt, status}`, i
 (default 30 s lease), and carries the published status (≤ 64 KiB).
 
 - A second `daemon run` is refused (`Another daemon holds the owner lease`, exit 1) while the lease is live.
-- A holder that is a dead process on this host is replaced at once. Any other holder is replaced only after
-  its lease expired, followed by a quiet period of one lease before the first node call.
+- If the owner tries to renew or reclaim its lease at or after expiry, the store marks that lease retired.
+  The same owner cannot renew, reclaim or release the retired row, even after a restart or a clock rollback.
+  Status keeps the original expiry and reports `alive: false`. Reading status alone does not mark a lease
+  retired: a wall-clock expiry that no lease writer observed is not recorded.
+- A new owner can take over a retired lease even if the clock now shows a time before the original expiry.
+  Unless the previous holder is provably dead on this host, takeover of an expired or retired lease is
+  followed by a quiet period of one lease before the first node call. A provably dead local holder can
+  still be replaced immediately, even before expiry.
 - The lease is **not** the effect fence; durable claims are. A close or opted-in collection is claimed (`UNIQUE(attempt_id,kind)`)
   before it is sent, and an unanswered claim is never re-sent, by this daemon or any successor. An
   observation is fenced by the store's poll sequence.
 - If renewal fails or the lease is lost, the daemon starts no new call, lets in-flight calls finish, and exits
   with `DAEMON_LEASE_LOST`.
 - SIGTERM, SIGINT and SIGHUP stop it gracefully. No new calls start; in-flight calls get `--grace-ms`
-  (default 60 s). The lease row is then deleted, so the store looks as if no daemon ran. A killed daemon leaves
-  only its lease row, which expires.
+  (default 60 s). A clean stop deletes the row only if the daemon still holds it and it is not retired.
+  A retired row stays until a successor replaces it. A killed daemon leaves its row to expire.
 - **Windows.** Only a console Ctrl+C (SIGINT) in the daemon's own console is a graceful stop. A signal sent by
   another process (`kill`, a service manager's stop) terminates it at once, like a crash: in-flight calls are
   dropped and the lease row stays until it expires (or a successor on the same host sees the pid gone).
+
+**Upgrading a shared DB:** Stop old daemons and upgrade all daemon lease writers for that DB together.
+Older versions do not honor the retirement marker.
 
 ## Status
 

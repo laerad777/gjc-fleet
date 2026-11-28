@@ -69,7 +69,7 @@ export abstract class StoreOperations extends StoreResults {
 	}
 
 	/** Pure read of the daemon owner lease. An unparsable token (never written by this build) is reported with owner = token. */
-	daemonLease(): { holder: DaemonLeaseHolder; expires: number } | null {
+	daemonLease(): { holder: DaemonLeaseHolder; expires: number; retired?: true } | null {
 		const row = this.daemonLeaseRow();
 		if (!row) return null;
 		let holder: any;
@@ -79,7 +79,15 @@ export abstract class StoreOperations extends StoreResults {
 			holder = undefined;
 		}
 		const valid = holder && typeof holder === "object" && typeof holder.owner === "string" && Number.isSafeInteger(holder.pid) && typeof holder.host === "string" && typeof holder.startedAt === "string";
-		return { holder: valid ? holder : { owner: row.token, pid: 0, host: "", startedAt: "" }, expires: row.expires };
+		if (!valid) return { holder: { owner: row.token, pid: 0, host: "", startedAt: "" }, expires: row.expires };
+		const { retired, ...publicHolder } = holder;
+		return { holder: publicHolder, expires: row.expires, ...(retired === true ? { retired: true as const } : {}) };
+	}
+
+	/** Persist writer-observed expiry without changing the diagnostic expiry timestamp. */
+	private retireDaemonLease(prior: { token: string }, holder: DaemonLeaseHolder): void {
+		const marker = canonicalJson({ ...holder, retired: true });
+		this.db.query("UPDATE resource_return_leases SET token=? WHERE node_id=? AND token=?").run(marker, DAEMON_LEASE_KEY, prior.token);
 	}
 
 	/**
@@ -97,7 +105,11 @@ export abstract class StoreOperations extends StoreResults {
 			const prior = this.daemonLeaseRow();
 			if (prior) {
 				const held = this.daemonLease()!;
-				if (prior.expires > now && !replaceable(held)) return false;
+				if (held.holder.owner === holder.owner) {
+					if (!held.retired && prior.expires <= now) this.retireDaemonLease(prior, held.holder);
+					return false;
+				}
+				if (!held.retired && prior.expires > now && !replaceable(held)) return false;
 				return this.db.query("UPDATE resource_return_leases SET token=?,expires=? WHERE node_id=? AND token=?").run(token, now + ttlMs, DAEMON_LEASE_KEY, prior.token).changes === 1;
 			}
 			return this.db.query("INSERT OR IGNORE INTO resource_return_leases VALUES (?,?,?)").run(DAEMON_LEASE_KEY, token, now + ttlMs).changes === 1;
@@ -112,7 +124,11 @@ export abstract class StoreOperations extends StoreResults {
 			const now = clock();
 			const prior = this.daemonLeaseRow();
 			const held = this.daemonLease();
-			if (!prior || !held || held.holder.owner !== owner || prior.expires <= now) return false;
+			if (!prior || !held || held.holder.owner !== owner || held.retired) return false;
+			if (prior.expires <= now) {
+				this.retireDaemonLease(prior, held.holder);
+				return false;
+			}
 			const { status: _previous, ...holder } = held.holder;
 			const token = canonicalJson({ ...holder, status });
 			demand(Buffer.byteLength(token) <= DAEMON_STATUS_LIMIT, "INVALID_INPUT", "Daemon status exceeds its byte limit");
@@ -120,12 +136,13 @@ export abstract class StoreOperations extends StoreResults {
 		});
 	}
 
-	/** Graceful stop: removes the row only for its own owner, so the store looks as if no daemon ever ran. */
+	/** Graceful stop removes the active row only for its owner; an expiry marker survives until replacement. */
 	releaseDaemonLease(owner: string): boolean {
 		return this.transaction("releaseDaemonLease", undefined, () => {
 			text(owner);
 			const prior = this.daemonLeaseRow();
-			if (!prior || this.daemonLease()!.holder.owner !== owner) return false;
+			const held = this.daemonLease();
+			if (!prior || !held || held.holder.owner !== owner || held.retired) return false;
 			return this.db.query("DELETE FROM resource_return_leases WHERE node_id=? AND token=?").run(DAEMON_LEASE_KEY, prior.token).changes === 1;
 		});
 	}
@@ -135,7 +152,7 @@ export abstract class StoreOperations extends StoreResults {
 		const lease = this.daemonLease();
 		if (!lease) return undefined;
 		return {
-			alive: lease.expires > now,
+			alive: !lease.retired && lease.expires > now,
 			leaseExpiresAt: new Date(lease.expires).toISOString(),
 			owner: lease.holder.owner,
 			pid: lease.holder.pid,
