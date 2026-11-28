@@ -114,8 +114,9 @@ test("M1: a new process after an unobserved hour and a backward wall step is nev
 
 test("M1: a suspend with a frozen monotonic clock and a coincident backward wall step is never ahead of the honest run", () => {
 	const run = (anomalous: boolean) => {
-		const real = { t: 0 }, p = path();
-		const a = warmUp(p, real);
+		const real = { t: 0 };
+		// Each run keeps one writer open across suspend; no file is shared, copied, or reopened.
+		const a = warmUp(":memory:", real);
 		real.t += H;
 		if (anomalous) { a.c.frozen = H; a.c.offset = -H + 5 * S; }
 		const out = [view(a.h)];
