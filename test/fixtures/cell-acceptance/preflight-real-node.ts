@@ -45,6 +45,10 @@ export type PreflightEvidence = {
 
 const fail = (reason: string) => reason;
 
+function hasOuterWhitespace(machineId: string): boolean {
+	return machineId !== machineId.trim();
+}
+
 function isRole(value: unknown): value is HostRole {
 	return value === "a" || value === "b";
 }
@@ -108,9 +112,13 @@ export function checkPreflight(input: unknown): string | null {
 	const b = host(evidence, "b");
 	if (!a || !b) return fail("hosts must be exactly A and B");
 	if (a.machineId.trim() === "" || b.machineId.trim() === "") return fail("machine id is empty");
+	if (hasOuterWhitespace(a.machineId) || hasOuterWhitespace(b.machineId)) return fail("machine id has surrounding whitespace");
 	if (a.machineId === b.machineId) return fail("machine ids are the same");
 	if (!Array.isArray(evidence.productionChecks) || !evidence.productionChecks.every(isProductionCheck)) {
 		return fail("production DB check is missing");
+	}
+	if (evidence.productionChecks.some((item) => hasOuterWhitespace(item.machineId))) {
+		return fail("machine id has surrounding whitespace");
 	}
 	for (const cell of [a, b]) {
 		const checks = evidence.productionChecks.filter((item) => item.machineId === cell.machineId);
@@ -147,6 +155,7 @@ export function checkPreflight(input: unknown): string | null {
 		|| typeof restart.restartedAfterExit !== "boolean" || !isIdentity(restart.identity)) {
 		return fail("restart record is not for A");
 	}
+	if (hasOuterWhitespace(restart.machineId)) return fail("machine id has surrounding whitespace");
 	if (restart.machineId !== a.machineId) return fail("A restart host is not the original host");
 	if (normalizePath(restart.canonicalPath) !== normalizePath(a.canonicalPath) || !sameFile(restart.identity, a.identity)) {
 		return fail("A restart file is not the original DB");

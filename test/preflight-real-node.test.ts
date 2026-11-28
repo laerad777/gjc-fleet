@@ -41,6 +41,28 @@ test("the same machine id aborts", () => {
 	expect(checkPreflight(same)).toBe("machine ids are the same");
 });
 
+test("surrounding whitespace cannot distinguish two records for the same machine", () => {
+	const data = evidence();
+	const padded = "machine-a\r\n";
+	data.hosts[1]!.machineId = padded;
+	data.productionChecks[1]!.machineId = padded;
+	expect(checkPreflight(data)).toBe("machine id has surrounding whitespace");
+});
+
+test("noncanonical machine ids are rejected, not silently trimmed", () => {
+	const host = evidence();
+	host.hosts[0]!.machineId = " machine-a";
+	expect(checkPreflight(host)).toBe("machine id has surrounding whitespace");
+
+	const production = evidence();
+	production.productionChecks.push({ machineId: "\tmachine-a", checked: true, dbs: [] });
+	expect(checkPreflight(production)).toBe("machine id has surrounding whitespace");
+
+	const restart = evidence();
+	restart.restart!.machineId = "machine-a ";
+	expect(checkPreflight(restart)).toBe("machine id has surrounding whitespace");
+});
+
 test("the same file identity as production aborts even when the path text differs", () => {
 	const live = evidence();
 	live.hosts[0]!.canonicalPath = "/tmp/alias/fleet.sqlite";
