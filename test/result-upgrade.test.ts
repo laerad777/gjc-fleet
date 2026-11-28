@@ -15,7 +15,7 @@ const PENDING_REVIEW = {
 	result: { verified: false, executionTerminal: true, exportIncomplete: { subject: expect.anything(), reviewDigest: expect.stringMatching(/^[a-f0-9]{64}$/), requiredAt: expect.any(String) } },
 };
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(unknownVerifier = false, collectResult = true, settled: "completed_unverified" | "failed" = "completed_unverified", infoExclude?: string, prepareOnly = false) {
+async function fixture(unknownVerifier = false, collectResult = true, settled: "completed_unverified" | "failed" = "completed_unverified", infoExclude?: string) {
 	const repo = await repositoryFixture("fleet-result-upgrade-");
 	// Operator rules are snapshotted when the workspace is prepared.
 	if (infoExclude !== undefined) {
@@ -28,6 +28,33 @@ async function fixture(unknownVerifier = false, collectResult = true, settled: "
 	cleanups.push(async () => store.close());
 	const state = join(repo.dir, "coordinator.json");
 	await writeFile(state, JSON.stringify({ calls: [] }));
+	return finishResultFixture(repo, db, state, store, next => { store = next; }, { unknownVerifier, collectResult, settled });
+}
+
+type ResultRepo = Awaited<ReturnType<typeof repositoryFixture>>;
+type ResultFixtureOptions = {
+	unknownVerifier: boolean;
+	collectResult: boolean;
+	settled: "completed_unverified" | "failed";
+	prepareOnly?: boolean;
+};
+
+async function excludedDeliverablesFixture() {
+	const repo = await repositoryFixture("fleet-result-exclusions-");
+	cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
+	const db = join(repo.dir, "fleet.sqlite");
+	let store = new FleetStore(db);
+	cleanups.push(async () => store.close());
+	const state = join(repo.dir, "coordinator.json");
+	await writeFile(state, JSON.stringify({ calls: [] }));
+	return finishResultFixture(repo, db, state, store, next => { store = next; },
+		{ unknownVerifier: false, collectResult: false, settled: "completed_unverified", prepareOnly: true });
+}
+
+// Each caller owns cleanup; it must close the *current* store even after reopen.
+async function finishResultFixture(repo: ResultRepo, db: string, state: string,
+	store: FleetStore, replaceStore: (store: FleetStore) => void,
+	{ unknownVerifier, collectResult, settled, prepareOnly = false }: ResultFixtureOptions) {
 	store.putNode({ id: "local", os: process.platform, arch: process.arch,
 		roots: { repo: repo.repo }, workspaceRoot: repo.workspaceRoot,
 		enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true,
@@ -49,12 +76,12 @@ async function fixture(unknownVerifier = false, collectResult = true, settled: "
 	} else if (collectResult) original = await fleet.result(task.id);
 	const counter = join(repo.dir, "verifier-count");
 	const argv = [process.execPath, "--eval", `import {appendFileSync} from 'node:fs';appendFileSync(${JSON.stringify(counter)},'once\\n');console.log('artifact receipt, not CLEAN')`];
-	function reopen() { store.close(); store = new FleetStore(db); fleet = new Fleet(store, { localNodeId: "local" }); }
+	function reopen() { store.close(); store = new FleetStore(db); replaceStore(store); fleet = new Fleet(store, { localNodeId: "local" }); }
 	return { ...repo, db, task, original, argv, counter, reopen, get store() { return store; }, get fleet() { return fleet; } };
 }
 
 // This result-only case needs a real workspace and a bound recorded turn, not a synthetic prompt round trip.
-async function prepareSettledResultFixture(store: FleetStore, repo: Awaited<ReturnType<typeof repositoryFixture>>, id: string) {
+async function prepareSettledResultFixture(store: FleetStore, repo: ResultRepo, id: string) {
 	const task = store.reserve(id);
 	const identity = await prepareWorkspace({
 		taskId: id, attemptId: task.attemptId!, nodeId: "local", inputDigest: task.inputDigest,
@@ -88,7 +115,7 @@ test("cached not_run upgrades with explicit once-only artifact verification whil
 });
 
 test("excluded deliverables retain passing test evidence without verified task status and bind completeness", async () => {
-	const f = await fixture(false, false, "completed_unverified", undefined, true);
+	const f = await excludedDeliverablesFixture();
 	const root = (f.task.workspace as any).path;
 	await mkdir(join(root, "deliverable"));
 	expect((await run(["git", "init", join(root, "deliverable")], f.dir)).exit).toBe(0);
