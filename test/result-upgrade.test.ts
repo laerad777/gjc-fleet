@@ -6,7 +6,7 @@ import { FleetStore } from "../src/store";
 import { getDashboardState } from "../src/dashboard";
 import { digest, observationDigest } from "../src/core";
 import { repositoryFixture } from "./fixtures/coordinator";
-import { run, sha256 } from "../src/workspace";
+import { prepareWorkspace, run, sha256 } from "../src/workspace";
 
 const cleanups: (() => Promise<void>)[] = [];
 /** Passing commands over an incomplete export: still `completed_unverified`, never verified, review pending. */
@@ -15,7 +15,7 @@ const PENDING_REVIEW = {
 	result: { verified: false, executionTerminal: true, exportIncomplete: { subject: expect.anything(), reviewDigest: expect.stringMatching(/^[a-f0-9]{64}$/), requiredAt: expect.any(String) } },
 };
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(unknownVerifier = false, collectResult = true, settled: "completed_unverified" | "failed" = "completed_unverified", infoExclude?: string) {
+async function fixture(unknownVerifier = false, collectResult = true, settled: "completed_unverified" | "failed" = "completed_unverified", infoExclude?: string, prepareOnly = false) {
 	const repo = await repositoryFixture("fleet-result-upgrade-");
 	// Operator rules are snapshotted when the workspace is prepared.
 	if (infoExclude !== undefined) {
@@ -34,8 +34,9 @@ async function fixture(unknownVerifier = false, collectResult = true, settled: "
 		models: [], operations: [], transport: { command: process.execPath,
 			args: [join(import.meta.dir, "fixtures/coordinator.ts"), state] } });
 	let fleet = new Fleet(store, { localNodeId: "local" });
-	const task = await fleet.start(fleet.submit({ schemaVersion: 1, key: "upgrade", caller: "controlled",
-		repoId: "repo", baseCommit: repo.baseCommit, prompt: "Controlled artifact verification", required: {} }).id);
+	const submitted = fleet.submit({ schemaVersion: 1, key: "upgrade", caller: "controlled",
+		repoId: "repo", baseCommit: repo.baseCommit, prompt: "Controlled artifact verification", required: {} });
+	const task = prepareOnly ? await prepareSettledResultFixture(store, repo, submitted.id) : await fleet.start(submitted.id);
 	const body = { sessionId: task.sessionId!, turnId: task.turnId!, status: settled,
 		terminal: true, evidence: { injected: "not provider settlement proof" } };
 	store.observe(task.id, { ...body, eventId: "controlled-settlement", digest: observationDigest(body) });
@@ -50,6 +51,18 @@ async function fixture(unknownVerifier = false, collectResult = true, settled: "
 	const argv = [process.execPath, "--eval", `import {appendFileSync} from 'node:fs';appendFileSync(${JSON.stringify(counter)},'once\\n');console.log('artifact receipt, not CLEAN')`];
 	function reopen() { store.close(); store = new FleetStore(db); fleet = new Fleet(store, { localNodeId: "local" }); }
 	return { ...repo, db, task, original, argv, counter, reopen, get store() { return store; }, get fleet() { return fleet; } };
+}
+
+// This result-only case needs a real workspace and a bound recorded turn, not a synthetic prompt round trip.
+async function prepareSettledResultFixture(store: FleetStore, repo: Awaited<ReturnType<typeof repositoryFixture>>, id: string) {
+	const task = store.reserve(id);
+	const identity = await prepareWorkspace({
+		taskId: id, attemptId: task.attemptId!, nodeId: "local", inputDigest: task.inputDigest,
+		repo: repo.repo, baseCommit: repo.baseCommit, workspaceRoot: repo.workspaceRoot,
+	});
+	store.setWorkspace(id, JSON.parse(JSON.stringify(identity)));
+	store.recordSession(id, "result-fixture-session");
+	return store.recordTurn(id, "result-fixture-turn");
 }
 
 test("cached not_run upgrades with explicit once-only artifact verification while collected bytes stay immutable", async () => {
@@ -75,7 +88,7 @@ test("cached not_run upgrades with explicit once-only artifact verification whil
 });
 
 test("excluded deliverables retain passing test evidence without verified task status and bind completeness", async () => {
-	const f = await fixture(false, false);
+	const f = await fixture(false, false, "completed_unverified", undefined, true);
 	const root = (f.task.workspace as any).path;
 	await mkdir(join(root, "deliverable"));
 	expect((await run(["git", "init", join(root, "deliverable")], f.dir)).exit).toBe(0);
