@@ -3,7 +3,7 @@ import {
 	type ChildProcessWithoutNullStreams,
 	type SpawnOptions,
 } from "node:child_process";
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 
 /**
@@ -57,6 +57,24 @@ function hasSeparator(path: string): boolean {
 	return path.includes("/") || (WIN && path.includes("\\"));
 }
 
+/** Bun on macOS may open the leaf O_RDONLY for realpath, even for a directory that only needs search permission. */
+function searchableDirectoryPath(path: string): string | undefined {
+	const parent = dirname(path);
+	if (parent === path) return;
+	try {
+		// Don't infer a target for an unresolved symlink. Verify the same directory
+		// before and after resolving its parent, including any ancestor aliases.
+		const original = lstatSync(path, { bigint: true });
+		if (!original.isDirectory()) return;
+		accessSync(path, constants.X_OK);
+		const candidate = join(canonical(parent), basename(path));
+		const located = lstatSync(candidate, { bigint: true });
+		if (located.isDirectory() && located.dev === original.dev && located.ino === original.ino) return candidate;
+	} catch (error: any) {
+		if (error?.code !== "EACCES" && error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+	}
+}
+
 /** Long, case-normalized real path; a missing tail is appended to the real path of its longest existing prefix. */
 function canonical(path: string): string {
 	let head = resolve(path);
@@ -66,6 +84,10 @@ function canonical(path: string): string {
 			const full = join(realpathSync.native(head), ...tail);
 			return WIN ? full.toLowerCase() : full;
 		} catch (error: any) {
+			if (!WIN && error?.code === "EACCES") {
+				const directory = searchableDirectoryPath(head);
+				if (directory !== undefined) return join(directory, ...tail);
+			}
 			if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
 			const parent = dirname(head);
 			if (parent === head) {
@@ -238,8 +260,8 @@ export function trustedPathValue(context: TrustContext = {}): string {
 		if (inside(location, untrusted)) continue;
 		if (!WIN) {
 			try {
-				// "/." tests directory search permission, not executable permission on a file entry.
-				accessSync(location.path + "/.", constants.X_OK);
+				// Only directories need search permission; do not check file execute or list/read access.
+				if (statSync(location.path).isDirectory()) accessSync(location.path, constants.X_OK);
 			} catch (error: any) {
 				if (error?.code === "EACCES") continue;
 				if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;

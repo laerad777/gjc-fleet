@@ -1,11 +1,11 @@
 import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 import {
-	chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+	chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 	type BufferEncodingOption, type EncodingOption, type PathLike,
 } from "node:fs";
 import type { NonSharedBuffer } from "node:buffer";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FLEET_GIT_NAME, GIT_HARDENING, isolatedGitEnvironment, NULL_DEVICE, resolveProgram, spawnGit, spawnGitSync, spawnTrusted, trustedPathValue, UntrustedProgramError } from "../src/spawn";
 import { runGit } from "../src/workspace";
 import { repositoryFixture } from "./fixtures/coordinator";
@@ -389,9 +389,14 @@ test.skipIf(!chmodEnforced)("child PATH omits a directory without search permiss
 	const missing = join(dir("path-holes"), "missing");
 	const file = join(dir("path-not-dir"), "plain");
 	writeFileSync(file, "", { mode: 0o600 });
+	const known = join(searchable, "known.txt");
+	writeFileSync(known, "");
 	chmodSync(locked, 0);
 	chmodSync(searchable, 0o100);
 	try {
+		// The directory cannot be listed, but a known child is accessible by name.
+		expect(() => readdirSync(searchable)).toThrow();
+		expect(() => realpathSync.native(known)).not.toThrow();
 		process.env.PATH = [locked, searchable, missing, file, gitDir].join(DELIM);
 		expect(trustedPathValue()).toBe([searchable, missing, file, gitDir].join(DELIM));
 		expect(resolveProgram("git")).toBe(realGit);
@@ -400,6 +405,35 @@ test.skipIf(!chmodEnforced)("child PATH omits a directory without search permiss
 		chmodSync(searchable, 0o700);
 	}
 });
+test.skipIf(WIN)("POSIX realpath read denial keeps searchable directories but not aliases into untrusted roots", () => {
+	const leaf = "locate-search-only";
+	const trusted = dir("located-parent/" + leaf);
+	const untrusted = dir("locate-untrusted");
+	const untrustedLeaf = dir("locate-untrusted/" + leaf);
+	const parentAlias = join(T, "locate-parent-symlink");
+	const finalAlias = join(T, leaf);
+	symlinkSync(untrusted, parentAlias, "dir");
+	symlinkSync(untrustedLeaf, finalAlias, "dir");
+	const native = realpathSync.native.bind(realpathSync);
+	function locate(path: PathLike, options?: EncodingOption): string;
+	function locate(path: PathLike, options: BufferEncodingOption): NonSharedBuffer;
+	function locate(path: PathLike, options?: EncodingOption | BufferEncodingOption): string | NonSharedBuffer {
+		// Bun on macOS can require read permission in realpath, independently of search permission.
+		if (basename(String(path)) === leaf) throw Object.assign(new Error("read denied"), { code: "EACCES" });
+		if (options === "buffer") return native(path, "buffer");
+		if (options && typeof options === "object" && options.encoding === "buffer") return native(path, options);
+		return native(path, options);
+	}
+	const spy = spyOn(realpathSync, "native").mockImplementation(locate);
+	try {
+		const trustedWithSlash = trusted + "/";
+		process.env.PATH = [trusted, trustedWithSlash, join(parentAlias, leaf) + "/", finalAlias + "/", gitDir].join(DELIM);
+		expect(trustedPathValue({ untrusted: [untrusted] })).toBe([trusted, trustedWithSlash, gitDir].join(DELIM));
+	} finally {
+		spy.mockRestore();
+	}
+});
+
 test.skipIf(!chmodEnforced)("trustedPathValue drops a PATH entry the process cannot traverse", () => {
 	const denied = dir("path-value-denied");
 	const locked = join(denied, "locked");
