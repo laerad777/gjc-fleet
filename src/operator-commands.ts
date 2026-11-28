@@ -274,7 +274,7 @@ export async function runTask(fleet: Fleet, input: TaskInput, options: RunOption
 	const renew = setInterval(() => {
 		try {
 			const current = owned();
-			if (current) take(current.id, () => false);
+			if (current) store.renewOperatorRun(id, current.id, { ...lease, expiresAt: Date.now() + leaseMs });
 		} catch { /* an unrenewed lease only expires; claims still fence */ }
 	}, Math.max(50, Math.floor(leaseMs / 4)));
 	try {
