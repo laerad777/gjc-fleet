@@ -1038,8 +1038,9 @@ describe("limits, capacity and legacy state", () => {
 		const f = storeFixture();
 		const LIMIT = 4;
 		const resources = headroom(["node"], LIMIT);
-		// Older valid data that does not hold: returned collected exact-failed and custody tasks.
-		const older = [...Array(30)].map((_, i) => f.add(i % 2 ? { receipt: "failed", custody: "valid" } : { phase: "completed_unverified", custody: "valid" }));
+		// Each returned population alone exceeds LIMIT. Incorrectly charging either one must
+		// already refuse the next reservation; extra identical rows only add fixture I/O.
+		const older = Array.from({ length: 2 * (LIMIT + 1) }, (_, i) => f.add(i % 2 ? { receipt: "failed", custody: "valid" } : { phase: "completed_unverified", custody: "valid" }));
 		const b0 = broker(f.store);
 		await run(f, older.map((t) => t.id), b0);
 		expect(older.every((t) => f.store.task(t.id)!.held === false)).toBe(true);
