@@ -70,8 +70,9 @@ async function fixture(format: "sha1" | "sha256" = "sha1") {
 	await writeFile(join(repo, "old-history.txt"), "unrelated historic object\n");
 	await git(repo, "add", ".");
 	await git(repo, "commit", "-qm", "task-owned parent fixture");
-	const parent = await git(repo, "rev-parse", "HEAD");
-	const oldBlob = await git(repo, "rev-parse", "HEAD:old-history.txt");
+	const [parent, oldBlob] = (
+		await git(repo, "rev-parse", "HEAD", "HEAD:old-history.txt")
+	).split(/\r?\n/);
 	await unlink(join(repo, "old-history.txt"));
 	await writeFile(join(repo, "tracked.bin"), Buffer.from([0, 1, 255, 0, 128]));
 	await writeFile(join(repo, "delete.txt"), "base deletion\n");
@@ -338,10 +339,11 @@ describe("bounded explicit input snapshots using task-owned Git fixtures", () =>
 		const approved = authorizeInput(pkg, pkg.digest, "fixture-transfer");
 		const destination = join(f.dir, "imported");
 		expect(await importRepository(destination, approved)).toBe(destination);
-		expect(await git(destination, "rev-parse", "HEAD")).toBe(f.base);
-		expect(await git(destination, "rev-parse", "--is-shallow-repository")).toBe(
-			"true",
-		);
+		const [importedHead, shallow] = (
+			await git(destination, "rev-parse", "HEAD", "--is-shallow-repository")
+		).split(/\r?\n/);
+		expect(importedHead).toBe(f.base);
+		expect(shallow).toBe("true");
 		expect(
 			(
 				await run(
@@ -386,16 +388,17 @@ describe("bounded explicit input snapshots using task-owned Git fixtures", () =>
 		} else {
 			expect(fsck.exit).toBe(0);
 		}
-		for (const id of [f.parent, f.oldBlob]) {
-			const result = await run(
-				["git", "-C", destination, "cat-file", "-e", id],
-				destination,
-			);
-			expect(result.exit).not.toBe(0);
-		}
+		const present = (
+			await git(destination, "cat-file", "--batch-check=%(objectname)", "--batch-all-objects")
+		).split(/\r?\n/);
+		expect(present).not.toContain(f.parent);
+		expect(present).not.toContain(f.oldBlob);
 		await git(destination, "checkout", "--detach", "--force", f.base);
-		expect(await git(destination, "rev-parse", "HEAD")).toBe(f.base);
-		expect(await git(destination, "status", "--porcelain=v1")).toBe("");
+		const [oid, branch, ...changes] = (
+			await git(destination, "status", "--porcelain=v2", "--branch")
+		).split(/\r?\n/);
+		expect(oid).toBe("# branch.oid " + f.base);
+		expect([branch, ...changes]).toEqual(["# branch.head (detached)"]);
 		expect(await readFile(join(destination, "tracked.bin"))).toEqual(
 			Buffer.from([0, 1, 255, 0, 128]),
 		);
