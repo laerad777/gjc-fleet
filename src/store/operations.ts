@@ -500,7 +500,9 @@ export abstract class StoreOperations extends StoreResults {
 	}
 
 	/** Atomically take or renew the owner lease of an unreceipted operator-run claim. A lease held by another
-	 * owner is replaced only when `replaceable` says it is no longer live. This never claims or dispatches. */
+	 * owner is replaced only when `replaceable` says it is no longer live. If this owner is already expired,
+	 * the call clears its old lease and returns false. A later explicit acquisition competes for the vacancy;
+	 * it is not a continuation of the old lease. This never claims or dispatches. */
 	leaseOperatorRun(
 		taskId: string,
 		operationId: string,

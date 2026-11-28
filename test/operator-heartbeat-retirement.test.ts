@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,6 +37,34 @@ test("operator heartbeat cannot acquire, revive, release or overwrite a successo
 			other.close();
 		}
 	} finally {
+		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("explicit acquisition retires its own expired lease and competes anew on retry", () => {
+	const dir = mkdtempSync(join(tmpdir(), "fleet-operator-acquisition-"));
+	const store = new FleetStore(join(dir, "state.sqlite"));
+	const start = Date.now();
+	const clock = spyOn(Date, "now").mockReturnValue(start);
+	try {
+		store.putNode(node("node", dir));
+		const task = reserveOn(store, "node", "acquisition");
+		const run = store.claimOperation(task.id, "operator-run", operatorRunPayload(task))!;
+		const deadline = start + 60_000;
+		const first = { owner: "first", pid: process.pid, host: "fixture-host", expiresAt: deadline };
+		const acquire = (lease: typeof first) => store.leaseOperatorRun(task.id, run.id, lease, () => false);
+		expect(acquire(first)).toBe(true);
+		clock.mockReturnValue(deadline);
+		const retry = { ...first, expiresAt: deadline + 60_000 };
+		expect(acquire(retry)).toBe(false);
+		expect(store.getOperation(task.id, "operator-run")?.lease).toBeUndefined();
+		const successor = { ...retry, owner: "next" };
+		expect(acquire(successor)).toBe(true);
+		expect(acquire(retry)).toBe(false);
+		expect(store.getOperation(task.id, "operator-run")?.lease).toEqual(successor);
+	} finally {
+		clock.mockRestore();
 		store.close();
 		rmSync(dir, { recursive: true, force: true });
 	}
