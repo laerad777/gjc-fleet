@@ -138,15 +138,42 @@ type World = Awaited<ReturnType<typeof world>>;
 
 /** A's two identical observations >= 60 s apart; mode decides whether the slot is released now. */
 async function settleByA(w: World, kind: string, defer: boolean) {
-	const first = (await w.poll(0)).task;
+	let first = (await w.poll(0)).task;
+	// An unavailable initial read is not evidence. Allow one new preparation read at
+	// the SAME fixture instant; never retry a wrong candidate or the confirming read.
+	if (first.held && first.phase === "blocked_unknown" && first.reason === "observation_unavailable_original_attempt_held") {
+		first = (await w.poll(0)).task;
+	}
 	expect(first).toMatchObject({ held: true });
 	expect(first.result?.executionTerminal).not.toBe(true);
+	expect(first.pollApplied).toBeGreaterThan(0);
+	expect(first.result?.evidence).toMatchObject({
+		receiptless: { kind, firstPoll: first.pollApplied, poll: first.pollApplied, firstObservedAt: T0, observedAt: T0, confirmed: false },
+	});
 	const settled = (await w.poll(INTERVAL)).task;
 	expect(settled).toMatchObject({ phase: "failed", held: defer, result: { executionTerminal: true, verified: false, settlement: { kind } } });
 	expect(w.released()).toBe(defer ? 0 : 1);
 	expect(w.charges()).toBe(defer ? 1 : 0);
 	return settled;
 }
+
+test("settlement setup starts its interval only after the first valid fixture observation", async () => {
+	const w = await world(failedMissing, true);
+	const times: number[] = [];
+	const controlled = {
+		...w,
+		async poll(ms: number) {
+			times.push(ms);
+			await w.setSdk((s) => { s.executionFails = times.length === 1; });
+			return w.poll(ms);
+		},
+	};
+	const settled = await settleByA(controlled, "failed_without_receipt", true);
+	expect(times).toEqual([0, 0, INTERVAL]);
+	expect(settled.result?.evidence).toMatchObject({
+		receiptless: { firstPoll: 2, poll: 3, firstObservedAt: T0, observedAt: T0 + INTERVAL, confirmed: true },
+	});
+});
 
 describe("B returns an A-settled task like any other settled task", () => {
 	for (const [mode, defer] of MODES)

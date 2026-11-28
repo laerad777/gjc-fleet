@@ -99,17 +99,25 @@ test("M1: a DB copied to a host whose clock is behind by the transfer time is ne
 }, 30_000);
 
 test("M1: a new process after an unobserved hour and a backward wall step is never ahead of the honest run", () => {
-	const run = (anomalous: boolean) => {
-		const real = { t: 0 }, p = path();
-		const a = warmUp(p, real);
-		closeOne(a.h);
-		real.t += H;
-		const b = proc(p, real, anomalous ? -H + 5 * S : 0);
+	const seed = path();
+	const time = { t: 0 };
+	const { h: previous } = proc(seed, time);
+	// Seed only the probes that count at the default 30 s spacing. Reuse their
+	// committed history for both clocks rather than writing two equivalent histories.
+	for (let t = 0; t <= 5 * M; t += 30 * S) { time.t = t; rec(previous); }
+	expect(previous.dimensions("n").stable).toBe(true);
+	closeOne(previous);
+	const anomalousPath = path();
+	copyFileSync(seed, anomalousPath);
+	const run = (p: string, offset: number) => {
+		const real = { t: time.t + H };
+		const b = proc(p, real, offset);
 		const out = [view(b.h)];
 		for (let i = 0; i < 12; i++) { rec(b.h); out.push(view(b.h)); real.t += 10 * S; }
+		closeOne(b.h);
 		return out;
 	};
-	neverAhead(run(true), run(false));
+	neverAhead(run(anomalousPath, -H + 5 * S), run(seed, 0));
 });
 
 test("M1: a suspend with a frozen monotonic clock and a coincident backward wall step is never ahead of the honest run", () => {
