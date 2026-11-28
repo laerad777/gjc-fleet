@@ -516,8 +516,8 @@ describe("round-7: operator ignore rules reached through includes, symlinked rul
 				expectWithheld(identity, await collectResult(identity, []), "dev.db.dump", "excludes_file", "OPERATOR_SECRET_");
 			});
 		});
-	test("reviewer X8/X9 (LOW-2): a symlinked info/exclude or repository excludes file prepares, and its rules are kept", async () => {
-		for (const source of ["info_exclude", "excludes_file"] as const) {
+	for (const source of ["info_exclude", "excludes_file"] as const)
+		test(`reviewer X8/X9 (LOW-2): a symlinked info/exclude or repository excludes file prepares, and its rules are kept [${source}]`, async () => {
 			const { f, identity, p } = await workspace({}, {
 				beforePrepare: async (repo, dir) => {
 					await writeFile(join(dir, "real.rules"), "s.cfg\n");
@@ -533,8 +533,7 @@ describe("round-7: operator ignore rules reached through includes, symlinked rul
 				await writeFile(p("d.txt"), "d");
 				expectWithheld(identity, await collectResult(identity, []), "s.cfg", source, "OPERATOR_SECRET_");
 			});
-		}
-	});
+		});
 	test("reviewer I1 (LOW-3): U+1E9E keys like \u00df and ss, so a boundary spelled \u00df on disk counts the tracked \u1e9e entry", async () => {
 		expect(pathKey("\u1e9e")).toBe(pathKey("\u00df"));
 		expect(pathKey("\u1e9e/A")).toBe(pathKey("SS/a"));
