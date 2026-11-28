@@ -328,10 +328,10 @@ bun src/cli.ts --db .local/fleet.sqlite --read-only daemon status   # 0 alive, 1
   - (d) Return: it performs the existing `return` only when the post-settlement rules allow it (up to the first idle-only close per attempt, and after a close, re-listing up to 3 times regardless of the result), and otherwise it leaves the reason as a `daemon_note` audit once per attempt and reason.
 - It does not do prompts, answers, archive, verification, or full-workspace collection and resend of undeclared output (only the paths stated with `autoCustody` are collected in (c)).
 - A single instance is guaranteed by the `daemon:owner` row of the existing lease table (`resource_return_leases`).
-  - A second daemon is refused.
-  - The lease of an owner that died on the same host is taken over immediately, and the lease of any other owner is taken over after the lease expires and a quiet period.
+  - A second daemon is refused while the owner lease is live. Once the owner tries to renew or reclaim its expired lease, a clock rollback cannot revive that lease.
+  - A successor takes over immediately if the previous owner is provably dead on the same host. Otherwise it can claim an expired or retired lease, but waits one lease period before its first node call.
   - The fence that blocks effects is the durable claim, not the lease, so a close without a response is not resent even after the takeover.
-- On SIGTERM, SIGINT or SIGHUP it waits for in-flight calls for `--grace-ms` (60 seconds by default), then deletes the lease row and exits with 0. On Windows only Ctrl+C (SIGINT) in the daemon's own console is a graceful stop; a signal sent by another process ends it immediately (the same as a crash, and the lease row stays until it expires).
+- On SIGTERM, SIGINT or SIGHUP it waits for in-flight calls for `--grace-ms` (60 seconds by default), then releases its own lease and exits with 0 if it still holds the lease. A retired row stays until a successor claims it. On Windows only Ctrl+C (SIGINT) in the daemon's own console is a graceful stop; a signal sent by another process ends it immediately (the same as a crash, and the lease row stays until it expires).
 - The status (alive, last cycle, last success and backlog per node) appears with the same values in `daemon status`, in the `daemon` key of `observability` (only when a lease row exists), and in `daemon` of the dashboard state.
 - For launchd/systemd examples and extension points, see [docs/daemon.md](docs/daemon.md).
 
