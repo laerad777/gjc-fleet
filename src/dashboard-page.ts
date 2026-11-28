@@ -1307,7 +1307,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		try{history.replaceState(null,'',location.pathname+location.search+(any?'#flt='+fltSig():''))}catch(e){}
 	}
 	function focusFirstEnabledFilter(){
-		for(var i=0;i<FACETS.length;i++){var b=fBtns&&fBtns[FACETS[i].key];if(b&&!b.disabled){b.focus();return b}}
+		for(var i=0;i<FACETS.length;i++){var b=fBtns&&fBtns[FACETS[i].key];if(b&&!b.disabled&&b.getClientRects().length>0){b.focus();return b}}
 		vp.focus({preventScroll:true});
 	}
 	$('fbar').addEventListener('click',function(e){

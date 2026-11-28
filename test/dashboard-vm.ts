@@ -26,6 +26,7 @@ class DashboardElement {
 	setAttribute(key: string, value: string) { this.attrs.set(key, value); }
 	getAttribute(key: string) { return this.attrs.get(key) ?? null; }
 	getBoundingClientRect() { return { height: 0, top: 0 }; }
+	getClientRects() { return this.hidden ? [] : [this.getBoundingClientRect()]; }
 	removeAttribute(key: string) { this.attrs.delete(key); }
 	listeners = new Map<string, (event: unknown) => void>();
 	onkeydown?: (event: { key: string; preventDefault: () => void }) => void;
