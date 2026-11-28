@@ -6,7 +6,7 @@ import { FleetStore } from "../src/store";
 import { getDashboardState } from "../src/dashboard";
 import { digest, observationDigest } from "../src/core";
 import { repositoryFixture } from "./fixtures/coordinator";
-import { run, sha256 } from "../src/workspace";
+import { prepareWorkspace, run, sha256 } from "../src/workspace";
 
 const cleanups: (() => Promise<void>)[] = [];
 /** Passing commands over an incomplete export: still `completed_unverified`, never verified, review pending. */
@@ -28,14 +28,42 @@ async function fixture(unknownVerifier = false, collectResult = true, settled: "
 	cleanups.push(async () => store.close());
 	const state = join(repo.dir, "coordinator.json");
 	await writeFile(state, JSON.stringify({ calls: [] }));
+	return finishResultFixture(repo, db, state, store, next => { store = next; }, { unknownVerifier, collectResult, settled });
+}
+
+type ResultRepo = Awaited<ReturnType<typeof repositoryFixture>>;
+type ResultFixtureOptions = {
+	unknownVerifier: boolean;
+	collectResult: boolean;
+	settled: "completed_unverified" | "failed";
+	prepareOnly?: boolean;
+};
+
+async function excludedDeliverablesFixture() {
+	const repo = await repositoryFixture("fleet-result-exclusions-");
+	cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
+	const db = join(repo.dir, "fleet.sqlite");
+	let store = new FleetStore(db);
+	cleanups.push(async () => store.close());
+	const state = join(repo.dir, "coordinator.json");
+	await writeFile(state, JSON.stringify({ calls: [] }));
+	return finishResultFixture(repo, db, state, store, next => { store = next; },
+		{ unknownVerifier: false, collectResult: false, settled: "completed_unverified", prepareOnly: true });
+}
+
+// Each caller owns cleanup; it must close the *current* store even after reopen.
+async function finishResultFixture(repo: ResultRepo, db: string, state: string,
+	store: FleetStore, replaceStore: (store: FleetStore) => void,
+	{ unknownVerifier, collectResult, settled, prepareOnly = false }: ResultFixtureOptions) {
 	store.putNode({ id: "local", os: process.platform, arch: process.arch,
 		roots: { repo: repo.repo }, workspaceRoot: repo.workspaceRoot,
 		enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true,
 		models: [], operations: [], transport: { command: process.execPath,
 			args: [join(import.meta.dir, "fixtures/coordinator.ts"), state] } });
 	let fleet = new Fleet(store, { localNodeId: "local" });
-	const task = await fleet.start(fleet.submit({ schemaVersion: 1, key: "upgrade", caller: "controlled",
-		repoId: "repo", baseCommit: repo.baseCommit, prompt: "Controlled artifact verification", required: {} }).id);
+	const submitted = fleet.submit({ schemaVersion: 1, key: "upgrade", caller: "controlled",
+		repoId: "repo", baseCommit: repo.baseCommit, prompt: "Controlled artifact verification", required: {} });
+	const task = prepareOnly ? await prepareSettledResultFixture(store, repo, submitted.id) : await fleet.start(submitted.id);
 	const body = { sessionId: task.sessionId!, turnId: task.turnId!, status: settled,
 		terminal: true, evidence: { injected: "not provider settlement proof" } };
 	store.observe(task.id, { ...body, eventId: "controlled-settlement", digest: observationDigest(body) });
@@ -48,8 +76,20 @@ async function fixture(unknownVerifier = false, collectResult = true, settled: "
 	} else if (collectResult) original = await fleet.result(task.id);
 	const counter = join(repo.dir, "verifier-count");
 	const argv = [process.execPath, "--eval", `import {appendFileSync} from 'node:fs';appendFileSync(${JSON.stringify(counter)},'once\\n');console.log('artifact receipt, not CLEAN')`];
-	function reopen() { store.close(); store = new FleetStore(db); fleet = new Fleet(store, { localNodeId: "local" }); }
+	function reopen() { store.close(); store = new FleetStore(db); replaceStore(store); fleet = new Fleet(store, { localNodeId: "local" }); }
 	return { ...repo, db, task, original, argv, counter, reopen, get store() { return store; }, get fleet() { return fleet; } };
+}
+
+// This result-only case needs a real workspace and a bound recorded turn, not a synthetic prompt round trip.
+async function prepareSettledResultFixture(store: FleetStore, repo: ResultRepo, id: string) {
+	const task = store.reserve(id);
+	const identity = await prepareWorkspace({
+		taskId: id, attemptId: task.attemptId!, nodeId: "local", inputDigest: task.inputDigest,
+		repo: repo.repo, baseCommit: repo.baseCommit, workspaceRoot: repo.workspaceRoot,
+	});
+	store.setWorkspace(id, JSON.parse(JSON.stringify(identity)));
+	store.recordSession(id, "result-fixture-session");
+	return store.recordTurn(id, "result-fixture-turn");
 }
 
 test("cached not_run upgrades with explicit once-only artifact verification while collected bytes stay immutable", async () => {
@@ -75,7 +115,7 @@ test("cached not_run upgrades with explicit once-only artifact verification whil
 });
 
 test("excluded deliverables retain passing test evidence without verified task status and bind completeness", async () => {
-	const f = await fixture(false, false);
+	const f = await excludedDeliverablesFixture();
 	const root = (f.task.workspace as any).path;
 	await mkdir(join(root, "deliverable"));
 	expect((await run(["git", "init", join(root, "deliverable")], f.dir)).exit).toBe(0);
