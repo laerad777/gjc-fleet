@@ -28,13 +28,16 @@ test("a backward wall-clock jump is evaluated against the persisted expiry, not 
 });
 
 test("a remote lease does not consult its PID on this host", () => {
+	let pidReads = 0;
 	const remote = {
 		host: holders[1]!.host,
 		expiresAt,
 		get pid(): number {
-			throw new Error("a remote PID has no local meaning");
+			pidReads += 1;
+			return process.pid;
 		},
 	};
 	expect(leaseLive(remote, expiresAt - 1)).toBe(true);
 	expect(leaseLive(remote, expiresAt)).toBe(false);
+	expect(pidReads).toBe(0);
 });
