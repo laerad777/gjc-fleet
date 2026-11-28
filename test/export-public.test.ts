@@ -376,7 +376,7 @@ test("an fs error preparing --out (its parent is a regular file) exits 2 with on
 
 test("docs/public-release.md describes the CI that .github/workflows/ci.yml actually runs", () => {
 	const root = join(import.meta.dir, "..");
-	const ci = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8");
+	const ci = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8").replace(/\r\n/g, "\n");
 	const docs = readFileSync(join(root, "docs", "public-release.md"), "utf8");
 	const section = docs.slice(docs.indexOf("## CI"));
 	const runsGate = /export-public|privacy-scan/.test(ci);
@@ -393,6 +393,26 @@ test("docs/public-release.md describes the CI that .github/workflows/ci.yml actu
 	for (const o of os) expect(section).toContain(`\`${o}\``);
 	const windows = ci.match(/^  windows:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
 	expect(windows).toMatch(/^    runs-on: windows-latest$/m);
+	const focus = ci.match(/^  windows_focus:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
+	const gate = ci.match(/^  gate:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
+	expect(ci).toMatch(/^on:\n  pull_request:\n  push:\n    branches: \[main\]$/m);
+	expect(ci).not.toMatch(/\b(?:self-hosted|gjc-win)\b/);
+	expect(ci).toMatch(/^permissions:\n  contents: read$/m);
+	for (const job of [windows, focus]) {
+		expect(job).toContain("github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'false'");
+		expect(job).toContain("persist-credentials: false");
+	}
+	expect(windows).toMatch(/^    timeout-minutes: 45$/m);
+	expect(windows).toMatch(/^      fail-fast: false$/m);
+	expect(focus).toMatch(/^    runs-on: windows-latest$/m);
+	expect(gate).toMatch(/^    needs: \[changes, static, security, docs, test, windows\]$/m);
+	expect(gate).toContain('test "$WINDOWS" = success');
+	expect(gate).toContain('test "$WINDOWS" = skipped');
+	expect(gate).toContain("always() && github.event_name == 'pull_request'");
+	const push = ci.match(/^  push_test:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
+	expect(push).toContain("github.event_name == 'push'");
+	expect(push).toMatch(/^    runs-on: ubuntu-latest$/m);
+	expect(push).toContain("run: bun test test");
 	expect(section).toContain("`windows-latest`");
 	expect(section).toContain("Every public workflow uses GitHub-hosted runners only.");
 	for (const step of ci.matchAll(/^\s*- run: (.+)$/gm)) if (/^bun|^bunx/.test(step[1]!)) expect(section).toContain(`\`${step[1]!.trim()}\``);
@@ -423,6 +443,29 @@ test("public GitHub Actions jobs only select GitHub-hosted runners", () => {
 			}
 		}
 	}
+});
+
+test("the Windows matrix dispatches ten nonempty shards and covers each test exactly once", () => {
+	const root = join(import.meta.dir, "..");
+	const ci = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8").replace(/\r\n/g, "\n");
+	const windows = ci.match(/^  windows:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
+	const ids = /^        shard: \[([^\]]*)\]$/m.exec(windows)?.[1]?.split(",").map((id) => id.trim()) ?? [];
+	expect(ids).toEqual(Array.from({ length: 10 }, (_, i) => String(i + 1)));
+	expect(windows).toContain('shard ${{ matrix.shard }}/10');
+	expect(windows).toContain('run: bun run scripts/windows-test-shards.ts "${{ matrix.shard }}"');
+	const shim = join(root, "scripts", "windows-test-shards.ts");
+	const paths = ids.flatMap((id) => {
+		const result = Bun.spawnSync([process.execPath, "run", shim, id, "--list"], { cwd: root });
+		expect(result.exitCode).toBe(0);
+		const files = result.stdout.toString().trim().split(/\r?\n/).filter(Boolean);
+		expect(files.length).toBeGreaterThan(0);
+		return files;
+	});
+	const expected = listing(join(root, "test"))
+		.filter((file) => /(?:[._](?:test|spec))\.[cm]?[jt]sx?$/.test(file))
+		.map((file) => `test/${file}`);
+	expect(new Set(paths).size).toBe(paths.length);
+	expect(paths.sort()).toEqual(expected);
 });
 
 test.skipIf(process.platform === "win32")("the staging directory is a private (0700) mkdtemp directory next to --out", () => {

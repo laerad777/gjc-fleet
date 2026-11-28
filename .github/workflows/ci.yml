@@ -196,12 +196,15 @@ jobs:
   # Public PR code runs on GitHub-hosted Windows only, including same-repository PRs.
   # Private runners belong to a separate trusted workflow, never this workflow.
   windows:
-    name: Test (windows-latest)
+    name: Test (windows-latest, shard ${{ matrix.shard }}/10)
     needs: changes
     if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'false' }}
     runs-on: windows-latest
-    # Hosted Windows can exceed the standard test job budget.
-    timeout-minutes: 90
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -211,7 +214,7 @@ jobs:
           bun-version: "1.4.4"
       - run: git --version
       - run: bun install --frozen-lockfile
-      - run: bun test test
+      - run: bun run scripts/windows-test-shards.ts "${{ matrix.shard }}"
 
   windows_focus:
     name: Windows focus (${{ matrix.case }})
