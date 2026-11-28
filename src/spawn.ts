@@ -235,7 +235,17 @@ export function trustedPathValue(context: TrustContext = {}): string {
 			if (error?.code === "EACCES") continue;
 			throw error;
 		}
-		if (!inside(location, untrusted)) kept.push(entry);
+		if (inside(location, untrusted)) continue;
+		if (!WIN) {
+			try {
+				// "/." tests directory search permission, not executable permission on a file entry.
+				accessSync(location.path + "/.", constants.X_OK);
+			} catch (error: any) {
+				if (error?.code === "EACCES") continue;
+				if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+			}
+		}
+		kept.push(entry);
 	}
 	return kept.join(WIN ? ";" : ":");
 }

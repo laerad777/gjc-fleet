@@ -383,22 +383,21 @@ test("resolveProgram finds git after an empty entry, a missing directory and a f
 		if (locked) chmodSync(dirname(locked), 0o700);
 	}
 });
-test.skipIf(!chmodEnforced)("a mode 000 PATH directory stays when its name still resolves", () => {
+test.skipIf(!chmodEnforced)("child PATH omits a directory without search permission but keeps a search-only directory", () => {
 	const locked = dir("mode-000-entry");
+	const searchable = dir("search-only-entry");
+	const missing = join(dir("path-holes"), "missing");
+	const file = join(dir("path-not-dir"), "plain");
+	writeFileSync(file, "", { mode: 0o600 });
 	chmodSync(locked, 0);
-	process.env.PATH = [locked, gitDir].join(DELIM);
-	let named = true;
-	try { realpathSync.native(locked); }
-	catch (error: any) {
-		if (error?.code !== "EACCES") throw error;
-		named = false;
-	}
+	chmodSync(searchable, 0o100);
 	try {
-		const kept = trustedPathValue().split(DELIM);
-		expect(kept.includes(locked)).toBe(named);
+		process.env.PATH = [locked, searchable, missing, file, gitDir].join(DELIM);
+		expect(trustedPathValue()).toBe([searchable, missing, file, gitDir].join(DELIM));
 		expect(resolveProgram("git")).toBe(realGit);
 	} finally {
 		chmodSync(locked, 0o700);
+		chmodSync(searchable, 0o700);
 	}
 });
 test.skipIf(!chmodEnforced)("trustedPathValue drops a PATH entry the process cannot traverse", () => {
