@@ -50,8 +50,16 @@ export abstract class StoreOperations extends StoreResults {
 		});
 	}
 
-	renewResourceReturnNode(nodeId: string, token: string): boolean {
-		return this.transaction("renewResourceReturnNode", undefined, () => this.db.query("UPDATE resource_return_leases SET expires=? WHERE node_id=? AND token=? AND expires>?").run(Date.now() + 120000, nodeId, token, Date.now()).changes === 1);
+	renewResourceReturnNode(nodeId: string, token: string, clock: () => number = Date.now): boolean {
+		return this.transaction("renewResourceReturnNode", undefined, () => {
+			const now = clock();
+			const active = this.db.query("UPDATE resource_return_leases SET expires=? WHERE node_id=? AND token=? AND expires>?").run(now + 120000, nodeId, token, now);
+			if (active.changes === 1) return true;
+			// Retire only this pass's observed-expired token. A later heartbeat cannot
+			// revive it after a clock correction or remove a successor's lease.
+			this.db.query("DELETE FROM resource_return_leases WHERE node_id=? AND token=? AND expires<=?").run(nodeId, token, now);
+			return false;
+		});
 	}
 
 	releaseResourceReturnNode(nodeId: string, token: string): void {
