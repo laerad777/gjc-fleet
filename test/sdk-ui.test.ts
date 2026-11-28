@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { ApprovalSessionContext, TaskApprovalChannel } from "../src/approval";
 import {
 	SdkUiApprovalBackend,
@@ -307,6 +307,28 @@ describe("sdk-ui-waiter-v1 controlled public Router injection", () => {
 			expect(discovery.questions[0]?.workflow.toolCallId).toBe("source-ask");
 		} finally { await channel.close(); }
 	});
+
+	for (const [bound, maxDurationMs, elapsed] of [["lease expiry", 120_000, 60_000], ["local deadline", 30_000, 30_000]] as const) {
+		test(`answer preflight retires the channel at its ${bound}`, async () => {
+			const start = Date.now();
+			const clock = spyOn(Date, "now").mockReturnValue(start);
+			let channel: TaskApprovalChannel | undefined;
+			try {
+				const f = fixture(undefined, maxDurationMs);
+				channel = await attach(f);
+				const q = await pending(channel, f.router);
+				clock.mockReturnValue(start + elapsed);
+				const current = channel;
+				expect(() => current.validateAnswer(q, response)).toThrow("Original UI channel is incomplete.");
+				// Check cleanup before discover() or close() can trigger it. No answer is sent.
+				expect(f.router.frames).toEqual([{ type: "lease_release", connectionId: "connection", leaseId: "lease" }]);
+				await channel.close();
+				expect(f.router.stopped).toBe(1);
+			} finally {
+				try { await channel?.close(); } finally { clock.mockRestore(); }
+			}
+		});
+	}
 
 	test("finite local deadline releases only the retained lease and stops its Router", async () => {
 		const f = fixture(undefined, 100), channel = await attach(f);
