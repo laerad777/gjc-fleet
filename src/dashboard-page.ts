@@ -319,8 +319,7 @@ svg#links{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #sheet.on{pointer-events:auto;opacity:1}
 .x{position:absolute;top:30px;right:40px;width:44px;height:44px;border-radius:50%;border:1px solid var(--line);background:#fff;cursor:pointer;display:grid;place-items:center;z-index:5;transition:transform .3s}
 .x:hover{transform:rotate(90deg)}
-.dwrap{position:relative;height:100%;max-width:1160px;margin:0 auto;padding:64px 56px;display:grid;grid-template-columns:340px 1fr;gap:64px;opacity:0;transform:translateY(24px);transition:opacity .9s .45s cubic-bezier(.16,1,.3,1),transform .9s .45s cubic-bezier(.16,1,.3,1)}
-#sheet.on .dwrap{opacity:1;transform:none}
+.dwrap{position:relative;height:100%;max-width:1160px;margin:0 auto;padding:64px 56px;display:grid;grid-template-columns:340px 1fr;gap:64px}
 #hubw{display:block;overflow-y:auto}
 #sheet[data-mode="hub"] #dw,#sheet[data-mode="node"] #hubw{display:none}
 .big{position:relative;width:230px;height:230px;margin:10px 0 30px}
@@ -550,7 +549,7 @@ header .hd{align-self:stretch}
 .grab{display:grid;place-items:center;height:44px;cursor:grab;touch-action:none;position:relative;z-index:4}
 .grab i{display:block;width:42px;height:4px;border-radius:2px;background:#d3d6ec}
 #veil.on.peek{background:rgba(236,237,252,.22)}
-.dwrap{display:block;overflow-y:auto;padding:34px 22px calc(var(--sheet-pad-b) + env(safe-area-inset-bottom));transition:opacity .7s .25s,transform .7s .25s;overscroll-behavior-y:none}
+.dwrap{display:block;overflow-y:auto;padding:34px 22px calc(var(--sheet-pad-b) + env(safe-area-inset-bottom));overscroll-behavior-y:none}
 #sheet[data-mode="hub"] .dwrap{padding-top:68px}
 .x{top:16px;right:16px;width:var(--hit-min);height:var(--hit-min)}
 .dl{display:grid;grid-template-columns:116px 1fr;column-gap:12px;align-items:center}
