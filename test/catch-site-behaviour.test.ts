@@ -78,7 +78,7 @@ let root = "";
 let seq = 0;
 let taskSeq = 0;
 type Fx = ReturnType<typeof fixture>;
-function fixture(o: { defer?: boolean } = {}) {
+function fixture(o: { defer?: boolean; deferNodeRegistration?: boolean } = {}) {
 	const dir = join(root, String(++seq));
 	mkdirSync(join(dir, "work"), { recursive: true });
 	const planPath = join(dir, "sdk-plan.json");
@@ -92,9 +92,10 @@ function fixture(o: { defer?: boolean } = {}) {
 		sdkTransport: { command: process.execPath, args: [SDK, planPath, logPath] },
 	} as NodeConfig;
 	const store: any = new FleetStore(join(dir, "fleet.sqlite"), 8, o.defer ? { deferTerminalRelease: true } : {});
-	store.putNode(node);
+	const registerNode = () => store.putNode(node);
+	if (!o.deferNodeRegistration) registerNode();
 	const f = {
-		dir, store, wsPath, planPath, logPath, now: T0,
+		dir, store, wsPath, planPath, logPath, registerNode, now: T0,
 		ephemeral: false,
 		turn: running() as any,
 		questions: { ok: true, reconciliation: { complete: true }, questions: [] } as any,
@@ -277,10 +278,58 @@ function port(f: Fx, mode: { close?: CloseMode; session?: Session; answered?: bo
 const returnPass = (f: Fx, ids: string[], mode: Parameters<typeof port>[1] = {}) => rr.returnResources(f.store, ids, { connect: port(f, mode).connect, paceMs: 0 });
 
 // ---- scenarios ------------------------------------------------------------------------------------------
+// Only the measured sweep cases use batching. The diagnostic-table cases still
+// commit each operation, and every injected fault gets a fresh database.
+const batchedSweepScenarios = new Set([
+	"cancel/active", "return/exhausted", "return/hang_then_again",
+	"return/pair/answered/legacy", "return/pair/answered/suspect", "return/pair/answered/unknown", "return/pair/answered/listed_stale",
+	"return/pair/thrown/legacy", "return/pair/thrown/suspect", "return/pair/thrown/unknown", "return/pair/thrown/listed_stale",
+]);
+
+/** Batch only fixture writes on this connection; every real store transaction keeps a SQLite savepoint. */
+async function batchFixtureWrites<T>(f: Fx, body: () => T | Promise<T>): Promise<T> {
+	const db = f.store.db as Database;
+	const originalExec = db.exec;
+	const exec = originalExec.bind(db);
+	let active = false;
+	let boundaryFailure: unknown;
+	exec("BEGIN IMMEDIATE");
+	try {
+		db.exec = (sql, ...params) => {
+			if (sql !== "BEGIN IMMEDIATE" && sql !== "COMMIT" && sql !== "ROLLBACK") return exec(sql, ...params);
+			try {
+				if (sql === "BEGIN IMMEDIATE") {
+					if (active) throw new Error("fixture store transaction already open");
+					const res = exec("SAVEPOINT catch_site_operation");
+					active = true;
+					return res;
+				}
+				if (!active) throw new Error("fixture store transaction not open");
+				if (sql === "ROLLBACK") exec("ROLLBACK TO SAVEPOINT catch_site_operation");
+				const res = exec("RELEASE SAVEPOINT catch_site_operation");
+				active = false;
+				return res;
+			} catch (error) {
+				boundaryFailure = error;
+				throw error;
+			}
+		};
+		const out = await body();
+		// Expected target faults may be caught by the harness, but adapter failures must fail the test.
+		if (boundaryFailure) throw boundaryFailure;
+		if (active) throw new Error("fixture store transaction left open");
+		exec("COMMIT");
+		return out;
+	} finally {
+		db.exec = originalExec;
+		if (db.inTransaction) exec("ROLLBACK");
+	}
+}
+
 type Target = () => Promise<unknown>;
 type Built = { f: Fx; ids: string[]; target: Target; repeat?: Target };
-async function started(fleet: any, approval = false) {
-	const t = await fleet.start(fleet.submit(taskInput(approval)).id);
+async function started(fleet: any, approval = false, submittedId?: string) {
+	const t = await fleet.start(submittedId ?? fleet.submit(taskInput(approval)).id);
 	if (t.phase !== "active") throw new Error("setup start: " + t.phase + " " + t.reason);
 	return t;
 }
@@ -294,7 +343,7 @@ async function receiptlessSettled(f: Fx, fleet: any) {
 	if (!first.task.held) throw new Error("setup: first receipt-less poll settled early");
 	return t;
 }
-const scenarios: Record<string, () => Promise<Built>> = {
+const scenarios: Record<string, (batch?: boolean) => Promise<Built>> = {
 	"start/plain": async () => {
 		const f = fixture(); const fleet = wireFleet(f); const t = fleet.submit(taskInput());
 		return { f, ids: [t.id], target: () => fleet.start(t.id) };
@@ -388,8 +437,15 @@ const scenarios: Record<string, () => Promise<Built>> = {
 		const q = f.question;
 		return { f, ids: [t.id], target: () => fleet.answer(t.id, { contract: "sdk-ui-waiter-v1", sessionId: SESSION, expectedTurnId: TURN, questionId: q.questionId, answerBinding: q.answerBinding, answer: { decision: "Approve" } }).catch((e: unknown) => e) };
 	},
-	"cancel/active": async () => {
-		const f = fixture(); f.ephemeral = true; const fleet = wireFleet(f); const t = await started(fleet);
+	"cancel/active": async (batch) => {
+		const f = fixture({ deferNodeRegistration: batch }); f.ephemeral = true; const fleet = wireFleet(f);
+		// This scenario invokes a real scripted SDK child. Only batch the synchronous seed
+		// and commit it before Fleet.start; leave start, cancel and retry commits unchanged.
+		const id = batch ? await batchFixtureWrites(f, () => {
+			f.registerNode();
+			return fleet.submit(taskInput()).id;
+		}) : undefined;
+		const t = await started(fleet, false, id);
 		return { f, ids: [t.id], target: () => fleet.cancel(t.id), repeat: () => fleet.cancel(t.id) };
 	},
 	/** A cancel whose abort reply was lost (set up by a real cancel); the target is the repeated cancel. */
@@ -442,14 +498,20 @@ const scenarios: Record<string, () => Promise<Built>> = {
 		const f = fixture({ defer: true }); const t = settledTask(f);
 		return { f, ids: [t.id], target: () => returnPass(f, [t.id], { listing: { type: "broker_response", ok: false } }) };
 	},
-	"return/hang_then_again": async () => {
-		const f = fixture({ defer: true }); const t = settledTask(f);
+	"return/hang_then_again": async (batch) => {
+		const f = fixture({ defer: true });
+		const t = batch ? await batchFixtureWrites(f, () => settledTask(f)) : settledTask(f);
 		return { f, ids: [t.id], target: () => returnPass(f, [t.id], { close: "hang" }), repeat: () => returnPass(f, [t.id]) };
 	},
-	"return/exhausted": async () => {
-		const f = fixture({ defer: true }); const t = settledTask(f);
-		for (let n = 0; n < 5; n++) await returnPass(f, [t.id], { close: "busy" });
-		if (!f.store.getOperation(t.id, "resource-return-close:5")) throw new Error("setup exhausted");
+	"return/exhausted": async (batch) => {
+		const f = fixture({ defer: true });
+		const seed = async () => {
+			const t = settledTask(f);
+			for (let n = 0; n < 5; n++) await returnPass(f, [t.id], { close: "busy" });
+			if (!f.store.getOperation(t.id, "resource-return-close:5")) throw new Error("setup exhausted");
+			return t;
+		};
+		const t = await (batch ? batchFixtureWrites(f, seed) : seed());
 		return { f, ids: [t.id], target: () => returnPass(f, [t.id], { close: "busy" }) };
 	},
 	/** Another controller claims the same close between this pass's check and its claim. */
@@ -485,8 +547,10 @@ for (const kind of ["prepare", "create", "approval-attach", "prompt"] as const)
 	};
 for (const answered of [false, true])
 	for (const close of ["legacy", "suspect", "unknown", "listed_stale"] as const)
-		scenarios[`return/pair/${answered ? "answered" : "thrown"}/${close}`] = async () => {
-			const f = fixture({ defer: true }); const t = settledTask(f); const t2 = settledTask(f, "S2");
+		scenarios[`return/pair/${answered ? "answered" : "thrown"}/${close}`] = async (batch) => {
+			const f = fixture({ defer: true });
+			const seed = () => [settledTask(f), settledTask(f, "S2")] as const;
+			const [t, t2] = batch ? await batchFixtureWrites(f, seed) : seed();
 			return { f, ids: [t.id, t2.id], target: () => returnPass(f, [t.id, t2.id], { close, answered }) };
 		};
 
@@ -507,9 +571,9 @@ function persisted(f: Fx, after: number): { sequence: number; kind: string; data
 	}
 }
 let guard: DiagnosticGuard;
-async function runCase(scenario: string, options: { fault?: string; error?: ErrorKind; before?: (f: Fx) => void; repeat?: boolean } = {}): Promise<Outcome> {
+async function runCase(scenario: string, options: { fault?: string; error?: ErrorKind; before?: (f: Fx) => void; repeat?: boolean; batch?: boolean } = {}): Promise<Outcome> {
 	armed = false; plan = null; counts = new Map(); hit = false;
-	const built = await scenarios[scenario]!();
+	const built = await scenarios[scenario]!(options.batch);
 	const { f } = built;
 	try {
 		wrapStore(f);
@@ -523,8 +587,17 @@ async function runCase(scenario: string, options: { fault?: string; error?: Erro
 		if (seam && !seam.startsWith("sdk.")) plan = { seam, n: Number(nth), error: makeError[options.error ?? (seam.startsWith("store.") ? "store" : "transport")] };
 		armed = true;
 		// Outcomes and exceptions are pinned by the existing behaviour tests; here only the persisted conversions count.
-		await built.target().catch(() => undefined);
-		if (options.repeat && built.repeat) await built.repeat().catch(() => undefined);
+		// Close the outer transaction before reopening audit on a separate connection.
+		// A repeated call gets its own commit, so it still sees the prior durable outcome.
+		const invoke = (target: Target) => target().catch(() => undefined);
+		const batchTarget = options.batch && scenario !== "cancel/active";
+		if (batchTarget) await batchFixtureWrites(f, () => invoke(built.target));
+		else await invoke(built.target);
+		if (options.repeat && built.repeat) {
+			const repeat = built.repeat;
+			if (batchTarget) await batchFixtureWrites(f, () => invoke(repeat));
+			else await invoke(repeat);
+		}
 		armed = false;
 		const sdkLog = readFileSync(f.logPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { op: string; call: number });
 		const sdkHit = seam?.startsWith("sdk.") ? sdkLog.some((entry) => entry.op === seam.slice(4) && entry.call === f.sdkFaults[seam.slice(4)]) : false;
@@ -731,7 +804,8 @@ function faultKinds(seam: string): (ErrorKind | undefined)[] {
 describe("sweep: every seam call of every scenario faulted under the completeness guard", () => {
 	for (const scenario of Object.keys(scenarios))
 		test(scenario, async () => {
-			const probe = await runCase(scenario, { repeat: true });
+			const batch = batchedSweepScenarios.has(scenario);
+			const probe = await runCase(scenario, { repeat: true, batch });
 			const violations = probe.violations.map((v) => "probe: " + v);
 			const unlisted: string[] = [];
 			const unclassified = [...probe.unclassified];
@@ -739,7 +813,7 @@ describe("sweep: every seam call of every scenario faulted under the completenes
 			for (const [seam, total] of Object.entries(probe.seams))
 				for (let n = 1; n <= total; n++)
 					for (const error of faultKinds(seam)) {
-						const out = await runCase(scenario, { fault: `${seam}#${n}`, error, repeat: true });
+						const out = await runCase(scenario, { fault: `${seam}#${n}`, error, repeat: true, batch });
 						runs++;
 						violations.push(...out.violations.map((v) => `${seam}#${n} ${error ?? ""}: ${v}`));
 						unclassified.push(...out.unclassified.map((v) => `${seam}#${n} ${error ?? ""}: ${v}`));
