@@ -525,12 +525,29 @@ export abstract class StoreOperations extends StoreResults {
 	}
 
 	/** Atomically take or renew the owner lease of an unreceipted operator-run claim. A lease held by another
-	 * owner is replaced only when `replaceable` says it is no longer live. This never claims or dispatches. */
+	 * owner is replaced only when `replaceable` says it is no longer live. If this owner is already expired,
+	 * the call clears its old lease and returns false. A later explicit acquisition competes for the vacancy;
+	 * it is not a continuation of the old lease. This never claims or dispatches. */
 	leaseOperatorRun(
 		taskId: string,
 		operationId: string,
 		lease: OperationLease,
 		replaceable: (held: OperationLease) => boolean,
+	): boolean {
+		return this.writeOperatorRunLease(taskId, operationId, lease, replaceable, Date.now);
+	}
+
+	/** A heartbeat never acquires a vacant lease and never changes the holder. */
+	renewOperatorRun(taskId: string, operationId: string, lease: OperationLease, clock: () => number = Date.now): boolean {
+		return this.writeOperatorRunLease(taskId, operationId, lease, undefined, clock);
+	}
+
+	private writeOperatorRunLease(
+		taskId: string,
+		operationId: string,
+		lease: OperationLease,
+		replaceable: ((held: OperationLease) => boolean) | undefined,
+		clock: () => number,
 	): boolean {
 		return this.transaction("leaseOperatorRun", taskId, () => {
 			text(lease.owner);
@@ -539,10 +556,17 @@ export abstract class StoreOperations extends StoreResults {
 			const { task, intent } = this.operatorRun(taskId, operationId);
 			if (intent.receipt !== undefined || task.phase === "archived") return false;
 			const held = intent.lease;
-			if (held && held.owner !== lease.owner && !replaceable(held)) return false;
-			intent.lease = { owner: lease.owner, pid: lease.pid, host: lease.host, expiresAt: lease.expiresAt };
+			if (held?.owner !== lease.owner && (!replaceable || (held && !replaceable(held)))) return false;
+			// A writer that sees its own lease expired retires it transactionally.
+			// Only a new acquisition, never a delayed heartbeat, can fill the vacancy.
+			const now = clock();
+			const expired = held?.owner === lease.owner && held.expiresAt <= now;
+			if (!expired && !replaceable && lease.expiresAt <= now) return false;
+			if (expired) delete intent.lease;
+			else intent.lease = { owner: lease.owner, pid: lease.pid, host: lease.host, expiresAt: lease.expiresAt };
 			this.db.query("UPDATE operations SET data=? WHERE task_id=? AND attempt_id=? AND kind='operator-run' AND id=?")
 				.run(canonicalJson(intent as unknown as Json), taskId, task.attemptId!, operationId);
+			if (expired) return false;
 			if (held?.owner !== lease.owner)
 				this.audit("operator_run_lease", { operationId, owner: lease.owner, pid: lease.pid, ...(held ? { replacedOwner: held.owner } : {}) }, taskId);
 			return true;
