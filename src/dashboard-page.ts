@@ -579,7 +579,6 @@ header .lease{margin-top:5px;padding:6px 8px}
 #world.gr .nm b{font-size:13px;max-width:var(--gr-name-w);overflow:hidden;text-overflow:ellipsis}
 #world.gr .nm span{display:none}
 #world.gr .nchips{margin-top:var(--sp-1);gap:var(--sp-1)}
-#world.gr .nchip.dn~.nchip.rk,#world.gr .nchip.dg~.nchip.rk{display:none}
 #world.gr .nchip{font-size:9px;letter-spacing:.06em;padding:3px 8px}
 #world.gr .bl{transform:scale(.78);transform-origin:100% 0}
 /* Keep the badge's right edge fixed even when the count gets wider. */
