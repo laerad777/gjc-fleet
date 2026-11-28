@@ -240,6 +240,7 @@ svg#links{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .nchip.dn u{width:6px;height:6px;border-radius:50%;background:var(--rose);text-decoration:none}
 .nchip.dg,.nchip.rk{color:#8a5206;background:rgba(240,165,42,.13);box-shadow:0 0 0 1px rgba(240,165,42,.4) inset}
 .nchip.pz{color:var(--sub);background:rgba(91,91,240,.07);box-shadow:0 0 0 1px var(--line-hi) inset}
+.nchip.summary-unknown{display:none}
 .nchip.pz u{width:6px;height:6px;border-radius:50%;box-shadow:0 0 0 1.2px currentColor inset;text-decoration:none}
 .fail .orb{box-shadow:0 0 0 1.5px rgba(239,74,91,.5) inset}
 .fail .orb svg.ic{stroke:var(--bad)}
@@ -610,6 +611,7 @@ header .lease{margin-top:5px;padding:6px 8px}
 #fbar .fchip[data-f=assigned]::before{content:"Asgd"}
 #fbar .fchip[data-f=darwin],#fbar .fchip[data-f=win32],#fbar .fchip[data-f=linux]{display:none}
 .sum .states{display:none}
+.nchip.summary-unknown{display:inline-flex}
 #fbar .fchip[data-f=__clear]::before{content:"Clear"}
 }
 @media(max-width:350px){.sum div{grid-template-rows:2.5em auto}.sum{column-gap:8px}}
@@ -1196,11 +1198,13 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 	};
 	function chipsHtml(v){
 		var o='',s=v.status;
-		/* Names and counts stay text; reasons move to the tip. The plurality chip drops
-		   (header states line has it). Down and at-risk never drop. */
+		/* The unknown plurality chip is shown by CSS only when the header states line
+		   is hidden, so resizing does not need a state refresh. Down and at-risk never drop. */
 		if(s.level==='down')o+='<i class="nchip dn" data-testid="node-badge"><u></u>Down</i>';
 		else if(s.level==='degraded')o+='<i class="nchip dg" data-testid="node-badge">'+WARN_ICON+'Degraded</i>';
-		else if(s.level==='unknown'&&V.uni!=='unknown')o+='<i class="nchip pz">'+(MOB?'Unknown':'Health unknown')+'</i>';
+		else if(s.level==='unknown')o+=V.uni==='unknown'
+			?'<i class="nchip pz summary-unknown">Unknown</i>'
+			:'<i class="nchip pz">'+(MOB?'Unknown':'Health unknown')+'</i>';
 		if(v.raw.enabled===false)o+='<i class="nchip pz" data-testid="node-badge">Paused</i>';
 		else if(v.raw.draining===true)o+='<i class="nchip pz" data-testid="node-badge">Draining</i>';
 		if(v.risk.count)o+='<i class="nchip rk">'+EYE_ICON+v.risk.count+' at risk</i>';
