@@ -78,7 +78,7 @@ export interface TaskApprovalChannel {
 	/** Associates the already accepted original Coordinator turn, not a native UI field. */
 	bindTurn(turnId: string): void;
 	discover(): Promise<ApprovalDiscovery>;
-	/** Pure validation before the durable answer claim. */
+	/** Does not claim or send an answer. Observing expiry may start cleanup of the retained channel. */
 	validateAnswer(question: NativeWorkflowQuestion, answer: Json): void;
 	/** One send using the original native request/connection/lease capability. No retry. */
 	answer(question: NativeWorkflowQuestion, answer: Json, operationKey: string): Promise<ApprovalAnswerDispatch>;

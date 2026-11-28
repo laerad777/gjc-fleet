@@ -217,13 +217,17 @@ class SdkUiChannel implements TaskApprovalChannel {
 			a.connectionId === i.connectionId && a.authorityId === i.authorityId;
 	}
 	#eligible(): boolean {
-		if (!this.#closed && !this.#reason && (!this.#current() || !this.#confirmed ||
-			Date.now() >= this.#expiresAt || Date.now() >= this.#deadline)) this.#block("original_lease_unavailable");
-		return this.#usable();
+		const usable = this.#usable();
+		if (!usable && !this.#closed && !this.#reason) this.#block("original_lease_unavailable");
+		return usable;
 	}
 	#usable(): boolean {
-		return !this.#closed && !this.#reason && this.#confirmed && this.#current() &&
-			Date.now() < this.#expiresAt && Date.now() < this.#deadline;
+		if (this.#closed || this.#reason || !this.#confirmed || !this.#current()) return false;
+		const now = Date.now();
+		if (now < this.#expiresAt && now < this.#deadline) return true;
+		// Observed expiry is terminal even when answer validation is the first observer.
+		this.#block("original_lease_unavailable");
+		return false;
 	}
 	#block(code: string, error?: unknown): void {
 		this.#reason ??= code;
