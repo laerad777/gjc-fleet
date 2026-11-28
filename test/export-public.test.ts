@@ -388,12 +388,41 @@ test("docs/public-release.md describes the CI that .github/workflows/ci.yml actu
 	const bun = /bun-version:\s*"?([0-9.]+)"?/.exec(ci)?.[1];
 	expect(bun).toBeDefined();
 	expect(section).toContain(`Bun ${bun}`);
+	expect(section).toContain("both pull requests and pushes to `main`");
 	const os = /os:\s*\[([^\]]*)\]/.exec(ci)![1]!.split(",").map((o) => o.trim());
 	for (const o of os) expect(section).toContain(`\`${o}\``);
 	const windows = ci.match(/^  windows:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
 	expect(windows).toMatch(/^    runs-on: windows-latest$/m);
 	expect(section).toContain("`windows-latest`");
+	expect(section).toContain("Every public workflow uses GitHub-hosted runners only.");
 	for (const step of ci.matchAll(/^\s*- run: (.+)$/gm)) if (/^bun|^bunx/.test(step[1]!)) expect(section).toContain(`\`${step[1]!.trim()}\``);
+});
+
+test("public GitHub Actions jobs only select GitHub-hosted runners", () => {
+	const workflows = join(import.meta.dir, "..", ".github", "workflows");
+	const publicFiles = readdirSync(workflows).filter((file) => /\.ya?ml$/i.test(file));
+	expect(publicFiles).toContain("ci.yml");
+	const hosted = ["ubuntu-latest", "macos-latest", "windows-latest"];
+	type Job = { "runs-on"?: unknown; strategy?: { matrix?: { os?: unknown; include?: unknown } } };
+	for (const file of publicFiles) {
+		const source = readFileSync(join(workflows, file), "utf8");
+		const { jobs } = Bun.YAML.parse(source) as { jobs: Record<string, Job> };
+		expect(Object.keys(jobs).length).toBeGreaterThan(0);
+		for (const [name, job] of Object.entries(jobs)) {
+			const runner = job["runs-on"];
+			if (file === "ci.yml" && name === "test") {
+				expect(runner).toBe("${{ matrix.os }}");
+				expect(job.strategy?.matrix?.os).toEqual(["ubuntu-latest", "macos-latest"]);
+				expect(job.strategy?.matrix?.include).toBeUndefined();
+			} else if (file === "ci.yml" && (name === "windows" || name === "windows_focus")) {
+				expect(runner).toBe("windows-latest");
+			} else {
+				if (typeof runner !== "string" || !hosted.includes(runner)) {
+					throw new Error(`${file}: ${name} must use an allowlisted GitHub-hosted runner`);
+				}
+			}
+		}
+	}
 });
 
 test.skipIf(process.platform === "win32")("the staging directory is a private (0700) mkdtemp directory next to --out", () => {

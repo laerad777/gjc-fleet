@@ -74,7 +74,13 @@ bun scripts/export-public.ts --out PATH [--repo PATH] [--exclude FILE] [--deny-l
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pull requests only, with read-only `contents` permission, Bun 1.4.4 and no secrets. It uses no self-hosted runner, and every action is pinned to a full commit SHA. A newer push to the same pull request cancels the older run.
+`.github/workflows/ci.yml` runs on both pull requests and pushes to `main`, with read-only `contents` permission, Bun 1.4.4 and no secrets. Every action is pinned to a full commit SHA. New runs cancel older runs for the same pull request or push ref.
+
+Every public workflow uses GitHub-hosted runners only. The full Windows suite and all Windows focus jobs use `windows-latest` for both same-repository and fork pull requests. A same-repository branch does not make PR-controlled code trusted.
+
+Private Windows CI, if operated, must use a separate private workflow and runner group inaccessible to the public repository. Start each job in a clean, isolated environment and run only an explicitly approved, immutable revision from a protected source; never check out or execute a public PR head, artifact, or script on those runners. Do not expose credentials, production services, or private-network access to that execution environment. No private runner route is configured here.
+
+A push to `main` runs `static` and the full Ubuntu suite (`push_test`) in parallel; pull-request classification and the PR gate run only on pull requests.
 
 Jobs:
 
@@ -83,7 +89,7 @@ Jobs:
 - `security` runs on `ubuntu-latest`: `bun scripts/privacy-scan.ts`, `bun run license:check`, then a secret scan of the pull request commits that never prints what it finds.
 - On docs-only changes, `docs` runs `bun test test/export-public.test.ts` to check release documentation and its workflow contract.
 - Otherwise, `test` runs on `ubuntu-latest` and `macos-latest`, and the separate `windows` job runs on `windows-latest`. Each runs `git --version`, `bun install --frozen-lockfile`, and `bun test test`.
-- Separate Windows focus jobs run VHDX cleanup, restart observation, and daemon performance checks in parallel. They report targeted results early; the full Windows suite remains required by the gate.
+- Separate Windows focus jobs run VHDX cleanup, restart observation, and daemon performance checks in parallel on `windows-latest`. They report targeted results early; the full Windows suite remains required by the gate.
 - `PR gate` always requires `changes`, `static`, and `security` to pass. For docs-only changes, it requires `docs` to pass and both `test` and `windows` to be skipped. Otherwise, it requires `docs` to be skipped and all three hosted OS suites to pass, including Windows.
 
 The hosted Windows suite does not replace the native acceptance run. The 11 tests in `test/windows-native.test.ts` need a real NTFS fixture directory (`FLEET_NATIVE_TEST_ROOT`) and are skipped in CI; run them by hand on an isolated, single-use Windows x64 machine.
