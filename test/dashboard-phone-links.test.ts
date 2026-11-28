@@ -18,6 +18,7 @@ function node(id: string): NodeConfig {
 
 type El = {
 	className: string;
+	innerHTML: string;
 	getAttribute(key: string): string | null;
 	style: { top: string; left: string };
 	children: El[];
@@ -50,6 +51,47 @@ test("phone grid links run on a trunk, bus and gutter and do not cross a node", 
 			expect(lane).not.toBeNull();
 			expect(Number(lane![1])).toBeLessThan(item.x);
 		}
+	} finally {
+		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test.each([6, 7])("phone grid with %i nodes clears an active badge in the row above", async (count) => {
+	const dir = mkdtempSync(join(tmpdir(), "fleet-dashboard-links-badge-"));
+	const store = new FleetStore(join(dir, "fleet.db"));
+	try {
+		for (let i = 0; i < count; i++) store.putNode(node("n" + i));
+		const state = getDashboardState(store);
+		state.nodes.find((n) => n.id === "n0")!.currentLoad = 1;
+		const els = await renderDashboardFixture(state, { width: 390, height: 800 });
+		const world = els.get("world") as El;
+		const badgeNode = world.children.find((el) => el.getAttribute("data-id") === "n0")!;
+		expect(badgeNode.innerHTML).toContain('class="bl run" data-testid="balloon" aria-label="1 assignments marked active"');
+
+		// Check a real crossing candidate, not merely that its lane is left of the target.
+		const badgeX = parseFloat(badgeNode.style.left);
+		const badgeY = parseFloat(badgeNode.style.top);
+		const placed = Array.from({ length: count }, (_, i) => {
+			const el = world.children.find((child) => child.getAttribute("data-id") === "n" + i)!;
+			return { i, x: parseFloat(el.style.left), y: parseFloat(el.style.top) };
+		});
+		const followingRow = placed.filter((item) => item.y > badgeY).sort((a, b) => a.y - b.y || a.x - b.x);
+		const lowerNeighbor = followingRow.find((item) => item.y === followingRow[0]?.y && item.x > badgeX);
+		expect(lowerNeighbor).toBeDefined();
+		const path = linkPath(els as Map<string, El>, lowerNeighbor!.i);
+		const gutter = / V([\d.-]+) H([\d.-]+) V([\d.-]+) H/.exec(path);
+		expect(gutter).not.toBeNull();
+
+		// At 390px this fixture renders a 76px card. The active badge reaches
+		// 4.5% past its right rim, and the widest link paints 1.4px on each side.
+		const cardHalf = 38;
+		const halfStroke = 1.4;
+		const badgeRight = badgeX + cardHalf + 76 * 0.045;
+		expect(Number(gutter![1])).toBeLessThan(badgeY - cardHalf);
+		expect(Number(gutter![3])).toBeGreaterThan(badgeY + cardHalf);
+		expect(Number(gutter![2]) - halfStroke).toBeGreaterThan(badgeRight);
+		expect(Number(gutter![2]) + halfStroke).toBeLessThan(lowerNeighbor!.x - cardHalf);
 	} finally {
 		store.close();
 		rmSync(dir, { recursive: true, force: true });

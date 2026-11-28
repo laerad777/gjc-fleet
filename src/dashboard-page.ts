@@ -599,13 +599,16 @@ header .lease{margin-top:5px;padding:6px 8px}
 /* ---- phone grid map: hub on top, node cards in a measured grid below ---- */
 /* Design tokens for the grid component; JS reads the geometry tokens, so spacing lives here only. */
 @media(max-width:700px){
-#world.gr{--gr-orb:76px;--gr-gap:10px;--gr-name-w:116px;--gr-hub-gap:6px;--gr-queue-h:34px}
+#world.gr{--gr-orb:76px;--gr-gap:10px;--gr-name-w:116px;--gr-hub-gap:6px;--gr-queue-h:34px;--gr-run-overhang:4.5%}
 #world.gr .nm{top:calc(100% + 2px)}
 #world.gr .nm b{font-size:13px;max-width:var(--gr-name-w);overflow:hidden;text-overflow:ellipsis}
 #world.gr .nm span{display:none}
 #world.gr .nchips{margin-top:4px;gap:4px}
 #world.gr .nchip{font-size:9px;letter-spacing:.06em;padding:3px 8px}
 #world.gr .bl{transform:scale(.78);transform-origin:100% 0}
+/* Keep the badge's right edge fixed even when the count gets wider. */
+#world.gr .bl.run{right:calc(0% - var(--gr-run-overhang))}
+#world.gr.sc .bl.run{transform:scale(var(--bs,1)) translateY(-50%)}
 #world.gr .bl.bad,#world.gr .bl.wait{display:none}
 #world.gr .bl.run.zero{display:none}
 #world.gr .q{display:none}
@@ -1349,7 +1352,8 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 	/* Phone grid: trunk to a bus, then a gutter lane left of the node column, so no link crosses another node. */
 	function gridLinkD(i){
 		var p=pos[V.units[i].id],h=HUBP,g=GRL,row=Math.floor(i/g.cols);
-		var laneX=r1(g.gx+(i%g.cols)*g.cellW-g.gap/2),y0=r1(h.y+52*HS);
+		/* Center the lane in the free space between the preceding card's badge and this card. */
+		var laneX=r1(g.gx+(i%g.cols)*g.cellW+g.runOverhang/2),y0=r1(h.y+52*HS);
 		if(row===0)return 'M'+r1(h.x)+' '+y0+' V'+r1(g.busY)+' H'+r1(p.x)+' V'+r1(p.y-NS/2);
 		return 'M'+r1(h.x)+' '+y0+' V'+r1(g.busY)+' H'+laneX+' V'+r1(p.y)+' H'+r1(p.x-NS/2);
 	}
@@ -1673,7 +1677,8 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		stage.style.setProperty('--n',NS0+'px');stage.style.setProperty('--hs',HS);
 		stage.style.setProperty('--nf','13px');stage.style.setProperty('--nf2','9.5px');
 		stage.style.setProperty('--bs','.78');stage.style.setProperty('--lw',grTok('--gr-name-w',116)+'px');
-		var gap=grTok('--gr-gap',10);
+		var runOverhang=NS0*grTok('--gr-run-overhang',4.5)/100,hot=grTok('--lk-w-hot',2.8);
+		var gap=Math.max(grTok('--gr-gap',10),runOverhang+2*hot);
 		var nameW=0,labelH=0;
 		V.units.forEach(function(v){var nm=NEL[v.id].querySelector('.nm');if(!nm)return;
 			var b=nm.querySelector('b');if(b)nameW=Math.max(nameW,Math.min(b.offsetWidth,grTok('--gr-name-w',116)));
@@ -1685,7 +1690,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		var gy=hy+hb/2+(V.queue.length?grTok('--gr-queue-h',34):grTok('--gr-hub-gap',6)+8);
 		var trunkY=hy+52*HS,busY=(trunkY+gy)/2;
 		if(V.queue.length){
-			var pillTop=hy+HUBBOX/2*HS+6,hot=grTok('--lk-w-hot',2.8);
+			var pillTop=hy+HUBBOX/2*HS+6;
 			var pillBox=grTok('--ql-border',1)*2+grTok('--ql-pad-y',8)*2+grTok('--ql-line',14);
 			busY=pillTop+pillBox+hot;
 			gy=Math.max(gy,busY+hot);
@@ -1696,7 +1701,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 			var el=NEL[v.id];el.style.left=x+'px';el.style.top=y+'px';
 		});
 		var rows=Math.ceil(N/cols);
-		GRL={gx:gx,cellW:cellW,cols:cols,gap:gap,busY:busY};
+		GRL={gx:gx,cellW:cellW,cols:cols,runOverhang:runOverhang,busY:busY};
 		CB={x0:gx-12,y0:R.y0-4,x1:gx+gw+12,y1:gy+(rows-1)*cellH+cellH-gap+8};
 		var kf=Math.min(1,(R.x1-R.x0)/(CB.x1-CB.x0),(R.y1-R.y0)/(CB.y1-CB.y0));
 		var cmx=(CB.x0+CB.x1)/2,cmy=(CB.y0+CB.y1)/2;
