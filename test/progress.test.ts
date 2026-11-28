@@ -1463,17 +1463,43 @@ describe("retention: settled record and coalesced stall episodes (review r4 F2)"
 		const w = world();
 		const config = progressConfig({ modelStallSeconds: 1 });
 		const rows: number[] = [];
+		const db = (w.store as unknown as { db: Database }).db;
+		const originalExec = db.exec;
+		const exec = originalExec.bind(db);
+		// This retention bound tests the aggregate audit rows, not crash recovery between
+		// individual reads. Keep the real store transaction bodies and per-read rollback
+		// boundaries, but group their savepoints into one durable commit per pattern.
+		const batch = (reads: () => void) => {
+			exec("BEGIN IMMEDIATE");
+			try {
+				db.exec = (sql, ...params) => {
+					if (sql === "BEGIN IMMEDIATE") return exec("SAVEPOINT retention_read");
+					if (sql === "COMMIT") return exec("RELEASE SAVEPOINT retention_read");
+					if (sql === "ROLLBACK") {
+						exec("ROLLBACK TO SAVEPOINT retention_read");
+						return exec("RELEASE SAVEPOINT retention_read");
+					}
+					return exec(sql, ...params);
+				};
+				reads();
+				exec("COMMIT");
+			} finally {
+				db.exec = originalExec;
+				if (db.inTransaction) exec("ROLLBACK");
+			}
+		};
 		// Each pattern: one stalled read, then `healthy` progressing reads, repeated over 24 h of 60 s reads.
 		for (const healthy of [1, 2, 59, 60, 61, 62, 120]) {
 			const t = w.active(`bound-${healthy}`);
 			const read = reader(w, t.id, config);
-			for (let i = 0, s = 0; s <= 86_400; i++, s += 60) read(s * 1000, NODE_NOW + s, i % (healthy + 1) === 0 ? NODE_NOW + s - 2 : NODE_NOW + s);
+			batch(() => {
+				for (let i = 0, s = 0; s <= 86_400; i++, s += 60) read(s * 1000, NODE_NOW + s, i % (healthy + 1) === 0 ? NODE_NOW + s - 2 : NODE_NOW + s);
+			});
 			rows.push(w.kinds(t.id).length);
 		}
 		for (const n of rows) expect(n).toBeLessThan(48);
 		// Not vacuous: episodes that are an hour apart are still each audited.
 		expect(Math.max(...rows)).toBeGreaterThan(40);
-		// About 10 000 store transactions: past bun's default 5 s on a Windows hub (review r5 F1).
 	}, 60_000);
 });
 
