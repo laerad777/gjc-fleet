@@ -309,7 +309,7 @@ describe("sdk-ui-waiter-v1 controlled public Router injection", () => {
 	});
 
 	for (const [bound, maxDurationMs, elapsed] of [["lease expiry", 120_000, 60_000], ["local deadline", 30_000, 30_000]] as const) {
-		test(`answer preflight retires the channel at its ${bound}`, async () => {
+		test(`answer preflight keeps the channel retired after its ${bound} even when the clock moves back`, async () => {
 			const start = Date.now();
 			const clock = spyOn(Date, "now").mockReturnValue(start);
 			let channel: TaskApprovalChannel | undefined;
@@ -321,7 +321,12 @@ describe("sdk-ui-waiter-v1 controlled public Router injection", () => {
 				const current = channel;
 				expect(() => current.validateAnswer(q, response)).toThrow("Original UI channel is incomplete.");
 				// Check cleanup before discover() or close() can trigger it. No answer is sent.
-				expect(f.router.frames).toEqual([{ type: "lease_release", connectionId: "connection", leaseId: "lease" }]);
+				const release = { type: "lease_release", connectionId: "connection", leaseId: "lease" };
+				expect(f.router.frames).toEqual([release]);
+				clock.mockReturnValue(start + elapsed - 1);
+				expect(() => current.validateAnswer(q, response)).toThrow("Original UI channel is incomplete.");
+				expect((await current.discover()).questions).toHaveLength(0);
+				expect(f.router.frames).toEqual([release]);
 				await channel.close();
 				expect(f.router.stopped).toBe(1);
 			} finally {
