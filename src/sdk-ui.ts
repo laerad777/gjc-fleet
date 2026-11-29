@@ -322,7 +322,8 @@ class SdkUiChannel implements TaskApprovalChannel {
 				const completion = this.#retain(raw);
 				for (const waiter of this.#waiters.values()) {
 					if (!waiter.invalid && waiter.question?.workflow.toolCallId === event.toolCallId) {
-						if (waiter.sent && event.isError === false && Object.hasOwn(event, "result")) {
+						if (waiter.sent && event.isError === false && Object.hasOwn(event, "result") &&
+							canonical(event.result) === canonical(waiter.sent)) {
 							this.#consumed.push(freeze({ questionId: waiter.question.questionId, authority: waiter.question.authority,
 								toolCallId: this.#producer.toolCallId, evidence: snapshot({ selectedResponse: waiter.sent, completion }) }));
 						}

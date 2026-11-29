@@ -229,6 +229,18 @@ describe("sdk-ui-waiter-v1 controlled public Router injection", () => {
 		});
 	}
 
+	test("completion whose result differs from the sent answer is never consumption", async () => {
+		const f = fixture(), channel = await attach(f);
+		try {
+			const q = await pending(channel, f.router);
+			await channel.answer(q, response, "local-send");
+			// Native completion succeeded, but its result contradicts the answer we sent.
+			f.router.emit({ event_type: "tool_execution_end", event: { type: "tool_execution_end", toolName: "ask",
+				toolCallId: "source-ask", result: { action: "cancel" }, isError: false } });
+			expect((await channel.discover()).consumed).toHaveLength(0);
+		} finally { await channel.close(); }
+	});
+
 	test("reverse_cancel invalidates only the matching original waiter", async () => {
 		const f = fixture(), channel = await attach(f);
 		try {
