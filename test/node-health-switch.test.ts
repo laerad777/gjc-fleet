@@ -18,21 +18,9 @@ import { DEFAULT_ADMISSION_POLICY, type ResourceSample } from "../src/admission"
 import { headroom } from "./admission-fixture";
 import { manualHealthTimer } from "./fixtures/manual-health-timer";
 import { access, approval, bad, cleanup, cliPath, clocked, fleetFixture, forbiddenAccess, good, makeStable, runCli, selectionAudit, track } from "./fixtures/node-health";
-import { afterAll as hostGjcAfterAll, expect as hostGjcExpect, spyOn as hostGjcSpyOn } from "bun:test";
-
-// startDashboardServer probes the host's GJC runtime. Count real `gjc` spawns; none may happen.
-const hostGjcSpawns: string[] = [];
-{
-	const realSpawn = Bun.spawn.bind(Bun);
-	hostGjcSpyOn(Bun, "spawn").mockImplementation(((cmd: any, options: any) => {
-		const argv = Array.isArray(cmd) ? cmd : cmd?.cmd;
-		if (Array.isArray(argv) && /^gjc(\.(exe|cmd|bat))?$/i.test(String(argv[0]).split(/[\\/]/).pop()!)) hostGjcSpawns.push(String(argv[0]));
-		return realSpawn(cmd, options);
-	}) as any);
-}
-hostGjcAfterAll(() => {
-	hostGjcExpect(hostGjcSpawns).toEqual([]);
-});
+import { refuseHostGjc } from "./host-gjc-guard";
+// startDashboardServer probes the host GJC runtime: refuse every `gjc` spawn for this file.
+refuseHostGjc();
 
 afterEach(cleanup);
 
