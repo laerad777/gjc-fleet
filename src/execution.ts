@@ -266,12 +266,19 @@ async function publicSdk(
 	} else {
 		argv = [transport.command, ...transport.args, ...args];
 	}
-	const child = spawnTrusted(argv, {
-		stdin: "pipe",
-		stdout: "pipe",
-		stderr: "pipe",
-		env,
-	});
+	const child = (() => {
+		try {
+			return spawnTrusted(argv, {
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+				env,
+			});
+		} catch {
+			// A missing or non-executable transport command: nothing was sent.
+			throw new TransportError("execution_spawn_failed", "before_send");
+		}
+	})();
 	// Own the transport only. Its exit does not prove a remote turn was aborted.
 	let didExit = false;
 	void child.exited.then(() => { didExit = true; }, () => {});

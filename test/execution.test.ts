@@ -641,3 +641,11 @@ test("public SDK cleanup does not escalate after graceful exit", async () => {
 		expect(fake.stderr.locked).toBe(false);
 	} finally { spawn.mockRestore(); }
 });
+test("public SDK spawn failure (missing transport command) is a before-send TransportError, not a raw error", async () => {
+	const missing = { sdkTransport: { command: "/nonexistent/gjc-fleet-no-such-command", args: [] } } as unknown as NodeConfig;
+	const error = await readSessionAuthority(missing, authority.sessionId, authority.cwd).catch((caught: unknown) => caught);
+	expect(error).toBeInstanceOf(TransportError);
+	if (!(error instanceof TransportError)) throw error;
+	expect(error.code).toBe("execution_spawn_failed");
+	expect(error.certainty).toBe("before_send");
+});
