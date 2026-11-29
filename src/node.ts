@@ -556,9 +556,14 @@ function legacyAnswer(result: any): boolean {
  * process group (see oneShot); Windows uses taskkill's tree walk before the root is killed.
  * Never awaited: a deadline must not depend on how long cleanup takes.
  */
-function killTree(child: ReturnType<typeof Bun.spawn>): void {
+function killTree(child: ReturnType<typeof Bun.spawn>, rootAliveAtDeadline?: boolean): void {
 	if (process.platform === "win32") {
-		if (child.exitCode !== null || child.signalCode !== null) return;
+		// Liveness is judged by the caller at the deadline. A deferred call must act
+		// on that judgment instead of re-checking: a root that exited in between
+		// leaves its descendants running (Windows never ends children with their
+		// parent), so a stale exitCode here must not cancel the tree kill.
+		const alive = rootAliveAtDeadline ?? (child.exitCode === null && child.signalCode === null);
+		if (!alive) return;
 		try {
 			const killer = spawnTrusted(
 				[
@@ -677,7 +682,11 @@ export async function oneShot(
 		// shard: 715 ms against a 700 ms bound). Deferring to a zero-delay timer
 		// keeps the tree kill guaranteed (it fires before natural process exit)
 		// without blocking the deadline result.
-		if (!completed) setTimeout(() => killTree(child), 0);
+		if (!completed) {
+			// Judge root liveness now, synchronously; the deferred cleanup acts on it.
+			const rootAlive = child.exitCode === null && child.signalCode === null;
+			setTimeout(() => killTree(child, rootAlive), 0);
+		}
 	}
 }
 // Bun bundles use the output file’s import.meta.main even for an inlined module.
