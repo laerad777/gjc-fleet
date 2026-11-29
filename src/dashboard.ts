@@ -1033,6 +1033,17 @@ export function getDashboardTask(store: FleetStore, taskId: string): DashboardTa
 	return projectTask(task, store.events(taskId), returns.get(taskId), { timelineLimit: null, includeSelectionReason: true });
 }
 
+/**
+ * Reachability shown to operators and used for admission. The registered flag can only lower it:
+ * with a recorded probe, the node is unreachable when that probe failed or is older than three
+ * observation periods (the producer stopped, or the node stopped answering). No probe: the flag stands.
+ */
+export function effectiveReachable(node: { reachable: boolean }, latest: { at: number; reachable: boolean } | null | undefined, now: number, staleMs = HEALTH_OBSERVE_MS * 3): boolean {
+	if (!node.reachable) return false;
+	if (!latest) return true;
+	return latest.reachable && Number.isFinite(latest.at) && now - latest.at <= staleMs;
+}
+
 export function getDashboardState(
 	store: FleetStore,
 	gjcStatus?: GjcRuntimeStatus,
@@ -1060,12 +1071,17 @@ export function getDashboardState(
 	// Same rule the CLI applies at submit time, evaluated on the live stream sample.
 	const now = Date.now();
 	const held = resources ? store.heldCharges(allTasks) : new Map<string, HeldCharge[]>();
+	// `nodes.reachable` is only the registered flag; nothing rewrites it when a node stops answering.
+	// With a health history, the newest probe decides: a failed or stale probe reads as unreachable.
+	const healthByNode = new Map<string, ReturnType<NodeHealthHistory["dimensions"]>>();
+	if (health && gating) for (const n of allNodes) healthByNode.set(n.id, health.dimensions(n.id));
+	const reachableNow = (n: (typeof allNodes)[number]) => effectiveReachable(n, healthByNode.get(n.id)?.latest, now);
 	const admissionView = (n: (typeof allNodes)[number], latest: NodeResources | null) => {
 		if (!resources) return null;
 		const reasons = [
 			...(!n.enabled ? ["disabled"] : []),
 			...(n.draining ? ["draining"] : []),
-			...(!n.reachable ? ["unreachable"] : []),
+			...(!reachableNow(n) ? ["unreachable"] : []),
 			...(!n.sdkReady ? ["sdk_not_ready"] : []),
 			...(!n.modelReady ? ["model_not_ready"] : []),
 			...resourceReasons(
@@ -1097,7 +1113,7 @@ export function getDashboardState(
 				}
 			: null;
 		const latest = resources?.(n.id) ?? null;
-		const observation = health && gating ? health.dimensions(n.id) : undefined;
+		const observation = healthByNode.get(n.id);
 		if (gating && n.enabled) healthObservations.push(observation?.latest?.at);
 		const condition = dashboardNodeCondition(n.id, mine, probe, latest, observation?.latest, {
 			now, controlMs: HEALTH_OBSERVE_MS * 3, resourceMs: SAMPLE_STALE_MS, heartbeatMs: HEARTBEAT_STALE_MS,
@@ -1109,7 +1125,7 @@ export function getDashboardState(
 			arch: n.arch,
 			enabled: n.enabled,
 			draining: n.draining,
-			reachable: n.reachable,
+			reachable: reachableNow(n),
 			sdkReady: n.sdkReady,
 			modelReady: n.modelReady,
 			currentLoad: mine.filter((t) => t.held && RUNNING.includes(t.phase)).length,
@@ -1156,7 +1172,7 @@ export function getDashboardState(
 		summary: {
 			overall: dashboardOverall(conditions, lease),
 			totalNodes: allNodes.length,
-			healthyNodes: allNodes.filter((n) => n.enabled && n.reachable && n.sdkReady && n.modelReady && !n.draining).length,
+			healthyNodes: allNodes.filter((n) => n.enabled && reachableNow(n) && n.sdkReady && n.modelReady && !n.draining).length,
 			activeTasks: count(RUNNING),
 			unsettledTasks: unsettled,
 			provisionalTasks: allTasks.filter((t) => provisional(t) && t.reason !== EXECUTION_FAILURE_REPORTED).length,

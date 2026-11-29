@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getDashboardState, startDashboardServer, type DashboardState, type NodeProbe } from "../src/dashboard";
+import { effectiveReachable, HEALTH_OBSERVE_MS, getDashboardState, startDashboardServer, type DashboardState, type NodeProbe } from "../src/dashboard";
 import { NodeHealthHistory } from "../src/node-health";
 import { FleetStore } from "../src/store";
 import { activeOn, node, reserveOn } from "./fixtures/daemon";
@@ -170,4 +170,38 @@ test("HTTP status shows only the recorded owner lease; absent does not mean fail
 		expect(expired.hub?.lease).toEqual({ state: "expired", expiresAt: new Date(now - 5_000).toISOString(), lastCycleAt: null });
 		expect(expired.summary.overall).toEqual({ state: "degraded", reasons: ["node_status_unknown", "hub_lease_expired"], confirmedRunning: 0 });
 	} finally { server.stop(true); restoreGjc(); f.close(); }
+});
+
+test("a registered-reachable node with a failed or stale health probe is shown unreachable and not admitted", () => {
+	const f = fixture();
+	const now = Date.now();
+	let at = now;
+	const history = new NodeHealthHistory(f.path, {}, { clock: () => at });
+	try {
+		for (const id of ["fresh", "stale", "failed", "unprobed"]) f.store.putNode(f.node(id));
+		history.setSelectionGating(true, { operator: "test", reason: "reachability fixture" });
+		const good = { reachable: true, brokerSessionListOk: true, resourceSampleOk: true, latencyMs: 1 };
+		at = now - 17 * 3_600_000;
+		history.record("stale", good);
+		at = now - 1_000;
+		history.record("fresh", good);
+		history.record("failed", { ...good, reachable: false });
+		const state = getDashboardState(f.store, undefined, new Map(), undefined, history);
+		const reach = (id: string) => state.nodes.find((n) => n.id === id)?.reachable;
+		expect(reach("fresh")).toBe(true);
+		expect(reach("stale")).toBe(false);
+		expect(reach("failed")).toBe(false);
+		expect(reach("unprobed")).toBe(true);
+		expect(state.summary.healthyNodes).toBe(2);
+	} finally { history.close?.(); f.close(); }
+});
+
+test("effectiveReachable: the registered flag can only lower reachability", () => {
+	const now = 1_000_000_000;
+	const edge = HEALTH_OBSERVE_MS * 3;
+	expect(effectiveReachable({ reachable: false }, { at: now, reachable: true }, now)).toBe(false);
+	expect(effectiveReachable({ reachable: true }, undefined, now)).toBe(true);
+	expect(effectiveReachable({ reachable: true }, { at: now - edge, reachable: true }, now)).toBe(true);
+	expect(effectiveReachable({ reachable: true }, { at: now - edge - 1, reachable: true }, now)).toBe(false);
+	expect(effectiveReachable({ reachable: true }, { at: now, reachable: false }, now)).toBe(false);
 });
