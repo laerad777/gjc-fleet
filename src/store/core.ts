@@ -16,7 +16,20 @@ export abstract class StoreCore {
 	/** Stored form of manifests this instance decoded or externalised; reused only while the digest is unchanged. */
 	protected externalised = new WeakMap<object, ExternalManifest>();
 
+	private handle!: Database;
+
+	/** Every use goes through this guard, so a read or write after close() is a typed refusal, never a raw driver error. */
 	protected readonly db: Database;
+
+	private guardedDb(handle: Database): Database {
+		return new Proxy(handle, {
+			get: (target, prop) => {
+				demand(!this.closed, "STORE_CLOSED", "Store was closed while an operation was in flight");
+				const value = Reflect.get(target, prop, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+	}
 
 	protected readonly readOnly: boolean;
 
@@ -163,12 +176,13 @@ export abstract class StoreCore {
 		checkFile(dbPath);
 		// A real readonly connection retains committed WAL visibility. SQLite may
 		// still use SHM/read locks; immutable URIs would incorrectly hide live WAL.
-		this.db = new Database(
+		this.handle = new Database(
 			dbPath,
 			this.readOnly
 				? { readonly: true, create: false, strict: true }
 				: { strict: true },
 		);
+		this.db = this.guardedDb(this.handle);
 		try {
 			this.db.exec("PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;");
 			if (this.readOnly) this.db.exec("PRAGMA query_only=ON;");
@@ -236,7 +250,7 @@ export abstract class StoreCore {
 			}
 			this.secureFiles(dbPath);
 		} catch (error) {
-			this.db.close();
+			this.handle.close();
 			throw error;
 		}
 	}
@@ -411,7 +425,7 @@ export abstract class StoreCore {
 
 	close(): void {
 		this.closed = true;
-		this.db.close();
+		this.handle.close();
 	}
 
 	/**
