@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
-import { DEFAULT_LABEL, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, installService, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -53,4 +53,19 @@ test("uninstall keeps the plist when a loaded service cannot be stopped, and rem
 	const absent = run(113, 5);
 	expect(await uninstallService("x", 501, absent.fn, remove, "/srv/h")).toBe(0);
 	expect(absent.calls).toEqual(["print"]);
+});
+
+test("a failed bootstrap restores the previous plist, or removes the new one", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-install-");
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		expect(await installService(target, "new", async () => 7, 501)).toBe(7);
+		expect(existsSync(target)).toBe(false);
+		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe("old");
+		expect(await installService(target, "newer", async () => 7, 501)).toBe(7);
+		expect(readFileSync(target, "utf8")).toBe("old");
+		expect(await installService(target, "newer", async () => 0, 501)).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe("newer");
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 });

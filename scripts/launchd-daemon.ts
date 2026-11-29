@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
 import { dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
@@ -58,6 +58,22 @@ export const plistPath = (label: string, home = homedir()) => {
 	return join(home, "Library/LaunchAgents", `${label}.plist`);
 };
 
+/**
+ * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
+ * content when one existed, otherwise removed, so a reported failure leaves nothing for launchd to start at login.
+ */
+export async function installService(target: string, plist: string, run: Launchctl, uid: number): Promise<number> {
+	mkdirSync(dirname(target), { recursive: true });
+	const previous = existsSync(target) ? readFileSync(target) : undefined;
+	writeFileSync(target, plist, { mode: 0o644 });
+	const code = await run("bootstrap", `gui/${uid}`, target);
+	if (code !== 0) {
+		if (previous) writeFileSync(target, previous, { mode: 0o644 });
+		else rmSync(target, { force: true });
+	}
+	return code;
+}
+
 export type Launchctl = (...args: string[]) => Promise<number>;
 /**
  * Stops the service, then removes its plist. If the service is loaded and cannot be stopped, the plist is kept
@@ -110,9 +126,7 @@ export async function main(argv: string[]) {
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!existsSync(o.bun) || !existsSync(join(o.repo, "src/cli.ts"))) throw new Error("bun_or_repo_not_found");
 		mkdirSync(o.logDir, { recursive: true });
-		mkdirSync(dirname(target), { recursive: true });
-		writeFileSync(target, plist, { mode: 0o644 });
-		return launchctl("bootstrap", `gui/${process.getuid!()}`, target);
+		return installService(target, plist, launchctl, process.getuid!());
 	}
 	if (command === "uninstall") {
 		console.log(`${apply ? "uninstall" : "dry run"}: launchctl bootout gui/$UID/${label}, remove ${target}`);
