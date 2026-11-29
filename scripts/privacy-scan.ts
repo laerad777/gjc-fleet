@@ -151,8 +151,8 @@ function publicIPv4(line: string): Match[] {
 
 // Anchored on each '@' with bounded local part (64) and domain (255) windows, so a long line
 // (minified file, base64 blob) costs linear time rather than quadratic backtracking.
-const LOCAL_CHAR = /[\p{L}\p{N}._%+-]/u;
-const DOMAIN = /^[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?)*\.\p{L}{2,}(?![\p{L}\p{N}-])/u;
+const LOCAL_CHAR = /[\p{L}\p{M}\p{N}._%+-]/u;
+const DOMAIN = /^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N}])?(?:\.[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N}])?)*\.\p{L}\p{M}*\p{L}[\p{L}\p{M}]*(?![\p{L}\p{M}\p{N}-])/u;
 const ALLOWED_EMAIL_DOMAINS = ["example.com", "example.org", "example.net", "example.invalid"];
 const NOREPLY_LOCAL = /^(?:no-?reply|do-?not-?reply)$/i;
 
@@ -168,14 +168,29 @@ export function isAllowedEmail(address: string): boolean {
 	return NOREPLY_LOCAL.test(local);
 }
 
+/** Start of the code point that ends just before index end (a surrogate pair is one unit of work). */
+function previousCodePointStart(line: string, end: number): number {
+	const low = line.charCodeAt(end - 1);
+	const high = end >= 2 ? line.charCodeAt(end - 2) : 0;
+	return low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff ? end - 2 : end - 1;
+}
+
 function email(line: string): Match[] {
 	const out: Match[] = [];
 	for (let at = line.indexOf("@"); at !== -1; at = line.indexOf("@", at + 1)) {
+		// Walk back one code point at a time (at most 64), so an astral letter is never split.
 		let start = at;
-		while (start > 0 && at - start < 64 && LOCAL_CHAR.test(line[start - 1]!)) start--;
+		for (let n = 0; start > 0 && n < 64; n++) {
+			const prev = previousCodePointStart(line, start);
+			if (!LOCAL_CHAR.test(line.slice(prev, start))) break;
+			start = prev;
+		}
 		while (start < at && /[._%+-]/.test(line[start]!)) start++;
 		if (start === at) continue;
-		const domain = DOMAIN.exec(line.slice(at + 1, at + 256));
+		// The domain window is 255 units, ended on a code point boundary.
+		let windowEnd = Math.min(line.length, at + 256);
+		if (windowEnd < line.length && windowEnd > at + 1 && previousCodePointStart(line, windowEnd) !== windowEnd - 1) windowEnd--;
+		const domain = DOMAIN.exec(line.slice(at + 1, windowEnd));
 		if (!domain) continue;
 		const text = line.slice(start, at + 1 + domain[0].length);
 		if (!isAllowedEmail(text)) out.push({ rule: "email", index: start, text });

@@ -169,6 +169,22 @@ describe("email", () => {
 			expect(one("email", `contact ${addr}.`)).toEqual([addr]);
 		expect(one("email", at("jos\u00e9", "example.com"))).toEqual([]);
 	});
+	test("supplementary-plane letters are handled by code point in the local part and the domain", () => {
+		const astral = "\u{20bb7}\u{20bb8}"; // CJK Extension B ideographs, two UTF-16 units each
+		for (const addr of [at(astral, "corp.test"), at(`a${astral}b`, "corp.test"), at("mary", `${astral}.test`), at("mary", `x${astral}y.test`)])
+			expect(one("email", `contact ${addr}.`)).toEqual([addr]);
+		// The 64-character local window counts code points: 64 astral letters are kept whole.
+		const long = "\u{20bb7}".repeat(64);
+		expect(one("email", at(long, "corp.test"))).toEqual([at(long, "corp.test")]);
+		expect(one("email", at("\u{20bb7}", "example.com"))).toEqual([]);
+	});
+	test("decomposed (NFD) combining marks in the local part and the domain are reported", () => {
+		const nfdLocal = "jose\u0301"; // e + combining acute
+		const nfdDomain = "mu\u0308nchen"; // u + combining diaeresis
+		for (const addr of [at(nfdLocal, "corp.test"), at("mary", `${nfdDomain}.test`), at(nfdLocal, `${nfdDomain}.test`), at("mary", "corp.cafe\u0301")])
+			expect(one("email", `contact ${addr}.`)).toEqual([addr]);
+		expect(one("email", at(nfdLocal, "example.com"))).toEqual([]);
+	});
 	test("scoped package names and decorators are not addresses", () => {
 		expect(one("email", '"@gjc/fleet" @test x@y')).toEqual([]);
 	});
