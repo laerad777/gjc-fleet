@@ -151,8 +151,8 @@ function publicIPv4(line: string): Match[] {
 
 // Anchored on each '@' with bounded local part (64) and domain (255) windows, so a long line
 // (minified file, base64 blob) costs linear time rather than quadratic backtracking.
-const LOCAL_CHAR = /[A-Za-z0-9._%+-]/;
-const DOMAIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])/;
+const LOCAL_CHAR = /[\p{L}\p{N}._%+-]/u;
+const DOMAIN = /^[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?)*\.\p{L}{2,}(?![\p{L}\p{N}-])/u;
 const ALLOWED_EMAIL_DOMAINS = ["example.com", "example.org", "example.net", "example.invalid"];
 const NOREPLY_LOCAL = /^(?:no-?reply|do-?not-?reply)$/i;
 
