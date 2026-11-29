@@ -189,7 +189,11 @@ function email(line: string): Match[] {
 		if (start === at) continue;
 		// The domain window is 255 units, ended on a code point boundary.
 		let windowEnd = Math.min(line.length, at + 256);
-		if (windowEnd < line.length && windowEnd > at + 1 && previousCodePointStart(line, windowEnd) !== windowEnd - 1) windowEnd--;
+		if (windowEnd < line.length && windowEnd > at + 1) {
+			const last = line.charCodeAt(windowEnd - 1);
+			const next = line.charCodeAt(windowEnd);
+			if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) windowEnd--; // the cut falls inside a pair
+		}
 		const domain = DOMAIN.exec(line.slice(at + 1, windowEnd));
 		if (!domain) continue;
 		const text = line.slice(start, at + 1 + domain[0].length);

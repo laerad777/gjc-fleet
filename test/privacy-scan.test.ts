@@ -177,6 +177,11 @@ describe("email", () => {
 		const long = "\u{20bb7}".repeat(64);
 		expect(one("email", at(long, "corp.test"))).toEqual([at(long, "corp.test")]);
 		expect(one("email", at("\u{20bb7}", "example.com"))).toEqual([]);
+		// A domain of exactly 255 code units ending in a complete pair: the window must not cut the pair.
+		const edge = "\u{20bb7}";
+		const longDomain = `${`${edge.repeat(29)}.`.repeat(4)}aaaaa.example.com${edge}`;
+		expect(longDomain.length).toBe(255);
+		expect(one("email", `mary@${longDomain}.`)).toEqual([`mary@${longDomain}`]);
 	});
 	test("decomposed (NFD) combining marks in the local part and the domain are reported", () => {
 		const nfdLocal = "jose\u0301"; // e + combining acute
