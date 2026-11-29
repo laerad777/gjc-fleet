@@ -22,3 +22,26 @@ test("publicExportFailure redacts JSON pwd keys and keeps pwd paths/text", () =>
 	expect(json.error).toContain('"pwd":"[redacted]"');
 	expect(json.error).toContain("pwd: /srv/a/pwdfile cwd=/x");
 });
+
+const failure = (message: string): string =>
+	(JSON.parse(publicExportFailure("task-1", new FleetError("EXPORT_REQUIRED_MISSING", message))) as { error: string }).error;
+
+test("publicExportFailure masks a whole JSON pwd array or object value", () => {
+	const arr = failure('cfg {"pwd":["alpha-leak","beta-leak"],"ok":1} end');
+	expect(arr).not.toContain("leak");
+	expect(arr).toContain('"pwd":"[redacted]"');
+	expect(arr).toContain('"ok":1');
+	const obj = failure('cfg {"pwd":{"a":"gamma-leak","b":["delta-leak"]}} end');
+	expect(obj).not.toContain("leak");
+	expect(obj).toContain("end");
+});
+
+test("publicExportFailure keeps masking password=/passwd= (quoted and bare) next to pwd=", () => {
+	const text = failure("a password=\"two words-leak\" b passwd='x y-leak' c password=bare-leak d pwd=pw-leak e");
+	expect(text).not.toContain("leak");
+	expect(text).toContain('password=[redacted]');
+	expect(text).toContain("passwd=[redacted]");
+	expect(text).toContain("pwd=[redacted]");
+	const inside = failure('x password="has pwd=inner-leak and more-leak" y');
+	expect(inside).not.toContain("leak");
+});
