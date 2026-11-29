@@ -251,9 +251,18 @@ export async function exportResult(fleet: Fleet, taskId: string, destination: st
 
 const USAGE = "usage_export_TASK_ID_DEST_[--include_GLOB]..._[--require_GLOB]...";
 
+/** `pwd=value` assignments and JSON "pwd" keys; boundedText (src/execution.ts) does not list pwd, so redact here. `pwd:` text and paths stay untouched. */
+const PWD_ASSIGNMENT = /(?<![A-Za-z0-9_])(pwd)([ \t]*=[ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)/gi;
+const PWD_JSON_KEY = /"(pwd)"([ \t\r\n]*:[ \t\r\n]*)(?:"(?:\\.|[^"\\])*"|[^\s,}\]]+)/gi;
+function redactPwd(text: string): string {
+	return text
+		.replace(PWD_JSON_KEY, (_m, key: string, sep: string) => `"${key}"${sep}"[redacted]"`)
+		.replace(PWD_ASSIGNMENT, (_m, key: string, sep: string) => key + sep + "[redacted]");
+}
+
 /** Public export refusal line: structured code plus length-capped, redacted free text. */
 export function publicExportFailure(taskId: string, error: FleetError): string {
-	return JSON.stringify({ ok: false, taskId, code: error.code, error: boundedText(error.message) });
+	return JSON.stringify({ ok: false, taskId, code: error.code, error: redactPwd(boundedText(redactPwd(error.message))) });
 }
 
 /** CLI: a Fleet refusal is one JSON line on stdout with its code and exit 1; transport and other errors propagate. */
