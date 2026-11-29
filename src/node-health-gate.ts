@@ -363,14 +363,17 @@ export async function reconsiderEnforced(fleet: Fleet, sample: () => Promise<Rea
 			try {
 				result = await fleet.start(task.id);
 			} catch (error) {
-				// As on main: a proven before_send preparation refusal keeps this attempt held and retained.
-				if (!(error instanceof FleetError && error.code.startsWith("node_refused:"))) throw error;
+				// As on main: a proven before_send preparation refusal, or a node that stopped being admissible
+				// between reservation and send, keeps this attempt held and retained.
+				if (!(error instanceof FleetError && (error.code.startsWith("node_refused:") || error.code === "NODE_NOT_ADMISSIBLE"))) throw error;
 				results.push(store.task(task.id)!);
 				break;
 			}
 		}
 		results.push(result);
 		if (result.phase === "blocked_unknown") break;
+		// As on main: a definite create refusal likely repeats on that node, so the other candidates stay queued.
+		if (result.phase === "failed" && (result.result?.evidence as Record<string, unknown> | undefined)?.createRefusal !== undefined) break;
 	}
 	return results;
 }
