@@ -209,6 +209,13 @@ describe("deny-by-default diagnostic stores no input bytes and nothing derived f
 		expect(failureDiagnostic(new TransportError("execution_spawn_failed", "before_send", corpus.url), step)).toEqual(fixedDiagnostic("TransportError", "transport:execution_spawn_failed"));
 	});
 
+	test("execution_spawn_failed never claims nothing was sent: the error's certainty is not part of the stored diagnostic", () => {
+		const text = DIAGNOSTIC_TEXT.get("transport:execution_spawn_failed")!;
+		expect(text).not.toMatch(/nothing was sent|not sent|never sent/i);
+		const unknown = failureDiagnostic(new TransportError("execution_spawn_failed", "unknown", corpus.url), step);
+		expect(unknown).toEqual(failureDiagnostic(new TransportError("execution_spawn_failed", "before_send", corpus.url), step));
+	});
+
 	test("known codes keep their identifier and fixed text", () => {
 		expect(failureDiagnostic(new FleetError("WORKSPACE_BINDING", corpus.posixPath), step)).toEqual(fixedDiagnostic("FleetError", "fleet:workspace_binding"));
 		expect(failureDiagnostic(new TransportError("transport_timeout", "unknown", corpus.url), step)).toEqual(fixedDiagnostic("TransportError", "transport:transport_timeout"));
