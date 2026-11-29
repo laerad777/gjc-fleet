@@ -668,9 +668,16 @@ export async function oneShot(
 		throw new TransportError("node_transport_failed", "unknown");
 	} finally {
 		clearTimeout(timer);
-		if (!completed) killTree(child);
 		// Destroy our pipe ends; never wait for a descendant to close them.
 		for (const reader of readers) reader.cancel().catch(() => {});
+		// Cleanup runs after the outcome reaches the caller. killTree is never
+		// awaited, but its Windows branch still runs synchronously: resolving and
+		// spawning taskkill is a CreateProcess that can take hundreds of ms on a
+		// loaded runner, delaying an on-time deadline past its slack (CI Windows
+		// shard: 715 ms against a 700 ms bound). Deferring to a zero-delay timer
+		// keeps the tree kill guaranteed (it fires before natural process exit)
+		// without blocking the deadline result.
+		if (!completed) setTimeout(() => killTree(child), 0);
 	}
 }
 // Bun bundles use the output file’s import.meta.main even for an inlined module.
