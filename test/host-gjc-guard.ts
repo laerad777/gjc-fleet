@@ -10,7 +10,7 @@ export function refuseHostGjc(): () => void {
 	const spawn = Bun.spawn.bind(Bun);
 	const guard = spyOn(Bun, "spawn").mockImplementation(((cmd: any, options: any) => {
 		const argv = Array.isArray(cmd) ? cmd : cmd?.cmd;
-		if (Array.isArray(argv) && argv[0] === "gjc") throw new Error("test_refuses_host_gjc");
+		if (Array.isArray(argv) && /^gjc(\.(exe|cmd|bat))?$/i.test(String(argv[0]).split(/[\\/]/).pop()!)) throw new Error("test_refuses_host_gjc");
 		return spawn(cmd, options);
 	}) as any);
 	return () => guard.mockRestore();
