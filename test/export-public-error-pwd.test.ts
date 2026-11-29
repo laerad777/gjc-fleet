@@ -61,3 +61,15 @@ test("publicExportFailure skips a quoted string in the tail after pwd=[...] as o
 	const bare = failure("a pwd=[prefix]hunter2-secret b");
 	expect(bare).toBe("a pwd=[redacted] b");
 });
+
+test("publicExportFailure masks a later pwd value after a bracketed pwd value and its closing quote", () => {
+	const text = failure('detail="pwd=[x]" pwd="first hunter2-secret" z');
+	expect(text).not.toContain("hunter2");
+	expect(text).not.toContain("first");
+	expect(text).toContain(" z");
+	const quotedTail = failure('a pwd=[]pwd="first hunter2-secret" z');
+	expect(quotedTail).not.toContain("hunter2");
+	expect(quotedTail).toContain(" z");
+	expect(failure("a pwd=[prefix]hunter2-secret b")).toBe("a pwd=[redacted] b");
+	expect(failure("a pwd={x}tail-leak pwd=[y]more-leak b")).not.toContain("leak");
+});

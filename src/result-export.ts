@@ -253,6 +253,7 @@ const USAGE = "usage_export_TASK_ID_DEST_[--include_GLOB]..._[--require_GLOB]...
 
 /** Not in boundedText's key lists (src/execution.ts, owned elsewhere): mask `pwd=value` and JSON "pwd" values here. `pwd: /path`, cwd= and pwdfile are left alone. */
 const PWD_START = /(?<![A-Za-z0-9_])(?:"pwd"[ \t\r\n]*:|pwd[ \t]*=)[ \t\r\n]*/gi;
+const PWD_MARKER_HERE = new RegExp(PWD_START.source, "iy");
 /** End index of the value at `from`: a whole string, a whole balanced []/{} (string-aware), or a bare token. Unterminated values run to the end. */
 function pwdValueEnd(text: string, from: number): number {
 	const c = text[from];
@@ -273,9 +274,11 @@ function pwdValueEnd(text: string, from: number): number {
 			} else if (d === "[" || d === "{") depth++;
 			else if ((d === "]" || d === "}") && --depth === 0) {
 				let end = i + 1;
+				// No quote parsing here: stop at a delimiter or where another pwd marker starts, so redactPwd resumes and masks it.
 				while (end < text.length && !/[\s,;&}]/.test(text[end]!)) {
-					if (text[end] === '"' || text[end] === "'") end = pwdValueEnd(text, end);
-					else end++;
+					PWD_MARKER_HERE.lastIndex = end;
+					if (PWD_MARKER_HERE.test(text)) break;
+					end++;
 				}
 				return end;
 			}
