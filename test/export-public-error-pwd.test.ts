@@ -53,3 +53,11 @@ test("publicExportFailure masks the tail after a closing bracket in pwd=[...]tai
 	expect(text).toContain(" b ");
 	expect(text).toContain(" d");
 });
+
+test("publicExportFailure skips a quoted string in the tail after pwd=[...] as one unit", () => {
+	const quoted = failure('a pwd=[]pwd="first hunter2-secret" z');
+	expect(quoted).not.toContain("hunter2");
+	expect(quoted).not.toContain("first");
+	const bare = failure("a pwd=[prefix]hunter2-secret b");
+	expect(bare).toBe("a pwd=[redacted] b");
+});
