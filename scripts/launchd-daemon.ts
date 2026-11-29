@@ -5,7 +5,7 @@
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string }
 export const DEFAULT_LABEL = "com.gjc.fleet.daemon";

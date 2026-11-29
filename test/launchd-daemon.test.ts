@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join } from "node:path/posix";
 import { DEFAULT_LABEL, plistPath, renderPlist } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
@@ -23,7 +23,7 @@ test("paths are escaped and bad values are refused", () => {
 });
 
 test("install and uninstall are dry runs by default and write nothing", async () => {
-	const home = mkdtempSync(join(tmpdir(), "launchd-dry-"));
+	const home = mkdtempSync(tmpdir() + "/launchd-dry-");
 	try {
 		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d"], ["uninstall"]]) {
 			const proc = Bun.spawn(["bun", "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home }, stdout: "pipe", stderr: "pipe" });
