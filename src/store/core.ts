@@ -35,6 +35,9 @@ export abstract class StoreCore {
 
 	protected telemetryFailures = 0;
 
+	/** Set by close(): later write transactions fail with a typed refusal instead of a raw driver error. */
+	protected closed = false;
+
 	protected missingEnqueueOrigins = 0;
 
 	protected evictedEnqueueOrigins = 0;
@@ -61,6 +64,7 @@ export abstract class StoreCore {
 		failureContext?: () => Record<string, Json>,
 	): T {
 		demand(!this.readOnly, "READ_ONLY", "Store is read-only");
+		demand(!this.closed, "STORE_CLOSED", "Store was closed while an operation was in flight");
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			const result = body();
@@ -392,6 +396,7 @@ export abstract class StoreCore {
 	}
 
 	close(): void {
+		this.closed = true;
 		this.db.close();
 	}
 
