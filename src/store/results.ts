@@ -1,6 +1,7 @@
 import { Json, OperationIntent, TaskRecord } from "../contracts";
-import { canonicalJson, demand, digest, nonemptyEvidence, text } from "../core";
+import { canonicalJson, demand, digest, FleetError, nonemptyEvidence, text } from "../core";
 import { ResultInventory } from "../result-store";
+import { validateSelectedOutputs } from "../workspace";
 import { OUTPUT_HEAD_CREATED, OUTPUT_HEAD_UNPROVEN, OutputHeadProof, WorkUnitAccess, isRoleTask, recordInSave } from "../work-unit";
 import { ARCHIVE_VERSION, DataRow, FEATURES_VERSION, MIGRATION_FAILURE_OTHER, MIGRATION_FAILURE_TEXT, REHYDRATE_INTEGRITY_TEXT, REHYDRATE_OTHER_TEXT, RESULT_FORM_TRIGGERS, RESULT_STORE_FEATURE, RESULT_STORE_OFF_MESSAGE, RESULT_SWITCH_TABLE, isResultIntegrity, migrationFailureCode } from "./shared";
 import { StoreTasks } from "./tasks";
@@ -408,6 +409,19 @@ export abstract class StoreResults extends StoreTasks {
 		this.transaction("bindResultCustody", taskId, () => {
 			const task = this.requireTask(taskId);
 			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");
+			if (paths !== null) {
+				// The binding is immutable and saveResult only ever compares it for exact
+				// equality, so an invalid or non-canonical selection (one the collection
+				// path would never produce) would make the result unsavable. The direct
+				// selector follows the submission selector's rules exactly.
+				let sorted: string[];
+				try {
+					sorted = validateSelectedOutputs(paths);
+				} catch {
+					throw new FleetError("INVALID_INPUT", "Invalid custody exact output paths");
+				}
+				demand(canonicalJson(sorted) === canonicalJson(paths), "INVALID_INPUT", "Custody paths must be sorted canonical exact paths");
+			}
 			const request = { attemptId: task.attemptId, paths };
 			if (task.input.autoCustody) demand(canonicalJson(paths) === canonicalJson(task.input.autoCustody.paths), "RESULT_CONFLICT", "Submission selector is immutable");
 			if (task.resultCustodyRequest) {
