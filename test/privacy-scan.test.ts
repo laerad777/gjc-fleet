@@ -164,6 +164,11 @@ describe("email", () => {
 		expect(one("email", at("12345+someone", "users.noreply.github.com"))).toHaveLength(1);
 		expect(one("email", at("noreply-bot", "vendor.tld"))).toHaveLength(1);
 	});
+	test("non-ASCII local parts and domains are reported, and non-ASCII example domains stay allowed", () => {
+		for (const addr of [at("jos\u00e9", "corp.test"), at("\uba54\ub9ac", "corp.test"), at("mary", "m\u00fcnchen.test"), at("mary.\uc774", "\ud55c\uae00.test")])
+			expect(one("email", `contact ${addr}.`)).toEqual([addr]);
+		expect(one("email", at("jos\u00e9", "example.com"))).toEqual([]);
+	});
 	test("scoped package names and decorators are not addresses", () => {
 		expect(one("email", '"@gjc/fleet" @test x@y')).toEqual([]);
 	});
