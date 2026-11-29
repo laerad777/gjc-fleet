@@ -6,7 +6,12 @@ export function wireText(wire: Wire): string {
  if (typeof wire !== "string" && (!types.isUint8Array(wire) || types.isProxy(wire))) throw new Error("invalid_wire_data");
  const size = typeof wire === "string" ? Buffer.byteLength(wire, "utf8") : Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength")!.get!.call(wire);
  if (size > WIRE_LIMIT) throw new Error("delivery_limit");
- return typeof wire === "string" ? wire : new TextDecoder("utf-8", {fatal:true}).decode(wire);
+ if (typeof wire === "string") return wire;
+ try {
+  return new TextDecoder("utf-8", {fatal:true}).decode(wire);
+ } catch {
+  throw new Error("invalid_wire_data");
+ }
 }
 /** Incremental JSON construction: duplicate keys, excessive depth and node count
  * are refused before constructing the corresponding container/member. */
