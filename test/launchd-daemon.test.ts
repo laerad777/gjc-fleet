@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
-import { DEFAULT_LABEL, plistPath, renderPlist } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -33,4 +33,24 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 		expect(readdirSync(home).filter((name) => name === "Library")).toEqual([]);
 		expect(plistPath("x", home)).toBe(join(home, "Library/LaunchAgents/x.plist"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a label that would leave LaunchAgents is refused before any path is built", () => {
+	expect(() => plistPath("../Preferences/com.example.other", "/home/u")).toThrow("invalid_label");
+	expect(() => plistPath("a/b", "/home/u")).toThrow("invalid_label");
+});
+
+test("uninstall keeps the plist when a loaded service cannot be stopped, and removes it otherwise", async () => {
+	const run = (loaded: number, bootout: number) => { const calls: string[] = []; return { calls, fn: async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? loaded : bootout; } }; };
+	const removed: string[] = [];
+	const remove = (p: string) => { removed.push(p); };
+	const stuck = run(0, 5);
+	expect(await uninstallService("x", 501, stuck.fn, remove, "/h")).toBe(5);
+	expect(removed).toEqual([]);
+	const stopped = run(0, 0);
+	expect(await uninstallService("x", 501, stopped.fn, remove, "/h")).toBe(0);
+	expect(removed).toEqual(["/h/Library/LaunchAgents/x.plist"]);
+	const absent = run(113, 5);
+	expect(await uninstallService("x", 501, absent.fn, remove, "/h")).toBe(0);
+	expect(absent.calls).toEqual(["print"]);
 });

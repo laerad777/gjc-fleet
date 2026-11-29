@@ -5,7 +5,7 @@
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
+import { dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string }
 export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
@@ -13,7 +13,7 @@ export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
 const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
-	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(o.label)) throw new Error("invalid_label");
+	if (!LABEL.test(o.label)) throw new Error("invalid_label");
 	for (const [name, value] of Object.entries({ bun: o.bun, repo: o.repo, db: o.db, logDir: o.logDir }))
 		if (!value || !isAbsolute(value) || /[\0\r\n]/.test(value)) throw new Error(`${name}_must_be_absolute_path`);
 	return o;
@@ -50,7 +50,29 @@ ${args.map((a) => `		<string>${xml(a)}</string>`).join("\n")}
 `;
 }
 
-export const plistPath = (label: string, home = homedir()) => join(home, "Library/LaunchAgents", `${label}.plist`);
+const LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** The label becomes a file name, so it is checked before any path is built (no `..`, no separators). */
+export const plistPath = (label: string, home = homedir()) => {
+	if (!LABEL.test(label)) throw new Error("invalid_label");
+	return join(home, "Library/LaunchAgents", `${label}.plist`);
+};
+
+export type Launchctl = (...args: string[]) => Promise<number>;
+/**
+ * Stops the service, then removes its plist. If the service is loaded and cannot be stopped, the plist is kept
+ * and the exit code is returned, so a still-running daemon is never reported as removed.
+ */
+export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir()): Promise<number> {
+	const target = plistPath(label, home);
+	const domain = `gui/${uid}/${label}`;
+	const loaded = (await run("print", domain)) === 0;
+	if (loaded) {
+		const code = await run("bootout", domain);
+		if (code !== 0) return code;
+	}
+	remove(target);
+	return 0;
+}
 
 function parse(args: string[]) {
 	const flags = new Map<string, string>();
@@ -64,7 +86,7 @@ function parse(args: string[]) {
 	return { flags, apply };
 }
 
-async function launchctl(...args: string[]) {
+async function launchctl(...args: string[]): Promise<number> {
 	const proc = Bun.spawn(["launchctl", ...args], { stdout: "inherit", stderr: "inherit" });
 	return proc.exited;
 }
@@ -73,11 +95,11 @@ export async function main(argv: string[]) {
 	const [command, ...rest] = argv;
 	const { flags, apply } = parse(rest);
 	const label = flags.get("--label") ?? DEFAULT_LABEL;
+	const target = plistPath(label); // validates the label for every command, before any path use
 	const options = () => validateLaunchdOptions({
 		label, bun: flags.get("--bun") ?? "", repo: flags.get("--repo") ?? "", db: flags.get("--db") ?? "",
 		logDir: flags.get("--log-dir") ?? join(homedir(), "Library/Logs/gjc-fleet"),
 	});
-	const target = plistPath(label);
 	if (command === "render") { process.stdout.write(renderPlist(options())); return 0; }
 	if (command === "install") {
 		const o = options();
@@ -87,6 +109,7 @@ export async function main(argv: string[]) {
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!existsSync(o.bun) || !existsSync(join(o.repo, "src/cli.ts"))) throw new Error("bun_or_repo_not_found");
 		mkdirSync(o.logDir, { recursive: true });
+		mkdirSync(dirname(target), { recursive: true });
 		writeFileSync(target, plist, { mode: 0o644 });
 		return launchctl("bootstrap", `gui/${process.getuid!()}`, target);
 	}
@@ -94,9 +117,7 @@ export async function main(argv: string[]) {
 		console.log(`${apply ? "uninstall" : "dry run"}: launchctl bootout gui/$UID/${label}, remove ${target}`);
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
-		await launchctl("bootout", `gui/${process.getuid!()}/${label}`);
-		rmSync(target, { force: true });
-		return 0;
+		return uninstallService(label, process.getuid!(), launchctl, (path) => rmSync(path, { force: true }));
 	}
 	throw new Error("usage: launchd-daemon.ts render|install|uninstall ...");
 }
