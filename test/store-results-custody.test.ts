@@ -89,3 +89,21 @@ test("direct custody cannot displace the automatic submission selector", () => w
 	expect(store.task(id)?.resultManifest).toBeUndefined();
 	expect(store.getOperation(id, "auto-custody")).toBeUndefined();
 }));
+
+test("direct custody requires sorted canonical exact paths, like the submission selector", () => withStore((store) => {
+	const { id, attemptId, selected, settle } = taskFixture(store);
+	settle();
+	const invalid: unknown[] = [
+		["b.txt", "a.txt"],
+		["answer.txt", "answer.txt"],
+		[],
+		["../answer.txt"],
+		["answer.txt", 1],
+		["a".repeat(0)],
+	];
+	for (const paths of invalid)
+		expect(() => store.bindResultCustody(id, paths as string[])).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+	expect(store.task(id)?.resultCustodyRequest).toBeUndefined();
+	store.bindResultCustody(id, selected);
+	expect(store.task(id)?.resultCustodyRequest).toEqual({ attemptId, paths: selected });
+}));
