@@ -138,6 +138,7 @@ const transportText = {
 	execution_query_output_limit: "Execution query output exceeded its limit",
 	execution_query_failed: "Execution query failed",
 	invalid_public_sdk_response: "Public SDK reply was invalid",
+	execution_spawn_failed: "Public SDK process could not be started; nothing was sent",
 	// Node helper client (oneShot / NodeReplyError). Only the certainty prefix is kept: the typed
 	// error/detail pair and correlation id of a NodeReplyError are not stored here.
 	node_transport_failed: "Node helper transport failed",
