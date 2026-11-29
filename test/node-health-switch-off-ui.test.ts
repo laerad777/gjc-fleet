@@ -13,6 +13,21 @@ import { getDashboardState, startDashboardServer, HEALTH_OBSERVE_MS } from "../s
 import type { NodeConfig } from "../src/contracts";
 import { manualHealthTimer } from "./fixtures/manual-health-timer";
 import { approval, bad, cleanup, clocked, fleetFixture, makeStable, runCli, track } from "./fixtures/node-health";
+import { afterAll as hostGjcAfterAll, expect as hostGjcExpect, spyOn as hostGjcSpyOn } from "bun:test";
+
+// startDashboardServer probes the host's GJC runtime. Count real `gjc` spawns; none may happen.
+const hostGjcSpawns: string[] = [];
+{
+	const realSpawn = Bun.spawn.bind(Bun);
+	hostGjcSpyOn(Bun, "spawn").mockImplementation(((cmd: any, options: any) => {
+		const argv = Array.isArray(cmd) ? cmd : cmd?.cmd;
+		if (Array.isArray(argv) && /^gjc(\.(exe|cmd|bat))?$/i.test(String(argv[0]).split(/[\\/]/).pop()!)) hostGjcSpawns.push(String(argv[0]));
+		return realSpawn(cmd, options);
+	}) as any);
+}
+hostGjcAfterAll(() => {
+	hostGjcExpect(hostGjcSpawns).toEqual([]);
+});
 
 setDefaultTimeout(180_000);
 afterEach(cleanup, 60_000);

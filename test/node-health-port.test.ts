@@ -17,6 +17,21 @@ import { headroom } from "./admission-fixture";
 import { repositoryFixture } from "./fixtures/coordinator";
 import { access, forbiddenAccess, runCli } from "./fixtures/node-health";
 import { manualHealthTimer } from "./fixtures/manual-health-timer";
+import { afterAll as hostGjcAfterAll, expect as hostGjcExpect, spyOn as hostGjcSpyOn } from "bun:test";
+
+// startDashboardServer probes the host's GJC runtime. Count real `gjc` spawns; none may happen.
+const hostGjcSpawns: string[] = [];
+{
+	const realSpawn = Bun.spawn.bind(Bun);
+	hostGjcSpyOn(Bun, "spawn").mockImplementation(((cmd: any, options: any) => {
+		const argv = Array.isArray(cmd) ? cmd : cmd?.cmd;
+		if (Array.isArray(argv) && /^gjc(\.(exe|cmd|bat))?$/i.test(String(argv[0]).split(/[\\/]/).pop()!)) hostGjcSpawns.push(String(argv[0]));
+		return realSpawn(cmd, options);
+	}) as any);
+}
+hostGjcAfterAll(() => {
+	hostGjcExpect(hostGjcSpawns).toEqual([]);
+});
 
 // The node-health operator switch on main cb1b744 (stored in the fleet DB, default off) and the
 // main-only features it meets (queue reconsider, operator run, resource-return node blocks, archive,
