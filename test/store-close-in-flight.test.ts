@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Fleet } from "../src/fleet";
 import { FleetStore } from "../src/store";
@@ -20,7 +20,15 @@ test("closing the store while start() is in flight fails with STORE_CLOSED, not 
 	const input: any = { schemaVersion: 1, key: "r", caller: "c", repoId: "repo", baseCommit: repo.baseCommit, prompt: "p", required: { os: process.platform, arch: process.arch, model: "controlled-model", operations: ["write"] } };
 	const id = fleet.submit(input).id;
 	const p = fleet.start(id).then((v) => ({ v }), (e) => ({ e }));
-	await Bun.sleep(300);
+	// Signal, not a delay: the fixture records the call before it hangs, so close only once start() is inside send_prompt.
+	const sent = async () => {
+		try {
+			return JSON.parse(await readFile(statePath, "utf8")).calls.some((call: { name: string }) => call.name === "gjc_coordinator_send_prompt");
+		} catch {
+			return false; // state file mid-write; poll again
+		}
+	};
+	while (!(await sent())) await Bun.sleep(5);
 	store.close();
 	const r: any = await p;
 	expect(r.e?.code).toBe("STORE_CLOSED");
