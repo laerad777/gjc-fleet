@@ -963,6 +963,9 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				for (let i = 0; i < args.length; i++) {
 					if (args[i] === "--interval" && args[i + 1]) interval = Number(args[++i]);
 				}
+				// The same bounds as watch --all-active (watchTasks): a malformed or tiny interval
+				// would otherwise spin the live session read with no delay.
+				if (!Number.isSafeInteger(interval) || interval < 10 || interval > 60000) throw new Error("invalid_watch_bounds");
 				let lastDigest = "";
 				let lastProgress = "";
 				while (true) {
