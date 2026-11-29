@@ -228,12 +228,14 @@ export class StdioRpc {
 	}
 	async tools(): Promise<any[]> {
 		const list = await this.request("tools/list", {});
-		if (!Array.isArray(list.tools))
+		if (!Array.isArray(list?.tools))
 			throw new TransportError("invalid_tools", "unknown");
 		return list.tools;
 	}
 	async call(name: string, args: Record<string, unknown>): Promise<any> {
 		const r = await this.request("tools/call", { name, arguments: args }, OBSERVATION_TOOLS.has(name) ? this.observationTimeoutMs : this.timeoutMs);
+		if (typeof r !== "object" || r === null || Array.isArray(r))
+			throw new TransportError("invalid_rpc_result", "unknown");
 		let value = r.structuredContent;
 		if (value === undefined) {
 			const chunks = r.content
