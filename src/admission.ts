@@ -58,6 +58,7 @@ export function workspaceDisk(
 	const root = norm(workspaceRoot);
 	let best: (typeof disks)[number] | undefined;
 	for (const disk of disks) {
+		if (typeof disk.path !== "string" || disk.path.trim() === "") continue; // an empty mount path would prefix-match every root
 		const mount = norm(disk.path);
 		const under =
 			mount === "/" ||

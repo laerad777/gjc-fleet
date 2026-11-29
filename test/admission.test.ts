@@ -27,3 +27,8 @@ test("invalid resource samples do not admit work even when the remaining measure
 		expect([label, reasons({ ...valid, ...changes })]).toEqual([label, [expected]]);
 	}
 });
+
+test("a disk entry with an empty mount path is not the workspace partition", () => {
+	const sample: ResourceSample = { ...valid, disks: [{ path: "", total: 100 * GiB, used: 10 * GiB }] };
+	expect(resourceReasons("/srv/workspaces", sample, 0, now)).toEqual(["workspace_disk_unknown"]);
+});
