@@ -675,17 +675,24 @@ export async function oneShot(
 		clearTimeout(timer);
 		// Destroy our pipe ends; never wait for a descendant to close them.
 		for (const reader of readers) reader.cancel().catch(() => {});
-		// Cleanup runs after the outcome reaches the caller. killTree is never
-		// awaited, but its Windows branch still runs synchronously: resolving and
-		// spawning taskkill is a CreateProcess that can take hundreds of ms on a
-		// loaded runner, delaying an on-time deadline past its slack (CI Windows
-		// shard: 715 ms against a 700 ms bound). Deferring to a zero-delay timer
-		// keeps the tree kill guaranteed (it fires before natural process exit)
-		// without blocking the deadline result.
 		if (!completed) {
-			// Judge root liveness now, synchronously; the deferred cleanup acts on it.
-			const rootAlive = child.exitCode === null && child.signalCode === null;
-			setTimeout(() => killTree(child, rootAlive), 0);
+			if (process.platform === "win32") {
+				// Windows cleanup runs after the outcome reaches the caller. killTree is
+				// never awaited, but spawning taskkill is a synchronous CreateProcess
+				// that can take hundreds of ms on a loaded runner, delaying an on-time
+				// deadline past its slack (CI Windows shard: 715 ms against a 700 ms
+				// bound). Deferring to a zero-delay timer keeps the tree kill
+				// guaranteed (it fires before natural process exit) without blocking
+				// the deadline result. Judge root liveness now, synchronously; the
+				// deferred cleanup acts on it. POSIX needs no deferral: two kill()
+				// syscalls cost microseconds, so the tree dies before the caller
+				// regains control — no survival window even across a synchronous
+				// event-loop block.
+				const rootAlive = child.exitCode === null && child.signalCode === null;
+				setTimeout(() => killTree(child, rootAlive), 0);
+			} else {
+				killTree(child);
+			}
 		}
 	}
 }
