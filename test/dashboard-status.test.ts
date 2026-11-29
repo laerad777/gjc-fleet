@@ -186,13 +186,20 @@ test("a registered-reachable node with a failed or stale health probe is shown u
 		at = now - 1_000;
 		history.record("fresh", good);
 		history.record("failed", { ...good, reachable: false });
-		const state = getDashboardState(f.store, undefined, new Map(), undefined, history);
+		const state = getDashboardState(f.store, undefined, new Map(), (id) => ({ ok: true, sampledAt: now }), history);
 		const reach = (id: string) => state.nodes.find((n) => n.id === id)?.reachable;
 		expect(reach("fresh")).toBe(true);
 		expect(reach("stale")).toBe(false);
 		expect(reach("failed")).toBe(false);
 		expect(reach("unprobed")).toBe(true);
 		expect(state.summary.healthyNodes).toBe(2);
+		const admission = (id: string) => state.nodes.find((n) => n.id === id)?.admission;
+		for (const id of ["stale", "failed"]) {
+			expect(admission(id)?.open).toBe(false);
+			expect(admission(id)?.reasons).toContain("unreachable");
+		}
+		expect(admission("fresh")?.reasons).not.toContain("unreachable");
+		expect(admission("unprobed")?.reasons).not.toContain("unreachable");
 	} finally { history.close?.(); f.close(); }
 });
 
