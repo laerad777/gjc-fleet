@@ -556,9 +556,14 @@ function legacyAnswer(result: any): boolean {
  * process group (see oneShot); Windows uses taskkill's tree walk before the root is killed.
  * Never awaited: a deadline must not depend on how long cleanup takes.
  */
-function killTree(child: ReturnType<typeof Bun.spawn>): void {
+function killTree(child: ReturnType<typeof Bun.spawn>, rootAliveAtDeadline?: boolean): void {
 	if (process.platform === "win32") {
-		if (child.exitCode !== null || child.signalCode !== null) return;
+		// Liveness is judged by the caller at the deadline. A deferred call must act
+		// on that judgment instead of re-checking: a root that exited in between
+		// leaves its descendants running (Windows never ends children with their
+		// parent), so a stale exitCode here must not cancel the tree kill.
+		const alive = rootAliveAtDeadline ?? (child.exitCode === null && child.signalCode === null);
+		if (!alive) return;
 		try {
 			const killer = spawnTrusted(
 				[
@@ -668,9 +673,27 @@ export async function oneShot(
 		throw new TransportError("node_transport_failed", "unknown");
 	} finally {
 		clearTimeout(timer);
-		if (!completed) killTree(child);
 		// Destroy our pipe ends; never wait for a descendant to close them.
 		for (const reader of readers) reader.cancel().catch(() => {});
+		if (!completed) {
+			if (process.platform === "win32") {
+				// Windows cleanup runs after the outcome reaches the caller. killTree is
+				// never awaited, but spawning taskkill is a synchronous CreateProcess
+				// that can take hundreds of ms on a loaded runner, delaying an on-time
+				// deadline past its slack (CI Windows shard: 715 ms against a 700 ms
+				// bound). Deferring to a zero-delay timer keeps the tree kill
+				// guaranteed (it fires before natural process exit) without blocking
+				// the deadline result. Judge root liveness now, synchronously; the
+				// deferred cleanup acts on it. POSIX needs no deferral: two kill()
+				// syscalls cost microseconds, so the tree dies before the caller
+				// regains control — no survival window even across a synchronous
+				// event-loop block.
+				const rootAlive = child.exitCode === null && child.signalCode === null;
+				setTimeout(() => killTree(child, rootAlive), 0);
+			} else {
+				killTree(child);
+			}
+		}
 	}
 }
 // Bun bundles use the output file’s import.meta.main even for an inlined module.
