@@ -45,3 +45,11 @@ test("publicExportFailure keeps masking password=/passwd= (quoted and bare) next
 	const inside = failure('x password="has pwd=inner-leak and more-leak" y');
 	expect(inside).not.toContain("leak");
 });
+
+test("publicExportFailure masks the tail after a closing bracket in pwd=[...]tail", () => {
+	const text = failure("a pwd=[prefix]hunter2-secret b pwd={x}tail-leak c pwd=[a,b] d");
+	expect(text).not.toContain("hunter2");
+	expect(text).not.toContain("leak");
+	expect(text).toContain(" b ");
+	expect(text).toContain(" d");
+});

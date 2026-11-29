@@ -271,7 +271,11 @@ function pwdValueEnd(text: string, from: number): number {
 			if (d === '"' || d === "'") {
 				i = pwdValueEnd(text, i) - 1;
 			} else if (d === "[" || d === "{") depth++;
-			else if ((d === "]" || d === "}") && --depth === 0) return i + 1;
+			else if ((d === "]" || d === "}") && --depth === 0) {
+				let end = i + 1;
+				while (end < text.length && !/[\s,;&}]/.test(text[end]!)) end++;
+				return end;
+			}
 		}
 		return text.length;
 	}
