@@ -132,6 +132,15 @@ describe("release-probe-readonly helpers", () => {
 		expect(isExactSha40("deadbeef")).toBe(false);
 	});
 
+	test("isExactSha40 and detached HEAD reject padded or extra-newline SHAs instead of emitting them verbatim", () => {
+		expect(isExactSha40(`${SHA}\n`)).toBe(false);
+		expect(isExactSha40(` ${SHA}`)).toBe(false);
+		expect(parseGitHeadText(`${SHA}\n`, () => ({ kind: "unreadable" }))).toEqual({ kind: "sha", sha: SHA });
+		expect(parseGitHeadText(`${SHA}\r\n`, () => ({ kind: "unreadable" }))).toEqual({ kind: "sha", sha: SHA });
+		expect(parseGitHeadText(`${SHA}\n\n`, () => ({ kind: "unreadable" }))).toEqual({ kind: "unknown" });
+		expect(parseGitHeadText(` ${SHA}  \n`, () => ({ kind: "unreadable" }))).toEqual({ kind: "unknown" });
+	});
+
 	test("isSafeGitRefPath stays under refs/ and rejects traversal", () => {
 		expect(isSafeGitRefPath("refs/heads/main")).toBe(true);
 		expect(isSafeGitRefPath("refs/../etc/passwd")).toBe(false);
