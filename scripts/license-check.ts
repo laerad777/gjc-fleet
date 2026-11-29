@@ -63,6 +63,7 @@ export function validateInventory(inventory: any, pkg: any, lockText: string): v
 	demand(reviewed.length === closure.size, "DEPENDENCY_REVIEW_REQUIRED", "Inventory must list exactly the resolved dev dependency closure");
 	for (const d of reviewed) {
 		const entry = closure.get(d.name);
+		demand(d.direct === Object.prototype.hasOwnProperty.call(devs, d.name), "DEPENDENCY_REVIEW_REQUIRED", "Inventory direct flag must match package.json devDependencies");
 		demand(
 			entry !== undefined &&
 				entry.name === d.name &&
@@ -85,6 +86,12 @@ export function validateInventory(inventory: any, pkg: any, lockText: string): v
 		Array.isArray(inventory.references) && inventory.references.length === 6,
 		"REFERENCE_INVENTORY",
 		"Six fixed research references must be retained",
+	);
+	demand(
+		new Set(inventory.references.map((r: any) => r.repository)).size === 6 &&
+			new Set(inventory.references.map((r: any) => r.commit)).size === 6,
+		"REFERENCE_INVENTORY",
+		"Six distinct research references must be retained",
 	);
 	for (const ref of inventory.references)
 		demand(
