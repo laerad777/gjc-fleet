@@ -51,7 +51,10 @@ function archivedTask() {
 
 test("CLI watch TASK_ID refuses malformed or out-of-bounds --interval like watch --all-active", async () => {
 	const { db, id } = archivedTask();
-	for (const extra of [["--interval", "abc"], ["--interval", "0"], ["--interval", "5"], ["--interval", "-50"], ["--interval", "60001"], ["--interval", "1.5"], ["--interval"], ["--interval", ""]]) {
+	for (const extra of [["--interval", "abc"], ["--interval", "0"], ["--interval", "5"], ["--interval", "-50"], ["--interval", "60001"], ["--interval", "1.5"], ["--interval"], ["--interval", ""],
+		// Each occurrence is validated as consumed: an invalid value is refused even when a
+		// later valid --interval would otherwise override it.
+		["--interval", "--interval", "10", "--interval", "2000"], ["--interval", "5", "--interval", "2000"], ["--interval", "abc", "--interval", "2000"], ["--interval", "", "--interval", "2000"]]) {
 		const run = await cli(db, "watch", id, ...extra);
 		expect({ extra, exit: run.exit, stderr: run.stderr.trim() }).toEqual({
 			extra,

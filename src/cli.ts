@@ -961,16 +961,15 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				if (!first) throw new Error("task_id_required");
 				let interval = 2000;
 				for (let i = 0; i < args.length; i++) {
-					// A present --interval must carry a value; a missing or empty one is refused,
-					// never silently replaced by the default.
+					// Each --interval is validated as consumed: a missing, empty, malformed or
+					// out-of-bounds value is refused even when a later --interval would override it.
 					if (args[i] === "--interval") {
-						if (i + 1 >= args.length) throw new Error("invalid_watch_bounds");
-						interval = Number(args[++i]);
+						const value = Number(args[i + 1]);
+						if (i + 1 >= args.length || !Number.isSafeInteger(value) || value < 10 || value > 60000) throw new Error("invalid_watch_bounds");
+						interval = value;
+						i++;
 					}
 				}
-				// The same bounds as watch --all-active (watchTasks): a malformed or tiny interval
-				// would otherwise spin the live session read with no delay.
-				if (!Number.isSafeInteger(interval) || interval < 10 || interval > 60000) throw new Error("invalid_watch_bounds");
 				let lastDigest = "";
 				let lastProgress = "";
 				while (true) {
