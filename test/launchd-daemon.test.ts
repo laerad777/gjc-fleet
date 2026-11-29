@@ -36,8 +36,8 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 });
 
 test("a label that would leave LaunchAgents is refused before any path is built", () => {
-	expect(() => plistPath("../Preferences/com.example.other", "/home/u")).toThrow("invalid_label");
-	expect(() => plistPath("a/b", "/home/u")).toThrow("invalid_label");
+	expect(() => plistPath("../Preferences/com.example.other", "/srv/h")).toThrow("invalid_label");
+	expect(() => plistPath("a/b", "/srv/h")).toThrow("invalid_label");
 });
 
 test("uninstall keeps the plist when a loaded service cannot be stopped, and removes it otherwise", async () => {
@@ -45,12 +45,12 @@ test("uninstall keeps the plist when a loaded service cannot be stopped, and rem
 	const removed: string[] = [];
 	const remove = (p: string) => { removed.push(p); };
 	const stuck = run(0, 5);
-	expect(await uninstallService("x", 501, stuck.fn, remove, "/h")).toBe(5);
+	expect(await uninstallService("x", 501, stuck.fn, remove, "/srv/h")).toBe(5);
 	expect(removed).toEqual([]);
 	const stopped = run(0, 0);
-	expect(await uninstallService("x", 501, stopped.fn, remove, "/h")).toBe(0);
-	expect(removed).toEqual(["/h/Library/LaunchAgents/x.plist"]);
+	expect(await uninstallService("x", 501, stopped.fn, remove, "/srv/h")).toBe(0);
+	expect(removed).toEqual(["/srv/h/Library/LaunchAgents/x.plist"]);
 	const absent = run(113, 5);
-	expect(await uninstallService("x", 501, absent.fn, remove, "/h")).toBe(0);
+	expect(await uninstallService("x", 501, absent.fn, remove, "/srv/h")).toBe(0);
 	expect(absent.calls).toEqual(["print"]);
 });
