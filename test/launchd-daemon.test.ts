@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
 import { DEFAULT_LABEL, installService, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
@@ -30,7 +30,7 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 			expect(await proc.exited).toBe(0);
 			expect(await new Response(proc.stdout).text()).toContain("dry run");
 		}
-		expect(readdirSync(home).filter((name) => name === "Library")).toEqual([]);
+		expect(existsSync(join(home, "Library/LaunchAgents"))).toBe(false); // the plist directory, not just "Library": the runtime may create its own caches under HOME
 		expect(plistPath("x", home)).toBe(join(home, "Library/LaunchAgents/x.plist"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -65,6 +65,12 @@ test("a failed bootstrap restores the previous plist, or removes the new one", a
 		expect(readFileSync(target, "utf8")).toBe("old");
 		expect(await installService(target, "newer", async () => 7, 501)).toBe(7);
 		expect(readFileSync(target, "utf8")).toBe("old");
+		await expect(installService(target, "thrown", async () => { throw new Error("spawn_failed"); }, 501)).rejects.toThrow("spawn_failed");
+		expect(readFileSync(target, "utf8")).toBe("old");
+		rmSync(target);
+		await expect(installService(target, "thrown", async () => { throw new Error("spawn_failed"); }, 501)).rejects.toThrow("spawn_failed");
+		expect(existsSync(target)).toBe(false);
+		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
 		expect(await installService(target, "newer", async () => 0, 501)).toBe(0);
 		expect(readFileSync(target, "utf8")).toBe("newer");
 	} finally { rmSync(dir, { recursive: true, force: true }); }

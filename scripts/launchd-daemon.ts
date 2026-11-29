@@ -66,11 +66,18 @@ export async function installService(target: string, plist: string, run: Launchc
 	mkdirSync(dirname(target), { recursive: true });
 	const previous = existsSync(target) ? readFileSync(target) : undefined;
 	writeFileSync(target, plist, { mode: 0o644 });
-	const code = await run("bootstrap", `gui/${uid}`, target);
-	if (code !== 0) {
+	const restore = () => {
 		if (previous) writeFileSync(target, previous, { mode: 0o644 });
 		else rmSync(target, { force: true });
+	};
+	let code: number;
+	try {
+		code = await run("bootstrap", `gui/${uid}`, target);
+	} catch (error) {
+		restore();
+		throw error;
 	}
+	if (code !== 0) restore();
 	return code;
 }
 
