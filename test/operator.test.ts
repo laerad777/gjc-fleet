@@ -20,10 +20,11 @@ const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const coordinatorPath = fileURLToPath(
 	new URL("./fixtures/coordinator.ts", import.meta.url),
 );
-// Each fixture directory gets its own afterAll hook: bun attributes afterEach
-// time to the test's budget (a Windows rm of a full .git tree is slow), hook
-// time is not attributed to any test, and one hook per directory keeps every
-// removal inside the per-hook timeout and isolates a failed rm from the rest.
+// Fixture directories are removed by static afterAll hooks registered at
+// collection time: bun attributes afterEach time (and hooks registered from
+// hooks) to the current test's budget, hook time is not attributed to any
+// test, a few directories per hook keeps every removal inside the per-hook
+// timeout, and one failed rm cannot stop the rest.
 const directories: string[] = [];
 const stores = new Set<FleetStore>();
 function open(path: string) {
@@ -120,9 +121,11 @@ function calls(state: ControlledState, suffix: string) {
 afterEach(() => {
 	for (const store of stores) store.close();
 	stores.clear();
-	for (const dir of directories.splice(0))
-		afterAll(() => rm(dir, { recursive: true, force: true }));
 });
+for (let hook = 0; hook < 80; hook++)
+	afterAll(async () => {
+		for (const dir of directories.splice(0, 2)) await rm(dir, { recursive: true, force: true }).catch(() => {});
+	});
 
 describe("operator CLI and atomic admission", () => {
 	async function ownedFixture(
