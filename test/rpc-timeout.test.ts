@@ -337,8 +337,9 @@ test("CLI node add rejects an out-of-range timeout and stores nothing; node list
 		["w.json", node("w", "win32", {})],
 		["c.json", node("c", "win32", { timeoutMs: 5000 })],
 	];
-	const added = await Promise.all(good.map(async ([file, value]) => cli(db, "node", "add", await write(file, value))));
-	for (const accepted of added) expect(accepted).toMatchObject({ exit: 0, stderr: "" });
+	// Prepare the files in parallel, but run the three DB-writing adds one at a time to avoid write-lock contention.
+	const goodFiles = await Promise.all(good.map(([file, value]) => write(file, value)));
+	for (const file of goodFiles) expect(await cli(db, "node", "add", file)).toMatchObject({ exit: 0, stderr: "" });
 	// The rejected nodes were not stored: only c, p and w are listed.
 	for (const listed of await Promise.all([cli(db, "node", "list"), cli(db, "--read-only", "node", "list")])) {
 		expect(listed.exit).toBe(0);
