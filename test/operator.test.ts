@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -113,9 +113,14 @@ function calls(state: ControlledState, suffix: string) {
 		(call) => call.name === "gjc_coordinator_" + suffix,
 	);
 }
-afterEach(async () => {
+afterEach(() => {
 	for (const store of stores) store.close();
 	stores.clear();
+});
+// Remove fixture directories once per file, not per test: bun attributes afterEach
+// time to the test's budget, and a Windows rm of a full .git tree is slow. Hook
+// time (afterAll) is not attributed to any test.
+afterAll(async () => {
 	for (const dir of directories.splice(0))
 		await rm(dir, { recursive: true, force: true });
 });
