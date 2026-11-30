@@ -1,0 +1,291 @@
+
+test/read-only.test.ts:
+455 | 				db.close();
+456 | 			}
+457 | 			chmodSync(path, 0o640);
+458 | 			const before = image(path);
+459 | 			const names = readdirSync(root).sort();
+460 | 			expect(() => new FleetStore(path, 2, { readOnly: true })).toThrow();
+                                                                   ^
+error: expect(received).toThrow()
+
+Received function did not throw
+Received value: FleetStore {
+  db: Database {
+    filename: "/var/folders/xv/n2b6ryr947bdkff8yjg86ky40000gn/T/fleet-read-only-jhaDXN/invalid.sqlite",
+    handle: [Getter],
+    inTransaction: [Getter],
+    loadExtension: [Function: loadExtension],
+    serialize: [Function: serialize],
+    fileControl: [Function: fileControl],
+    close: [Function: close],
+    clearQueryCache: [Function: clearQueryCache],
+    run: [Function: run],
+    function: [Function: function],
+    aggregate: [Function: aggregate],
+    onInsert: [Getter/Setter],
+    onUpdate: [Getter/Setter],
+    onDelete: [Getter/Setter],
+    prepare: [Function: prepare],
+    query: [Function: query],
+    transaction: [Function: transaction],
+    exec: [Function: run],
+    [Symbol(Symbol.dispose)]: [Function],
+    [Symbol(prepareOwned)]: [Function],
+    [Symbol(Bun.Database.cache.count)]: [Getter],
+    [Symbol(sqlite-type)]: "bun:sqlite",
+  },
+  readOnly: true,
+  enqueueOrigins: Map {},
+  durationHistograms: Map {},
+  telemetryFailures: 0,
+  missingEnqueueOrigins: 0,
+  evictedEnqueueOrigins: 0,
+  durationNoops: 0,
+  idempotentReuses: 0,
+  operationClaimsSuppressed: 0,
+  globalCap: 2,
+  secureFiles: [Function: secureFiles],
+  validateMetadata: [Function: validateMetadata],
+  audit: [Function: audit],
+  dispatchStatus: [Function: dispatchStatus],
+  enterRollback: [Function: enterRollback],
+  assertDispatchEnabled: [Function: assertDispatchEnabled],
+  clock: [Function: clock],
+  duration: [Function: duration],
+  beginReconcileTiming: [Function: beginReconcileTiming],
+  noteTelemetryFailure: [Function: noteTelemetryFailure],
+  finishReconcileTiming: [Function: finishReconcileTiming],
+  recordResultValidationRejected: [Function: recordResultValidationRejected],
+  transaction: [Function: transaction],
+  save: [Function: save],
+  requireTask: [Function: requireTask],
+  linkVerification: [Function: linkVerification],
+  recordVerificationDisposition: [Function: recordVerificationDisposition],
+  mutableAttempt: [Function: mutableAttempt],
+  putNode: [Function: putNode],
+  removeNode: [Function: removeNode],
+  unregisterNode: [Function: unregisterNode],
+  nodes: [Function: nodes],
+  submit: [Function: submit],
+  tasks: [Function: tasks],
+  task: [Function: task],
+  setNodeState: [Function: setNodeState],
+  heldCharges: [Function: heldCharges],
+  reserve: [Function: reserve],
+  beginOperation: [Function: beginOperation],
+  claimOperation: [Function: claimOperation],
+  claimResultTest: [Function: claimResultTest],
+  getOperation: [Function: getOperation],
+  recordOperationReceipt: [Function: recordOperationReceipt],
+  operation: [Function: operation],
+  recordSession: [Function: recordSession],
+  insertIntent: [Function: insertIntent],
+  ownership: [Function: ownership],
+  cancellationOwnership: [Function: cancellationOwnership],
+  authority: [Function: authority],
+  recordSessionAuthority: [Function: recordSessionAuthority],
+  admitCancellation: [Function: admitCancellation],
+  claimCancellationClose: [Function: claimCancellationClose],
+  retainCancellationReply: [Function: retainCancellationReply],
+  finishCancellation: [Function: finishCancellation],
+  cancellationUnknown: [Function: cancellationUnknown],
+  archive: [Function: archive],
+  attachSession: [Function: attachSession],
+  recordTurn: [Function: recordTurn],
+  beginObservation: [Function: beginObservation],
+  observe: [Function: observe],
+  failureAttributes: [Function: failureAttributes],
+  markUnknown: [Function: markUnknown],
+  markObservationUnknown: [Function: markObservationUnknown],
+  markBlocked: [Function: markBlocked],
+  block: [Function: block],
+  setWorkspace: [Function: setWorkspace],
+  saveResult: [Function: saveResult],
+  recordVerification: [Function: recordVerification],
+  verifyResult: [Function: verifyResult],
+  observability: [Function: observability],
+  events: [Function: events],
+  backup: [Function: backup],
+  close: [Function: close],
+}
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/read-only.test.ts:460:62)
+(fail) explicit compatible local read-only observation > unrelated, unsupported, uninitialized and cap-mismatched databases fail without repair [20.26ms]
+
+test/storage-faults.test.ts:
+419 | 				prototypeRestored: Database.prototype.query === originalQuery }) + "\\n");
+420 | 		`,
+421 | 			4000,
+422 | 		);
+423 | 		const proof = JSON.parse(await child.ready());
+424 | 		expect(proof).toEqual({
+                      ^
+error: expect(received).toEqual(expected)
+
+  {
+-   "connectionClosed": true,
+-   "hits": 1,
+-   "inTransactionAtFault": false,
+-   "observed": {
+-     "code": "SQLITE_CONSTRAINT_CHECK",
+-     "errno": 275,
+-     "name": "SQLiteError",
+-     "native": true,
+-   },
+-   "primary": {
+-     "code": "SQLITE_CONSTRAINT_CHECK",
+-     "errno": 275,
+-     "name": "SQLiteError",
+-     "native": true,
+-   },
++   "connectionClosed": false,
++   "hits": 0,
++   "observed": null,
++   "primary": null,
+    "prototypeRestored": true,
+    "ready": "READY",
+-   "sameErrorIdentity": true,
++   "sameErrorIdentity": false,
+  }
+
+- Expected  - 16
++ Received  + 5
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/storage-faults.test.ts:424:17)
+(fail) constructor preserves native CHECK auto-abort error identity and closes the failed connection [18.00ms]
+
+test/core.test.ts:
+654 | 			.journal_mode,
+655 | 	).toBe("wal");
+656 | 	expect(
+657 | 		(db.query("PRAGMA user_version").get() as { user_version: number })
+658 | 			.user_version,
+659 | 	).toBe(1);
+         ^
+error: expect(received).toBe(expected)
+
+Expected: 1
+Received: 2
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/core.test.ts:659:4)
+(fail) durable database uses WAL, schema checks and POSIX private file modes [2.60ms]
+
+test/dashboard-completion-labels.test.ts:
+133 | }
+134 | 
+135 | test("execution-ended tasks await supervisor verification in cards, details, holds and totals", async () => {
+136 | 	const view = await page(state([task("completed_unverified", { resultStatus: "completed", verified: false })]));
+137 | 	const tasks = view.element("tasks").innerHTML;
+138 | 	expect(await select(tasks, ".tk-head .chip")).toEqual([{ text: awaiting, className: "chip warn" }]);
+                                                     ^
+error: expect(received).toEqual(expected)
+
+- [
+-   {
+-     "className": "chip warn",
+-     "text": "실행 종료 · 감독자 검증 대기",
+-   },
+- ]
++ []
+
+- Expected  - 6
++ Received  + 1
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/dashboard-completion-labels.test.ts:138:48)
+(fail) execution-ended tasks await supervisor verification in cards, details, holds and totals [3.31ms]
+145 | 	expect(view.element("rt-cap").lastElementChild.textContent).toBe("배정 유지 1");
+146 | });
+147 | 
+148 | test("live snapshots replace pending execution with verified, never deployed, completion", async () => {
+149 | 	const view = await page(state([task("active")]));
+150 | 	expect((await select(view.element("tasks").innerHTML, ".tk-head .chip"))[0].text).toBe("실행 중");
+                                                                                ^
+TypeError: undefined is not an object (evaluating '(await select(view.element("tasks").innerHTML, ".tk-head .chip"))[0].text')
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/dashboard-completion-labels.test.ts:150:75)
+(fail) live snapshots replace pending execution with verified, never deployed, completion [1.20ms]
+172 | 		snapshot.summary.activeTasks = 1;
+173 | 		snapshot.pipeline.outcome.unverified = 0;
+174 | 		const view = await page(snapshot);
+175 | 		const rendered = view.element("tasks").innerHTML;
+176 | 		const pending = "종료 미확인 · 실행 슬롯 유지";
+177 | 		expect(await select(rendered, ".tk-head .chip")).toEqual([{ text: pending, className: "chip warn" }]);
+                                                         ^
+error: expect(received).toEqual(expected)
+
+- [
+-   {
+-     "className": "chip warn",
+-     "text": "종료 미확인 · 실행 슬롯 유지",
+-   },
+- ]
++ []
+
+- Expected  - 6
++ Received  + 1
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/dashboard-completion-labels.test.ts:177:52)
+(fail) false or missing settlement proof keeps completion metadata visible and never claims execution ended [1.32ms]
+186 | test("unknown states use warning and waiting markers, while confirmed failure stays failed", async () => {
+187 | 	const view = await page(state([task("blocked_unknown", {
+188 | 		timeline: [{ at: "2026-01-01T00:00:00Z", kind: "unknown" }],
+189 | 	})]));
+190 | 	const tasks = view.element("tasks").innerHTML;
+191 | 	expect(await select(tasks, ".tk-head .chip")).toEqual([{ text: unknown, className: "chip warn" }]);
+                                                     ^
+error: expect(received).toEqual(expected)
+
+- [
+-   {
+-     "className": "chip warn",
+-     "text": "상태 불명 · 실패 아님",
+-   },
+- ]
++ []
+
+- Expected  - 6
++ Received  + 1
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/dashboard-completion-labels.test.ts:191:48)
+(fail) unknown states use warning and waiting markers, while confirmed failure stays failed [1.33ms]
+209 | 	const view = await page(snapshot);
+210 | 	const outcomes = await select(view.element("outcome").innerHTML, ".chip");
+211 | 	expect(outcomes).toContainEqual({ text: `${verified} 18`, className: "chip ok" });
+212 | 	expect(outcomes).toContainEqual({ text: `${awaiting} 4`, className: "chip warn" });
+213 | 	expect(outcomes).toContainEqual({ text: "실패 / 상태 불명 7", className: "chip warn" });
+214 | 	expect((await select(view.element("nodes").innerHTML, ".stats div")).map((item) => item.text)).toEqual([
+                                                                                                      ^
+error: expect(received).toEqual(expected)
+
+- [
+-   "0누적 배정",
+-   "12검증 완료 · 배포 별도",
+-   "6실패 / 상태 불명",
+- ]
++ []
+
+- Expected  - 5
++ Received  + 1
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/dashboard-completion-labels.test.ts:214:97)
+(fail) aggregate labels preserve server totals even when task history is truncated [1.13ms]
+222 | });
+223 | 
+224 | test("unknown future phases remain escaped rather than acquiring completion semantics", async () => {
+225 | 	const view = await page(state([task("<new-state>" as DashboardTask["phase"], { title: "<script>unsafe</script>" })]));
+226 | 	const tasks = view.element("tasks").innerHTML;
+227 | 	expect(tasks).toContain("&lt;new-state&gt;");
+                     ^
+error: expect(received).toContain(expected)
+
+Expected to contain: "&lt;new-state&gt;"
+Received: ""
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/corrected-candidate/test/dashboard-completion-labels.test.ts:227:16)
+(fail) unknown future phases remain escaped rather than acquiring completion semantics [1.10ms]
+
+ 415 pass
+ 11 skip
+ 9 fail
+ 3749 expect() calls
+Ran 435 tests across 34 files. [64.24s]

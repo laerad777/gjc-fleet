@@ -1,0 +1,98 @@
+
+test/reviewer-rejection-probes.test.ts:
+22 |  const evidence:any = {capturedAt:new Date().toISOString(),nodeId:'node',sessionList:{ok:true,result:{version:2,source:'broker',scope:'all',selection:{scope:'all'},warnings:[],sessions:[]}}};
+23 |  return {dir,copy,store,task,evidence,close(){store.close();rmSync(dir,{recursive:true,force:true});}};
+24 | }
+25 | test('reviewer F1: invented fresh empty evidence cannot archive or release', () => {
+26 |  const f=setup(); try {
+27 |   expect(()=>f.store.archive(f.task.id,f.evidence)).toThrow();
+                                                         ^
+error: expect(received).toThrow()
+
+Received function did not throw
+Received value: {
+  id: "2aff5441-e61b-4643-ad5d-5bbf54dc93b2",
+  input: {
+    baseCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    caller: "review",
+    key: "review",
+    prompt: "review",
+    repoId: "repo",
+    required: {},
+    schemaVersion: 1,
+  },
+  inputDigest: "9ccbf02b8bd9b8afbf3fb97721fe45b2da66288fddc1e378bc2bc90da61c540e",
+  phase: "archived",
+  held: false,
+  nodeId: "node",
+  sessionId: "live-original",
+  attemptId: "attempt-original",
+  reason: "retained reason",
+  archivedFrom: {
+    phase: "blocked_unknown",
+    reason: "retained reason",
+  },
+  archivedAt: "2026-11-12T08:36:24.512Z",
+  archiveActor: "operator",
+  archiveEvidenceDigest: "4c040a342a126265de636f0b116ac45b1e6573081680099e90a994168fc7520a",
+}
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/vulnerable-port/test/reviewer-rejection-probes.test.ts:27:53)
+(fail) reviewer F1: invented fresh empty evidence cannot archive or release [23.41ms]
+32 | test('reviewer F2: omitted row and evidence node ids cannot compare equal', () => {
+33 |  const f=setup(); try {
+34 |   const db=new Database(f.copy);const row={...f.task};delete row.nodeId;
+35 |   db.query('UPDATE tasks SET data=? WHERE id=?').run(JSON.stringify(row),row.id);db.close();
+36 |   delete f.evidence.nodeId;
+37 |   expect(()=>f.store.archive(row.id,f.evidence)).toThrow();
+                                                      ^
+error: expect(received).toThrow()
+
+Received function did not throw
+Received value: {
+  id: "b38213b7-b4fb-4c3a-ba57-239d528917cc",
+  input: {
+    baseCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    caller: "review",
+    key: "review",
+    prompt: "review",
+    repoId: "repo",
+    required: {},
+    schemaVersion: 1,
+  },
+  inputDigest: "9ccbf02b8bd9b8afbf3fb97721fe45b2da66288fddc1e378bc2bc90da61c540e",
+  phase: "archived",
+  held: false,
+  sessionId: "live-original",
+  attemptId: "attempt-original",
+  reason: "retained reason",
+  archivedFrom: {
+    phase: "blocked_unknown",
+    reason: "retained reason",
+  },
+  archivedAt: "2026-11-12T08:36:24.521Z",
+  archiveActor: "operator",
+  archiveEvidenceDigest: "bbbef2936ddcd99bcf263c59effd103a20c105b61ce17725096293178dcc765b",
+}
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/vulnerable-port/test/reviewer-rejection-probes.test.ts:37:50)
+(fail) reviewer F2: omitted row and evidence node ids cannot compare equal [6.16ms]
+39 |  } finally {f.close();}
+40 | });
+41 | test('reviewer F3: copied old-shape DB migrates and fences pre-archive writer', () => {
+42 |  const f=setup(); try {
+43 |   expect(f.store.task(f.task.id)?.reason).toBe('retained reason');
+44 |   expect(()=>{const old=new BaseStore(f.copy,2);old.close();}).toThrow();
+                                                                    ^
+error: expect(received).toThrow()
+
+Received function did not throw
+Received value: undefined
+
+      at <anonymous> (/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/vulnerable-port/test/reviewer-rejection-probes.test.ts:44:64)
+(fail) reviewer F3: copied old-shape DB migrates and fences pre-archive writer [5.68ms]
+
+ 0 pass
+ 3 fail
+ 4 expect() calls
+Ran 3 tests across 1 file. [49.00ms]

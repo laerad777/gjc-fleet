@@ -1,0 +1,20 @@
+[
+  {
+    "label": "baseline-test",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "test",
+      "test"
+    ],
+    "exit": 0
+  },
+  {
+    "label": "baseline-build",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "run",
+      "build"
+    ],
+    "exit": 0
+  }
+]

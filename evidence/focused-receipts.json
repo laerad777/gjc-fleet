@@ -1,0 +1,13 @@
+[
+  {
+    "label": "focused",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "test",
+      "test/archive.test.ts",
+      "test/archive-security.test.ts",
+      "test/reviewer-rejection-probes.test.ts"
+    ],
+    "exit": 0
+  }
+]

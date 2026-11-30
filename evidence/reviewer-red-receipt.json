@@ -1,0 +1,9 @@
+{
+  "command": [
+    "/Users/jerome/.bun/bin/bun",
+    "test",
+    "test/reviewer-rejection-probes.test.ts"
+  ],
+  "cwd": "vulnerable-port",
+  "exit": 1
+}

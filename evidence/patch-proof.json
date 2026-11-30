@@ -1,0 +1,123 @@
+{
+  "patchSha256": "4c07f9b420560d4ad0376f9db4f16003d1180096a87651859500ba0086d27292",
+  "commands": [
+    {
+      "command": [
+        "git",
+        "init",
+        "--quiet"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "git",
+        "apply",
+        "--check",
+        "/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/archive-transition-fixed.patch"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "git",
+        "apply",
+        "/Volumes/Data/dev/gjc-fleet/.local/workspaces/59fd5aea-3c81-40e7-96a2-38330c636b93-faf2ec08-9d78-4515-9417-80846696a925/archive-transition-fixed.patch"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    }
+  ],
+  "applyMatchesCandidate": true,
+  "whitespaceCheck": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "",
+    "note": "no-index differences exit 1, no whitespace diagnostics"
+  },
+  "changes": [
+    {
+      "path": "README.md",
+      "kind": "modified",
+      "before": "2811e924cd2aa2ac5050fc3a56394d76c9125ea78ea780cb25238a8756f6e698",
+      "after": "35f69932c3a93b8c1c9f027008b99124ac65c5ddc59e4dac29d3f0ebdf623e75"
+    },
+    {
+      "path": "src/cli.ts",
+      "kind": "modified",
+      "before": "f92d17bbec9f1ec06a4bbfed716868e8b4c0c1dca7173cefb440dc6b0ca58364",
+      "after": "676d380d4f3c9d9faa8579249d6c48ca091dc187fdd94f8b18b721aab67f1577"
+    },
+    {
+      "path": "src/contracts.ts",
+      "kind": "modified",
+      "before": "772c0cadd0b0b97febb5e39a146590a6028187ab5ffa4874c975cd3759ebf277",
+      "after": "cb126a80b34e1ff73bee5b9a0337712f7b643a80a42e0ec580698ce8208155d8"
+    },
+    {
+      "path": "src/dashboard-page.ts",
+      "kind": "modified",
+      "before": "d57472446bcd80a1ae05df108fac1af883e2554d9fe483306b94aeae2c895f03",
+      "after": "363e4e9c142cc2881a85aafc58276a0c6d785233bbab8baf8bf47b65de943cf8"
+    },
+    {
+      "path": "src/dashboard.ts",
+      "kind": "modified",
+      "before": "f0b4a08e0429c989a7681a3a55eeaa6ab3dcd409b357fbff9b206a8d0e03a396",
+      "after": "a1a3bcfea0820ec96b3628d7d50934c455d2b9591988bc424ef04fd6857c38a5"
+    },
+    {
+      "path": "src/fleet.ts",
+      "kind": "modified",
+      "before": "e1a2b96a8581e10e4bc4d7ab050218c9e5070b037ffc3ef4e57db09640967c57",
+      "after": "70f93e0b5dc642513f7fc6058fe5939c16602c9c8d73285e0c108e06f5448b44"
+    },
+    {
+      "path": "src/store.ts",
+      "kind": "modified",
+      "before": "4cf024e26942bac2c8cb0a1d17f42dfb87701de534944054a83e475c4d184b73",
+      "after": "f46b5606cdeae510e85a4e727ebfeb417b7fb04ce920f568330623be7c1dc287"
+    },
+    {
+      "path": "test/archive-security.test.ts",
+      "kind": "added",
+      "before": null,
+      "after": "e18f8957d450d3137ac6faa302c6cebc38331702910f5fa5e0fe8ac8471cf7a7"
+    },
+    {
+      "path": "test/archive.test.ts",
+      "kind": "added",
+      "before": null,
+      "after": "e7276dcb7dd742cfe5a243f56fc7be9f192f42b703304b8be80bf0b1bc913469"
+    },
+    {
+      "path": "test/core.test.ts",
+      "kind": "modified",
+      "before": "9b101ca23882a5d2a74f100da666ec763ac7841d0c51540679d4698279c75510",
+      "after": "b2178ce4a92c8e5e8a84e3faa5c38bdbb983518ba4bbf9c941c38741d57baf5c"
+    },
+    {
+      "path": "test/dashboard-completion-labels.test.ts",
+      "kind": "modified",
+      "before": "4ebe15e9c7e2d9806a754922036cd985f7ebccf301c48d58972f79aa5232b477",
+      "after": "cbfa21aa0cabac811b7877ecc8f62cac2dd3b2cea6eb673352b964e7294226bc"
+    },
+    {
+      "path": "test/read-only.test.ts",
+      "kind": "modified",
+      "before": "37c9456b59015cbece5d22e8b754d596e560cd3b4cb096f3e4ca79c25e13243f",
+      "after": "ae9eb64adaf8d4d7c448dea05db8b9ad31a8a5cfe4160994f1c94276bd35b486"
+    },
+    {
+      "path": "test/storage-faults.test.ts",
+      "kind": "modified",
+      "before": "64d4071eb38f8d2f92f1bff4f6be18dbd3d86ff7c1db928aa730be6845265efd",
+      "after": "ca6ca87129b271014e6d05a59e1e73a73ab4b9a15f7a2a4e26eb3d801217df90"
+    }
+  ]
+}

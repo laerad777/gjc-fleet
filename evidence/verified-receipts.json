@@ -1,0 +1,43 @@
+[
+  {
+    "label": "final-reviewer-green",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "test",
+      "test/reviewer-rejection-probes.test.ts"
+    ],
+    "cwd": "corrected-candidate",
+    "exit": 0
+  },
+  {
+    "label": "verified-focused",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "test",
+      "test/archive.test.ts",
+      "test/archive-security.test.ts"
+    ],
+    "cwd": "corrected-candidate",
+    "exit": 0
+  },
+  {
+    "label": "verified-test",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "test",
+      "test"
+    ],
+    "cwd": "corrected-candidate",
+    "exit": 0
+  },
+  {
+    "label": "verified-build",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "run",
+      "build"
+    ],
+    "cwd": "corrected-candidate",
+    "exit": 0
+  }
+]

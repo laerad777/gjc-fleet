@@ -1,0 +1,1 @@
+$ bun build src/index.ts src/cli.ts src/node.ts --target=bun --outdir=.local/build

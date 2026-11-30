@@ -1,0 +1,2278 @@
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import {
+	chmodSync,
+	closeSync,
+	existsSync,
+	fsyncSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
+import { dirname, resolve } from "node:path";
+import type {
+	AuditEvent,
+	ArchiveEvidence,
+	Json,
+	NodeConfig,
+	Observation,
+	OperationIntent,
+	SessionAuthority,
+	TaskInput,
+	TaskRecord,
+	VerificationBinding,
+	VerificationDisposition,
+} from "./contracts";
+import {
+	canonicalJson,
+	demand,
+	digest,
+	FleetError,
+	nonemptyEvidence,
+	object,
+	positiveCap,
+	selectNode,
+	text,
+	validateNode,
+	validateObservation,
+	validateTaskInput,
+} from "./core";
+import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "./admission";
+
+type DataRow = { data: string };
+const failureSources = [
+	"Fleet.start.prepare",
+	"Fleet.start.connect",
+	"Fleet.start.create",
+	"Fleet.start.authority",
+	"Fleet.start.prompt",
+	"Fleet.inspect.connect",
+	"Fleet.inspect.read_turn",
+	"Fleet.inspect.list_questions",
+	"Fleet.inspect.read_execution",
+	"Fleet.answer.submit",
+	"Fleet.cancel.abort",
+	"Fleet.cancel.close",
+] as const;
+export type FailureContext = {
+	source: (typeof failureSources)[number];
+	errorType: "transport_error" | "unclassified";
+	certainty?: "before_send" | "unknown";
+	operationKind?:
+		| "prepare"
+		| "create"
+		| "prompt"
+		| "answer"
+		| "cancel"
+		| "cancel-close";
+	operationId?: string;
+	operationKey?: string;
+	payloadDigest?: string;
+};
+function safeFailureContext(context?: FailureContext): Record<string, Json> {
+	const safe: Record<string, Json> = {};
+	if (!context || !failureSources.includes(context.source)) return safe;
+	if (!["transport_error", "unclassified"].includes(context.errorType))
+		return safe;
+	safe.source = context.source;
+	safe.errorType = context.errorType;
+	if (
+		context.errorType === "transport_error" &&
+		(context.certainty === "before_send" || context.certainty === "unknown")
+	)
+		safe.certainty = context.certainty;
+	if (
+		context.operationKind &&
+		[
+			"prepare",
+			"create",
+			"prompt",
+			"answer",
+			"cancel",
+			"cancel-close",
+		].includes(context.operationKind)
+	) {
+		safe.operationKind = context.operationKind;
+		for (const key of ["operationId", "operationKey", "payloadDigest"] as const)
+			if (typeof context[key] === "string") safe[key] = context[key]!;
+	}
+	return safe;
+}
+const durationBounds = [1, 10, 100, 1000, 10000];
+type DurationOperation = "enqueue_to_admission" | "admission" | "reconcile";
+type DurationOutcome =
+	| "admission_start"
+	| "reserved"
+	| "rejected"
+	| "failed"
+	| "applied"
+	| "stale"
+	| "unknown";
+const resultValidationCodes = new Set([
+	"RESULT_BINDING",
+	"RESULT_DIGEST",
+	"RESULT_HEAD",
+	"RESULT_PRODUCER",
+	"RESULT_SCHEMA",
+	"RESULT_PATH",
+	"RESULT_STATUS",
+	"TEST_EVIDENCE",
+	"VERIFICATION_CONFLICT",
+]);
+const observableRefusalCodes = new Set([
+	...resultValidationCodes,
+	"KEY_CONFLICT",
+	"CANCEL_PENDING",
+	"UNKNOWN_EXECUTION",
+	"AUTHORITY_CONFLICT",
+	"READ_ONLY",
+	"INVALID_INPUT",
+	"NOT_FOUND",
+	"STORE_ERROR",
+	"NO_HELD_ATTEMPT",
+	"NO_ATTEMPT",
+	"NO_SESSION",
+	"NO_TURN",
+	"NOT_TERMINAL",
+	"ALREADY_TERMINAL",
+	"OPERATION_CONFLICT",
+	"RESERVED_OPERATION",
+	"SESSION_CONFLICT",
+	"TURN_CONFLICT",
+	"EVENT_CONFLICT",
+	"POLL_CONFLICT",
+	"POLL_LIMIT",
+	"WORKSPACE_CONFLICT",
+	"CANCEL_UNSUPPORTED",
+	"CANCEL_BLOCKED",
+	"CANCEL_UNKNOWN",
+	"CANCEL_UNCONFIRMED",
+	"ANSWER_PENDING",
+	"DISPATCH_DISABLED",
+]);
+/** Exact binding for a verifier added after immutable artifact collection. */
+export function resultTestBinding(task: TaskRecord, argv: string[]): Json {
+	demand(task.resultManifest && task.workspace && task.sessionId && task.turnId, "RESULT_NOT_READY", "Original collected execution required");
+	demand(Array.isArray(argv) && argv.length > 0 && typeof argv[0] === "string" && argv[0].length > 0 && argv.every(arg => typeof arg === "string" && !arg.includes("\0")), "INVALID_INPUT", "Explicit verifier argv required");
+	return { argv, manifestDigest: digest(task.resultManifest), workspaceDigest: digest(task.workspace), sessionId: task.sessionId, turnId: task.turnId };
+}
+export class FleetStore {
+	private readonly db: Database;
+	private readonly readOnly: boolean;
+	private readonly enqueueOrigins = new Map<string, number>();
+	private readonly durationHistograms = new Map<
+		string,
+		{
+			operation: DurationOperation;
+			outcome: DurationOutcome;
+			count: number;
+			sumMs: number;
+			buckets: number[];
+		}
+	>();
+	private telemetryFailures = 0;
+	private missingEnqueueOrigins = 0;
+	private evictedEnqueueOrigins = 0;
+	private durationNoops = 0;
+	private idempotentReuses = 0;
+	private operationClaimsSuppressed = 0;
+	readonly globalCap: number;
+	constructor(
+		dbPath: string,
+		globalCap = 2,
+		options: { readOnly?: boolean } = {},
+	) {
+		text(dbPath);
+		positiveCap(globalCap);
+		demand(
+			options !== null &&
+				typeof options === "object" &&
+				(options.readOnly === undefined ||
+					typeof options.readOnly === "boolean"),
+			"INVALID_INPUT",
+			"readOnly must be boolean",
+		);
+		this.readOnly = options.readOnly === true;
+		this.globalCap = globalCap;
+		demand(
+			dbPath !== ":memory:",
+			"INVALID_INPUT",
+			"A durable local database path is required",
+		);
+		if (!this.readOnly)
+			mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+		const checkFile = (path: string, required = false) => {
+			try {
+				const stat = lstatSync(path);
+				demand(
+					stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1,
+					"UNSAFE_DB_PATH",
+					"Database files must be regular unshared local files",
+				);
+			} catch (error) {
+				if (required && (error as NodeJS.ErrnoException).code === "ENOENT")
+					throw new FleetError(
+						"UNSAFE_DB_PATH",
+						"Existing database file required",
+					);
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+		};
+		for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`])
+			checkFile(path, this.readOnly && path === dbPath);
+		if (!this.readOnly && !existsSync(dbPath)) {
+			try {
+				closeSync(openSync(dbPath, "wx", 0o600));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+		}
+		checkFile(dbPath);
+		// A real readonly connection retains committed WAL visibility. SQLite may
+		// still use SHM/read locks; immutable URIs would incorrectly hide live WAL.
+		this.db = new Database(
+			dbPath,
+			this.readOnly
+				? { readonly: true, create: false, strict: true }
+				: { strict: true },
+		);
+		try {
+			this.db.exec("PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;");
+			if (this.readOnly) this.db.exec("PRAGMA query_only=ON;");
+			const version = this.db
+				.query<{ user_version: number }, []>("PRAGMA user_version")
+				.get()!.user_version;
+			demand(
+				version === 1 || (!this.readOnly && version === 0),
+				"SCHEMA_VERSION",
+				"Unsupported database schemaVersion",
+			);
+			const applicationId = this.db
+				.query<{ application_id: number }, []>("PRAGMA application_id")
+				.get()!.application_id;
+			const tables = this.db
+				.query<{ name: string }, []>(
+					"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+				)
+				.all();
+			demand(
+				applicationId === 0x47464c54 ||
+					(!this.readOnly &&
+						applicationId === 0 &&
+						version === 0 &&
+						tables.length === 0),
+				"SCHEMA_VERSION",
+				"Refusing an unrelated database",
+			);
+			if (this.readOnly) {
+				this.validateMetadata();
+				return;
+			}
+			chmodSync(dbPath, 0o600);
+			this.db.exec(
+				"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",
+			);
+			try {
+				this.db.exec(`
+          CREATE TABLE IF NOT EXISTS fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=1), global_cap INTEGER NOT NULL CHECK(global_cap>0));
+          CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, caller TEXT NOT NULL, request_key TEXT NOT NULL, input_digest TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(caller,request_key));
+          CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), attempt_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(attempt_id,kind));
+          CREATE TABLE IF NOT EXISTS receipts (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), data TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS audit (sequence INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS audit_global_kind ON audit(kind) WHERE task_id IS NULL;
+        `);
+				this.db
+					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,1,?)")
+					.run(globalCap);
+				this.validateMetadata();
+				this.db.exec(
+					"PRAGMA application_id=1195789396; PRAGMA user_version=1; COMMIT;",
+				);
+			} catch (error) {
+				try {
+					if (this.db.inTransaction) this.db.exec("ROLLBACK");
+				} catch {}
+				throw error;
+			}
+			this.secureFiles(dbPath);
+		} catch (error) {
+			this.db.close();
+			throw error;
+		}
+	}
+	private secureFiles(path: string): void {
+		for (const file of [path, `${path}-wal`, `${path}-shm`])
+			if (existsSync(file)) chmodSync(file, 0o600);
+	}
+	private validateMetadata(): void {
+		const meta = this.db
+			.query<{ schema_version: number; global_cap: number }, []>(
+				"SELECT schema_version,global_cap FROM fleet_meta WHERE id=1",
+			)
+			.get();
+		demand(
+			meta?.schema_version === 1 && meta.global_cap === this.globalCap,
+			"SCHEMA_VERSION",
+			"Database schemaVersion or global cap differs from configuration",
+		);
+	}
+	private audit(
+		kind: string,
+		data: Json,
+		taskId?: string,
+		knownTask?: TaskRecord,
+	): void {
+		// Only facts known at this event are retained. Never enrich historical
+		// events from a later task row or infer a hub epoch from endpoint state.
+		const task = knownTask ?? (taskId ? this.task(taskId) : undefined);
+		const attributes: Record<string, Json> = {};
+		if (taskId) attributes.taskId = taskId;
+		if (task) {
+			attributes.inputDigest = task.inputDigest;
+			for (const key of ["attemptId", "nodeId", "sessionId", "turnId"] as const)
+				if (task[key]) attributes[key] = task[key]!;
+		}
+		const value = data as Record<string, Json>;
+		if (["unknown", "stale_poll_failure", "cancel_unknown"].includes(kind))
+			Object.assign(
+				attributes,
+				this.failureAttributes(value.failure as FailureContext | undefined),
+			);
+		for (const key of [
+			"nodeId",
+			"inputDigest",
+			"payloadDigest",
+			"operationId",
+			"operationKey",
+		])
+			if (typeof value[key] === "string") attributes[key] = value[key]!;
+		if (kind === "operation_intent") {
+			attributes.operationId = value.id!;
+			attributes.operationKey = value.key!;
+			attributes.payloadDigest = value.digest!;
+		}
+		if (kind === "observation" || kind === "stale_poll") {
+			attributes.receiptEventId = value.eventId!;
+			attributes.receiptDigest = value.digest!;
+		}
+		if (
+			["workspace_recorded", "result_saved", "verification_receipt"].includes(
+				kind,
+			)
+		)
+			attributes.contentDigest = value.digest!;
+		this.db
+			.query("INSERT INTO audit(task_id,kind,at,data) VALUES (?,?,?,?)")
+			.run(
+				taskId ?? null,
+				kind,
+				new Date().toISOString(),
+				canonicalJson({
+					...value,
+					observability: { version: 1, attributes },
+				}),
+			);
+	}
+	/** One-way local control, not a remote fence or proof about older snapshots. */
+	dispatchStatus() {
+		const disabled = !!this.db
+			.query<{ sequence: number }, []>(
+				"SELECT sequence FROM audit WHERE task_id IS NULL AND kind='rollback_dispatch_disabled' LIMIT 1",
+			)
+			.get();
+		return Object.freeze({
+			disabled,
+			scope: "local_admission_and_new_effect_claims_only" as const,
+			preexistingClaims: "held_not_cancelled_or_retired" as const,
+			remoteFence: false as const,
+			olderSnapshotsAndWriters: "not_proven_safe" as const,
+		});
+	}
+	enterRollback() {
+		return this.transaction("enterRollback", undefined, () => {
+			if (!this.dispatchStatus().disabled)
+				this.audit("rollback_dispatch_disabled", {
+					scope: "local_admission_and_new_effect_claims_only",
+				});
+			return this.dispatchStatus();
+		});
+	}
+	/** Preflight for routes which read before claiming; claims also check atomically. */
+	assertDispatchEnabled(): void {
+		demand(
+			!this.dispatchStatus().disabled,
+			"DISPATCH_DISABLED",
+			"Local rollback suppresses new admission and effect claims; existing operations remain held",
+		);
+	}
+	private clock(): number | undefined {
+		try {
+			const now = performance.now();
+			if (Number.isFinite(now) && now >= 0) return now;
+		} catch {
+			/* Exposed as a bounded diagnostic, never a primary failure. */
+		}
+		this.telemetryFailures++;
+		return undefined;
+	}
+	private duration(
+		operation: DurationOperation,
+		outcome: DurationOutcome,
+		start: number | undefined,
+		completedAt?: number,
+	): void {
+		if (start === undefined) return;
+		try {
+			const end = completedAt ?? this.clock();
+			if (end === undefined) return;
+			const elapsed = end - start;
+			if (!Number.isFinite(elapsed) || elapsed < 0) {
+				this.telemetryFailures++;
+				return;
+			}
+			const key = operation + ":" + outcome;
+			const histogram = this.durationHistograms.get(key) ?? {
+				operation,
+				outcome,
+				count: 0,
+				sumMs: 0,
+				buckets: durationBounds.map(() => 0).concat(0),
+			};
+			if (
+				!Number.isFinite(histogram.sumMs + elapsed) ||
+				!Number.isSafeInteger(histogram.count + 1)
+			) {
+				this.telemetryFailures++;
+				return;
+			}
+			histogram.count++;
+			histogram.sumMs += elapsed;
+			for (let i = 0; i < durationBounds.length; i++)
+				if (elapsed <= durationBounds[i]!)
+					histogram.buckets[i] = histogram.buckets[i]! + 1;
+			histogram.buckets[durationBounds.length] =
+				histogram.buckets[durationBounds.length]! + 1;
+			this.durationHistograms.set(key, histogram);
+		} catch {
+			this.telemetryFailures++;
+		}
+	}
+	/** Start/finish are instance-local monotonic instrumentation, never durable authority. */
+	beginReconcileTiming(): number | undefined {
+		return this.clock();
+	}
+	noteTelemetryFailure(): void {
+		this.telemetryFailures++;
+	}
+	finishReconcileTiming(
+		start: number | undefined,
+		outcome: "applied" | "stale" | "unknown" | "failed",
+	): void {
+		if (!["applied", "stale", "unknown", "failed"].includes(outcome)) {
+			this.telemetryFailures++;
+			return;
+		}
+		this.duration("reconcile", outcome, start);
+	}
+	recordResultValidationRejected(taskId: string, code: string): void {
+		demand(!this.readOnly, "READ_ONLY", "Store is read-only");
+		if (!resultValidationCodes.has(code)) return;
+		try {
+			this.transaction("resultValidation", taskId, () => {
+				this.audit(
+					"result_validation_rejected",
+					{ code, certainty: "local_validation" },
+					taskId,
+				);
+			});
+		} catch {
+			this.telemetryFailures++;
+		}
+	}
+	private transaction<T>(
+		action: string,
+		taskId: string | undefined,
+		body: () => T,
+		failureContext?: () => Record<string, Json>,
+	): T {
+		demand(!this.readOnly, "READ_ONLY", "Store is read-only");
+		this.db.exec("BEGIN IMMEDIATE");
+		try {
+			const result = body();
+			this.db.exec("COMMIT");
+			return result;
+		} catch (error) {
+			try {
+				if (this.db.inTransaction) this.db.exec("ROLLBACK");
+			} catch {
+				this.telemetryFailures++;
+			}
+			// Refusals contain only a stable code, never rejected prompts, payloads or credentials.
+			try {
+				this.db.exec("BEGIN IMMEDIATE");
+				this.audit(
+					"refused",
+					{
+						action,
+						code: error instanceof FleetError ? error.code : "STORE_ERROR",
+						certainty: "local_transaction_rolled_back",
+						...failureContext?.(),
+					},
+					typeof taskId === "string" ? taskId : undefined,
+				);
+				this.db.exec("COMMIT");
+			} catch {
+				this.telemetryFailures++;
+				try {
+					if (this.db.inTransaction) this.db.exec("ROLLBACK");
+				} catch {
+					this.telemetryFailures++;
+				}
+			}
+			throw error;
+		}
+	}
+	private save(task: TaskRecord): TaskRecord {
+		this.db
+			.query("UPDATE tasks SET data=? WHERE id=?")
+			.run(canonicalJson(task), task.id);
+		return task;
+	}
+	private requireTask(id: string): TaskRecord {
+		text(id);
+		const task = this.task(id);
+		demand(task, "NOT_FOUND", "Task does not exist");
+		return task;
+	}
+	/** Link only the verifier record. Original execution and success status are untouched. */
+	linkVerification(taskId: string, binding: VerificationBinding): TaskRecord {
+		return this.transaction("linkVerification", taskId, () => {
+			const task = this.requireTask(taskId);
+			const original = this.requireTask(binding.originalId);
+			demand(taskId !== original.id && !original.verification, "INVALID_INPUT", "Verification parent must be an original task");
+			demand(!this.tasks().some(t => t.verification?.originalId === taskId), "INVALID_INPUT", "An original cannot become a verifier");
+			demand(binding.originalInputDigest === original.inputDigest && /^[a-f0-9]{64}$/.test(binding.candidateDigest), "INVALID_INPUT", "Exact original and candidate digest required");
+			text(binding.scope); text(binding.implementationSession);
+			if (task.verification) demand(canonicalJson(task.verification) === canonicalJson(binding), "VERIFICATION_CONFLICT", "Verification binding is immutable");
+			else {
+				task.verification = JSON.parse(canonicalJson(binding));
+				this.audit("verification_linked", binding as unknown as Json, taskId);
+				this.save(task);
+			}
+			return task;
+		});
+	}
+	recordVerificationDisposition(taskId: string, disposition: VerificationDisposition): TaskRecord {
+		return this.transaction("recordVerificationDisposition", taskId, () => {
+			const task = this.requireTask(taskId);
+			demand(task.verification && canonicalJson(task.verification) === canonicalJson(disposition.binding), "VERIFICATION_CONFLICT", "Disposition must bind the exact verifier candidate and scope");
+			const review = disposition.independentReview;
+			text(review.session);
+			demand(review.session !== task.verification.implementationSession && review.candidateDigest === task.verification.candidateDigest && review.scope === task.verification.scope && /^[a-f0-9]{64}$/.test(review.receiptDigest), "VERIFICATION_CONFLICT", "Independent exact-candidate review receipt required");
+			demand(["clean", "failed", "unknown"].includes(review.verdict) && Array.isArray(disposition.tests), "INVALID_INPUT", "Explicit review verdict and test receipts required");
+			for (const receipt of disposition.tests) {
+				demand(Array.isArray(receipt.argv) && receipt.argv.length > 0 && receipt.argv.every(arg => typeof arg === "string" && arg.length > 0 && !arg.includes("\0")) && Number.isInteger(receipt.exit) && /^[a-f0-9]{64}$/.test(receipt.stdoutDigest) && /^[a-f0-9]{64}$/.test(receipt.stderrDigest), "INVALID_INPUT", "Exact command exits and output digests required");
+			}
+			const expected = review.verdict === "failed" || disposition.tests.some(t => t.exit !== 0) ? "failed" : review.verdict === "clean" && disposition.tests.length > 0 ? "covered" : "unknown";
+			demand(disposition.status === expected, "VERIFICATION_CONFLICT", "Failed or unknown evidence cannot be promoted");
+			if (task.verificationDisposition) demand(canonicalJson(task.verificationDisposition) === canonicalJson(disposition), "VERIFICATION_CONFLICT", "Disposition is immutable");
+			else {
+				task.verificationDisposition = JSON.parse(canonicalJson(disposition));
+				this.audit("verification_disposition", disposition as unknown as Json, taskId);
+				this.save(task);
+			}
+			return task;
+		});
+	}
+	private mutableAttempt(task: TaskRecord): void {
+		demand(
+			!this.getOperation(task.id, "cancel"),
+			"CANCEL_PENDING",
+			"Cancellation fences new effects",
+		);
+		demand(
+			task.attemptId && task.held && !task.result?.executionTerminal,
+			"NO_HELD_ATTEMPT",
+			"Task has no mutable held attempt",
+		);
+		demand(
+			task.phase !== "blocked_unknown" &&
+				task.phase !== "cancel_unknown" &&
+				task.phase !== "completed_unverified",
+			"UNKNOWN_EXECUTION",
+			"Unknown execution requires authoritative observation, not another effect",
+		);
+	}
+	putNode(node: NodeConfig): void {
+		this.transaction("putNode", undefined, () => {
+			validateNode(node);
+			this.db
+				.query(
+					"INSERT INTO nodes(id,data) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+				)
+				.run(node.id, canonicalJson(node));
+			this.audit("node_updated", { nodeId: node.id });
+		});
+	}
+	/** Remove a node from the inventory. Refused while any task record still points at it. */
+	removeNode(nodeId: string): void {
+		this.transaction("removeNode", undefined, () => {
+			if (!this.nodes().some((node) => node.id === nodeId)) throw new Error("node_not_found");
+			if (this.tasks().some((task) => task.nodeId === nodeId)) throw new Error("node_has_tasks");
+			this.db.query("DELETE FROM nodes WHERE id=?").run(nodeId);
+			this.audit("node_removed", { nodeId });
+		});
+	}
+	/** Archive disabled inventory only; never settle, release or replay its tasks. */
+	unregisterNode(nodeId: string): void {
+		this.transaction("unregisterNode", undefined, () => {
+			text(nodeId);
+			const node = this.nodes().find((node) => node.id === nodeId);
+			if (!node) {
+				const archived = this.db
+					.query<{ found: number }, [string]>(
+						"SELECT 1 AS found FROM audit WHERE task_id IS NULL AND kind='node_unregistered' AND json_extract(data,'$.nodeId')=? LIMIT 1",
+					)
+					.get(nodeId);
+				demand(archived, "NOT_FOUND", "Node does not exist and has not been unregistered");
+				return;
+			}
+			demand(!node.enabled, "NODE_ENABLED", "Disable the node before unregistering it");
+			demand(
+				!this.tasks().some(
+					(task) =>
+						(task.nodeId === nodeId || task.nodeSnapshot?.id === nodeId) &&
+						["preparing", "dispatching", "active", "approval_required"].includes(task.phase),
+				),
+				"NODE_HAS_LIVE_TASKS",
+				"Node has preparing, dispatching, active or approval-waiting tasks",
+			);
+			this.db.query("DELETE FROM nodes WHERE id=?").run(nodeId);
+			this.audit("node_unregistered", {
+				nodeId,
+				archivedNode: JSON.parse(canonicalJson(node)),
+				scope: "inventory_only_no_task_release_or_remote_fence",
+			});
+		});
+	}
+	nodes(): NodeConfig[] {
+		return this.db
+			.query<DataRow, []>("SELECT data FROM nodes ORDER BY id")
+			.all()
+			.map((row) => JSON.parse(row.data));
+	}
+	submit(input: TaskInput): TaskRecord {
+		let inserted = false;
+		let knownInputDigest: string | undefined;
+		const result = this.transaction(
+			"submit",
+			undefined,
+			() => {
+				validateTaskInput(input);
+				const inputDigest = digest(input);
+				knownInputDigest = inputDigest;
+				const existing = this.db
+					.query<DataRow, [string, string]>(
+						"SELECT data FROM tasks WHERE caller=? AND request_key=?",
+					)
+					.get(input.caller, input.key);
+				if (existing) {
+					const task: TaskRecord = JSON.parse(existing.data);
+					demand(
+						task.inputDigest === inputDigest,
+						"KEY_CONFLICT",
+						"Caller/key already identifies a different task input",
+					);
+					return task;
+				}
+				this.assertDispatchEnabled();
+				const task: TaskRecord = {
+					id: randomUUID(),
+					input: JSON.parse(canonicalJson(input)),
+					inputDigest,
+					phase: "queued",
+					held: false,
+				};
+				this.db
+					.query(
+						"INSERT INTO tasks(id,caller,request_key,input_digest,data) VALUES (?,?,?,?,?)",
+					)
+					.run(
+						task.id,
+						input.caller,
+						input.key,
+						inputDigest,
+						canonicalJson(task),
+					);
+				this.audit("submitted", { inputDigest }, task.id);
+				inserted = true;
+				return task;
+			},
+			(): Record<string, Json> =>
+				knownInputDigest ? { inputDigest: knownInputDigest } : {},
+		);
+		if (!inserted) this.idempotentReuses++;
+		if (inserted) {
+			try {
+				const origin = this.clock();
+				if (origin !== undefined) {
+					if (this.enqueueOrigins.size >= 1024) {
+						this.enqueueOrigins.delete(
+							this.enqueueOrigins.keys().next().value!,
+						);
+						this.evictedEnqueueOrigins++;
+					}
+					this.enqueueOrigins.set(result.id, origin);
+				}
+			} catch {
+				this.telemetryFailures++;
+			}
+		}
+		return result;
+	}
+	tasks(): TaskRecord[] {
+		return this.db
+			.query<DataRow, []>("SELECT data FROM tasks ORDER BY rowid")
+			.all()
+			.map((row) => JSON.parse(row.data));
+	}
+	task(id: string): TaskRecord | undefined {
+		text(id);
+		const row = this.db
+			.query<DataRow, [string]>("SELECT data FROM tasks WHERE id=?")
+			.get(id);
+		return row ? JSON.parse(row.data) : undefined;
+	}
+	setNodeState(
+		id: string,
+		state: { enabled?: boolean; draining?: boolean },
+	): NodeConfig {
+		return this.transaction("setNodeState", undefined, () => {
+			text(id);
+			canonicalJson(state);
+			object(state);
+			demand(
+				Object.keys(state).every(
+					(key) => key === "enabled" || key === "draining",
+				),
+				"INVALID_INPUT",
+				"Only enabled and draining can be changed",
+			);
+			for (const value of Object.values(state))
+				demand(
+					typeof value === "boolean",
+					"INVALID_INPUT",
+					"Node state must be boolean",
+				);
+			const row = this.db
+				.query<DataRow, [string]>("SELECT data FROM nodes WHERE id=?")
+				.get(id);
+			demand(row, "NOT_FOUND", "Node does not exist");
+			const node: NodeConfig = { ...JSON.parse(row.data), ...state };
+			this.db
+				.query("UPDATE nodes SET data=? WHERE id=?")
+				.run(canonicalJson(node), id);
+			this.audit("node_state", { nodeId: id, ...state });
+			return node;
+		});
+	}
+	/** Held tasks per node with their latest reservation time and whether a session exists yet. */
+	heldCharges(): Map<string, HeldCharge[]> {
+		const out = new Map<string, HeldCharge[]>();
+		const reservedAt = new Map(
+			this.db
+				.query<{ task_id: string; at: string }, []>("SELECT task_id, MAX(at) AS at FROM audit WHERE kind='reserved' AND task_id IS NOT NULL GROUP BY task_id")
+				.all()
+				.map((row) => [row.task_id, Date.parse(row.at)] as const)
+				.filter(([, at]) => Number.isFinite(at)),
+		);
+		for (const task of this.tasks()) {
+			if (!task.held || !task.nodeId) continue;
+			const list = out.get(task.nodeId) ?? [];
+			// A missing or unparsable time counts as "after the sample" so it is always charged.
+			list.push({ reservedAt: reservedAt.get(task.id) ?? Number.POSITIVE_INFINITY, started: Boolean(task.sessionId) });
+			out.set(task.nodeId, list);
+		}
+		return out;
+	}
+	/**
+	 * Admit a task onto a node. With `resources`, a node is eligible only while its fresh sample shows
+	 * headroom (see admission.ts); there are no slot limits either way.
+	 */
+	reserve(
+		taskId: string,
+		resources?: { samples: ReadonlyMap<string, ResourceSample>; policy?: AdmissionPolicy },
+	): TaskRecord {
+		const start = this.clock();
+		let outcome: "reserved" | "rejected" | "failed" | undefined;
+		try {
+			const result = this.transaction("reserve", taskId, () => {
+				const task = this.requireTask(taskId);
+				demand(task.phase !== "archived", "ARCHIVED_TASK", "Archived tasks cannot be reserved");
+				if (task.attemptId) return task;
+				this.assertDispatchEnabled();
+				const origin = this.enqueueOrigins.get(taskId);
+				if (origin === undefined) this.missingEnqueueOrigins++;
+				else if (start !== undefined)
+					this.duration(
+						"enqueue_to_admission",
+						"admission_start",
+						origin,
+						start,
+					);
+				this.enqueueOrigins.delete(taskId);
+				const now = Date.now();
+				const policy = resources?.policy ?? DEFAULT_ADMISSION_POLICY;
+				const selection = selectNode(
+					task.input,
+					this.nodes(),
+					this.tasks(),
+					resources
+						? {
+								samples: resources.samples,
+								held: this.heldCharges(),
+								now,
+								policy,
+							}
+						: undefined,
+				);
+				this.audit(
+					"selection",
+					{
+						...JSON.parse(canonicalJson(selection)),
+						outcome: selection.nodeId ? "selected" : "rejected",
+						...(!selection.nodeId
+							? { reason: "no_eligible_node" }
+							: {}),
+					},
+					taskId,
+				);
+				if (!selection.nodeId) {
+					outcome = "rejected";
+					task.reason = "no_eligible_node";
+					return this.save(task);
+				}
+				task.nodeId = selection.nodeId;
+				task.nodeSnapshot = this.nodes().find(
+					(node) => node.id === selection.nodeId,
+				)!;
+				task.attemptId = randomUUID();
+				task.phase = "preparing";
+				task.held = true;
+				delete task.reason;
+				this.audit(
+					"reserved",
+					{ nodeId: task.nodeId, attemptId: task.attemptId },
+					taskId,
+					task,
+				);
+				outcome = "reserved";
+				return this.save(task);
+			});
+			if (outcome === undefined) this.idempotentReuses++;
+			return result;
+		} catch (error) {
+			outcome = "failed";
+			throw error;
+		} finally {
+			if (outcome) this.duration("admission", outcome, start);
+			else this.durationNoops++;
+		}
+	}
+	beginOperation(taskId: string, kind: string, payload: Json): OperationIntent {
+		return this.operation(taskId, kind, payload, false)!;
+	}
+	claimOperation(
+		taskId: string,
+		kind: string,
+		payload: Json,
+	): OperationIntent | null {
+		return this.operation(taskId, kind, payload, true);
+	}
+	claimResultTest(taskId: string, argv: string[]): OperationIntent | null {
+		return this.claimOperation(taskId, "result-test", resultTestBinding(this.requireTask(taskId), argv));
+	}
+	getOperation(taskId: string, kind: string): OperationIntent | undefined {
+		text(kind);
+		const task = this.requireTask(taskId);
+		if (!task.attemptId) return undefined;
+		const row = this.db
+			.query<DataRow, [string, string]>(
+				"SELECT data FROM operations WHERE attempt_id=? AND kind=?",
+			)
+			.get(task.attemptId, kind);
+		return row ? JSON.parse(row.data) : undefined;
+	}
+	/** Retain an already claimed effect's evidence, including late replies after rollback.
+	 * This does not authorize dispatch, settle an execution or release its held attempt. */
+	recordOperationReceipt(
+		taskId: string,
+		kind: string,
+		operationId: string,
+		receipt: Json,
+	): OperationIntent {
+		return this.transaction("recordOperationReceipt", taskId, () => {
+			text(kind);
+			text(operationId);
+			nonemptyEvidence(receipt);
+			const task = this.requireTask(taskId);
+			const row = this.db.query<DataRow, [string, string, string, string]>(
+				"SELECT data FROM operations WHERE task_id=? AND attempt_id=? AND kind=? AND id=?",
+			).get(taskId, task.attemptId ?? "", kind, operationId);
+			demand(row && task.attemptId, "OPERATION_BINDING", "Exact original task, attempt and claim required");
+			const intent: OperationIntent = JSON.parse(row.data);
+			demand(
+				intent.taskId === taskId && intent.attemptId === task.attemptId &&
+				intent.kind === kind && intent.id === operationId && intent.key === intent.id &&
+				intent.digest === digest(intent.payload),
+				"OPERATION_BINDING", "Stored operation does not match original claim",
+			);
+			const encodedReceipt = canonicalJson(receipt);
+			if (intent.receipt !== undefined) {
+				demand(canonicalJson(intent.receipt) === encodedReceipt, "OPERATION_CONFLICT", "Operation receipt is immutable");
+				return intent;
+			}
+			intent.receipt = JSON.parse(encodedReceipt);
+			this.db.query("UPDATE operations SET data=? WHERE task_id=? AND attempt_id=? AND kind=? AND id=?")
+				.run(canonicalJson(intent), taskId, task.attemptId, kind, operationId);
+			this.audit("operation_receipt", { operationId, kind, digest: digest(receipt) }, taskId);
+			return intent;
+		});
+	}
+	private operation(
+		taskId: string,
+		kind: string,
+		payload: Json,
+		claimOnly: boolean,
+	): OperationIntent | null {
+		let reused = false;
+		const failureAttributes: Record<string, Json> = {};
+		const result = this.transaction(
+			claimOnly ? "claimOperation" : "beginOperation",
+			taskId,
+			() => {
+				const task = this.requireTask(taskId);
+				text(kind);
+				demand(
+					!["session-ownership", "session-authority"].includes(kind) &&
+						!kind.startsWith("cancel"),
+					"RESERVED_OPERATION",
+					"Ownership and cancellation require transactional admission",
+				);
+				if (
+					kind === "prompt" &&
+					(this.getOperation(taskId, "session-ownership")?.payload as any)
+						?.retirementRoute === "sdk-session-close-v1"
+				)
+					this.authority(task);
+				demand(
+					!this.getOperation(taskId, "cancel"),
+					"CANCEL_PENDING",
+					"Cancellation fences other effect claims",
+				);
+				if (kind === "result-test") {
+					const manifest = task.resultManifest as any;
+					demand(claimOnly && task.result?.executionTerminal && !task.held && manifest?.status === "not_run" && Array.isArray(manifest.tests) && manifest.tests.length === 0, "NOT_TERMINAL", "Verification upgrade requires settled immutable unverified artifact");
+					demand(!this.getOperation(taskId, "verify-test") && task.testReceipt === undefined, "TEST_UNKNOWN", "Original verifier already exists; never bypass its outcome");
+					object(payload);
+					demand(canonicalJson(payload) === canonicalJson(resultTestBinding(task, (payload as any).argv)), "VERIFICATION_CONFLICT", "Exact artifact and original execution binding required");
+				} else if (kind === "verify-test" || kind === "stop") {
+					demand(
+						claimOnly &&
+							task.result?.executionTerminal &&
+							(kind === "stop" || !task.resultManifest),
+						"NOT_TERMINAL",
+						"Post-execution command requires an authoritative settled execution",
+					);
+				} else this.mutableAttempt(task);
+				const payloadDigest = digest(payload);
+				failureAttributes.payloadDigest = payloadDigest;
+				const row = this.db
+					.query<DataRow, [string, string]>(
+						"SELECT data FROM operations WHERE attempt_id=? AND kind=?",
+					)
+					.get(task.attemptId!, kind);
+				if (row) {
+					const intent: OperationIntent = JSON.parse(row.data);
+					failureAttributes.operationId = intent.id;
+					failureAttributes.operationKey = intent.key;
+					demand(
+						intent.digest === payloadDigest,
+						"OPERATION_CONFLICT",
+						"Operation kind already has different payload",
+					);
+					reused = true;
+					return claimOnly ? null : intent;
+				}
+				this.assertDispatchEnabled();
+				const id = randomUUID();
+				const intent: OperationIntent = {
+					id,
+					key: id,
+					digest: payloadDigest,
+					taskId,
+					attemptId: task.attemptId!,
+					kind,
+					payload: JSON.parse(canonicalJson(payload)),
+				};
+				this.db
+					.query(
+						"INSERT INTO operations(id,task_id,attempt_id,kind,data) VALUES (?,?,?,?,?)",
+					)
+					.run(id, taskId, task.attemptId!, kind, canonicalJson(intent));
+				if (task.phase === "preparing") task.phase = "dispatching";
+				this.save(task);
+				this.audit(
+					"operation_intent",
+					{ id, key: id, digest: payloadDigest, kind },
+					taskId,
+				);
+				return intent;
+			},
+			() => failureAttributes,
+		);
+		if (reused) {
+			if (claimOnly) this.operationClaimsSuppressed++;
+			else this.idempotentReuses++;
+		}
+		return result;
+	}
+	recordSession(
+		taskId: string,
+		sessionId: string,
+		validated = false,
+		creation?: { operationId: string; ephemeral: boolean; cwd: string },
+	): TaskRecord {
+		return this.transaction("recordSession", taskId, () =>
+			this.attachSession(taskId, sessionId, validated, creation),
+		);
+	}
+	private insertIntent(
+		task: TaskRecord,
+		kind: string,
+		payload: Json,
+	): OperationIntent {
+		const id = randomUUID();
+		const intent: OperationIntent = {
+			id,
+			key: id,
+			digest: digest(payload),
+			taskId: task.id,
+			attemptId: task.attemptId!,
+			kind,
+			payload: JSON.parse(canonicalJson(payload)),
+		};
+		this.db
+			.query(
+				"INSERT INTO operations(id,task_id,attempt_id,kind,data) VALUES (?,?,?,?,?)",
+			)
+			.run(id, task.id, task.attemptId!, kind, canonicalJson(intent));
+		this.audit(
+			"operation_intent",
+			{ id, key: id, kind, digest: intent.digest },
+			task.id,
+			task,
+		);
+		return intent;
+	}
+	private ownership(task: TaskRecord): OperationIntent {
+		const owner = this.getOperation(task.id, "session-ownership");
+		const create = this.getOperation(task.id, "create");
+		const value = owner?.payload as any;
+		demand(
+			task.nodeSnapshot?.sdkTransport &&
+				task.sessionValidated &&
+				owner &&
+				create &&
+				value.retirementRoute === "sdk-session-close-v1" &&
+				value.ephemeral === true &&
+				value.taskId === task.id &&
+				value.attemptId === task.attemptId &&
+				value.nodeId === task.nodeId &&
+				value.sessionId === task.sessionId &&
+				value.createOperationId === create.id &&
+				canonicalJson(value.workspace) === canonicalJson(task.workspace) &&
+				(create.payload as any).cwd === (task.workspace as any)?.path &&
+				!this.tasks().some(
+					(other) =>
+						other.id !== task.id &&
+						other.nodeId === task.nodeId &&
+						other.sessionId === task.sessionId,
+				),
+			"CANCEL_UNSUPPORTED",
+			"Fresh exclusive ephemeral ownership and SDK transport required",
+		);
+		return owner;
+	}
+	cancellationOwnership(taskId: string): OperationIntent {
+		const task = this.requireTask(taskId);
+		this.authority(task);
+		return this.ownership(task);
+	}
+	private authority(task: TaskRecord): OperationIntent {
+		const owner = this.ownership(task);
+		const receipt = this.getOperation(task.id, "session-authority");
+		const value = receipt?.payload as any;
+		demand(
+			receipt &&
+				value.ownershipOperationId === owner.id &&
+				canonicalJson(value.ownership) === canonicalJson(owner.payload) &&
+				value.sessionId === task.sessionId &&
+				value.cwd === (task.workspace as any)?.path &&
+				Number.isSafeInteger(value.endpointGeneration) &&
+				value.endpointGeneration > 0 &&
+				typeof value.endpointIncarnation === "string" &&
+				/^[a-f0-9]{64}$/.test(value.endpointIncarnation),
+			"CANCEL_UNSUPPORTED",
+			"Original session authority receipt required",
+		);
+		return receipt;
+	}
+	recordSessionAuthority(
+		taskId: string,
+		authority: SessionAuthority,
+	): OperationIntent {
+		return this.transaction("recordSessionAuthority", taskId, () => {
+			const task = this.requireTask(taskId);
+			this.mutableAttempt(task);
+			const owner = this.ownership(task);
+			demand(
+				!task.turnId &&
+					!this.getOperation(taskId, "prompt") &&
+					authority.sessionId === task.sessionId &&
+					authority.cwd === (task.workspace as any)?.path &&
+					Number.isSafeInteger(authority.endpointGeneration) &&
+					authority.endpointGeneration > 0 &&
+					typeof authority.endpointIncarnation === "string" &&
+					/^[a-f0-9]{64}$/.test(authority.endpointIncarnation),
+				"AUTHORITY_CONFLICT",
+				"Original authority requires fresh ownership before any prompt intent or turn",
+			);
+			const payload = {
+				sessionId: authority.sessionId,
+				cwd: authority.cwd,
+				endpointGeneration: authority.endpointGeneration,
+				endpointIncarnation: authority.endpointIncarnation,
+				ownershipOperationId: owner.id,
+				ownership: owner.payload,
+			};
+			const previous = this.getOperation(taskId, "session-authority");
+			if (previous) {
+				demand(
+					canonicalJson(previous.payload) === canonicalJson(payload),
+					"AUTHORITY_CONFLICT",
+					"Original authority is immutable",
+				);
+				return previous;
+			}
+			return this.insertIntent(task, "session-authority", payload);
+		});
+	}
+	admitCancellation(
+		taskId: string,
+		snapshot: TaskRecord,
+		freshAuthority: SessionAuthority,
+	): OperationIntent {
+		return this.transaction("admitCancellation", taskId, () => {
+			this.assertDispatchEnabled();
+			const task = this.requireTask(taskId);
+			this.mutableAttempt(task);
+			demand(
+				["active", "approval_required"].includes(task.phase) &&
+					task.turnId &&
+					task.attemptId === snapshot.attemptId &&
+					task.sessionId === snapshot.sessionId &&
+					task.turnId === snapshot.turnId &&
+					task.nodeId === snapshot.nodeId &&
+					canonicalJson(task.workspace) === canonicalJson(snapshot.workspace),
+				"CANCEL_BLOCKED",
+				"Cancellation requires the current active exact attempt",
+			);
+			const owner = this.ownership(task);
+			const authority = this.authority(task);
+			const original = authority.payload as any;
+			demand(
+				freshAuthority &&
+					freshAuthority.sessionId === original.sessionId &&
+					freshAuthority.cwd === original.cwd &&
+					freshAuthority.endpointGeneration === original.endpointGeneration &&
+					freshAuthority.endpointIncarnation === original.endpointIncarnation &&
+					canonicalJson(task.nodeSnapshot) ===
+						canonicalJson(snapshot.nodeSnapshot),
+				"AUTHORITY_CONFLICT",
+				"Fresh authority must match the original session authority",
+			);
+			demand(
+				!this.db
+					.query<{ id: string }, [string]>(
+						"SELECT id FROM operations WHERE attempt_id=? AND kind LIKE 'answer:%'",
+					)
+					.get(task.attemptId!),
+				"ANSWER_PENDING",
+				"Existing answer consumption must be reconciled before cancellation",
+			);
+			const op = this.insertIntent(task, "cancel", {
+				ownership: owner.payload,
+				authorityOperationId: authority.id,
+				authority: authority.payload,
+				turnId: task.turnId,
+			});
+			task.reason = "cancel_requested";
+			this.save(task);
+			return op;
+		});
+	}
+	claimCancellationClose(taskId: string, abortReceipt: Json): OperationIntent {
+		return this.transaction("claimCancellationClose", taskId, () => {
+			this.assertDispatchEnabled();
+			const task = this.requireTask(taskId);
+			this.ownership(task);
+			const authority = this.authority(task);
+			const cancel = this.getOperation(taskId, "cancel");
+			demand(
+				(cancel?.payload as any)?.authorityOperationId === authority.id &&
+					canonicalJson((cancel?.payload as any)?.authority) ===
+						canonicalJson(authority.payload) &&
+					canonicalJson(
+						this.getOperation(taskId, "cancel-abort-reply")?.payload,
+					) === canonicalJson(abortReceipt),
+				"CANCEL_UNKNOWN",
+				"Close must retain the original authority and actual abort reply",
+			);
+			const proof = (abortReceipt as any)?.result;
+			demand(
+				(abortReceipt as any)?.ok === true &&
+					proof?.ok === true &&
+					proof.selection === "owned" &&
+					proof.turn === "stopped" &&
+					proof.ownedWork === "stopped" &&
+					proof.automaticDelivery === "none" &&
+					proof.resumeOnOwnedCompletion === false,
+				"CANCEL_UNCONFIRMED",
+				"Owned-work settlement required before close",
+			);
+			demand(
+				task.held &&
+					this.getOperation(taskId, "cancel") &&
+					!this.getOperation(taskId, "cancel-close"),
+				"CANCEL_UNKNOWN",
+				"Cancellation close cannot be replayed",
+			);
+			this.insertIntent(task, "cancel-abort-receipt", abortReceipt);
+			const original = authority.payload as any;
+			return this.insertIntent(task, "cancel-close", {
+				sessionId: original.sessionId,
+				endpointGeneration: original.endpointGeneration,
+				endpointIncarnation: original.endpointIncarnation,
+			});
+		});
+	}
+	retainCancellationReply(
+		taskId: string,
+		stage: "abort" | "close",
+		reply: Json,
+	): void {
+		this.transaction("retainCancellationReply", taskId, () => {
+			const task = this.requireTask(taskId);
+			demand(
+				this.getOperation(taskId, "cancel") &&
+					!this.getOperation(taskId, `cancel-${stage}-reply`),
+				"CANCEL_UNKNOWN",
+				"Original cancellation reply cannot be replaced",
+			);
+			demand(
+				stage === "abort" || this.getOperation(taskId, "cancel-close"),
+				"CANCEL_UNKNOWN",
+				"Close reply requires its original intent",
+			);
+			this.insertIntent(task, `cancel-${stage}-reply`, reply);
+		});
+	}
+	finishCancellation(taskId: string, closeReceipt: Json): TaskRecord {
+		return this.transaction("finishCancellation", taskId, () => {
+			const task = this.requireTask(taskId);
+			if (task.phase === "archived") return task;
+			const receipt = closeReceipt as any;
+			const close = this.getOperation(taskId, "cancel-close");
+			const original = this.authority(task).payload as any;
+			const cancel = this.getOperation(taskId, "cancel");
+			demand(
+				task.held &&
+					close &&
+					close.digest === digest(close.payload) &&
+					canonicalJson((cancel?.payload as any)?.authority) ===
+						canonicalJson(original) &&
+					this.getOperation(taskId, "cancel-abort-receipt") &&
+					canonicalJson(close.payload) ===
+						canonicalJson({
+							sessionId: original.sessionId,
+							endpointGeneration: original.endpointGeneration,
+							endpointIncarnation: original.endpointIncarnation,
+						}) &&
+					canonicalJson(
+						this.getOperation(taskId, "cancel-close-reply")?.payload,
+					) === canonicalJson(closeReceipt) &&
+					receipt?.ok === true &&
+					receipt.operation === "session.close" &&
+					receipt.result?.sessionId === task.sessionId,
+				"CANCEL_UNKNOWN",
+				"Exact authoritative session retirement required",
+			);
+			this.insertIntent(task, "cancel-close-receipt", closeReceipt);
+			task.phase = "cancelled";
+			if (!task.result?.executionTerminal)
+				task.result = {
+					status: "cancelled",
+					evidence: {
+						abort: this.getOperation(taskId, "cancel-abort-receipt")!.payload,
+						close: closeReceipt,
+					},
+					executionTerminal: false,
+					verified: false,
+				};
+			task.result.executionTerminal = true;
+			task.held = false;
+			delete task.reason;
+			this.audit("released", { attemptId: task.attemptId! }, taskId);
+			return this.save(task);
+		});
+	}
+	cancellationUnknown(
+		taskId: string,
+		reason: string,
+		context?: FailureContext,
+	): TaskRecord {
+		return this.transaction("cancellationUnknown", taskId, () => {
+			const task = this.requireTask(taskId);
+			demand(
+				this.getOperation(taskId, "cancel"),
+				"CANCEL_BLOCKED",
+				"Cancellation was not admitted",
+			);
+			if (!task.held) return task;
+			task.phase = "cancel_unknown";
+			task.reason = reason;
+			this.audit(
+				"cancel_unknown",
+				{ reason, failure: this.failureAttributes(context) },
+				taskId,
+			);
+			return this.save(task);
+		});
+	}
+	archive(taskId: string, evidence: ArchiveEvidence, actor = "operator"): TaskRecord {
+		return this.transaction("archive", taskId, () => {
+			const task = this.requireTask(taskId);
+			text(actor);
+			demand(evidence !== null && typeof evidence === "object", "ARCHIVE_EVIDENCE", "Archive evidence required");
+			const evidenceDigest = digest(evidence);
+			if (task.phase === "archived") {
+				demand(task.archiveEvidenceDigest === evidenceDigest && task.archiveActor === actor,
+					"ARCHIVE_CONFLICT", "Archive identity differs from retained evidence or actor");
+				return task;
+			}
+			demand(["blocked_unknown", "cancel_unknown", "failed"].includes(task.phase),
+				"ARCHIVE_PHASE", "Only unknown or failed tasks may be archived");
+			const age = Date.now() - Date.parse(evidence.capturedAt);
+			const list = evidence.sessionList as any;
+			demand(evidence.nodeId === task.nodeId && Number.isFinite(age) && age >= 0 && age <= 300000 &&
+				list?.ok === true && list.result?.version === 2 && list.result.source === "broker" &&
+				list.result.scope === "all" && list.result.selection?.scope === "all" &&
+				Array.isArray(list.result.sessions) && Array.isArray(list.result.warnings) &&
+				list.result.warnings.length === 0 && list.result.truncated !== true && list.result.hasMore !== true &&
+				list.result.partial !== true && list.result.complete !== false && !list.result.nextCursor,
+				"ARCHIVE_EVIDENCE", "Fresh complete all-scope broker session-list evidence for the task node required");
+			const workspace = task.workspace as any;
+			for (const session of list.result.sessions) {
+				demand(session && typeof session.sessionId === "string" && session.sessionId.length > 0 &&
+					typeof session.live === "boolean" && session.locator &&
+					typeof session.locator.cwd === "string" && typeof session.locator.worktreeRoot === "string",
+					"ARCHIVE_EVIDENCE", "Incomplete session identity or liveness");
+				const paths = [session.cwd, ...Object.values(session.locator)].filter((path): path is string => typeof path === "string");
+				const matches = session.sessionId === task.sessionId || session.taskId === task.id ||
+					(task.attemptId && session.attemptId === task.attemptId) || paths.some((path: string) =>
+						path === workspace?.path || path.includes(task.id) || (!!task.attemptId && path.includes(task.attemptId)));
+				demand(!(matches && session.live), "ARCHIVE_LIVE_SESSION", "Original task or attempt session is still live");
+			}
+			task.archivedFrom = { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}),
+				...(task.result !== undefined ? { result: task.result } : {}) };
+			task.archivedAt = new Date().toISOString();
+			task.archiveActor = actor;
+			task.archiveEvidenceDigest = evidenceDigest;
+			task.phase = "archived";
+			if (task.held) this.audit("released", { attemptId: task.attemptId ?? null, cause: "archived" }, taskId);
+			task.held = false;
+			this.audit("archived", { archivedFrom: task.archivedFrom as unknown as Json,
+				archivedAt: task.archivedAt, actor, evidenceDigest }, taskId);
+			return this.save(task);
+		});
+	}
+	private attachSession(
+		taskId: string,
+		sessionId: string,
+		validated = false,
+		creation?: { operationId: string; ephemeral: boolean; cwd: string },
+	): TaskRecord {
+		{
+			const task = this.requireTask(taskId);
+			text(sessionId);
+			demand(
+				task.attemptId,
+				"NO_ATTEMPT",
+				"Reserve before recording session identity",
+			);
+			demand(
+				!task.sessionId || task.sessionId === sessionId,
+				"SESSION_CONFLICT",
+				"Session identity is immutable",
+			);
+			const owner = this.tasks().find(
+				(other) =>
+					other.id !== taskId &&
+					other.sessionId === sessionId &&
+					other.nodeId === task.nodeId,
+			);
+			demand(
+				!owner,
+				"SESSION_CONFLICT",
+				"Session already belongs to another attempt on this node",
+			);
+			if (!task.sessionId) {
+				task.sessionId = sessionId;
+				task.sessionValidated = validated === true;
+				this.audit("session_recorded", { sessionId }, taskId, task);
+				this.save(task);
+				const create = this.getOperation(taskId, "create");
+				if (
+					task.nodeSnapshot?.sdkTransport &&
+					validated &&
+					creation?.ephemeral === true &&
+					create?.id === creation.operationId &&
+					(create.payload as any).cwd === creation.cwd &&
+					(task.workspace as any)?.path === creation.cwd
+				) {
+					this.insertIntent(task, "session-ownership", {
+						taskId,
+						attemptId: task.attemptId!,
+						nodeId: task.nodeId!,
+						sessionId,
+						workspace: task.workspace!,
+						createOperationId: create.id,
+						ephemeral: true,
+						retirementRoute: "sdk-session-close-v1",
+					});
+				}
+			}
+			return task;
+		}
+	}
+	recordTurn(taskId: string, turnId: string): TaskRecord {
+		return this.transaction("recordTurn", taskId, () => {
+			const task = this.requireTask(taskId);
+			demand(
+				!this.getOperation(taskId, "cancel"),
+				"CANCEL_PENDING",
+				"Cancellation fences late turn effects",
+			);
+			text(turnId);
+			demand(task.sessionId, "NO_SESSION", "Record a session before its turn");
+			demand(
+				!task.turnId || task.turnId === turnId,
+				"TURN_CONFLICT",
+				"Turn identity is immutable",
+			);
+			if (!task.turnId) {
+				demand(
+					!task.result?.executionTerminal,
+					"ALREADY_TERMINAL",
+					"Cannot add a turn to a terminal attempt",
+				);
+				task.turnId = turnId;
+				this.audit("turn_recorded", { turnId }, taskId, task);
+				this.save(task);
+			}
+			return task;
+		});
+	}
+	beginObservation(taskId: string): number | null {
+		return this.transaction("beginObservation", taskId, () => {
+			const task = this.requireTask(taskId);
+			demand(
+				task.sessionId && task.turnId,
+				"NO_TURN",
+				"Exact execution identity required for a poll",
+			);
+			if (task.result?.executionTerminal) return null;
+			const sequence = (task.pollIssued ?? 0) + 1;
+			demand(
+				Number.isSafeInteger(sequence),
+				"POLL_LIMIT",
+				"Poll sequence exhausted",
+			);
+			task.pollIssued = sequence;
+			this.save(task);
+			return sequence;
+		});
+	}
+	observe(
+		taskId: string,
+		observation: Observation,
+		pollSequence?: number,
+	): TaskRecord {
+		return this.transaction("observe", taskId, () => {
+			validateObservation(observation);
+			const task = this.requireTask(taskId);
+			const encoded = canonicalJson(observation);
+			const previous = this.db
+				.query<{ task_id: string; data: string }, [string]>(
+					"SELECT task_id,data FROM receipts WHERE event_id=?",
+				)
+				.get(observation.eventId);
+			if (previous) {
+				demand(
+					previous.task_id === taskId && previous.data === encoded,
+					"EVENT_CONFLICT",
+					"Event identity already has different content or owner",
+				);
+				return task;
+			}
+			demand(
+				task.attemptId && task.sessionId === observation.sessionId,
+				"SESSION_CONFLICT",
+				"Observation must own the exact recorded session",
+			);
+			demand(
+				task.turnId === observation.turnId,
+				"TURN_CONFLICT",
+				"Observation must own the exact recorded turn",
+			);
+			if (pollSequence !== undefined) {
+				demand(
+					Number.isSafeInteger(pollSequence) &&
+						pollSequence > 0 &&
+						pollSequence <= (task.pollIssued ?? 0),
+					"POLL_CONFLICT",
+					"Poll must match a locally issued read",
+				);
+				if (pollSequence !== task.pollIssued) {
+					if (this.getOperation(taskId, "cancel"))
+						this.db
+							.query(
+								"INSERT INTO receipts(event_id,task_id,data) VALUES (?,?,?)",
+							)
+							.run(observation.eventId, taskId, encoded);
+					this.audit(
+						"stale_poll",
+						{
+							sequence: pollSequence,
+							eventId: observation.eventId,
+							digest: observation.digest,
+						},
+						taskId,
+					);
+					return task;
+				}
+				task.pollApplied = pollSequence;
+			}
+			this.db
+				.query("INSERT INTO receipts(event_id,task_id,data) VALUES (?,?,?)")
+				.run(observation.eventId, taskId, encoded);
+			this.audit(
+				"observation",
+				{
+					eventId: observation.eventId,
+					digest: observation.digest,
+					status: observation.status,
+					terminal: observation.terminal,
+				},
+				taskId,
+			);
+			if (task.phase === "archived") return task;
+			if (this.getOperation(taskId, "cancel")) {
+				// Retain native late evidence, but cancellation owns retirement and release.
+				if (observation.terminal && !task.result?.executionTerminal)
+					task.result = {
+						status: observation.status,
+						evidence: observation.evidence,
+						executionTerminal: true,
+						verified: false,
+					};
+				return this.save(task);
+			}
+			if (task.result?.executionTerminal) {
+				// Receipt retained, but neither a late update nor a contradictory terminal can rewrite finality.
+				if (observation.terminal)
+					demand(
+						task.result.status === observation.status &&
+							canonicalJson(task.result.evidence) ===
+								canonicalJson(observation.evidence),
+						"TERMINAL_CONFLICT",
+						"Authoritative terminal result is immutable",
+					);
+				return task;
+			}
+			const recoveredRead =
+				pollSequence !== undefined &&
+				task.reason === "observation_unavailable_original_attempt_held";
+			const sticky =
+				!recoveredRead &&
+				(task.phase === "blocked_unknown" || task.phase === "cancel_unknown");
+			const rank = (phase: string) =>
+				phase === "approval_required"
+					? 2
+					: ["preparing", "dispatching", "active"].indexOf(phase);
+			const currentRank = rank(task.phase);
+			const incomingRank = rank(observation.status);
+			if (
+				!observation.terminal &&
+				((sticky && task.phase !== observation.status) ||
+					(incomingRank >= 0 && currentRank > incomingRank))
+			)
+				return pollSequence === undefined ? task : this.save(task);
+			const before = task.phase;
+			task.phase = observation.status;
+			if (
+				["blocked_unknown", "cancel_unknown"].includes(before) &&
+				!["blocked_unknown", "cancel_unknown"].includes(task.phase)
+			)
+				this.audit(
+					"unknown_reconciled",
+					{
+						before,
+						after: task.phase,
+						receiptEventId: observation.eventId,
+						receiptDigest: observation.digest,
+					},
+					taskId,
+					task,
+				);
+			if (recoveredRead) delete task.reason;
+			task.result = {
+				status: observation.status,
+				evidence: observation.evidence,
+				executionTerminal: observation.terminal,
+				verified: false,
+			};
+			if (observation.terminal) {
+				task.held = false;
+				delete task.reason;
+				this.audit("released", { attemptId: task.attemptId }, taskId);
+			}
+			return this.save(task);
+		});
+	}
+	private failureAttributes(context?: FailureContext): Record<string, Json> {
+		try {
+			return safeFailureContext(context);
+		} catch {
+			this.noteTelemetryFailure();
+			return {};
+		}
+	}
+	markUnknown(
+		taskId: string,
+		reason: string,
+		context?: FailureContext,
+	): TaskRecord {
+		return this.block(taskId, reason, "unknown", undefined, context);
+	}
+	markObservationUnknown(
+		taskId: string,
+		sequence: number,
+		reason: string,
+		context?: FailureContext,
+	): TaskRecord {
+		return this.block(taskId, reason, "unknown", sequence, context);
+	}
+	markBlocked(taskId: string, reason: string): TaskRecord {
+		return this.block(taskId, reason, "blocked");
+	}
+	private block(
+		taskId: string,
+		reason: string,
+		kind: "unknown" | "blocked",
+		pollSequence?: number,
+		context?: FailureContext,
+	): TaskRecord {
+		return this.transaction(
+			kind === "unknown" ? "markUnknown" : "markBlocked",
+			taskId,
+			() => {
+				text(reason);
+				const task = this.requireTask(taskId);
+				if (task.phase === "archived") return task;
+				if (pollSequence !== undefined) {
+					demand(
+						Number.isSafeInteger(pollSequence) &&
+							pollSequence > 0 &&
+							pollSequence <= (task.pollIssued ?? 0),
+						"POLL_CONFLICT",
+						"Poll failure must match an issued read",
+					);
+					if (pollSequence !== task.pollIssued) {
+						this.audit(
+							"stale_poll_failure",
+							{
+								sequence: pollSequence,
+								failure: this.failureAttributes(context),
+							},
+							taskId,
+						);
+						return task;
+					}
+					task.pollApplied = pollSequence;
+				}
+				demand(
+					task.attemptId,
+					"NO_ATTEMPT",
+					"Only a reserved attempt can become unknown",
+				);
+				if (task.result?.executionTerminal) return task;
+				if (this.getOperation(taskId, "cancel")) return task;
+				task.phase = "blocked_unknown";
+				task.reason = reason;
+				this.audit(
+					kind,
+					{
+						reason,
+						...(context ? { failure: this.failureAttributes(context) } : {}),
+					},
+					taskId,
+				);
+				return this.save(task);
+			},
+		);
+	}
+	setWorkspace(taskId: string, identity: Json): TaskRecord {
+		return this.transaction("setWorkspace", taskId, () => {
+			nonemptyEvidence(identity);
+			const task = this.requireTask(taskId);
+			demand(
+				task.attemptId,
+				"NO_ATTEMPT",
+				"Workspace identity belongs to a reserved attempt",
+			);
+			if (task.workspace !== undefined) {
+				demand(
+					canonicalJson(task.workspace) === canonicalJson(identity),
+					"WORKSPACE_CONFLICT",
+					"Workspace identity is immutable",
+				);
+				return task;
+			}
+			demand(
+				!task.result?.executionTerminal,
+				"ALREADY_TERMINAL",
+				"Cannot attach a workspace after terminal execution",
+			);
+			task.workspace = identity;
+			this.audit("workspace_recorded", { digest: digest(identity) }, taskId);
+			return this.save(task);
+		});
+	}
+	saveResult(taskId: string, manifest: Json): TaskRecord {
+		return this.transaction("saveResult", taskId, () => {
+			nonemptyEvidence(manifest);
+			const task = this.requireTask(taskId);
+			demand(
+				task.attemptId,
+				"NO_ATTEMPT",
+				"Results belong to a reserved attempt",
+			);
+			if (task.resultManifest !== undefined) {
+				demand(
+					canonicalJson(task.resultManifest) === canonicalJson(manifest),
+					"RESULT_CONFLICT",
+					"Result manifest is immutable",
+				);
+				return task;
+			}
+			task.resultManifest = manifest;
+			this.audit("result_saved", { digest: digest(manifest) }, taskId);
+			return this.save(task);
+		});
+	}
+	recordVerification(taskId: string, receipt: Json): TaskRecord {
+		return this.transaction("recordVerification", taskId, () => {
+			const task = this.requireTask(taskId);
+			demand(
+				task.result?.executionTerminal,
+				"NOT_TERMINAL",
+				"Verification receipt requires a settled execution",
+			);
+			object(receipt);
+			const intent = this.getOperation(taskId, "verify-test");
+			demand(
+				intent &&
+					canonicalJson((intent.payload as Record<string, Json>).argv) ===
+						canonicalJson(receipt.argv),
+				"VERIFICATION_CONFLICT",
+				"Receipt must match the original verification command",
+			);
+			nonemptyEvidence(receipt);
+			if (task.testReceipt !== undefined) {
+				demand(
+					canonicalJson(task.testReceipt) === canonicalJson(receipt),
+					"VERIFICATION_CONFLICT",
+					"Verification receipt is immutable",
+				);
+				return task;
+			}
+			task.testReceipt = receipt;
+			this.audit("verification_receipt", { digest: digest(receipt) }, taskId);
+			return this.save(task);
+		});
+	}
+	verifyResult(taskId: string, evidence: Json): TaskRecord {
+		return this.transaction("verifyResult", taskId, () => {
+			canonicalJson(evidence);
+			const task = this.requireTask(taskId);
+			demand(
+				task.result?.executionTerminal,
+				"NOT_TERMINAL",
+				"Result verification requires an authoritative terminal receipt",
+			);
+			nonemptyEvidence(evidence);
+			if (task.result.verified) {
+				demand(
+					canonicalJson(task.result.verificationEvidence) ===
+						canonicalJson(evidence),
+					"VERIFICATION_CONFLICT",
+					"Verification evidence is immutable",
+				);
+				return task;
+			}
+			task.result.verified = true;
+			task.result.verificationEvidence = evidence;
+			if (task.phase === "completed_unverified") task.phase = "succeeded";
+			this.audit("result_verified", {}, taskId);
+			return this.save(task);
+		});
+	}
+	observability() {
+		return this.db
+			.transaction(() => {
+				const collectedAt = new Date().toISOString();
+				const gauges = this.db
+					.query<
+						{
+							reserved_slots: number;
+							active_tasks: number;
+							unknown_tasks: number;
+							approval_tasks: number;
+						},
+						[]
+					>(`SELECT
+				COALESCE(SUM(json_extract(data,'$.held')=1),0) AS reserved_slots,
+				COALESCE(SUM(json_extract(data,'$.phase')='active'),0) AS active_tasks,
+				COALESCE(SUM(json_extract(data,'$.phase') IN ('blocked_unknown','cancel_unknown')),0) AS unknown_tasks,
+				COALESCE(SUM(json_extract(data,'$.phase')='approval_required'),0) AS approval_tasks
+				FROM tasks`)
+					.get()!;
+				const heldUnknown = this.db
+					.query<{ count: number }, []>(
+						"SELECT COUNT(*) AS count FROM tasks WHERE json_extract(data,'$.held')=1 AND json_extract(data,'$.phase') IN ('blocked_unknown','cancel_unknown')",
+					)
+					.get()!.count;
+				const count = (condition: string, ...params: string[]) =>
+					this.db
+						.query<{ count: number }, string[]>(
+							`SELECT COUNT(*) AS count FROM audit WHERE ${condition}`,
+						)
+						.get(...params)!.count;
+				const total = count("1=1");
+				const enriched = count(
+					"json_extract(data,'$.observability.version')=1",
+				);
+				const logs = this.db
+					.query<
+						{ sequence: number; kind: string; at: string; data: string },
+						[]
+					>(
+						"SELECT sequence,kind,at,data FROM audit ORDER BY sequence DESC LIMIT 100",
+					)
+					.all()
+					.reverse()
+					.map((row) => {
+						const data = JSON.parse(row.data);
+						// A strict projection: never forward arbitrary legacy audit bodies,
+						// reasons, transport errors, replies, payloads, paths or argv.
+						const source =
+							data.observability?.version === 1
+								? data.observability.attributes
+								: undefined;
+						const attributes: Record<string, Json> = {};
+						if (
+							["unknown", "stale_poll_failure", "cancel_unknown"].includes(
+								row.kind,
+							)
+						)
+							Object.assign(
+								attributes,
+								this.failureAttributes(source as FailureContext | undefined),
+							);
+						for (const key of [
+							"taskId",
+							"attemptId",
+							"nodeId",
+							"sessionId",
+							"turnId",
+							"inputDigest",
+							"operationId",
+							"operationKey",
+							"payloadDigest",
+							"receiptEventId",
+							"receiptDigest",
+							"contentDigest",
+						])
+							if (typeof source?.[key] === "string")
+								attributes[key] = source[key];
+						if (row.kind === "unknown_reconciled") {
+							for (const key of [
+								"before",
+								"after",
+								"receiptEventId",
+								"receiptDigest",
+							])
+								if (typeof data[key] === "string") attributes[key] = data[key];
+						}
+						if (
+							row.kind === "refused" ||
+							row.kind === "result_validation_rejected"
+						) {
+							if (
+								typeof data.code === "string" &&
+								observableRefusalCodes.has(data.code)
+							)
+								attributes.code = data.code;
+							if (
+								["local_validation", "local_transaction_rolled_back"].includes(
+									data.certainty,
+								)
+							)
+								attributes.certainty = data.certainty;
+						}
+						return {
+							sequence: row.sequence,
+							kind: row.kind,
+							at: row.at,
+							coverage: source
+								? "event_time_context"
+								: "historical_sparse_unenriched",
+							attributes,
+						};
+					});
+				const recorded = [
+					{
+						operation: "submit",
+						outcome: "rejected",
+						reason: "key_conflict",
+						count: count(
+							"kind='refused' AND json_extract(data,'$.action')='submit' AND json_extract(data,'$.code')='KEY_CONFLICT'",
+						),
+					},
+					...(["global_capacity", "no_eligible_node"] as const).map(
+						(reason) => ({
+							operation: "admission",
+							outcome: "admission_rejected",
+							reason,
+							count: count(
+								"kind='selection' AND json_extract(data,'$.outcome')='rejected' AND json_extract(data,'$.reason')=?",
+								reason,
+							),
+						}),
+					),
+					{
+						operation: "reconcile",
+						outcome: "stale",
+						reason: "local_poll_sequence",
+						count: count("kind IN ('stale_poll','stale_poll_failure')"),
+					},
+					{
+						operation: "reconcile",
+						outcome: "reconciled",
+						reason: "authoritative_observation",
+						count: count("kind='unknown_reconciled'"),
+					},
+					...Array.from(resultValidationCodes).map((code) => ({
+						operation: "result",
+						outcome: "validation_rejected",
+						reason: code,
+						count: count(
+							"kind='result_validation_rejected' AND json_extract(data,'$.code')=?",
+							code,
+						),
+					})),
+					...(
+						[
+							"CANCEL_PENDING",
+							"UNKNOWN_EXECUTION",
+							"AUTHORITY_CONFLICT",
+						] as const
+					).map((code) => ({
+						operation: "local_mutation",
+						outcome: "rejected",
+						reason: code,
+						count: count(
+							"kind='refused' AND json_extract(data,'$.code')=?",
+							code,
+						),
+					})),
+				];
+				return {
+					scope: "persisted_local_snapshot",
+					collectedAt,
+					collectedAtSource:
+						"local_wall_clock_label_not_remote_event_time_or_duration",
+					gauges,
+					coverage: {
+						remoteLive: "unavailable_no_remote_queries",
+						pendingQuestions:
+							"unavailable_no_current_public_complete_question_observation",
+						hubEpoch: "unavailable_not_established",
+						codeRevision: "unavailable_not_established",
+						audits: {
+							total,
+							eventTimeContext: enriched,
+							historicalSparse: total - enriched,
+							returnedLogs: logs.length,
+							logLimit: 100,
+						},
+						admissionRejected:
+							"new_selection_outcomes_only_historical_sparse_not_reconstructed",
+						resultValidationRejected:
+							"new_typed_local_validation_events_only_untyped_errors_not_classified",
+						localFenceRejected:
+							"recorded_typed_local_refusals_only_not_remote_fence_receipts",
+						remoteFenceRejected: "unavailable_no_typed_public_remote_boundary",
+						remoteCursorGaps: "unavailable_no_typed_public_remote_boundary",
+						transportErrorCertainty:
+							"new_typed_transport_failure_events_only_historical_and_unclassified_unavailable",
+					},
+					counters: {
+						scope: "all_matching_recorded_audits",
+						values: recorded,
+						instance: {
+							scope: "store_instance",
+							idempotent_reuse: this.idempotentReuses,
+							operation_claim_suppressed: this.operationClaimsSuppressed,
+							coverage:
+								"successful_submit_reserve_and_operation_reuse_only_nonpersistent_no_additional_writes_no_restart_history",
+						},
+					},
+					durations: {
+						scope: "store_instance",
+						clock: "monotonic_performance_now",
+						unit: "milliseconds",
+						status: this.durationHistograms.size ? "available" : "unavailable",
+						coverage:
+							"completed_same_instance_spans_only_no_restart_or_wall_clock_reconstruction",
+						boundaries: {
+							enqueue_to_admission:
+								"successful_submit_commit_to_first_reserve_entry_with_known_origin",
+							admission:
+								"reserve_entry_to_commit_or_failure_including_sqlite_busy_wait_and_failure_diagnostics",
+							reconcile:
+								"actual_inspect_entry_to_outcome_and_connection_cleanup_noop_excluded",
+						},
+						unavailableReason: this.durationHistograms.size
+							? null
+							: "no_completed_spans_in_this_store_instance",
+						enqueueOriginLimit: 1024,
+						enqueueOriginCoverage:
+							"new_submissions_in_this_instance_only_oldest_origin_evicted_at_limit_no_wall_clock_fallback",
+						missingEnqueueOrigins: this.missingEnqueueOrigins,
+						noopsWithoutSample: this.durationNoops,
+						evictedEnqueueOrigins: this.evictedEnqueueOrigins,
+						telemetryFailures: this.telemetryFailures,
+						boundsMs: [...durationBounds],
+						finalBucket: "infinity",
+						operations: (
+							["enqueue_to_admission", "admission", "reconcile"] as const
+						).map((operation) => ({
+							operation,
+							status: Array.from(this.durationHistograms.values()).some(
+								(value) => value.operation === operation,
+							)
+								? "available"
+								: "unavailable_no_completed_same_instance_span",
+						})),
+						values: Array.from(this.durationHistograms.values()).map(
+							(value) => ({ ...value, buckets: [...value.buckets] }),
+						),
+					},
+					warnings: [
+						...(heldUnknown
+							? [
+									{
+										reason: "held_unknown_requires_original_observation",
+										count: heldUnknown,
+									},
+								]
+							: []),
+						...(gauges.approval_tasks
+							? [
+									{
+										reason: "approval_requires_explicit_operator_review",
+										count: gauges.approval_tasks,
+									},
+								]
+							: []),
+					],
+					warningScope:
+						"operator_local_only_not_external_alert_delivery_not_remote_settlement",
+					logs,
+				};
+			})
+			.deferred();
+	}
+	events(taskId: string): AuditEvent[] {
+		text(taskId);
+		return this.db
+			.query<
+				{
+					sequence: number;
+					task_id: string | null;
+					kind: string;
+					at: string;
+					data: string;
+				},
+				[string]
+			>("SELECT * FROM audit WHERE task_id=? ORDER BY sequence")
+			.all(taskId)
+			.map((row) => ({
+				sequence: row.sequence,
+				...(row.task_id ? { taskId: row.task_id } : {}),
+				kind: row.kind,
+				at: row.at,
+				data: JSON.parse(row.data),
+			}));
+	}
+	backup(destination: string): {
+		path: string;
+		sha256: string;
+		bytes: number;
+		directorySynced: boolean;
+	} {
+		demand(!this.readOnly, "READ_ONLY", "Store is read-only");
+		let fd: number | undefined;
+		try {
+			text(destination);
+			const path = resolve(destination);
+			// Refuse stale SQLite companions too: opening the copy must never replay
+			// a pre-existing journal. The parent directory must be operator-owned.
+			for (const file of [
+				path,
+				`${path}-wal`,
+				`${path}-shm`,
+				`${path}-journal`,
+			]) {
+				try {
+					lstatSync(file);
+					throw new FleetError("BACKUP_EXISTS", "backup_destination_exists");
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				}
+			}
+			const snapshot = this.db
+				.transaction(() => {
+					// A read pins one committed WAL view throughout page counting and
+					// sqlite3_serialize's pager reads; no checkpoint or raw file copy.
+					this.db
+						.query("SELECT schema_version FROM fleet_meta WHERE id=1")
+						.get();
+					const pages = this.db
+						.query<{ page_count: number }, []>("PRAGMA page_count")
+						.get()!.page_count;
+					const pageSize = this.db
+						.query<{ page_size: number }, []>("PRAGMA page_size")
+						.get()!.page_size;
+					demand(
+						pages * pageSize > 0 && pages * pageSize <= 256 * 1024 * 1024,
+						"BACKUP_LIMIT",
+						"backup_size_limit_256_mib",
+					);
+					const bytes = this.db.serialize();
+					demand(
+						bytes.byteLength === pages * pageSize,
+						"BACKUP_FAILED",
+						"backup_failed",
+					);
+					return bytes;
+				})
+				.deferred();
+			fd = openSync(path, "wx", 0o600);
+			writeFileSync(fd, snapshot);
+			closeSync(fd);
+			fd = undefined;
+			// serialize preserves the WAL-mode header. Convert only this owned
+			// destination using SQLite's supported journal transition so its first
+			// reader needs no WAL/SHM creation (sqlite.org/wal.html#read_only_databases).
+			const copy = new Database(path, {
+				readwrite: true,
+				create: false,
+				strict: true,
+			});
+			try {
+				copy.exec("PRAGMA busy_timeout=10000; PRAGMA synchronous=FULL;");
+				const mode = copy
+					.query<{ journal_mode: string }, []>("PRAGMA journal_mode=DELETE")
+					.get();
+				demand(
+					mode?.journal_mode === "delete",
+					"BACKUP_FAILED",
+					"backup_failed",
+				);
+			} finally {
+				copy.close(true);
+			}
+			fd = openSync(path, "r+");
+			fsyncSync(fd);
+			const finalBytes = readFileSync(fd);
+			demand(
+				finalBytes.byteLength === snapshot.byteLength,
+				"BACKUP_FAILED",
+				"backup_failed",
+			);
+			const sha256 = createHash("sha256").update(finalBytes).digest("hex");
+			closeSync(fd);
+			fd = undefined;
+			let directorySynced = false;
+			// Windows does not expose portable directory fsync through node:fs.
+			if (process.platform !== "win32") {
+				fd = openSync(dirname(path), "r");
+				try {
+					fsyncSync(fd);
+					directorySynced = true;
+				} catch (error) {
+					if (
+						!["EINVAL", "ENOTSUP", "EOPNOTSUPP"].includes(
+							(error as NodeJS.ErrnoException).code ?? "",
+						)
+					)
+						throw error;
+				}
+				closeSync(fd);
+				fd = undefined;
+			}
+			return { path, sha256, bytes: finalBytes.byteLength, directorySynced };
+		} catch (error) {
+			if (error instanceof FleetError) throw error;
+			if ((error as NodeJS.ErrnoException).code === "EEXIST")
+				throw new FleetError("BACKUP_EXISTS", "backup_destination_exists");
+			throw new FleetError("BACKUP_FAILED", "backup_failed");
+		} finally {
+			if (fd !== undefined) {
+				try {
+					closeSync(fd);
+				} catch {}
+			}
+		}
+	}
+	close(): void {
+		this.db.close();
+	}
+}
