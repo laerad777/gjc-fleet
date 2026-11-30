@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterAll, beforeAll, afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,14 +96,32 @@ const failedTurnOkReceipt = receiptTurn(OK_RECEIPT);
 // ---------------------------------------------------------------- Part 1 world: real Fleet + store + resource return
 const coordinatorPath = fileURLToPath(new URL("./fixtures/stack-coordinator.ts", import.meta.url));
 const sdkPath = fileURLToPath(new URL("./fixtures/stack-sdk.ts", import.meta.url));
+// One Git fixture for the whole file: every world gets its own state directory
+// (coordinator/sdk state, database, workspaces), so the repository is read-only
+// across tests. Building it in beforeAll and removing it in afterAll keeps the
+// git child spawns and the slow Windows repo rm out of every test's 5s budget
+// (hook time is not attributed to tests).
+let sharedRepo: { dir: string; repo: string; baseCommit: string } | undefined;
+beforeAll(async () => {
+	sharedRepo ??= await repositoryFixture("fleet-held-return-");
+});
+afterAll(async () => {
+	if (sharedRepo) await rm(sharedRepo.dir, { recursive: true, force: true });
+});
 async function world(shape: Shape, defer: boolean) {
 	at(T0);
-	const repo = await repositoryFixture("fleet-held-return-");
-	cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
-	const coordinatorState = join(repo.dir, "coordinator.json");
-	const sdkState = join(repo.dir, "sdk.json");
-	const sdkLog = join(repo.dir, "sdk.log");
-	const dbPath = join(repo.dir, "fleet.sqlite");
+	const repo = (sharedRepo ??= await repositoryFixture("fleet-held-return-"));
+	// Normalize like repositoryFixture: realpath for a symlinked TMPDIR, and a
+	// short basename on win32 so worktree paths stay within Git's bounds.
+	// Use the same async realpath as repositoryFixture: on Windows it also
+	// expands the 8.3 short form of TMPDIR (RUNNER~1 -> runneradmin) that
+	// realpathSync keeps, and a short/long mix trips unsafe_path checks.
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fh" : "fleet-held-return-state-")));
+	cleanups.push(() => rm(dir, { recursive: true, force: true }));
+	const coordinatorState = join(dir, "coordinator.json");
+	const sdkState = join(dir, "sdk.json");
+	const sdkLog = join(dir, "sdk.log");
+	const dbPath = join(dir, "fleet.sqlite");
 	await writeFile(coordinatorState, JSON.stringify({ calls: [], readTurn: shape.turn }));
 	await writeFile(sdkLog, "");
 	const initial: StackSdkState = {
@@ -113,7 +131,7 @@ async function world(shape: Shape, defer: boolean) {
 	await writeFile(sdkState, JSON.stringify(initial));
 	const node: NodeConfig = {
 		id: "alpha", os: process.platform, arch: process.arch, roots: { repo: repo.repo },
-		workspaceRoot: repo.workspaceRoot, enabled: true, draining: false, reachable: true,
+		workspaceRoot: join(dir, "workspaces"), enabled: true, draining: false, reachable: true,
 		sdkReady: true, modelReady: true, models: [], operations: [],
 		transport: { command: process.execPath, args: [coordinatorPath, coordinatorState] },
 		sdkTransport: { command: process.execPath, args: [sdkPath, sdkState, sdkLog, coordinatorState] },
