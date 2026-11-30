@@ -122,10 +122,26 @@ afterEach(() => {
 	for (const store of stores) store.close();
 	stores.clear();
 });
+// A failed removal never stops the remaining ones: failures are collected here and
+// the last hook (registered after all the draining hooks, so it runs after them)
+// reports every failed directory with its error instead of swallowing them.
+const cleanupFailures: string[] = [];
 for (let hook = 0; hook < 80; hook++)
 	afterAll(async () => {
-		for (const dir of directories.splice(0, 2)) await rm(dir, { recursive: true, force: true }).catch(() => {});
+		for (const dir of directories.splice(0, 2)) {
+			try {
+				await rm(dir, { recursive: true, force: true });
+			} catch (error) {
+				cleanupFailures.push(`${dir}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
 	});
+afterAll(() => {
+	if (directories.length)
+		cleanupFailures.push(...directories.splice(0).map((dir) => `${dir}: not removed (cleanup hooks exhausted)`));
+	if (cleanupFailures.length)
+		throw new Error(`failed to remove ${cleanupFailures.length} fixture director${cleanupFailures.length === 1 ? "y" : "ies"}:\n${cleanupFailures.join("\n")}`);
+});
 
 describe("operator CLI and atomic admission", () => {
 	async function ownedFixture(
