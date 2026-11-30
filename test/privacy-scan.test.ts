@@ -205,6 +205,12 @@ describe("email", () => {
 		// A domain character after the window still means the domain continues, so it is reported.
 		expect(one("email", `${at("mary", domain)}.net`)).toEqual([at("mary", domain)]);
 	});
+	test("a domain that continues right after an allowed match is not allowed, even well inside the window", () => {
+		expect(one("email", at("mary", "foo.example.com.a"))).toEqual([at("mary", "foo.example.com")]);
+		expect(one("email", `${at("mary", "foo.example.com")}.`)).toEqual([]);
+		expect(one("email", `${at("mary", "foo.example.com")},`)).toEqual([]);
+		expect(one("email", at("noreply", "foo.example.com.a"))).toEqual([]);
+	});
 	test("a noreply local part keeps its exception on a truncated domain, other locals are reported", () => {
 		const edge = "\u{20bb7}";
 		const prefix = `${`${edge.repeat(29)}.`.repeat(4)}aaaaaaa.company.net`;

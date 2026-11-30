@@ -204,7 +204,8 @@ function email(line: string): Match[] {
 		// domain; apply the allow list to a complete domain only, never to a truncated prefix.
 		// It is truncated only when the character after the window could continue the domain; a
 		// separator such as a comma ends a complete domain.
-		const truncated = windowEnd < line.length && at + 1 + domain[0].length === windowEnd && DOMAIN_CONTINUATION.test(line.slice(windowEnd, windowEnd + 3));
+		const matchEnd = at + 1 + domain[0].length;
+		const truncated = DOMAIN_CONTINUATION.test(line.slice(matchEnd, matchEnd + 3));
 		// A complete noreply local part keeps its exception even when the domain is truncated.
 		const allowed = NOREPLY_LOCAL.test(line.slice(start, at)) || (!truncated && isAllowedEmail(text));
 		if (!allowed) out.push({ rule: "email", index: start, text });
