@@ -29,8 +29,17 @@ async function freshRepository(prefix: string) {
 		template = { dir: t.dir, baseCommit: t.baseCommit };
 	}
 	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? prefix.slice(0, 2) : prefix)));
-	await cp(join(template.dir, "repo"), join(dir, "repo"), { recursive: true });
-	return { dir, repo: join(dir, "repo"), baseCommit: template.baseCommit, workspaceRoot: join(dir, "workspaces") };
+	const repo = join(dir, "repo");
+	await cp(join(template.dir, "repo"), repo, { recursive: true });
+	async function git(...args: string[]) {
+		const result = await run(
+			["git", "-c", "core.hooksPath=" + join(dir, "disabled-hooks"), "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false", "-C", repo, ...args],
+			repo,
+		);
+		if (result.exit !== 0) throw new Error(`fixture git ${args[0]}: ${result.stderr}`);
+		return result.stdout.trimEnd();
+	}
+	return { dir, repo, baseCommit: template.baseCommit, workspaceRoot: join(dir, "workspaces"), git };
 }
 
 async function fixture(unknownVerifier = false, collectResult = true,
