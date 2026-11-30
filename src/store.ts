@@ -14,6 +14,7 @@ import {
 import { dirname, resolve } from "node:path";
 import type {
 	AuditEvent,
+	ArchiveEvidence,
 	Json,
 	NodeConfig,
 	Observation,
@@ -730,6 +731,7 @@ export class FleetStore {
 		try {
 			const result = this.transaction("reserve", taskId, () => {
 				const task = this.requireTask(taskId);
+				demand(task.phase !== "archived", "ARCHIVED_TASK", "Archived tasks cannot be reserved");
 				if (task.attemptId) return task;
 				this.assertDispatchEnabled();
 				const origin = this.enqueueOrigins.get(taskId);
@@ -1167,6 +1169,7 @@ export class FleetStore {
 	finishCancellation(taskId: string, closeReceipt: Json): TaskRecord {
 		return this.transaction("finishCancellation", taskId, () => {
 			const task = this.requireTask(taskId);
+			if (task.phase === "archived") return task;
 			const receipt = closeReceipt as any;
 			const close = this.getOperation(taskId, "cancel-close");
 			const original = this.authority(task).payload as any;
@@ -1232,6 +1235,53 @@ export class FleetStore {
 				{ reason, failure: this.failureAttributes(context) },
 				taskId,
 			);
+			return this.save(task);
+		});
+	}
+	archive(taskId: string, evidence: ArchiveEvidence, actor = "operator"): TaskRecord {
+		return this.transaction("archive", taskId, () => {
+			const task = this.requireTask(taskId);
+			text(actor);
+			demand(evidence !== null && typeof evidence === "object", "ARCHIVE_EVIDENCE", "Archive evidence required");
+			const evidenceDigest = digest(evidence);
+			if (task.phase === "archived") {
+				demand(task.archiveEvidenceDigest === evidenceDigest && task.archiveActor === actor,
+					"ARCHIVE_CONFLICT", "Archive identity differs from retained evidence or actor");
+				return task;
+			}
+			demand(["blocked_unknown", "cancel_unknown", "failed"].includes(task.phase),
+				"ARCHIVE_PHASE", "Only unknown or failed tasks may be archived");
+			const age = Date.now() - Date.parse(evidence.capturedAt);
+			const list = evidence.sessionList as any;
+			demand(evidence.nodeId === task.nodeId && Number.isFinite(age) && age >= 0 && age <= 300000 &&
+				list?.ok === true && list.result?.version === 2 && list.result.source === "broker" &&
+				list.result.scope === "all" && list.result.selection?.scope === "all" &&
+				Array.isArray(list.result.sessions) && Array.isArray(list.result.warnings) &&
+				list.result.warnings.length === 0 && list.result.truncated !== true && list.result.hasMore !== true &&
+				list.result.partial !== true && list.result.complete !== false && !list.result.nextCursor,
+				"ARCHIVE_EVIDENCE", "Fresh complete all-scope broker session-list evidence for the task node required");
+			const workspace = task.workspace as any;
+			for (const session of list.result.sessions) {
+				demand(session && typeof session.sessionId === "string" && session.sessionId.length > 0 &&
+					typeof session.live === "boolean" && session.locator &&
+					typeof session.locator.cwd === "string" && typeof session.locator.worktreeRoot === "string",
+					"ARCHIVE_EVIDENCE", "Incomplete session identity or liveness");
+				const paths = [session.cwd, ...Object.values(session.locator)].filter((path): path is string => typeof path === "string");
+				const matches = session.sessionId === task.sessionId || session.taskId === task.id ||
+					(task.attemptId && session.attemptId === task.attemptId) || paths.some((path: string) =>
+						path === workspace?.path || path.includes(task.id) || (!!task.attemptId && path.includes(task.attemptId)));
+				demand(!(matches && session.live), "ARCHIVE_LIVE_SESSION", "Original task or attempt session is still live");
+			}
+			task.archivedFrom = { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}),
+				...(task.result !== undefined ? { result: task.result } : {}) };
+			task.archivedAt = new Date().toISOString();
+			task.archiveActor = actor;
+			task.archiveEvidenceDigest = evidenceDigest;
+			task.phase = "archived";
+			if (task.held) this.audit("released", { attemptId: task.attemptId ?? null, cause: "archived" }, taskId);
+			task.held = false;
+			this.audit("archived", { archivedFrom: task.archivedFrom as unknown as Json,
+				archivedAt: task.archivedAt, actor, evidenceDigest }, taskId);
 			return this.save(task);
 		});
 	}
@@ -1415,6 +1465,7 @@ export class FleetStore {
 				},
 				taskId,
 			);
+			if (task.phase === "archived") return task;
 			if (this.getOperation(taskId, "cancel")) {
 				// Retain native late evidence, but cancellation owns retirement and release.
 				if (observation.terminal && !task.result?.executionTerminal)
@@ -1527,6 +1578,7 @@ export class FleetStore {
 			() => {
 				text(reason);
 				const task = this.requireTask(taskId);
+				if (task.phase === "archived") return task;
 				if (pollSequence !== undefined) {
 					demand(
 						Number.isSafeInteger(pollSequence) &&

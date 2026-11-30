@@ -1,4 +1,4 @@
-import type { NodeConfig, TaskInput, TaskRecord, Json } from "./contracts";
+import type { ArchiveEvidence, NodeConfig, TaskInput, TaskRecord, Json } from "./contracts";
 import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
 import { FleetStore, type FailureContext } from "./store";
 import {
@@ -176,6 +176,9 @@ function failureEvidence(
 	};
 }
 export class Fleet {
+	archive(id: string, evidence: ArchiveEvidence, actor = "operator"): TaskRecord {
+		return this.store.archive(id, evidence, actor);
+	}
 	private readonly approvalBackends = new Map<string, TaskApprovalBackend>();
 	private readonly approvalChannels = new Map<string, TaskApprovalChannel>();
 	constructor(readonly store: FleetStore, options: FleetOptions = {}) {

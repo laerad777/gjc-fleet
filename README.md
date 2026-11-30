@@ -21,6 +21,12 @@ bun run build
 
 ## 먼저 기존 노드 상태 확인
 
+### 불명·실패 작업을 활성 화면에서 보관 이력으로 이동
+
+`bun src/cli.ts --db /absolute/own/fleet.sqlite task archive TASK_ID --evidence /absolute/evidence.json`은 `blocked_unknown`, `cancel_unknown`, `failed`만 `archived`로 전환합니다. 실행을 취소하거나 세션을 종료하지 않습니다. 작업·결과·작업 의도·감사 기록을 삭제하지 않고 `archivedFrom`에 원래 상태·사유·결과를 보존하며, 보유 예약만 해제합니다. 활성 목록과 파이프라인 집계에서는 빠지고 대시보드의 접힌 보관 이력에서 확인할 수 있습니다.
+
+증거 파일은 `{ "capturedAt": "실제 조회 시각의 ISO 문자열", "nodeId": "작업의 원래 노드 ID", "sessionList": 공개 SDK session list의 원본 JSON 응답 }`입니다. 해당 노드에서 실제 조회한 5분 이내의 성공한 broker `--scope all` 전체 목록을 사용합니다. 시각을 새로 붙여 오래된 조회를 재사용하면 안 됩니다. 누락·불완전 조회와 다른 노드 증거는 거절하며, 원래 sessionId 또는 작업/시도 ID를 cwd/locator에 포함하는 살아 있는 세션이 있으면 보관하지 않습니다. 동일 증거·actor 재요청은 중복 이벤트 없이 동일 결과를 반환하고, 모순된 재보관은 거절합니다. 감사 이벤트에는 증거 해시, 보관 시각과 actor가 남습니다. 기본 actor는 `operator`이며 API에서 명시할 수 있습니다.
+
 ```sh
 gjc --version
 gjc sdk diagnostics broker --json --timeout-ms 3000

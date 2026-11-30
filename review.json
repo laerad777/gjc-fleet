@@ -1,0 +1,69 @@
+{
+  "VERDICT": "NOT CLEAN",
+  "reviewerWorkspace": "db166d99-3d10-413a-8a15-983cb8c5e611-3e2fa247-cc41-49fa-adec-ea5f0aefa0d8",
+  "baseCommit": "9c3a1ee4d0c1a3f9e3870667b62f01db89d52693",
+  "patch": {
+    "path": "archive-transition.patch",
+    "sha256": "62ebb25f39efdb48003e461a858c2df1ade7650f1c2a7099f4eaca88d728d1ab",
+    "applyCheckExit": 0,
+    "trackedBinaryDiffEqual": true,
+    "trackedFilesEqual": 7,
+    "untrackedDeliverablesEqual": ["test/archive.test.ts", "RESULT.md"],
+    "excludedIdentityFile": ".fleet-identity.json",
+    "manifest": ".local/review-manifest.json"
+  },
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "HIGH",
+      "file": "src/store.ts",
+      "line": 1254,
+      "endLine": 1262,
+      "title": "Caller-invented or re-dated broker evidence can release a held task",
+      "repro": "Create a held blocked_unknown task in temporary SQLite. Without any broker request, submit capturedAt=now, matching nodeId and a successful version-2 all-scope broker-shaped result with warnings=[] and sessions=[]. archive succeeds and held becomes false. The capture time and contents have no authenticated provenance.",
+      "test": "REPRO: invented empty broker evidence accepted without any capture/provenance",
+      "qualification": "The implementation documents an honest-caller trust model. This does not meet forged-evidence protection; the digest is not authentication. No production live session was probed or altered."
+    },
+    {
+      "id": "F2",
+      "severity": "MEDIUM",
+      "file": "src/store.ts",
+      "line": 1256,
+      "title": "Missing node identities compare equal and allow malformed evidence",
+      "repro": "In a copied temporary SQLite task row remove nodeId; also omit evidence.nodeId. With otherwise structurally valid fresh evidence archive succeeds because undefined === undefined.",
+      "test": "REPRO: omitted node identity accepted when retained task has no node",
+      "qualification": "Requires an incomplete historical or damaged row; normal reservation supplies nodeId."
+    },
+    {
+      "id": "F3",
+      "severity": "MEDIUM",
+      "file": "src/store.ts",
+      "line": 284,
+      "title": "Unchanged schema permits a pre-archive writer to resurrect archived rows",
+      "repro": "Archive a nonterminal unknown task in a temporary DB copy. Open that same copy using FleetStore from 9c3a1ee and call markUnknown. It succeeds and changes phase from archived to blocked_unknown while archivedFrom remains present.",
+      "test": "REPRO: base-version writer reopens archived DB and resurrects unknown phase",
+      "qualification": "Requires an old writer or rollback. Not a current-version-only resurrection; no claim that production has mixed writers."
+    }
+  ],
+  "verification": {
+    "runtime": "bun 1.4.4 (38afee6c8)",
+    "patchedTest": {"command": "bun test test", "exit": 1, "pass": 290, "skip": 11, "fail": 10, "tests": 311, "files": 21, "assertions": 2725},
+    "patchedBuild": {"command": "bun run build", "exit": 0},
+    "baseTest": {"command": "bun test test", "cwd": ".local/review-base", "exit": 1, "pass": 262, "skip": 11, "fail": 10, "tests": 283, "files": 20, "assertions": 2591},
+    "baseBuild": {"command": "bun run build", "cwd": ".local/review-base", "exit": 0},
+    "preExistingFailuresUnchanged": true,
+    "failureComparison": "Same nine operator UI tests fail on Unexpected field/approvalContract; same sdk-ui cleanup test receives original ACK mismatch instead of AggregateError.",
+    "independentProbes": {"command": "bun test ./.local/review-probes.test.ts", "exit": 0, "pass": 8, "fail": 0, "assertions": 20, "note": "REPRO tests assert the observed unsafe behavior; passing is not a security success."},
+    "diffCheckExit": 0,
+    "migrationCopy": "Created SQLite using baseline FleetStore, populated it, closed and copied it; opened and archived only the copy with the patched store and reopened read-only. Prior events and archivedFrom survived.",
+    "sourceRegexTestsAdded": false,
+    "initialProbeInvocation": {"command": "bun test .local/review-probes.test.ts", "exit": 1, "reason": "No tests matched hidden-directory filter; corrected to explicit ./ path."}
+  },
+  "nonBlockingObservations": [
+    "Existing task loaders do not runtime-validate Phase; inherited from base, not counted as a new regression.",
+    "Archived terminal failures can still claim stop/verify-test operation intents. Confirmed on temporary SQLite without performing external effects. A full archive write-freeze was not explicitly specified, so retained as a design boundary rather than an additional confirmed requirement violation.",
+    "Later verifyResult changes current result but preserves archivedFrom.result and archived phase; independently tested."
+  ],
+  "safety": {"productionDbAccessed": false, "implementerWorkspaceModified": false, "servicesChanged": false, "committed": false, "pushed": false},
+  "report": "REVIEW.md"
+}

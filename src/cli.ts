@@ -26,6 +26,7 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   rollback                      permanently suppress local new admissions/effect claims
   cancel TASK_ID                exact fresh exclusively owned ephemeral session abort and close
   stop TASK_ID                  supported close of a proven settled owned session
+  task archive ID --evidence FILE  archive failed/unknown task using fresh complete session-list evidence
   ui [--port PORT] [--host IP] [--no-probe]
                                 serve single-hub web dashboard (default: 127.0.0.1:8080);
                                 --no-probe skips live SSH/GJC node measurement
@@ -246,6 +247,11 @@ export async function cli(argv: string[]): Promise<number> {
 		const fleet = new Fleet(store);
 		let value: unknown;
 		switch (command) {
+			case "task":
+				if (first !== "archive" || args.length !== 5 || args[3] !== "--evidence" || !second || !args[4])
+					throw new Error("usage_task_archive_ID_--evidence_FILE");
+				value = summary(fleet.archive(second, await json(args[4])));
+				break;
 			case "node":
 				if (first === "add") {
 					store.putNode(await json(second));
@@ -383,7 +389,7 @@ export async function cli(argv: string[]): Promise<number> {
 							...stateObj,
 						}));
 					}
-					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown"].includes(task.phase);
+					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown", "archived"].includes(task.phase);
 					if (terminal) break;
 					await new Promise((r) => setTimeout(r, interval));
 				}

@@ -66,7 +66,13 @@ export type Phase =
 	| "completed_unverified"
 	| "succeeded"
 	| "failed"
+	| "archived"
 	| "cancelled";
+export interface ArchiveEvidence {
+	capturedAt: string;
+	nodeId: string;
+	sessionList: Json;
+}
 export interface TaskResult {
 	status: Phase;
 	evidence: Json;
@@ -82,6 +88,10 @@ export interface TaskRecord {
 	nodeSnapshot?: NodeConfig;
 	attemptId?: string;
 	phase: Phase;
+	archivedFrom?: { phase: Phase; reason?: string; result?: TaskResult };
+	archivedAt?: string;
+	archiveActor?: string;
+	archiveEvidenceDigest?: string;
 	sessionId?: string;
 	sessionValidated?: boolean;
 	turnId?: string;
@@ -109,7 +119,7 @@ export interface Observation {
 	digest: string;
 	sessionId: string;
 	turnId?: string;
-	status: Exclude<Phase, "queued">;
+	status: Exclude<Phase, "queued" | "archived">;
 	terminal: boolean;
 	evidence: Json;
 }
