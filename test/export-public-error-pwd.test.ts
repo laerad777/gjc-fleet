@@ -115,3 +115,12 @@ test("publicExportFailure masks a quoted pwd value that follows an empty pwd= as
 	expect(text).toContain(" end");
 	expect(failure("cfg pwd=  pwd='a b-leak' end")).not.toContain("leak");
 });
+
+test("publicExportFailure keeps the closing quote of an enclosing password= value around a pwd= entry", () => {
+	const text = failure('cfg password="alpha-leak beta-leak pwd=gamma-leak" after-text end');
+	expect(text).not.toContain("leak");
+	expect(text).toContain("after-text end");
+	const single = failure("cfg passwd='one-leak two-leak pwd=three-leak' after-text end");
+	expect(single).not.toContain("leak");
+	expect(single).toContain("after-text end");
+});
