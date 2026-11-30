@@ -197,6 +197,21 @@ describe("email", () => {
 		// A complete allowed domain well inside the window stays allowed.
 		expect(one("email", at("mary", "ci.example.com"))).toEqual([]);
 	});
+	test("a separator after a complete 255-unit allowed domain does not make it truncated", () => {
+		const edge = "\u{20bb7}";
+		const domain = `${`${edge.repeat(29)}.`.repeat(4)}aaaaaaa.example.com`;
+		expect(domain.length).toBe(255);
+		for (const tail of ["", ",", " x", ";"]) expect(one("email", `${at("mary", domain)}${tail}`)).toEqual([]);
+		// A domain character after the window still means the domain continues, so it is reported.
+		expect(one("email", `${at("mary", domain)}.net`)).toEqual([at("mary", domain)]);
+	});
+	test("a noreply local part keeps its exception on a truncated domain, other locals are reported", () => {
+		const edge = "\u{20bb7}";
+		const prefix = `${`${edge.repeat(29)}.`.repeat(4)}aaaaaaa.company.net`;
+		expect(prefix.length).toBe(255);
+		expect(one("email", `${at("noreply", prefix)}.org`)).toEqual([]);
+		expect(one("email", `${at("mary", prefix)}.org`)).toEqual([at("mary", prefix)]);
+	});
 	test("decomposed (NFD) combining marks in the local part and the domain are reported", () => {
 		const nfdLocal = "jose\u0301"; // e + combining acute
 		const nfdDomain = "mu\u0308nchen"; // u + combining diaeresis
