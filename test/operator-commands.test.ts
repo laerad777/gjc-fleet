@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, afterEach, expect, test } from "bun:test";
-import { readFile, writeFile, rm, mkdtemp } from "node:fs/promises";
+import { readFile, writeFile, rm, mkdtemp, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,7 +32,9 @@ afterEach(async () => {
 });
 async function fixture() {
 	const f = (sharedRepo ??= await repositoryFixture("fleet-operator-"));
-	const dir = await mkdtemp(join(tmpdir(), "fleet-operator-state-")); dirs.push(dir);
+	// Normalize like repositoryFixture: realpath for a symlinked TMPDIR, and a
+	// short basename on win32 so worktree paths stay within Git's bounds.
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fo" : "fleet-operator-state-"))); dirs.push(dir);
 	const state = join(dir, "coordinator.json");
 	await writeFile(state, JSON.stringify({ calls: [] }));
 	const config = join(dir, "node.json");
