@@ -35,26 +35,36 @@ jobs:
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          # Find the open same-repository PR whose current head is exactly this commit.
-          pr=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
-            --jq "[.[] | select(.state == \"open\" and .head.sha == \"$HEAD_SHA\" and .head.repo.full_name == \"$REPO\")][0].number // empty")
-          if [[ -z "$pr" ]]; then
+          # Every open same-repository PR whose current head is exactly the commit that passed CI.
+          prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
+            --jq ".[] | select(.state == \"open\" and .head.sha == \"$HEAD_SHA\" and .head.repo.full_name == \"$REPO\") | .number")
+          if [[ -z "$prs" ]]; then
             echo "No open same-repository PR has $HEAD_SHA as its head; skipping."
             exit 0
           fi
           marker="<!-- coderabbit-after-ci:$HEAD_SHA -->"
-          # Fetch first (set -e stops on API errors), then search the complete result.
-          comments=$(gh api --paginate "repos/$REPO/issues/$pr/comments" --jq '.[].body')
-          if grep -qF -- "$marker" <<<"$comments"; then
-            echo "Review already requested for $HEAD_SHA on #$pr; skipping."
-            exit 0
-          fi
-          reviews=$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" \
-            --jq "[.[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$HEAD_SHA\")] | length")
-          reviewed=$(awk '{s+=$1} END {print s+0}' <<<"$reviews")
-          if [[ "$reviewed" != "0" ]]; then
-            echo "CodeRabbit already reviewed $HEAD_SHA on #$pr; skipping."
-            exit 0
-          fi
-          body=$(printf '@coderabbitai review\n\nCI가 커밋 %s에서 모두 통과해 리뷰를 요청합니다.\n\n%s\n' "${HEAD_SHA:0:7}" "$marker")
-          gh api "repos/$REPO/issues/$pr/comments" -f body="$body" --jq '.html_url'
+          for pr in $prs; do
+            # Fetch first (set -e stops on API errors), then search the complete result.
+            # Only markers posted by this workflow's bot count as an earlier request.
+            comments=$(gh api --paginate "repos/$REPO/issues/$pr/comments" \
+              --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+            if grep -qF -- "$marker" <<<"$comments"; then
+              echo "Review already requested for $HEAD_SHA on #$pr; skipping."
+              continue
+            fi
+            reviews=$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" \
+              --jq "[.[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$HEAD_SHA\")] | length")
+            reviewed=$(awk '{s+=$1} END {print s+0}' <<<"$reviews")
+            if [[ "$reviewed" != "0" ]]; then
+              echo "CodeRabbit already reviewed $HEAD_SHA on #$pr; skipping."
+              continue
+            fi
+            # Re-check the head right before posting so a newer push is never reviewed by this request.
+            current=$(gh api "repos/$REPO/pulls/$pr" --jq '.head.sha')
+            if [[ "$current" != "$HEAD_SHA" ]]; then
+              echo "#$pr moved to $current after CI passed on $HEAD_SHA; skipping."
+              continue
+            fi
+            body=$(printf '@coderabbitai review\n\nCI passed on commit %s.\n\n%s\n' "${HEAD_SHA:0:7}" "$marker")
+            gh api "repos/$REPO/issues/$pr/comments" -f body="$body" --jq '.html_url'
+          done

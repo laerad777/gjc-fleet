@@ -415,7 +415,7 @@ test("docs/public-release.md describes the CI that .github/workflows/ci.yml actu
 	expect(gate).toMatch(/^    needs: \[changes, static, security, docs, test, windows, windows_focus\]$/m);
 	expect(gate).toContain('test "$WINDOWS_FOCUS" = success');
 	expect(gate).toContain('test "$WINDOWS_FOCUS" = skipped');
-	expect(focus).toMatch(/case: Daemon performance\n            file: test\/daemon\.test\.ts\n/);
+	expect(focus).toMatch(/case: Daemon performance\n            file: test\/daemon\.test\.ts\n(?:            .*\n)*?            hosted_only: true\n/);
 	expect(gate).toContain('test "$WINDOWS" = success');
 	expect(gate).toContain('test "$WINDOWS" = skipped');
 	expect(gate).toContain("always() && github.event_name == 'pull_request'");
