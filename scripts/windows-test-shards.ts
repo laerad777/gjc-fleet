@@ -210,7 +210,10 @@ if (!shard.length) throw new Error(`Windows shard ${arg} is empty`);
 if (mode === "--list") {
 	console.log(shard.join("\n"));
 } else {
-	const tests = Bun.spawnSync([process.execPath, "test", ...shard.map((path) => `./${path}`)], {
+	// Windows runners are much slower, so only there raise the per-test default
+	// timeout from Bun's 5000ms to 15000ms. Explicit per-test timeouts still win.
+	const timeoutArgs = process.platform === "win32" ? ["--timeout", "15000"] : [];
+	const tests = Bun.spawnSync([process.execPath, "test", ...timeoutArgs, ...shard.map((path) => `./${path}`)], {
 		cwd: root,
 		stdin: "inherit",
 		stdout: "inherit",
