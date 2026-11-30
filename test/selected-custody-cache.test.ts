@@ -1,0 +1,42 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { Fleet } from "../src/fleet";
+import { FleetStore } from "../src/store";
+import { digest, observationDigest } from "../src/core";
+import { repositoryFixture } from "./fixtures/coordinator";
+
+let cleanup: (() => Promise<void>) | undefined;
+afterEach(async () => { await cleanup?.(); cleanup = undefined; });
+test("externalized selected manifests retain canonical selector and reject cache/request mismatch without node contact", async () => {
+ const f = await repositoryFixture("c-");
+ const db = join(f.dir,"private.sqlite");
+ let store = new FleetStore(db);
+ let fleet = new Fleet(store,{localNodeId:"local"});
+ cleanup = async () => { await fleet.close(); store.close(); await rm(f.dir,{recursive:true,force:true}); };
+ store.enableResultStore({actor:"controlled",reason:"selected serialization fixture"});
+ const state = join(f.dir,"coordinator.json");
+ await writeFile(state,JSON.stringify({calls:[]}));
+ store.putNode({id:"local",os:process.platform,arch:process.arch,roots:{repo:f.repo},workspaceRoot:f.workspaceRoot,enabled:true,draining:false,reachable:true,sdkReady:true,modelReady:true,models:[],operations:[],transport:{command:process.execPath,args:[join(import.meta.dir,"fixtures/coordinator.ts"),state]}});
+ const task = await fleet.start(fleet.submit({schemaVersion:1,key:"cache",caller:"controlled",repoId:"repo",baseCommit:f.baseCommit,prompt:"selected cache fixture",required:{}}).id);
+ const body = {sessionId:task.sessionId!,turnId:task.turnId!,status:"completed_unverified" as const,terminal:true,evidence:{controlled:true}};
+ store.observe(task.id,{...body,eventId:"settled",digest:observationDigest(body)});
+ const workspace = (task.workspace as any).path;
+ await mkdir(join(workspace,"out"));
+ await writeFile(join(workspace,"out","a"),"a".repeat(2048));
+ await writeFile(join(workspace,"out","b"),"b".repeat(2048));
+ const request = ["out/b","out/a"];
+ const pending = fleet.result(task.id,undefined,request);
+ request.splice(0,2,"missing"); // the request must already own its copy before the first await.
+ const original = await pending;
+ expect(original.custody?.paths).toEqual(["out/a","out/b"]);
+ expect(store.resultStoreStatus().externalResults).toBe(1);
+ await fleet.close(); store.close();
+ store = new FleetStore(db); fleet = new Fleet(store,{localNodeId:"local"});
+ (fleet as any).node = () => { throw Error("cache must not contact node"); };
+ expect(digest(await fleet.result(task.id,undefined,["out/a","out/b"]))).toBe(digest(original));
+ expect(digest(await fleet.result(task.id,undefined,["out/b","out/a"]))).toBe(digest(original));
+ await expect(fleet.result(task.id,undefined,["out/a"])).rejects.toMatchObject({code:"RESULT_CONFLICT"});
+ await expect(fleet.result(task.id)).rejects.toMatchObject({code:"RESULT_CONFLICT"});
+ expect(store.task(task.id)?.resultManifest).toEqual(original);
+},120000);

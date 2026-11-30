@@ -379,7 +379,7 @@ async function operate(
 		);
 	if (request.action === "collect") {
 		started();
-		return await collectResult(identity, request.tests ?? []);
+		return await collectResult(identity, request.tests ?? [], request.selectedOutputs);
 	}
 	if (request.action === "test") {
 		started();

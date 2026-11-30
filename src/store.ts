@@ -4102,6 +4102,22 @@ export class FleetStore {
 			return this.save(task);
 		});
 	}
+	/** Bind selected collection before node contact, including failed requests and retries. */
+	bindResultCustody(taskId: string, paths: string[] | null): void {
+		this.transaction("bindResultCustody", taskId, () => {
+			const task = this.requireTask(taskId);
+			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");
+			const request = { attemptId: task.attemptId, paths };
+			if (task.resultCustodyRequest) {
+				demand(canonicalJson(task.resultCustodyRequest) === canonicalJson(request), "RESULT_CONFLICT", "Result custody request is immutable");
+				return;
+			}
+			if (task.resultManifest) demand(canonicalJson((task.resultManifest as any).custody?.paths ?? null) === canonicalJson(paths), "RESULT_CONFLICT", "Cached custody differs from requested selection");
+			task.resultCustodyRequest = request;
+			this.audit("result_custody_bound", request, taskId);
+			this.save(task);
+		});
+	}
 	/**
 	 * `proof`: the node's separate provenance outcome for this manifest's outputHead (work-unit review evidence).
 	 * Kept out of the manifest and every digest: its own `output_head_created` audit row, or an
@@ -4113,6 +4129,7 @@ export class FleetStore {
 			nonemptyEvidence(manifest);
 			const task = this.requireTask(taskId);
 			// A collection that was in flight when a disposition committed never lands on the disposed record.
+			if (task.resultCustodyRequest) demand(task.resultCustodyRequest.attemptId === task.attemptId && canonicalJson((manifest as any).custody?.paths ?? null) === canonicalJson(task.resultCustodyRequest.paths), "RESULT_CONFLICT", "Manifest differs from durable custody request");
 			demand(!task.disposition, "ARCHIVED_TASK", "A disposed task is an operator record; a late collected result is never saved onto it");
 			demand(
 				task.attemptId,
