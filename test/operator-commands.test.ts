@@ -49,7 +49,9 @@ async function fixture() {
 	const input: TaskInput = { schemaVersion: 1, key: "operator-one", caller: "controlled-test", repoId: "fixture", baseCommit: f.baseCommit, prompt: "private prompt", required: {} };
 	const sample = async () => headroom([node.id], 10).samples;
 	async function change(patch: Record<string, unknown>) { await writeFile(state, JSON.stringify({ ...JSON.parse(await readFile(state, "utf8")), ...patch })); }
-	return { ...f, db, state, store, fleet, input, sample, node, change };
+	// Return the per-test state dir, not the shared repo dir, so per-test files
+	// (sdk-query.json, task.json) cannot collide between tests.
+	return { ...f, dir, db, state, store, fleet, input, sample, node, change };
 }
 
 test("run freshly admits, starts once, audits its original operation and does not resubmit duplicates", async () => {
