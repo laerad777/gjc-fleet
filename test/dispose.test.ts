@@ -502,8 +502,10 @@ test("listings: tasks --disposition filter, compact marker, show and the dashboa
 	expect(html).toContain("Recorded as deployed · operator record, not verified by Fleet");
 });
 
-test("result store switch OFF and ON (database at ladder v2): no externalised write, user_version, counters and blob directory unchanged", async () => {
-	for (const on of [false, true]) {
+// One test per switch position (each seeds its own database in a separate process), so each stays
+// well under the per-test limit on slow (Windows) runners. Body and assertions are unchanged.
+for (const on of [false, true]) test(`result store switch ${on ? "ON" : "OFF"} (database at ladder v2): no externalised write, user_version, counters and blob directory unchanged`, async () => {
+	{
 		const f = seed();
 		const { store, fleet } = hub(f);
 		if (on) store.enableResultStore({ actor: "test", reason: "production has it on" });
