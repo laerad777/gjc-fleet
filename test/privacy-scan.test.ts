@@ -164,6 +164,67 @@ describe("email", () => {
 		expect(one("email", at("12345+someone", "users.noreply.github.com"))).toHaveLength(1);
 		expect(one("email", at("noreply-bot", "vendor.tld"))).toHaveLength(1);
 	});
+	test("non-ASCII local parts and domains are reported, and non-ASCII example domains stay allowed", () => {
+		for (const addr of [at("jos\u00e9", "corp.test"), at("\uba54\ub9ac", "corp.test"), at("mary", "m\u00fcnchen.test"), at("mary.\uc774", "\ud55c\uae00.test")])
+			expect(one("email", `contact ${addr}.`)).toEqual([addr]);
+		expect(one("email", at("jos\u00e9", "example.com"))).toEqual([]);
+	});
+	test("supplementary-plane letters are handled by code point in the local part and the domain", () => {
+		const astral = "\u{20bb7}\u{20bb8}"; // CJK Extension B ideographs, two UTF-16 units each
+		for (const addr of [at(astral, "corp.test"), at(`a${astral}b`, "corp.test"), at("mary", `${astral}.test`), at("mary", `x${astral}y.test`)])
+			expect(one("email", `contact ${addr}.`)).toEqual([addr]);
+		// The 64-character local window counts code points: 64 astral letters are kept whole.
+		const long = "\u{20bb7}".repeat(64);
+		expect(one("email", at(long, "corp.test"))).toEqual([at(long, "corp.test")]);
+		expect(one("email", at("\u{20bb7}", "example.com"))).toEqual([]);
+		// A domain of exactly 255 code units ending in a complete pair: the window must not cut the pair.
+		const edge = "\u{20bb7}";
+		const longDomain = `${`${edge.repeat(29)}.`.repeat(4)}aaaaa.example.com${edge}`;
+		expect(longDomain.length).toBe(255);
+		expect(one("email", `mary@${longDomain}.`)).toEqual([`mary@${longDomain}`]);
+	});
+	test("the allow list never applies to a domain prefix truncated at the 255-unit window", () => {
+		// The window cuts inside the pair after .example.com; the visible prefix ends in an
+		// allowed domain, but the real domain continues past the window and must be reported.
+		const edge = "\u{20bb7}";
+		const truncatedPrefix = "corp.test." + `${edge.repeat(28)}.`.repeat(4) + "aaaa.example.com";
+		const domain = `${truncatedPrefix}${edge}.net`;
+		expect(one("email", `mary@${domain}`)).toEqual([`mary@${truncatedPrefix}`]);
+		// Same bypass with a plain ASCII domain: a 255-unit prefix ending in .example.com.
+		const asciiPrefix = `${"a".repeat(243)}.example.com`;
+		expect(asciiPrefix.length).toBe(255);
+		expect(one("email", `mary@${asciiPrefix}.net`)).toEqual([`mary@${asciiPrefix}`]);
+		// A complete allowed domain well inside the window stays allowed.
+		expect(one("email", at("mary", "ci.example.com"))).toEqual([]);
+	});
+	test("a separator after a complete 255-unit allowed domain does not make it truncated", () => {
+		const edge = "\u{20bb7}";
+		const domain = `${`${edge.repeat(29)}.`.repeat(4)}aaaaaaa.example.com`;
+		expect(domain.length).toBe(255);
+		for (const tail of ["", ",", " x", ";", ".", "\u00b9", ".\u00b2"]) expect(one("email", `${at("mary", domain)}${tail}`)).toEqual([]);
+		// A domain character after the window still means the domain continues, so it is reported.
+		expect(one("email", `${at("mary", domain)}.net`)).toEqual([at("mary", domain)]);
+	});
+	test("a domain that continues right after an allowed match is not allowed, even well inside the window", () => {
+		expect(one("email", at("mary", "foo.example.com.a"))).toEqual([at("mary", "foo.example.com")]);
+		expect(one("email", `${at("mary", "foo.example.com")}.`)).toEqual([]);
+		expect(one("email", `${at("mary", "foo.example.com")},`)).toEqual([]);
+		expect(one("email", at("noreply", "foo.example.com.a"))).toEqual([]);
+	});
+	test("a noreply local part keeps its exception on a truncated domain, other locals are reported", () => {
+		const edge = "\u{20bb7}";
+		const prefix = `${`${edge.repeat(29)}.`.repeat(4)}aaaaaaa.company.net`;
+		expect(prefix.length).toBe(255);
+		expect(one("email", `${at("noreply", prefix)}.org`)).toEqual([]);
+		expect(one("email", `${at("mary", prefix)}.org`)).toEqual([at("mary", prefix)]);
+	});
+	test("decomposed (NFD) combining marks in the local part and the domain are reported", () => {
+		const nfdLocal = "jose\u0301"; // e + combining acute
+		const nfdDomain = "mu\u0308nchen"; // u + combining diaeresis
+		for (const addr of [at(nfdLocal, "corp.test"), at("mary", `${nfdDomain}.test`), at(nfdLocal, `${nfdDomain}.test`), at("mary", "corp.cafe\u0301")])
+			expect(one("email", `contact ${addr}.`)).toEqual([addr]);
+		expect(one("email", at(nfdLocal, "example.com"))).toEqual([]);
+	});
 	test("scoped package names and decorators are not addresses", () => {
 		expect(one("email", '"@gjc/fleet" @test x@y')).toEqual([]);
 	});

@@ -151,9 +151,12 @@ function publicIPv4(line: string): Match[] {
 
 // Anchored on each '@' with bounded local part (64) and domain (255) windows, so a long line
 // (minified file, base64 blob) costs linear time rather than quadratic backtracking.
-const LOCAL_CHAR = /[A-Za-z0-9._%+-]/;
-const DOMAIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])/;
+const LOCAL_CHAR = /[\p{L}\p{M}\p{N}._%+-]/u;
+const DOMAIN = /^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N}])?(?:\.[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N}])?)*\.\p{L}\p{M}*\p{L}[\p{L}\p{M}]*(?![\p{L}\p{M}\p{N}-])/u;
 const ALLOWED_EMAIL_DOMAINS = ["example.com", "example.org", "example.net", "example.invalid"];
+// What follows a full window and would extend the domain: a letter, combining mark, decimal digit or
+// hyphen, or a dot followed by a letter or digit. Punctuation and superscript markers end the domain.
+const DOMAIN_CONTINUATION = /^(?:[\p{L}\p{M}\p{Nd}-]|\.[\p{L}\p{Nd}])/u;
 const NOREPLY_LOCAL = /^(?:no-?reply|do-?not-?reply)$/i;
 
 /**
@@ -168,17 +171,44 @@ export function isAllowedEmail(address: string): boolean {
 	return NOREPLY_LOCAL.test(local);
 }
 
+/** Start of the code point that ends just before index end (a surrogate pair is one unit of work). */
+function previousCodePointStart(line: string, end: number): number {
+	const low = line.charCodeAt(end - 1);
+	const high = end >= 2 ? line.charCodeAt(end - 2) : 0;
+	return low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff ? end - 2 : end - 1;
+}
+
 function email(line: string): Match[] {
 	const out: Match[] = [];
 	for (let at = line.indexOf("@"); at !== -1; at = line.indexOf("@", at + 1)) {
+		// Walk back one code point at a time (at most 64), so an astral letter is never split.
 		let start = at;
-		while (start > 0 && at - start < 64 && LOCAL_CHAR.test(line[start - 1]!)) start--;
+		for (let n = 0; start > 0 && n < 64; n++) {
+			const prev = previousCodePointStart(line, start);
+			if (!LOCAL_CHAR.test(line.slice(prev, start))) break;
+			start = prev;
+		}
 		while (start < at && /[._%+-]/.test(line[start]!)) start++;
 		if (start === at) continue;
-		const domain = DOMAIN.exec(line.slice(at + 1, at + 256));
+		// The domain window is 255 units, ended on a code point boundary.
+		let windowEnd = Math.min(line.length, at + 256);
+		if (windowEnd < line.length && windowEnd > at + 1) {
+			const last = line.charCodeAt(windowEnd - 1);
+			const next = line.charCodeAt(windowEnd);
+			if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) windowEnd--; // the cut falls inside a pair
+		}
+		const domain = DOMAIN.exec(line.slice(at + 1, windowEnd));
 		if (!domain) continue;
 		const text = line.slice(start, at + 1 + domain[0].length);
-		if (!isAllowedEmail(text)) out.push({ rule: "email", index: start, text });
+		// A match that reaches the end of a truncated window may be only a prefix of the real
+		// domain; apply the allow list to a complete domain only, never to a truncated prefix.
+		// It is truncated only when the character after the window could continue the domain; a
+		// separator such as a comma ends a complete domain.
+		const matchEnd = at + 1 + domain[0].length;
+		const truncated = DOMAIN_CONTINUATION.test(line.slice(matchEnd, matchEnd + 3));
+		// A complete noreply local part keeps its exception even when the domain is truncated.
+		const allowed = NOREPLY_LOCAL.test(line.slice(start, at)) || (!truncated && isAllowedEmail(text));
+		if (!allowed) out.push({ rule: "email", index: start, text });
 	}
 	return out;
 }
