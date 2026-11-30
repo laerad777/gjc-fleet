@@ -107,3 +107,11 @@ test("publicExportFailure masks two consecutive quoted pwd values with no delimi
 	const single = failure("cfg pwd='a'pwd='b c-leak' end");
 	expect(single).not.toContain("leak");
 });
+
+test("publicExportFailure masks a quoted pwd value that follows an empty pwd= assignment", () => {
+	const text = failure('cfg pwd= pwd="first hunter2-secret" end');
+	expect(text).not.toContain("hunter2");
+	expect(text).not.toContain("first");
+	expect(text).toContain(" end");
+	expect(failure("cfg pwd=  pwd='a b-leak' end")).not.toContain("leak");
+});

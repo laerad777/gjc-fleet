@@ -297,7 +297,12 @@ function pwdValueEnd(text: string, from: number, topLevel = false): number {
 		return text.length;
 	}
 	let i = from;
-	while (i < text.length && !/[\s,;&}\]]/.test(text[i]!)) i++;
+	// Stop at the next pwd marker (also right at `from`, for an empty value) so redactPwd resumes and masks it.
+	while (i < text.length && !/[\s,;&}\]]/.test(text[i]!)) {
+		PWD_MARKER_HERE.lastIndex = i;
+		if (PWD_MARKER_HERE.test(text)) break;
+		i++;
+	}
 	return i;
 }
 function redactPwd(text: string): string {
