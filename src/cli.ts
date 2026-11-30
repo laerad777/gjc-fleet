@@ -27,6 +27,8 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   node unregister ID            archive and remove disabled inventory only; refuses live/approval tasks
                                 preserves task history and unknown/held effects; no replay, release or remote fence
   submit TASK.json              validate, deduplicate and admit onto a node with measured headroom
+                                optional autoCustody:{paths:[sorted exact output paths]} authorizes
+                                daemon selected collection only after confirmed successful execution
   queue reconsider [LIMIT]      reconsider at most 10 (maximum 100) unattempted queued tasks and start;
                                 unplaceable tasks (only an operator change can place them) never take the
                                 slots of waiting ones and are re-checked least recently checked first

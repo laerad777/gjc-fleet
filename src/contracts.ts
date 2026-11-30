@@ -63,6 +63,8 @@ export interface TaskInput {
 	subject?: TaskSubject;
 	approvalContract?: ApprovalContract;
 	inputPackage?: InputPackage;
+	/** Opt-in authority to collect exactly these files after a successful runtime receipt; never a verifier. */
+	autoCustody?: { paths: string[] };
 }
 /**
  * One file of another task's STORED result manifest, checked by FleetStore.submit. `otherNode: true` keeps

@@ -204,6 +204,16 @@ selectionDigest}`, a literal selected-path diff (not a whole-workspace diff), an
 Export records retain that custody label. Without `--select`, full-workspace collection
 is unchanged. Export's `--include`/`--require` remain post-collection filters, not custody selectors.
 
+Submission can opt into the single automatic handoff with
+`"autoCustody": {"paths": ["RESULT.md", "selection.patch"]}`. Sorted exact paths are validated and
+bound in the immutable task input digest. The daemon collects only after a confirmed successful exact
+runtime receipt with original exclusive session authority, using the existing selected-result path,
+without a verifier. No field preserves the old operator-driven behavior. Unknown, failed, cancelled,
+archived, live, unowned, receipt-less and approval-contract tasks cannot auto-collect. A durable shared
+claim prevents concurrent/restarted uncertain collection; a missing manifest after a claim requires
+operator investigation, never replay. Saved custody unblocks the existing resource-return path, not
+approval, review dispatch, deployment or deletion. See [daemon custody and recovery](docs/daemon.md).
+
 The sorted selection is durably bound to the task's exact attempt before tests or node
 collection. Every later `result` request must repeat the same selection, including after
 a failed collection or process restart. A changed or absent selector is `RESULT_CONFLICT`;

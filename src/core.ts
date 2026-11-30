@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { SDK_UI_APPROVAL_CONTRACT } from "./approval";
+import { validateSelectedOutputs } from "./workspace";
 import { posix, win32 } from "node:path";
 import type {
 	Json,
@@ -184,6 +185,7 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		"approvalContract",
 		"inputPackage",
 		"subject",
+		"autoCustody",
 	]);
 	demand(
 		value.schemaVersion === 1,
@@ -219,6 +221,14 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 	if ("operations" in value.required) strings(value.required.operations);
 	if ("preferences" in value) strings(value.preferences);
 	if ("subject" in value) validateSubject(value.subject);
+	if ("autoCustody" in value) {
+		object(value.autoCustody);
+		keys(value.autoCustody, ["paths"]);
+		let paths: string[];
+		try { paths = validateSelectedOutputs(value.autoCustody.paths); }
+		catch { throw new FleetError("INVALID_INPUT", "Invalid autoCustody exact output paths"); }
+		demand(canonicalJson(paths) === canonicalJson(value.autoCustody.paths), "INVALID_INPUT", "autoCustody paths must be sorted canonical exact paths");
+	}
 	if ("approvalContract" in value)
 		demand(
 			value.approvalContract === SDK_UI_APPROVAL_CONTRACT,
