@@ -1050,26 +1050,30 @@ describe("round-4 review regressions: full Git ignore semantics", () => {
 		expect(result.exportComplete).toBe(true);
 		expect(JSON.stringify(result)).not.toContain("NESTED_RULE sub/local.txt");
 	});
-	test("an ignored directory containing a nested repository is explicit for in-tree and out-of-tree rules", async () => {
-		// Operator rules are fixed at preparation: one workspace per rule set.
-		const prepared = async (operatorRules?: string) => {
-			const f = await fixture();
-			if (operatorRules) await infoExclude(f, operatorRules);
-			const identity = await prepareWorkspace(f.input);
-			await mkdir(join(identity.path, "vendor", "x"), { recursive: true });
-			await gitOk(["init", join(identity.path, "vendor", "x")], f.dir);
-			await writeFile(join(identity.path, "vendor", "x", "f.txt"), "NESTED_IN_IGNORED");
-			await writeFile(join(identity.path, "vendor", "plain.txt"), "PLAIN_IN_IGNORED");
-			return identity;
-		};
-		const first = await prepared();
+	// One workspace per rule set (operator rules are fixed at preparation). The three scenarios of the former
+	// single test are separate tests so each stays well under the per-test limit on slow (Windows) runners.
+	const preparedNested = async (operatorRules?: string) => {
+		const f = await fixture();
+		if (operatorRules) await infoExclude(f, operatorRules);
+		const identity = await prepareWorkspace(f.input);
+		await mkdir(join(identity.path, "vendor", "x"), { recursive: true });
+		await gitOk(["init", join(identity.path, "vendor", "x")], f.dir);
+		await writeFile(join(identity.path, "vendor", "x", "f.txt"), "NESTED_IN_IGNORED");
+		await writeFile(join(identity.path, "vendor", "plain.txt"), "PLAIN_IN_IGNORED");
+		return identity;
+	};
+	test("an ignored directory containing a nested repository is explicit for in-tree rules", async () => {
+		const first = await preparedNested();
 		await writeFile(join(first.path, ".gitignore"), "vendor/\n");
 		const inTree = await collectResult(first, []);
 		expect(inTree.exclusions).toEqual([{ path: "vendor/x", reason: "nested_repository", outerTrackedEntries: 0 }]);
 		expect(inTree.ignored).toEqual({ count: 1, unlisted: 0, paths: ["vendor/"] });
 		expect(inTree.exportComplete).toBe(false);
 		expect(() => validateResult(first, inTree)).not.toThrow();
-		const second = await prepared("vendor/\n");
+		for (const secret of ["NESTED_IN_IGNORED", "PLAIN_IN_IGNORED"]) expect(JSON.stringify(inTree)).not.toContain(secret);
+	});
+	test("an ignored directory containing a nested repository is explicit for out-of-tree rules", async () => {
+		const second = await preparedNested("vendor/\n");
 		await writeFile(join(second.path, ".gitignore"), "");
 		const outOfTree = await collectResult(second, []);
 		expect(outOfTree.exclusions).toEqual([
@@ -1078,13 +1082,11 @@ describe("round-4 review regressions: full Git ignore semantics", () => {
 		]);
 		expect(outOfTree.ignored).toEqual({ count: 0, unlisted: 0, paths: [] });
 		expect(files(outOfTree)).toEqual([".gitignore"]);
-		for (const secret of ["NESTED_IN_IGNORED", "PLAIN_IN_IGNORED"]) {
-			expect(JSON.stringify(inTree)).not.toContain(secret);
-			expect(JSON.stringify(outOfTree)).not.toContain(secret);
-		}
+		for (const secret of ["NESTED_IN_IGNORED", "PLAIN_IN_IGNORED"]) expect(JSON.stringify(outOfTree)).not.toContain(secret);
 		expect(() => validateResult(second, outOfTree)).not.toThrow();
-		// An ignored nested repository root itself: the repository boundary wins.
-		const third = await prepared("vendor/x/\n");
+	});
+	test("an ignored nested repository root itself: the repository boundary wins", async () => {
+		const third = await preparedNested("vendor/x/\n");
 		expect((await collectResult(third, [])).exclusions).toEqual([{ path: "vendor/x", reason: "nested_repository", outerTrackedEntries: 0 }]);
 	});
 	test("tracked files win over every ignore source, as in Git; a worker cannot untrack a base-tracked file", async () => {
