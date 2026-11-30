@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       pull-requests: write
       issues: write
     steps:
@@ -64,8 +65,10 @@ jobs:
             # Require this PR's own successful CI run on this SHA against its current base: CI tests
             # the merge with, and classifies changes against, each PR's base.
             base=$(gh api "repos/$REPO/pulls/$pr" --jq '.base.ref')
-            own=$(gh api --paginate "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$HEAD_SHA&per_page=100" \
-              --jq ".workflow_runs[].pull_requests[] | select(.number == $pr and .base.ref == \"$base\") | .number")
+            # Filter with jq --arg so branch names are passed as data, never as jq source.
+            runs=$(gh api --paginate "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$HEAD_SHA&per_page=100")
+            own=$(jq -r --argjson pr "$pr" --arg base "$base" \
+              '.workflow_runs[].pull_requests[] | select(.number == $pr and .base.ref == $base) | .number' <<<"$runs")
             if [[ -z "$own" ]]; then
               echo "#$pr has no successful CI run of its own on $HEAD_SHA against $base; skipping."
               continue
