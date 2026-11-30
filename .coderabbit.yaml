@@ -4,7 +4,7 @@
 # approve_on_skipped_review 기본값 false 유지.
 # 자동 리뷰는 끔: 푸시마다 리뷰하지 않고, CI가 통과한 커밋에만
 # .github/workflows/coderabbit-after-ci.yml이 "@coderabbitai review"를 한 번 요청함.
-# 경로별 엄격 기준은 .github/REVIEW.md(코드 가이드라인 기본 파일 패턴 **/REVIEW.md)에 둠.
+# 경로별 엄격 기준은 저장소 루트 REVIEW.md(코드 가이드라인 기본 파일 패턴, 저장소 전체에 적용)에 둠.
 version: 3
 language: en-US
 reviews:

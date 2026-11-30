@@ -43,13 +43,15 @@ jobs:
             exit 0
           fi
           marker="<!-- coderabbit-after-ci:$HEAD_SHA -->"
-          if gh api --paginate "repos/$REPO/issues/$pr/comments" --jq '.[].body' | grep -qF "$marker"; then
+          # Fetch first (set -e stops on API errors), then search the complete result.
+          comments=$(gh api --paginate "repos/$REPO/issues/$pr/comments" --jq '.[].body')
+          if grep -qF -- "$marker" <<<"$comments"; then
             echo "Review already requested for $HEAD_SHA on #$pr; skipping."
             exit 0
           fi
-          reviewed=$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" \
-            --jq "[.[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$HEAD_SHA\")] | length" \
-            | awk '{s+=$1} END {print s+0}')
+          reviews=$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" \
+            --jq "[.[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$HEAD_SHA\")] | length")
+          reviewed=$(awk '{s+=$1} END {print s+0}' <<<"$reviews")
           if [[ "$reviewed" != "0" ]]; then
             echo "CodeRabbit already reviewed $HEAD_SHA on #$pr; skipping."
             exit 0
