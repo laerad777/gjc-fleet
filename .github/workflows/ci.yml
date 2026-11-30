@@ -224,8 +224,9 @@ jobs:
     name: Windows focus (${{ matrix.case }})
     needs: changes
     if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'false' }}
-    # VHDX cleanup needs an elevated runner; the self-hosted services run as NETWORK SERVICE,
-    # so that case stays on GitHub-hosted Windows.
+    # hosted_only cases stay on GitHub-hosted Windows: VHDX cleanup needs an elevated runner
+    # (the self-hosted services run as NETWORK SERVICE), and the gate-required daemon timing
+    # check needs a host that the parallel self-hosted shards do not share.
     runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || matrix.hosted_only) && 'windows-latest' || fromJSON('["self-hosted","Windows","gjc-win"]') }}
     timeout-minutes: 15
     strategy:
@@ -245,6 +246,7 @@ jobs:
             file: test/daemon.test.ts
             pattern: '^300 tasks with 8 MB rows:'
             expected: 1
+            hosted_only: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -278,7 +280,7 @@ jobs:
   gate:
     name: PR gate
     if: ${{ always() && github.event_name == 'pull_request' }}
-    needs: [changes, static, security, docs, test, windows]
+    needs: [changes, static, security, docs, test, windows, windows_focus]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -291,10 +293,11 @@ jobs:
           DOCS: ${{ needs.docs.result }}
           TEST: ${{ needs.test.result }}
           WINDOWS: ${{ needs.windows.result }}
+          WINDOWS_FOCUS: ${{ needs.windows_focus.result }}
         run: |
           test "$CHANGES" = success && test "$STATIC" = success && test "$SECURITY" = success || exit 1
           case "$DOCS_ONLY" in
-            true) test "$DOCS" = success && test "$TEST" = skipped && test "$WINDOWS" = skipped ;;
-            false) test "$DOCS" = skipped && test "$TEST" = success && test "$WINDOWS" = success ;;
+            true) test "$DOCS" = success && test "$TEST" = skipped && test "$WINDOWS" = skipped && test "$WINDOWS_FOCUS" = skipped ;;
+            false) test "$DOCS" = skipped && test "$TEST" = success && test "$WINDOWS" = success && test "$WINDOWS_FOCUS" = success ;;
             *) exit 1 ;;
           esac

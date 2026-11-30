@@ -1,0 +1,84 @@
+name: CodeRabbit after CI
+
+# CI가 통과한 커밋에만 CodeRabbit 리뷰를 한 번 요청한다 (.coderabbit.yaml에서 자동 리뷰는 끔).
+# 보안: workflow_run은 기본 브랜치의 이 파일로 실행된다. PR 코드는 체크아웃·실행하지 않고,
+# 포크 PR은 건너뛴다(포크 PR은 사람이 직접 "@coderabbitai review"로 요청).
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: coderabbit-after-ci-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  request-review:
+    name: Request CodeRabbit review
+    if: >-
+      ${{ github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Comment once per passing head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          # Every open same-repository PR whose current head is exactly the commit that passed CI.
+          # List open PRs directly: the commit-to-PR association endpoint returns only the merged PR
+          # once a SHA is on the default branch.
+          prs=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            --jq ".[] | select(.head.sha == \"$HEAD_SHA\" and .head.repo.full_name == \"$REPO\") | .number")
+          if [[ -z "$prs" ]]; then
+            echo "No open same-repository PR has $HEAD_SHA as its head; skipping."
+            exit 0
+          fi
+          marker="<!-- coderabbit-after-ci:$HEAD_SHA -->"
+          for pr in $prs; do
+            # Fetch first (set -e stops on API errors), then search the complete result.
+            # Only markers posted by this workflow's bot count as an earlier request.
+            comments=$(gh api --paginate "repos/$REPO/issues/$pr/comments" \
+              --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+            if grep -qF -- "$marker" <<<"$comments"; then
+              echo "Review already requested for $HEAD_SHA on #$pr; skipping."
+              continue
+            fi
+            reviews=$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" \
+              --jq "[.[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$HEAD_SHA\")] | length")
+            reviewed=$(awk '{s+=$1} END {print s+0}' <<<"$reviews")
+            if [[ "$reviewed" != "0" ]]; then
+              echo "CodeRabbit already reviewed $HEAD_SHA on #$pr; skipping."
+              continue
+            fi
+            # Require this PR's own successful CI run on this SHA against its current base: CI tests
+            # the merge with, and classifies changes against, each PR's base.
+            base=$(gh api "repos/$REPO/pulls/$pr" --jq '.base.ref')
+            # Filter with jq --arg so branch names are passed as data, never as jq source.
+            runs=$(gh api --paginate "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$HEAD_SHA&per_page=100")
+            own=$(jq -r --argjson pr "$pr" --arg base "$base" \
+              '.workflow_runs[].pull_requests[] | select(.number == $pr and .base.ref == $base) | .number' <<<"$runs")
+            if [[ -z "$own" ]]; then
+              echo "#$pr has no successful CI run of its own on $HEAD_SHA against $base; skipping."
+              continue
+            fi
+            # Re-check the head right before posting so a newer push is never reviewed by this request.
+            current=$(gh api "repos/$REPO/pulls/$pr" --jq '.head.sha')
+            if [[ "$current" != "$HEAD_SHA" ]]; then
+              echo "#$pr moved to $current after CI passed on $HEAD_SHA; skipping."
+              continue
+            fi
+            body=$(printf '@coderabbitai review\n\nCI passed on commit %s.\n\n%s\n' "${HEAD_SHA:0:7}" "$marker")
+            gh api "repos/$REPO/issues/$pr/comments" -f body="$body" --jq '.html_url'
+          done

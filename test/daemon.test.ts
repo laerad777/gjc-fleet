@@ -552,7 +552,10 @@ test("a slow database scan does not raise the 2s cycle ceiling", () => {
 	expect(cycleCeilingMs(5_000)).toBe(CYCLE_WALL_MS);
 });
 
-test("300 tasks with 8 MB rows: metadata-only scheduling, bounded memory and time", async () => {
+// On Windows this runs only in the standalone, gate-required "Windows focus (Daemon performance)"
+// job: ten parallel shards on one host distort its timing. The bounds are unchanged.
+const daemonPerfTest = test.skipIf(process.platform === "win32" && process.env.FLEET_WINDOWS_SHARD === "1");
+daemonPerfTest("300 tasks with 8 MB rows: metadata-only scheduling, bounded memory and time", async () => {
 	// Process RSS is the whole bun process. In the suite this file has already run other tests, and
 	// the peak then sits on the 400 MiB line (ubuntu CI: 407.36 and, before the openat commits, 408.03)
 	// even though a fresh process stays under it. Measure this scheduler alone; the bound is unchanged.
