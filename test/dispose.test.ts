@@ -2,7 +2,7 @@
 // Every database is seeded through a tree's real store operations (test/fixtures/dispose-seed.ts); every
 // disposition goes through Fleet.dispose / Fleet.disposeBatch or the real CLI process. The node is the seed's
 // SDK stand-in: it counts its calls and prints the session listing the test writes.
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -97,17 +97,26 @@ const requests = (by: string) => ({
 	discarded: { kind: "discarded", reason: "rehearsal" },
 }) as const;
 
-for (const kind of ["deployed", "superseded", "review-recorded", "discarded"] as const) test(`dispose --as ${kind}: archived through the archive machinery, recorded and audited, result untouched, never succeeded`, async () => {
-	const f = seed();
+// The four `--as` kinds and the held-reservation test below share one seeded database: the seed
+// is a separate process and dominates these tests on slow (Windows) runners. Each test disposes
+// its own task and every assertion is unchanged; node contacts are counted as deltas, and the
+// superseded `by` is the never-disposed queued task (an existing, different task).
+let sharedSeeded: Seeded;
+beforeAll(() => {
+	sharedSeeded = seed(root, 4);
+}, 5_000);
+for (const [index, kind] of (["deployed", "superseded", "review-recorded", "discarded"] as const).entries()) test(`dispose --as ${kind}: archived through the archive machinery, recorded and audited, result untouched, never succeeded`, async () => {
+	const f = sharedSeeded;
 	const { store, fleet } = hub(f);
-	const id = f.ids["completed-0"]!;
+	const id = f.ids[`completed-${index}`]!;
 	const before = store.taskState(id)!;
 	const fullBefore = store.task(id)!;
 	const result = storedResult(f, id);
 	const eventsBefore = store.events(id).length;
-	const request = requests(f.ids["completed-1"]!)[kind];
+	const request = requests(f.ids.queued!)[kind];
+	const callsBefore = calls(f);
 	const done = await fleet.dispose(id, request as any, "alice");
-	expect(calls(f)).toBe(1);
+	expect(calls(f)).toBe(callsBefore + 1);
 	expect(done).toMatchObject({ taskId: id, outcome: "disposed", phase: "archived", archivedFrom: "completed_unverified", verifiedByFleet: false, succeeded: false, resultUntouched: true, releasedReservation: false });
 	const after = store.taskState(id)!;
 	expect(after.phase).toBe("archived");
@@ -138,9 +147,10 @@ for (const kind of ["deployed", "superseded", "review-recorded", "discarded"] as
 });
 
 test("a task still holding its reservation is never disposed: refused before the node is contacted whatever the listing would show; the reservation stays held", async () => {
-	const f = seed();
+	const f = sharedSeeded;
 	const { store, fleet } = hub(f, { deferTerminalRelease: true });
 	const id = f.ids.held!;
+	const callsBefore = calls(f);
 	const before = row(f, id), heldBefore = (store.heldCharges().get("n1") ?? []).length;
 	const base = { sessionId: "session-held", live: false, terminal: true, terminalUncertain: false, ambiguous: false, endpointGeneration: 1, endpointIncarnation: "b".repeat(64), locator: { cwd: "/work" } };
 	// Rows resource return does not accept as gone (foreign incarnation, other cwd, uncertainty flags missing,
@@ -159,12 +169,12 @@ test("a task still holding its reservation is never disposed: refused before the
 			await expect(fleet.dispose(id, { kind: "discarded", reason: "x" }, "operator", { dryRun })).rejects.toMatchObject({ code: "DISPOSE_RESOURCE_UNPROVEN", message: expect.stringContaining(`return ${id}`) });
 		expect(row(f, id)).toBe(before);
 	}
-	const batch = await fleet.disposeBatch([{ taskId: id, as: "superseded", by: f.ids["completed-0"], reason: "later" }]);
+	const batch = await fleet.disposeBatch([{ taskId: id, as: "superseded", by: f.ids.queued, reason: "later" }]);
 	expect(batch.map((r) => r.ok ? r.outcome : r.code)).toEqual(["DISPOSE_RESOURCE_UNPROVEN"]);
 	const out = await cli(f, ["task", "dispose", id, "--as", "discarded", "--reason", "x"]);
 	expect(out.exit).toBe(1);
 	expect(JSON.parse(out.stderr)).toEqual({ ok: false, error: "DISPOSE_RESOURCE_UNPROVEN" });
-	expect(calls(f)).toBe(0);
+	expect(calls(f)).toBe(callsBefore);
 	expect(row(f, id)).toBe(before);
 	expect(store.taskState(id)!.held).toBe(true);
 	expect((store.heldCharges().get("n1") ?? []).length).toBe(heldBefore);
