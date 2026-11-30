@@ -69,7 +69,7 @@ export type ProbeDeps = {
 };
 
 export function isExactSha40(value: string): boolean {
-	return HEX40.test(value.trim());
+	return HEX40.test(value);
 }
 
 /** Accept only refs/... relative paths; reject absolute paths and `..`. */
