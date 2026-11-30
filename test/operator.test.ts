@@ -20,6 +20,10 @@ const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const coordinatorPath = fileURLToPath(
 	new URL("./fixtures/coordinator.ts", import.meta.url),
 );
+// Each fixture directory gets its own afterAll hook: bun attributes afterEach
+// time to the test's budget (a Windows rm of a full .git tree is slow), hook
+// time is not attributed to any test, and one hook per directory keeps every
+// removal inside the per-hook timeout and isolates a failed rm from the rest.
 const directories: string[] = [];
 const stores = new Set<FleetStore>();
 function open(path: string) {
@@ -116,13 +120,8 @@ function calls(state: ControlledState, suffix: string) {
 afterEach(() => {
 	for (const store of stores) store.close();
 	stores.clear();
-});
-// Remove fixture directories once per file, not per test: bun attributes afterEach
-// time to the test's budget, and a Windows rm of a full .git tree is slow. Hook
-// time (afterAll) is not attributed to any test.
-afterAll(async () => {
 	for (const dir of directories.splice(0))
-		await rm(dir, { recursive: true, force: true });
+		afterAll(() => rm(dir, { recursive: true, force: true }));
 });
 
 describe("operator CLI and atomic admission", () => {
