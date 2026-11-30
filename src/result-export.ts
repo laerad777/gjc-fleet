@@ -254,14 +254,20 @@ const USAGE = "usage_export_TASK_ID_DEST_[--include_GLOB]..._[--require_GLOB]...
 /** Not in boundedText's key lists (src/execution.ts, owned elsewhere): mask `pwd=value` and JSON "pwd" values here. `pwd: /path`, cwd= and pwdfile are left alone. */
 const PWD_START = /(?<![A-Za-z0-9_])(?:"pwd"[ \t\r\n]*:|pwd[ \t]*=)[ \t\r\n]*/gi;
 const PWD_MARKER_HERE = new RegExp(PWD_START.source, "iy");
-/** End index of the value at `from`: a whole string, a whole balanced []/{} (string-aware), or a bare token. Unterminated values run to the end. */
-function pwdValueEnd(text: string, from: number): number {
+/** End index of the value at `from`: a whole string, a whole balanced []/{} (string-aware), or a bare token. Unterminated values run to the end. `topLevel` (only redactPwd's own call) also consumes an unquoted tail after a closing quote, e.g. pwd="prefix"secret; recursive calls keep the closing quote as the end so depth accounting inside []/{} is unchanged. */
+function pwdValueEnd(text: string, from: number, topLevel = false): number {
 	const c = text[from];
 	if (c === undefined) return from;
 	if (c === '"' || c === "'") {
 		for (let i = from + 1; i < text.length; i++) {
 			if (text[i] === "\\") i++;
-			else if (text[i] === c) return i + 1;
+			else if (text[i] === c) {
+				let end = i + 1;
+				if (topLevel) {
+					while (end < text.length && !/[\s,;&}\]]/.test(text[end]!)) end++;
+				}
+				return end;
+			}
 		}
 		return text.length;
 	}
@@ -295,7 +301,7 @@ function redactPwd(text: string): string {
 	PWD_START.lastIndex = 0;
 	for (let m = PWD_START.exec(text); m; m = PWD_START.exec(text)) {
 		const valueAt = m.index + m[0].length;
-		const end = pwdValueEnd(text, valueAt);
+		const end = pwdValueEnd(text, valueAt, true);
 		const json = m[0].startsWith('"');
 		out += text.slice(last, m.index) + m[0] + (json ? '"[redacted]"' : "[redacted]");
 		last = end;
@@ -305,9 +311,9 @@ function redactPwd(text: string): string {
 	return out + text.slice(last);
 }
 
-/** Public export refusal line: structured code plus length-capped, redacted free text. */
+/** Public export refusal line: structured code plus redacted, length-capped free text. Mask before capping so the cap still bounds the output and the truncation notice survives. */
 export function publicExportFailure(taskId: string, error: FleetError): string {
-	return JSON.stringify({ ok: false, taskId, code: error.code, error: redactPwd(boundedText(error.message)) });
+	return JSON.stringify({ ok: false, taskId, code: error.code, error: boundedText(redactPwd(error.message)) });
 }
 
 /** CLI: a Fleet refusal is one JSON line on stdout with its code and exit 1; transport and other errors propagate. */

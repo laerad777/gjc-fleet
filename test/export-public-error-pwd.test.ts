@@ -73,3 +73,28 @@ test("publicExportFailure masks a later pwd value after a bracketed pwd value an
 	expect(failure("a pwd=[prefix]hunter2-secret b")).toBe("a pwd=[redacted] b");
 	expect(failure("a pwd={x}tail-leak pwd=[y]more-leak b")).not.toContain("leak");
 });
+
+test("publicExportFailure masks the unquoted tail after the closing quote in pwd=\"...\"tail", () => {
+	const text = failure('cmd pwd="prefix"hunter2-secret end');
+	expect(text).toContain("pwd=[redacted]");
+	expect(text).not.toContain("hunter2");
+	expect(text).toContain(" end");
+	const single = failure("cmd pwd='prefix'hunter2-secret end");
+	expect(single).not.toContain("hunter2");
+});
+
+test("publicExportFailure keeps nested JSON pwd values masked without eating sibling keys", () => {
+	const text = failure('cfg {"pwd":{"a":["x"],"b":"hunter2-secret"}} tail');
+	expect(text).not.toContain("hunter2");
+	expect(text).toContain('"pwd":"[redacted]"');
+	expect(text).toContain(" tail");
+});
+
+test("publicExportFailure keeps the length cap and truncation notice when masking crosses the cap", () => {
+	const message = "x".repeat(1000) + ' pwd="' + "hunter2-" + "s".repeat(200) + '" ' + "y".repeat(600);
+	const text = failure(message);
+	expect(text).not.toContain("hunter2");
+	expect(text).toContain("pwd=[redacted]");
+	expect(text).toContain("chars truncated]");
+	expect(text.length).toBeLessThanOrEqual(1024 + 32);
+});
