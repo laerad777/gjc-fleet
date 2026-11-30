@@ -196,8 +196,8 @@ jobs:
   # Windows runner selection (owner-approved 2026-11-30):
   # - Fork PRs (head repository differs from this repository, or was deleted) run on
   #   GitHub-hosted windows-latest and never reach the owner's self-hosted runners.
-  # - Same-repository PRs, pushes and manual runs use the self-hosted gjc-win pool.
-  # This workflow stays on pull_request (never pull_request_target), so fork PRs get
+  # - Same-repository PRs, pushes and manual runs use the self-hosted Windows pool.
+  # This workflow uses only the pull_request trigger, so fork PRs get
   # no secrets and a read-only token. Check names keep "windows-latest" for history.
   windows:
     name: Test (windows-latest, shard ${{ matrix.shard }}/10)

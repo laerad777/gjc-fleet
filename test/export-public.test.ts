@@ -374,6 +374,11 @@ test("an fs error preparing --out (its parent is a regular file) exits 2 with on
 	expect(readFileSync(join(parent, "plain-file"), "utf8")).toBe("mine");
 }, 60_000);
 
+// Owner-approved (2026-11-30): same-repository PRs use the self-hosted gjc-win pool;
+// fork PRs (head repository differs or was deleted) always fall back to GitHub-hosted windows-latest.
+const WINDOWS_RUNS_ON = `\${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'windows-latest' || fromJSON('["self-hosted","Windows","gjc-win"]') }}`;
+const FOCUS_RUNS_ON = `\${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || matrix.hosted_only) && 'windows-latest' || fromJSON('["self-hosted","Windows","gjc-win"]') }}`;
+
 test("docs/public-release.md describes the CI that .github/workflows/ci.yml actually runs", () => {
 	const root = join(import.meta.dir, "..");
 	const ci = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8").replace(/\r\n/g, "\n");
@@ -392,11 +397,12 @@ test("docs/public-release.md describes the CI that .github/workflows/ci.yml actu
 	const os = /os:\s*\[([^\]]*)\]/.exec(ci)![1]!.split(",").map((o) => o.trim());
 	for (const o of os) expect(section).toContain(`\`${o}\``);
 	const windows = ci.match(/^  windows:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
-	expect(windows).toMatch(/^    runs-on: windows-latest$/m);
+	expect(windows).toContain(`    runs-on: ${WINDOWS_RUNS_ON}\n`);
 	const focus = ci.match(/^  windows_focus:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
 	const gate = ci.match(/^  gate:\s*\n([\s\S]*?)(?=^  \w+:|(?![\s\S]))/m)?.[1] ?? "";
 	expect(ci).toMatch(/^on:\n  pull_request:\n  push:\n    branches: \[main\]$/m);
-	expect(ci).not.toMatch(/\b(?:self-hosted|gjc-win)\b/);
+	expect(ci).not.toContain("pull_request_target");
+	expect(ci.match(/\bgjc-win\b/g)?.length).toBe(2);
 	expect(ci).toMatch(/^permissions:\n  contents: read$/m);
 	for (const job of [windows, focus]) {
 		expect(job).toContain("github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'false'");
@@ -404,7 +410,8 @@ test("docs/public-release.md describes the CI that .github/workflows/ci.yml actu
 	}
 	expect(windows).toMatch(/^    timeout-minutes: 45$/m);
 	expect(windows).toMatch(/^      fail-fast: false$/m);
-	expect(focus).toMatch(/^    runs-on: windows-latest$/m);
+	expect(focus).toContain(`    runs-on: ${FOCUS_RUNS_ON}\n`);
+	expect(focus).toMatch(/case: VHDX cleanup\n(?:            .*\n)*?            hosted_only: true\n/);
 	expect(gate).toMatch(/^    needs: \[changes, static, security, docs, test, windows\]$/m);
 	expect(gate).toContain('test "$WINDOWS" = success');
 	expect(gate).toContain('test "$WINDOWS" = skipped');
@@ -414,7 +421,7 @@ test("docs/public-release.md describes the CI that .github/workflows/ci.yml actu
 	expect(push).toMatch(/^    runs-on: ubuntu-latest$/m);
 	expect(push).toContain("run: bun test test");
 	expect(section).toContain("`windows-latest`");
-	expect(section).toContain("Every public workflow uses GitHub-hosted runners only.");
+	expect(section).toContain("Fork pull requests never run on the self-hosted runners.");
 	for (const step of ci.matchAll(/^\s*- run: (.+)$/gm)) if (/^bun|^bunx/.test(step[1]!)) expect(section).toContain(`\`${step[1]!.trim()}\``);
 });
 
@@ -435,7 +442,7 @@ test("public GitHub Actions jobs only select GitHub-hosted runners", () => {
 				expect(job.strategy?.matrix?.os).toEqual(["ubuntu-latest", "macos-latest"]);
 				expect(job.strategy?.matrix?.include).toBeUndefined();
 			} else if (file === "ci.yml" && (name === "windows" || name === "windows_focus")) {
-				expect(runner).toBe("windows-latest");
+				expect(runner).toBe(name === "windows" ? WINDOWS_RUNS_ON : FOCUS_RUNS_ON);
 			} else {
 				if (typeof runner !== "string" || !hosted.includes(runner)) {
 					throw new Error(`${file}: ${name} must use an allowlisted GitHub-hosted runner`);
