@@ -154,8 +154,9 @@ function publicIPv4(line: string): Match[] {
 const LOCAL_CHAR = /[\p{L}\p{M}\p{N}._%+-]/u;
 const DOMAIN = /^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N}])?(?:\.[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N}])?)*\.\p{L}\p{M}*\p{L}[\p{L}\p{M}]*(?![\p{L}\p{M}\p{N}-])/u;
 const ALLOWED_EMAIL_DOMAINS = ["example.com", "example.org", "example.net", "example.invalid"];
-// First code point after a full window that would extend the domain (a letter, mark, digit, hyphen or dot).
-const DOMAIN_CONTINUATION = /^[\p{L}\p{M}\p{N}.-]/u;
+// What follows a full window and would extend the domain: a letter, combining mark, decimal digit or
+// hyphen, or a dot followed by a letter or digit. Punctuation and superscript markers end the domain.
+const DOMAIN_CONTINUATION = /^(?:[\p{L}\p{M}\p{Nd}-]|\.[\p{L}\p{Nd}])/u;
 const NOREPLY_LOCAL = /^(?:no-?reply|do-?not-?reply)$/i;
 
 /**
@@ -203,7 +204,7 @@ function email(line: string): Match[] {
 		// domain; apply the allow list to a complete domain only, never to a truncated prefix.
 		// It is truncated only when the character after the window could continue the domain; a
 		// separator such as a comma ends a complete domain.
-		const truncated = windowEnd < line.length && at + 1 + domain[0].length === windowEnd && DOMAIN_CONTINUATION.test(line.slice(windowEnd, windowEnd + 2));
+		const truncated = windowEnd < line.length && at + 1 + domain[0].length === windowEnd && DOMAIN_CONTINUATION.test(line.slice(windowEnd, windowEnd + 3));
 		// A complete noreply local part keeps its exception even when the domain is truncated.
 		const allowed = NOREPLY_LOCAL.test(line.slice(start, at)) || (!truncated && isAllowedEmail(text));
 		if (!allowed) out.push({ rule: "email", index: start, text });

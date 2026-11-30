@@ -201,7 +201,7 @@ describe("email", () => {
 		const edge = "\u{20bb7}";
 		const domain = `${`${edge.repeat(29)}.`.repeat(4)}aaaaaaa.example.com`;
 		expect(domain.length).toBe(255);
-		for (const tail of ["", ",", " x", ";"]) expect(one("email", `${at("mary", domain)}${tail}`)).toEqual([]);
+		for (const tail of ["", ",", " x", ";", ".", "\u00b9", ".\u00b2"]) expect(one("email", `${at("mary", domain)}${tail}`)).toEqual([]);
 		// A domain character after the window still means the domain continues, so it is reported.
 		expect(one("email", `${at("mary", domain)}.net`)).toEqual([at("mary", domain)]);
 	});
