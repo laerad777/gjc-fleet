@@ -36,8 +36,10 @@ jobs:
         run: |
           set -euo pipefail
           # Every open same-repository PR whose current head is exactly the commit that passed CI.
-          prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
-            --jq ".[] | select(.state == \"open\" and .head.sha == \"$HEAD_SHA\" and .head.repo.full_name == \"$REPO\") | .number")
+          # List open PRs directly: the commit-to-PR association endpoint returns only the merged PR
+          # once a SHA is on the default branch.
+          prs=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            --jq ".[] | select(.head.sha == \"$HEAD_SHA\" and .head.repo.full_name == \"$REPO\") | .number")
           if [[ -z "$prs" ]]; then
             echo "No open same-repository PR has $HEAD_SHA as its head; skipping."
             exit 0
