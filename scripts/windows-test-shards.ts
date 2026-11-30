@@ -215,6 +215,9 @@ if (mode === "--list") {
 	const timeoutArgs = process.platform === "win32" ? ["--timeout", "15000"] : [];
 	const tests = Bun.spawnSync([process.execPath, "test", ...timeoutArgs, ...shard.map((path) => `./${path}`)], {
 		cwd: root,
+		// The daemon performance test runs only in the standalone, gate-required
+		// "Windows focus (Daemon performance)" job; parallel shards distort its timing.
+		env: { ...process.env, FLEET_WINDOWS_SHARD: "1" },
 		stdin: "inherit",
 		stdout: "inherit",
 		stderr: "inherit",
