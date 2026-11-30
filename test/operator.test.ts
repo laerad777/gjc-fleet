@@ -520,8 +520,10 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 			expect(await Bun.file(f.log).exists()).toBe(false);
 		}, 15_000);
 	}
-	test("restart captures authority only for pre-prompt new owners; historical routes are never retrofitted", async () => {
-		for (const historical of [false, true]) {
+	// Split per variant (same pattern as the per-variant split in 3d00d7a): two
+	// owned fixtures with full restarts do not fit one 5s Windows test budget.
+	for (const historical of [false, true]) {
+		test(`restart captures authority only for pre-prompt new owners; historical routes are never retrofitted (historical=${historical})`, async () => {
 			const f = await ownedFixture();
 			let prePrompt: any;
 			const record = f.store.recordSession.bind(f.store);
@@ -564,8 +566,8 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 					"Fresh exclusive ephemeral ownership",
 				);
 			expect(calls(await f.state(), "start_session")).toHaveLength(1);
-		}
-	});
+		});
+	}
 	test("inspection-to-admission mutation race refuses before abort", async () => {
 		const f = await ownedFixture();
 		const task = await f.fleet.start(f.fleet.submit(f.input).id);
