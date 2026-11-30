@@ -23,7 +23,13 @@ export function parseWire(wire: Wire): any {
   const start = i++;
   while (i < text.length) {
    const c = text[i++];
-   if (c === '"') return JSON.parse(text.slice(start, i));
+   if (c === '"') {
+    try {
+     return JSON.parse(text.slice(start, i));
+    } catch {
+     fail();
+    }
+   }
    if (c === "\\") i++;
   }
   return fail();
