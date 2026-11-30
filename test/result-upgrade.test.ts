@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Fleet, retainedResult } from "../src/fleet";
 import { FleetStore } from "../src/store";
@@ -15,10 +16,41 @@ const PENDING_REVIEW = {
 	result: { verified: false, executionTerminal: true, exportIncomplete: { subject: expect.anything(), reviewDigest: expect.stringMatching(/^[a-f0-9]{64}$/), requiredAt: expect.any(String) } },
 };
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+// One real base repository is built once and then copied per fixture: the six git child processes
+// of a fresh init+commit dominate these fixtures on slow (Windows) runners. Fixtures never commit
+// to the tree (the optional info/exclude write lands in the copy's .git); each copy is independent.
+let template: { dir: string; baseCommit: string } | undefined;
+afterAll(async () => {
+	if (template) await rm(template.dir, { recursive: true, force: true });
+});
+async function freshRepository(prefix: string) {
+	if (!template) {
+		const t = await repositoryFixture("ru-tmpl-");
+		template = { dir: t.dir, baseCommit: t.baseCommit };
+	}
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? prefix.slice(0, 2) : prefix)));
+	const repo = join(dir, "repo");
+	try {
+		await cp(join(template.dir, "repo"), repo, { recursive: true });
+	} catch (error) {
+		await rm(dir, { recursive: true, force: true });
+		throw error;
+	}
+	async function git(...args: string[]) {
+		const result = await run(
+			["git", "-c", "core.hooksPath=" + join(dir, "disabled-hooks"), "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false", "-C", repo, ...args],
+			repo,
+		);
+		if (result.exit !== 0) throw new Error(`fixture git ${args[0]}: ${result.stderr}`);
+		return result.stdout.trimEnd();
+	}
+	return { dir, repo, baseCommit: template.baseCommit, workspaceRoot: join(dir, "workspaces"), git };
+}
+
 async function fixture(unknownVerifier = false, collectResult = true,
 	settled: "completed_unverified" | "failed" = "completed_unverified",
 	infoExclude?: string, cleanupList: (() => Promise<void>)[] = cleanups) {
-	const repo = await repositoryFixture("fleet-result-upgrade-");
+	const repo = await freshRepository("fleet-result-upgrade-");
 	// Operator rules are snapshotted when the workspace is prepared.
 	if (infoExclude !== undefined) {
 		await mkdir(join(repo.repo, ".git", "info"), { recursive: true });
@@ -42,7 +74,7 @@ type ResultFixtureOptions = {
 };
 
 async function excludedDeliverablesFixture() {
-	const repo = await repositoryFixture("fleet-result-exclusions-");
+	const repo = await freshRepository("fleet-result-exclusions-");
 	cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
 	const db = join(repo.dir, "fleet.sqlite");
 	let store = new FleetStore(db);
