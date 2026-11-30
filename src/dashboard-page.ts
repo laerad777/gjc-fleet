@@ -366,7 +366,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		return h;
 	}
 	function taskHtml(t,i){
-		var p=PHASE[t.phase]||['info',t.phase],t0=t.submittedAt?Date.parse(t.submittedAt):0;
+		var p=t.phase==='archived'?['mute','보관됨']:(PHASE[t.phase]||['info',t.phase]),t0=t.submittedAt?Date.parse(t.submittedAt):0;
 		var total=t0&&t.lastEventAt?dur(Date.parse(t.lastEventAt)-t0):'';
 		var labels=STAGES.map(function(l,k){var at=t.stages[k];return '<span class="'+(at?'hit':'')+'">'+l+(at&&t0?'<br>+'+dur(Date.parse(at)-t0):'')+'</span>'}).join('');
 		var sel=t.selection,alloc='';
@@ -384,6 +384,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 			var cls=KEYKIND[e.kind]?'key':(e.kind==='unknown'||e.kind==='blocked')?'bad':'';
 			return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(e.count>1?' ×'+e.count:'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
 		}).join('');
+		if(t.archivedFrom)ids+='<dt>보관 전 상태</dt><dd>'+esc(t.archivedFrom.phase)+'</dd><dt>원래 사유</dt><dd>'+esc(t.archivedFrom.reason||'없음')+'</dd>';
 		return '<div class="glass tk rise'+(open[t.id]?' open':'')+'" data-id="'+esc(t.id)+'" style="--i:'+Math.min(i,8)+'">'+
 			'<div class="tk-head"><div class="tk-key">'+esc(t.title||t.key)+'</div>'+chip(p[0],p[1],RUN[t.phase]?'<span class="spin"></span>':'')+'<span class="caret"></span></div>'+
 			'<div class="tk-sub"><b>'+(t.nodeId?esc(t.nodeId):'미배정')+'</b>'+(t.held?' · 실행 중':'')+(t.submittedAt?' · '+hms(t.submittedAt)+' 접수':'')+(total?' · '+total:'')+'</div>'+
@@ -397,11 +398,12 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		return '<button class="fold'+(folds[name]?' open':'')+'" data-fold="'+name+'"><span>'+label+'</span><span class="caret"></span></button><div class="folded"><div>'+inner+'</div></div>';
 	}
 	function isDone(t){return !RUN[t.phase]&&t.phase!=='queued'&&t.phase!=='approval_required'}
-	function tasksHtml(tasks){
-		if(!tasks.length)return '<div class="empty">이 허브 DB에는 아직 접수된 작업이 없습니다</div>';
+	function tasksHtml(tasks,archived){
+		if(!tasks.length&&!archived.length)return '<div class="empty">이 허브 DB에는 아직 접수된 작업이 없습니다</div>';
 		var live=tasks.filter(function(t){return !isDone(t)}),done=tasks.filter(isDone);
 		var h=live.length?live.map(taskHtml).join(''):'<div class="empty">진행 중인 작업이 없습니다</div>';
 		if(done.length)h+=fold('tasks','종료된 작업 '+done.length+'건',done.map(taskHtml).join(''));
+		if(archived.length)h+=fold('archived','보관된 작업 '+archived.length+'건',archived.map(taskHtml).join(''));
 		return h;
 	}
 	function probeChip(n){
@@ -503,7 +505,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
 		put('flow',d.pipeline,flowHtml(d.pipeline));
 		$('flow').className='flow'+(s.activeTasks>0?' busy':'');
 		put('outcome',[d.pipeline.outcome,s.queuedTasks,s.activeTasks],outcomeHtml(d));
-		put('tasks',d.tasks,tasksHtml(d.tasks));
+		put('tasks',[d.tasks,d.archivedTasks],tasksHtml(d.tasks,d.archivedTasks));
 
 		$('n-count').textContent=s.totalNodes+'대';
 		put('nodes',d.nodes.map(function(n){var c={};for(var k in n)c[k]=n[k];delete c.resources;c.probe=n.probe&&{o:n.probe.ok,p:n.probe.probed,v:n.probe.version,e:n.probe.error,l:n.probe.liveSessions,t:n.probe.totalSessions,se:n.probe.sessionsError,ms:Math.round((n.probe.elapsedMs||0)/200)};return c}),
