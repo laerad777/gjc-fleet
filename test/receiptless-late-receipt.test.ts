@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { cp, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ClawhipControl, controlBinding } from "../src/clawhip-control";
@@ -74,8 +75,25 @@ const input = (repo: { baseCommit: string }): TaskInput => ({
 	baseCommit: repo.baseCommit, prompt: "CONTROLLED prompt", required: {},
 });
 
+// One real base repository is built once and then copied per scenario: the six git child processes
+// of a fresh init+commit dominate these scenarios on slow (Windows) runners. Scenarios never commit
+// or rewrite the tree; each copy is a full, independent repository.
+let template: { dir: string; baseCommit: string } | undefined;
+afterAll(async () => {
+	if (template) await rm(template.dir, { recursive: true, force: true });
+});
+async function freshRepository(prefix: string) {
+	if (!template) {
+		const t = await repositoryFixture("rl-tmpl-");
+		template = { dir: t.dir, baseCommit: t.baseCommit };
+	}
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? prefix.slice(0, 2) : prefix)));
+	await cp(join(template.dir, "repo"), join(dir, "repo"), { recursive: true });
+	return { dir, repo: join(dir, "repo"), baseCommit: template.baseCommit, workspaceRoot: join(dir, "workspaces") };
+}
+
 async function scenario(shape: Shape, options: { existing?: boolean } = {}) {
-	const repo = await repositoryFixture("fleet-receiptless-late-");
+	const repo = await freshRepository("fleet-receiptless-late-");
 	cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
 	const statePath = join(repo.dir, "coordinator.json");
 	const executionState = join(repo.dir, "execution.json");
