@@ -183,6 +183,20 @@ describe("email", () => {
 		expect(longDomain.length).toBe(255);
 		expect(one("email", `mary@${longDomain}.`)).toEqual([`mary@${longDomain}`]);
 	});
+	test("the allow list never applies to a domain prefix truncated at the 255-unit window", () => {
+		// The window cuts inside the pair after .example.com; the visible prefix ends in an
+		// allowed domain, but the real domain continues past the window and must be reported.
+		const edge = "\u{20bb7}";
+		const truncatedPrefix = "corp.test." + `${edge.repeat(28)}.`.repeat(4) + "aaaa.example.com";
+		const domain = `${truncatedPrefix}${edge}.net`;
+		expect(one("email", `mary@${domain}`)).toEqual([`mary@${truncatedPrefix}`]);
+		// Same bypass with a plain ASCII domain: a 255-unit prefix ending in .example.com.
+		const asciiPrefix = `${"a".repeat(243)}.example.com`;
+		expect(asciiPrefix.length).toBe(255);
+		expect(one("email", `mary@${asciiPrefix}.net`)).toEqual([`mary@${asciiPrefix}`]);
+		// A complete allowed domain well inside the window stays allowed.
+		expect(one("email", at("mary", "ci.example.com"))).toEqual([]);
+	});
 	test("decomposed (NFD) combining marks in the local part and the domain are reported", () => {
 		const nfdLocal = "jose\u0301"; // e + combining acute
 		const nfdDomain = "mu\u0308nchen"; // u + combining diaeresis

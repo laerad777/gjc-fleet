@@ -197,7 +197,10 @@ function email(line: string): Match[] {
 		const domain = DOMAIN.exec(line.slice(at + 1, windowEnd));
 		if (!domain) continue;
 		const text = line.slice(start, at + 1 + domain[0].length);
-		if (!isAllowedEmail(text)) out.push({ rule: "email", index: start, text });
+		// A match that reaches the end of a truncated window may be only a prefix of the real
+		// domain; apply the allow list to a complete domain only, never to a truncated prefix.
+		const truncated = windowEnd < line.length && at + 1 + domain[0].length === windowEnd;
+		if (truncated || !isAllowedEmail(text)) out.push({ rule: "email", index: start, text });
 	}
 	return out;
 }
