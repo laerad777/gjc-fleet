@@ -193,13 +193,17 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun test test
 
-  # Public PR code runs on GitHub-hosted Windows only, including same-repository PRs.
-  # Private runners belong to a separate trusted workflow, never this workflow.
+  # Windows runner selection (owner-approved 2026-11-30):
+  # - Fork PRs (head repository differs from this repository, or was deleted) run on
+  #   GitHub-hosted windows-latest and never reach the owner's self-hosted runners.
+  # - Same-repository PRs, pushes and manual runs use the self-hosted gjc-win pool.
+  # This workflow stays on pull_request (never pull_request_target), so fork PRs get
+  # no secrets and a read-only token. Check names keep "windows-latest" for history.
   windows:
     name: Test (windows-latest, shard ${{ matrix.shard }}/10)
     needs: changes
     if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'false' }}
-    runs-on: windows-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'windows-latest' || fromJSON('["self-hosted","Windows","gjc-win"]') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -220,7 +224,9 @@ jobs:
     name: Windows focus (${{ matrix.case }})
     needs: changes
     if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docs_only == 'false' }}
-    runs-on: windows-latest
+    # VHDX cleanup needs an elevated runner; the self-hosted services run as NETWORK SERVICE,
+    # so that case stays on GitHub-hosted Windows.
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || matrix.hosted_only) && 'windows-latest' || fromJSON('["self-hosted","Windows","gjc-win"]') }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -230,6 +236,7 @@ jobs:
             file: test/candidate-package.test.ts
             pattern: '^S1: a volume mounted in a folder \(no drive letter\):'
             expected: 1
+            hosted_only: true
           - case: Restart observation
             file: test/node-health-findings.test.ts
             pattern: '^M2: (a producer that restarts every 10 s|restart downtime)'
