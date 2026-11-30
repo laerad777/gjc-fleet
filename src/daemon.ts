@@ -495,7 +495,7 @@ export class FleetDaemon {
 		return remember(true);
 	}
 	private async collectCustody(lane: NodeLane, row: SchedulingRow): Promise<void> {
-		const started = Date.now();
+		const started = this.now();
 		this.custodyLastAt.set(lane.id, started);
 		this.custodyChecks.delete(row.id);
 		let ok = true;

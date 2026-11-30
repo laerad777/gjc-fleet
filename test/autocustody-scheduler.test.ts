@@ -63,3 +63,15 @@ test("change feed invalidates unchanged projection for receipt and cross-task ow
   expect(p.reads()).toBe(2);
  }
 });
+
+test("custody call uses the injected scheduler clock for its age and call duration", async () => {
+ let now = 5000;
+ const store = { getOperation: () => undefined, autoCustodyRefusal: () => undefined, recordDaemonNote: () => false };
+ const d = new FleetDaemon({ store } as any, { now: () => now }) as any;
+ d.fleet.automaticCustody = async () => { now += 7; };
+ const lane = d.lane("node");
+ lane.gate.tryAcquire("custody");
+ await d.collectCustody(lane, { id: "fresh", nodeId: "node", attemptId: "a", autoCustody: true });
+ expect(d.custodyLastAt.get("node")).toBe(5000);
+ expect(lane.lastCallMs).toBe(7);
+});
