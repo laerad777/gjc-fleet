@@ -30,7 +30,7 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   run TASK.json [--wait]        freshly measure/admit and start once; a repeat resolves the same task
                                 (continues an unstarted attempt under an owner lease, never replays an
                                 unknown effect; an archived task is reported, never run); exit codes below
-  tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--compact]
+  tasks [--phase P[,P]] [--node ID] [--key-prefix S] [--since ISO] [--disposition K[,K]] [--compact]
                                 durable local state, no remote mutation; JSON unless --compact; lists
                                 only where a result is stored
   show TASK_ID                  durable local state, no remote mutation; reads and verifies the result
@@ -98,6 +98,25 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   task archive ID [--notes FILE] [--operator-override KIND --reason TEXT]
                   [--no-session-confirmation KIND --no-session-reason TEXT]
                                 query original node and archive failed/unknown task
+  task dispose ID --as deployed --commit SHA --reason TEXT
+  task dispose ID --as superseded --by TASK_ID --reason TEXT
+  task dispose ID --as review-recorded --subject TEXT --verdict clean|not-clean --reason TEXT
+  task dispose ID --as discarded --reason TEXT
+       (each also [--node-retired REASON] [--actor NAME] [--dry-run])
+  task dispose --batch ITEMS.json [--actor NAME] [--dry-run]
+                                audited operator RECORD for a completed_unverified task whose execution
+                                ended: archives it (archivedFrom keeps phase, reason, result reference and
+                                settlement) after the same fresh read-only session listing as task archive
+                                (refused while the original session is live). Never releases a reservation:
+                                a task still held is refused (DISPOSE_RESOURCE_UNPROVEN); run return ID
+                                (or return-override) first. NOT verification and NOT
+                                success: deployed records the operator's statement that the work landed in
+                                SHA (7-40 hex), which Fleet cannot see or verify. The result is never read,
+                                re-collected, rewritten, externalised or deleted. A same-actor repeat of the
+                                same disposition is a no-op; a different one is refused. --dry-run writes
+                                nothing. --batch: a JSON list of {taskId,as,reason,commit|by|subject+verdict,
+                                nodeRetired?} (max 500), validated first (any malformed item: nothing
+                                applied), then each item applied independently; exit 0 only if all disposed
   task accept-late-receipt ID --reason TEXT
                                 re-read and accept a recorded late terminal_ok receipt of a
                                 receipt-less failed settlement; task becomes completed_unverified
@@ -628,6 +647,36 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					// Audited operator acceptance; the normal verifier (`result ID ARGV.json`) still decides.
 					if (!second || args.length !== 5 || args[3] !== "--reason" || !args[4]) throw new Error("usage_task_accept_late_receipt_ID_--reason_TEXT");
 					value = summary(await fleet.acceptLateReceipt(second, { reason: args[4] }));
+					break;
+				}
+				if (first === "dispose") {
+					// Operator record through the archive machinery; never verification, never success, result untouched.
+					const flags: Record<string, string | true> = {};
+					const valued: Record<string, string> = { "--as": "kind", "--commit": "commit", "--by": "supersededBy", "--subject": "subject", "--verdict": "verdict", "--reason": "reason", "--node-retired": "nodeRetired", "--actor": "", "--batch": "" };
+					const batch = second === "--batch";
+					if (!second || (second.startsWith("--") && !batch)) throw new Error("usage_task_dispose_ID_--as_KIND_or_--batch_FILE");
+					for (let i = batch ? 2 : 3; i < args.length; i++) {
+						const flag = args[i]!;
+						if (flags[flag] !== undefined || !(flag === "--dry-run" || Object.hasOwn(valued, flag))) throw new Error("invalid_dispose_option");
+						if (flag === "--dry-run") { flags[flag] = true; continue; }
+						const v = args[++i];
+						if (v === undefined || v === "") throw new Error("dispose_option_value_required");
+						flags[flag] = v;
+					}
+					const actor = (flags["--actor"] as string | undefined) ?? "operator";
+					const dryRun = flags["--dry-run"] === true;
+					if (batch) {
+						if (Object.keys(flags).some((flag) => !["--batch", "--actor", "--dry-run"].includes(flag)) || typeof flags["--batch"] !== "string")
+							throw new Error("usage_task_dispose_--batch_FILE_[--actor_NAME]_[--dry-run]");
+						const items = await fleet.disposeBatch(await json(flags["--batch"] as string), actor, { dryRun });
+						const refused = items.filter((item) => !item.ok).length;
+						console.log(JSON.stringify({ ok: refused === 0, dryRun, total: items.length, refused, items }, null, 2));
+						return refused === 0 ? 0 : 1;
+					}
+					if (flags["--batch"] !== undefined || typeof flags["--as"] !== "string") throw new Error("usage_task_dispose_ID_--as_KIND");
+					const request: Record<string, string> = {};
+					for (const [flag, field] of Object.entries(valued)) if (field && typeof flags[flag] === "string") request[field] = flags[flag] as string;
+					value = { ok: true, ...(await fleet.dispose(second, request as any, actor, { dryRun })) };
 					break;
 				}
 				if (first !== "archive" || !second) throw new Error("usage_task_archive_ID");

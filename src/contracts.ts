@@ -86,6 +86,33 @@ export interface ArchiveEvidence {
 		reason: string;
 	};
 }
+export type DispositionKind = "deployed" | "superseded" | "review-recorded" | "discarded";
+/**
+ * Operator disposition of a completed_unverified task: an audited operator RECORD, never Fleet
+ * verification. The task moves to the terminal archived phase; it never becomes succeeded.
+ */
+export interface DispositionRequest {
+	kind: DispositionKind;
+	reason: string;
+	/** deployed only: the commit the operator states the work landed in (7-40 hex). Recorded, not verified. */
+	commit?: string;
+	/** superseded only: an existing different task. */
+	supersededBy?: string;
+	/** review-recorded only. */
+	subject?: string;
+	verdict?: "clean" | "not-clean";
+	/** Audited reason when the task's node was unregistered (the archive node_retired override). */
+	nodeRetired?: string;
+}
+export interface TaskDisposition extends DispositionRequest {
+	actor: string;
+	at: string;
+	/** digest of the normalised request; with actor, the idempotency identity. */
+	requestDigest: string;
+	/** Fixed wording of what the record means (and does not mean). */
+	statement: string;
+	verifiedByFleet: false;
+}
 /**
  * Terminal settlement of a turn that is provably over but has NO runtime command
  * receipt. Always paired with status "failed"; never success, never verifiable.
@@ -144,6 +171,8 @@ export interface TaskRecord {
 	archivedAt?: string;
 	archiveActor?: string;
 	archiveEvidenceDigest?: string;
+	/** Present only on a task archived by `task dispose`. */
+	disposition?: TaskDisposition;
 	sessionId?: string;
 	sessionValidated?: boolean;
 	turnId?: string;

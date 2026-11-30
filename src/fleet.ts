@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import type { ArchiveEvidence, NodeConfig, TaskInput, TaskRecord, OperationIntent, OperationLease, Json } from "./contracts";
+import type { ArchiveEvidence, DispositionRequest, NodeConfig, TaskDisposition, TaskInput, TaskRecord, TaskState, OperationIntent, OperationLease, Json } from "./contracts";
 import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
-import { FleetStore, resultTestBinding, type FailureContext } from "./store";
+import { DISPOSITION_LIMITS, FleetStore, normaliseDisposition, resultTestBinding, type FailureContext } from "./store";
 import { conditionDiagnostic, type DiagnosticCondition, type DiagnosticStep, type FailureDiagnostic, failureDiagnostic } from "./diagnostic";
 import {
 	canonicalJson,
@@ -254,16 +254,66 @@ export function consumeArchiveObservation(token: object, store: FleetStore, task
 	demand(observation?.store === store && observation.taskDigest === digest(task), "ARCHIVE_AUTHORITY", "Trusted Fleet archive observation required");
 	return observation.evidence;
 }
+export interface DisposeResult {
+	taskId: string;
+	outcome: "disposed" | "already_disposed" | "would_dispose";
+	dryRun: boolean;
+	/** archived once disposed; the current phase for a dry run. Never succeeded. */
+	phase: TaskState["phase"];
+	archivedFrom: TaskState["phase"];
+	/** A disposition never releases a reservation; a held task is refused (DISPOSE_RESOURCE_UNPROVEN). */
+	releasedReservation: false;
+	verifiedByFleet: false;
+	succeeded: false;
+	/** The stored result is carried over byte-identical: never read, re-collected, rewritten, externalised or deleted. */
+	resultUntouched: true;
+	disposition: Omit<TaskDisposition, "at"> & { at?: string };
+}
+export type DisposeBatchItem = ({ ok: true } & DisposeResult) | { ok: false; taskId: string; outcome: "refused"; code: string; message: string };
+/** Most items one batch accepts. */
+export const DISPOSE_BATCH_LIMIT = 500;
+const batchKeys = new Set(["taskId", "as", "reason", "commit", "by", "subject", "verdict", "nodeRetired"]);
+/**
+ * The whole batch, validated before anything is applied: a JSON list of 1..DISPOSE_BATCH_LIMIT items
+ * {taskId, as, reason, commit?|by?|subject?+verdict?, nodeRetired?} (the CLI flags), each a valid
+ * disposition, no task twice. Any violation is a usage error (DISPOSE_INPUT) naming the item.
+ */
+export function disposeBatchRequests(items: unknown): { taskId: string; request: DispositionRequest }[] {
+	demand(Array.isArray(items) && items.length >= 1 && items.length <= DISPOSE_BATCH_LIMIT, "DISPOSE_INPUT", `Batch must be a JSON list of 1-${DISPOSE_BATCH_LIMIT} items`);
+	const seen = new Set<string>();
+	return items.map((item, index) => {
+		try {
+			demand(item !== null && typeof item === "object" && !Array.isArray(item) && Object.keys(item).every(key => batchKeys.has(key)), "DISPOSE_INPUT", "Item must be an object with only taskId, as, reason, commit, by, subject, verdict, nodeRetired");
+			const { taskId, as, by, ...rest } = item as Record<string, unknown>;
+			demand(typeof taskId === "string" && taskId.trim().length > 0 && taskId.length <= DISPOSITION_LIMITS.taskId, "DISPOSE_INPUT", "Item taskId required");
+			demand(!seen.has(taskId), "DISPOSE_INPUT", "Task appears twice in the batch");
+			seen.add(taskId);
+			return { taskId, request: normaliseDisposition({ kind: as, ...rest, ...(by !== undefined ? { supersededBy: by } : {}) }) };
+		} catch (error) {
+			if (error instanceof FleetError) throw new FleetError(error.code, `batch item ${index}: ${error.message}`);
+			throw error;
+		}
+	});
+}
 export class Fleet {
 	async archive(id: string, request: ArchiveEvidence = {}, actor = "operator"): Promise<TaskRecord> {
 		request = JSON.parse(canonicalJson(request));
 		const task = this.store.task(id);
 		demand(task, "TASK_NOT_FOUND", "Unknown task");
 		demand(typeof task.nodeId === "string" && task.nodeId.trim().length > 0, "ARCHIVE_NODE", "Present original nodeId required");
-		const node = this.store.nodes().find(node => node.id === task.nodeId);
 		const override = request.operatorOverride;
 		if (request.noSessionConfirmation) demand(["never_started", "create_outcome_unknown_operator_confirmed"].includes(request.noSessionConfirmation.kind) && typeof request.noSessionConfirmation.reason === "string" && request.noSessionConfirmation.reason.trim().length > 0, "ARCHIVE_OVERRIDE", "Explicit no-session classification and audited reason required");
 		if (override) demand(["never_started", "create_outcome_unknown_operator_confirmed", "node_retired"].includes(override.kind) && typeof override.reason === "string" && override.reason.trim().length > 0, "ARCHIVE_OVERRIDE", "Explicit operator classification and audited reason required");
+		return this.store.archive(id, await this.archiveObservation(task, request), actor);
+	}
+	/**
+	 * The fresh read-only original-node session listing `task archive` decides on (broker autostart off,
+	 * bounded output and time), sealed into a single-use token bound to this store and exactly `task`.
+	 * The one copy: archive and dispose both observe through it. It lists sessions; it never collects.
+	 */
+	private async archiveObservation(task: TaskState, request: ArchiveEvidence): Promise<object> {
+		const node = this.store.nodes().find(node => node.id === task.nodeId);
+		const override = request.operatorOverride;
 		const capturedAt = new Date().toISOString();
 		let command: string[] = [], raw = "", sessionList: any;
 		if (!node) {
@@ -308,7 +358,62 @@ export class Fleet {
 		}
 		const token = {};
 		archiveObservations.set(token, { store: this.store, taskDigest: digest(task), evidence: { capturedAt, nodeId: task.nodeId, command, rawResponseDigest: sha256(raw), sessionList, request } });
-		return this.store.archive(id, token, actor);
+		return token;
+	}
+	/**
+	 * Audited operator disposition of a completed_unverified task (`task dispose`). An operator record
+	 * through the archive machinery, never verification: the task becomes archived (never succeeded),
+	 * its result is never read, re-collected, rewritten, externalised or deleted, and the node is only
+	 * asked for the same read-only session listing `task archive` decides on. Refusals that need no
+	 * observation (input, phase, conflict, superseder, a still held reservation) are made before the node
+	 * is contacted; an exact
+	 * repeat of the recorded disposition by the same actor is answered without contacting the node.
+	 */
+	async dispose(id: string, request: DispositionRequest, actor = "operator", options: { dryRun?: boolean } = {}): Promise<DisposeResult> {
+		request = normaliseDisposition(JSON.parse(canonicalJson(request as unknown as Json)));
+		const dryRun = options.dryRun === true;
+		const task = this.store.taskState(id);
+		demand(task, "TASK_NOT_FOUND", "Unknown task");
+		let token: object | undefined;
+		if (!this.store.checkDisposition(id, request, actor, dryRun)) {
+			demand(typeof task.nodeId === "string" && task.nodeId.trim().length > 0, "ARCHIVE_NODE", "Present original nodeId required");
+			const observed = this.store.nodes().some(node => node.id === task.nodeId);
+			demand(observed || request.nodeRetired !== undefined, "ARCHIVE_NODE", "Missing registry node requires --node-retired REASON");
+			demand(!observed || request.nodeRetired === undefined, "ARCHIVE_NODE", "--node-retired requires a missing registry node");
+			token = await this.archiveObservation(task, request.nodeRetired !== undefined ? { operatorOverride: { kind: "node_retired", reason: request.nodeRetired } } : {});
+		}
+		const done = this.store.dispose(id, request, token, actor, dryRun);
+		return {
+			taskId: id,
+			outcome: done.outcome,
+			dryRun,
+			phase: done.outcome === "would_dispose" ? done.task.phase : "archived",
+			archivedFrom: done.outcome === "would_dispose" ? done.task.phase : done.task.archivedFrom!.phase,
+			releasedReservation: done.releasedReservation,
+			verifiedByFleet: false,
+			succeeded: false,
+			resultUntouched: true,
+			disposition: done.disposition,
+		};
+	}
+	/**
+	 * Batch form of dispose: every item is validated first (any malformed item is a usage error and
+	 * nothing is applied), then each item is applied independently, in order; a refusal or failure of
+	 * one item is reported and never stops the others.
+	 */
+	async disposeBatch(items: unknown, actor = "operator", options: { dryRun?: boolean } = {}): Promise<DisposeBatchItem[]> {
+		const requests = disposeBatchRequests(items);
+		const results: DisposeBatchItem[] = [];
+		for (const { taskId, request } of requests) {
+			try {
+				results.push({ ok: true, ...(await this.dispose(taskId, request, actor, options)) });
+			} catch (error) {
+				// A non-Fleet error (for example an unparsable node listing) is reported by class only, never its text.
+				results.push({ ok: false, taskId, outcome: "refused", code: error instanceof FleetError ? error.code : "UNCLASSIFIED",
+					message: error instanceof FleetError ? error.message : `Unexpected ${error instanceof Error ? error.name : "non-error"}; this item was not disposed` });
+			}
+		}
+		return results;
 	}
 	private readonly approvalBackends = new Map<string, TaskApprovalBackend>();
 	private readonly approvalChannels = new Map<string, TaskApprovalChannel>();
@@ -1573,6 +1678,8 @@ export class Fleet {
 		const task = this.task(id);
 		// Work-unit Step 1: a role task delivers a report, never a test receipt (before any claim).
 		demand(testArgv === undefined || !isRoleTask(task), "ROLE_NO_TESTS", "Role tasks are collected by `result TASK_ID` without ARGV; their report is never tested or verified");
+		// A disposition is final: the result is never collected, tested or verified afterwards.
+		demand(!task.disposition, "ARCHIVED_TASK", "A disposed task is an operator record; its result is never re-collected, tested or verified");
 		demand(
 			task.workspace && task.sessionId && task.turnId,
 			"RESULT_NOT_READY",

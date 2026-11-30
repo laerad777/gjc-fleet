@@ -24,6 +24,21 @@ export const PIPELINE_STAGES = [
 const RUNNING: Phase[] = ["preparing", "dispatching", "active"];
 const TROUBLE: Phase[] = ["failed", "blocked_unknown", "cancel_unknown"];
 const TASK_LIMIT = 40;
+const DISPOSITION_TEXT_LIMIT = 200;
+function dispositionSummary(d: NonNullable<TaskRecord["disposition"]>): NonNullable<DashboardTask["disposition"]> {
+	const cut = (text: string) => (text.length > DISPOSITION_TEXT_LIMIT ? text.slice(0, DISPOSITION_TEXT_LIMIT - 1) + "…" : text);
+	return {
+		kind: d.kind,
+		...(d.commit ? { commit: d.commit } : {}),
+		...(d.supersededBy ? { supersededBy: d.supersededBy } : {}),
+		...(d.subject ? { subject: cut(d.subject) } : {}),
+		...(d.verdict ? { verdict: d.verdict } : {}),
+		reason: cut(d.reason),
+		actor: cut(d.actor),
+		at: d.at,
+		verifiedByFleet: false,
+	};
+}
 const SESSION_LIMIT = 15;
 
 export interface GjcRuntimeStatus {
@@ -119,6 +134,9 @@ export interface DashboardTask {
 	reason?: string;
 	archivedFrom?: TaskRecord["archivedFrom"];
 	archivedAt?: string;
+	/** Present only for a task archived by `task dispose`: an operator record, never Fleet verification. */
+	/** Bounded summary of an operator disposition (the full record stays in `show`): texts cut to 200 characters; no statement, no request digest. */
+	disposition?: { kind: string; commit?: string; supersededBy?: string; subject?: string; verdict?: string; reason: string; actor: string; at: string; verifiedByFleet: false };
 	resultStatus?: string;
 	/** Current execution outcome (core.executionOutcome); resultStatus is the last observation only. */
 	outcome: string | null;
@@ -745,6 +763,7 @@ function projectTask(task: TaskState, events: AuditEvent[], resourceReturn: Reso
 		reason: task.reason,
 		archivedFrom: task.archivedFrom,
 		archivedAt: task.archivedAt,
+		...(task.disposition ? { disposition: dispositionSummary(task.disposition) } : {}),
 		resultStatus: task.result?.status,
 		outcome: executionOutcome(task),
 		verified: task.result?.verified,
