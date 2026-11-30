@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -20,6 +20,11 @@ const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const coordinatorPath = fileURLToPath(
 	new URL("./fixtures/coordinator.ts", import.meta.url),
 );
+// Fixture directories are removed by static afterAll hooks registered at
+// collection time: bun attributes afterEach time (and hooks registered from
+// hooks) to the current test's budget, hook time is not attributed to any
+// test, a few directories per hook keeps every removal inside the per-hook
+// timeout, and one failed rm cannot stop the rest.
 const directories: string[] = [];
 const stores = new Set<FleetStore>();
 function open(path: string) {
@@ -113,11 +118,29 @@ function calls(state: ControlledState, suffix: string) {
 		(call) => call.name === "gjc_coordinator_" + suffix,
 	);
 }
-afterEach(async () => {
+afterEach(() => {
 	for (const store of stores) store.close();
 	stores.clear();
-	for (const dir of directories.splice(0))
-		await rm(dir, { recursive: true, force: true });
+});
+// A failed removal never stops the remaining ones: failures are collected here and
+// the last hook (registered after all the draining hooks, so it runs after them)
+// reports every failed directory with its error instead of swallowing them.
+const cleanupFailures: string[] = [];
+for (let hook = 0; hook < 80; hook++)
+	afterAll(async () => {
+		for (const dir of directories.splice(0, 2)) {
+			try {
+				await rm(dir, { recursive: true, force: true });
+			} catch (error) {
+				cleanupFailures.push(`${dir}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+	});
+afterAll(() => {
+	if (directories.length)
+		cleanupFailures.push(...directories.splice(0).map((dir) => `${dir}: not removed (cleanup hooks exhausted)`));
+	if (cleanupFailures.length)
+		throw new Error(`failed to remove ${cleanupFailures.length} fixture director${cleanupFailures.length === 1 ? "y" : "ies"}:\n${cleanupFailures.join("\n")}`);
 });
 
 describe("operator CLI and atomic admission", () => {
@@ -513,8 +536,10 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 			expect(await Bun.file(f.log).exists()).toBe(false);
 		}, 15_000);
 	}
-	test("restart captures authority only for pre-prompt new owners; historical routes are never retrofitted", async () => {
-		for (const historical of [false, true]) {
+	// Split per variant (same pattern as the per-variant split in 3d00d7a): two
+	// owned fixtures with full restarts do not fit one 5s Windows test budget.
+	for (const historical of [false, true]) {
+		test(`restart captures authority only for pre-prompt new owners; historical routes are never retrofitted (historical=${historical})`, async () => {
 			const f = await ownedFixture();
 			let prePrompt: any;
 			const record = f.store.recordSession.bind(f.store);
@@ -557,8 +582,8 @@ console.log(JSON.stringify({ok:true,result:${JSON.stringify(abortMode)} === "nes
 					"Fresh exclusive ephemeral ownership",
 				);
 			expect(calls(await f.state(), "start_session")).toHaveLength(1);
-		}
-	});
+		});
+	}
 	test("inspection-to-admission mutation race refuses before abort", async () => {
 		const f = await ownedFixture();
 		const task = await f.fleet.start(f.fleet.submit(f.input).id);
