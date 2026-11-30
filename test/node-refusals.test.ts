@@ -47,6 +47,8 @@ async function freshRepository(prefix: string) {
 		template = { dir: t.dir, baseCommit: t.baseCommit };
 	}
 	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? prefix.slice(0, 2) : prefix)));
+	// Register the directory for cleanup before copying, so a failed cp() cannot leak a partial copy.
+	dirs.push(dir);
 	const repo = join(dir, "repo");
 	await cp(template.dir + "/repo", repo, { recursive: true });
 	async function git(...args: string[]) {
@@ -61,7 +63,6 @@ async function freshRepository(prefix: string) {
 }
 async function baseFixture() {
 	const f = await freshRepository("node-refusal-");
-	dirs.push(f.dir);
 	const node = {
 		id: "node",
 		os: process.platform,
