@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -113,7 +113,10 @@ async function world(shape: Shape, defer: boolean) {
 	const repo = (sharedRepo ??= await repositoryFixture("fleet-held-return-"));
 	// Normalize like repositoryFixture: realpath for a symlinked TMPDIR, and a
 	// short basename on win32 so worktree paths stay within Git's bounds.
-	const dir = realpathSync(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fh" : "fleet-held-return-state-")));
+	// Use the same async realpath as repositoryFixture: on Windows it also
+	// expands the 8.3 short form of TMPDIR (RUNNER~1 -> runneradmin) that
+	// realpathSync keeps, and a short/long mix trips unsafe_path checks.
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fh" : "fleet-held-return-state-")));
 	cleanups.push(() => rm(dir, { recursive: true, force: true }));
 	const coordinatorState = join(dir, "coordinator.json");
 	const sdkState = join(dir, "sdk.json");
