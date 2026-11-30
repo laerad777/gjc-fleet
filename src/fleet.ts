@@ -1746,7 +1746,7 @@ export class Fleet {
 		try {
 			demand(testArgv === undefined || (Array.isArray(testArgv) && testArgv.length > 0 && typeof testArgv[0] === "string" && testArgv[0].length > 0 && testArgv.every(arg => typeof arg === "string" && !arg.includes("\0"))), "INVALID_INPUT", "Explicit verifier argv required");
 			argv = testArgv === undefined ? undefined : [...testArgv];
-			return await this.resultValue(id, argv, selectedOutputs === undefined ? undefined : validateSelectedOutputs(selectedOutputs));
+			return await this.resultValue(id, argv, selectedOutputs === undefined ? this.task(id).input.autoCustody?.paths : validateSelectedOutputs(selectedOutputs));
 		} catch (error) {
 			// Retained verifier evidence is immutable, so a conflicting request can never succeed: it is recorded
 			// on the task as final once; a repeat of an already recorded request only advances the record's count.
@@ -1807,12 +1807,19 @@ export class Fleet {
 		if (!gone && intent.lease) throw new FleetError("TEST_UNKNOWN", "Verifier claim is held by a live owner; never run twice");
 		if (gone) this.store.recordVerifierOwnerGone(id, kind, intent.id, this.condition({ source: "Fleet.result", phase: "validate" }, "verification_owner_gone"));
 	}
+	/** Submission is the authority; this entry point never supplies a verifier or invents paths. */
+	async automaticCustody(id: string): Promise<ResultManifest> {
+		const refusal = this.store.autoCustodyRefusal(id);
+		demand(!refusal, "AUTO_CUSTODY_REFUSED", refusal ?? "Custody refused");
+		return this.result(id, undefined, this.task(id).input.autoCustody!.paths);
+	}
 	private async resultValue(
 		id: string,
 		testArgv?: string[],
 		selectedOutputs?: string[],
 	): Promise<ResultManifest> {
 		const task = this.task(id);
+		if (task.input.autoCustody) demand(canonicalJson(selectedOutputs ?? null) === canonicalJson(task.input.autoCustody.paths), "RESULT_CONFLICT", "Submission already binds the exact custody selector");
 		// Work-unit Step 1: a role task delivers a report, never a test receipt (before any claim).
 		demand(testArgv === undefined || !isRoleTask(task), "ROLE_NO_TESTS", "Role tasks are collected by `result TASK_ID` without ARGV; their report is never tested or verified");
 		// A disposition is final: the result is never collected, tested or verified afterwards.
@@ -1910,6 +1917,14 @@ export class Fleet {
 				liveVerifierOwners.delete(lease.owner);
 			}
 		}
+		// The durable claim is shared by foreground and daemon collection of an opted-in task.
+		// A missing receipt never grants replay, including after restart or loss of the daemon lease.
+		let custodyClaim;
+		if (task.input.autoCustody) {
+			this.requireWorkspaceRoute(task);
+			custodyClaim = this.store.claimOperation(id, "auto-custody", { inputDigest: task.inputDigest, paths: task.input.autoCustody.paths });
+			demand(custodyClaim, "CUSTODY_UNKNOWN", "Original custody collection already claimed; inspect cached custody or recover explicitly, never replay");
+		}
 		const result = await this.node(task, {
 			action: "collect",
 			identity,
@@ -1922,6 +1937,7 @@ export class Fleet {
 		// Asked only while the switch is on; switch off: no query and no row, exactly as without work units.
 		const proof = !isRoleTask(task) && workUnitState(this.store) === "on" ? await this.outputHeadProof(task, identity, result.outputHead) : undefined;
 		this.store.saveResult(id, result as any, proof);
+		if (custodyClaim) this.store.recordOperationReceipt(id, "auto-custody", custodyClaim.id, { manifestDigest: digest(result) });
 		this.acceptResult(id, result);
 		return result;
 	}

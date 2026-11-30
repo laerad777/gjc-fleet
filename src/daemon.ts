@@ -24,7 +24,9 @@ import { DAEMON_STATUS_LIMIT, type FleetStore, type SchedulingRow } from "./stor
  *    late-receipt and unknown handling stay there;
  *  - return: a settled task whose result is already collected is returned with returnResources where its
  *    durable history allows it without operator judgement; otherwise the reason is noted once.
- * It never sends prompts, answers questions or approvals, archives, verifies, collects results or resends.
+ *  - custody: an opted-in successful exact runtime receipt authorizes only the submission's selected files,
+ *    through Fleet.result and a durable non-replayable claim, before the existing return path.
+ * It never sends prompts, answers questions or approvals, archives, verifies or resends.
  *
  * Extension points for the parallel lanes: observationKind (which tasks are observed, e.g. after an
  * uncertain send) and the observation step observe() which only calls Fleet.inspect, where the stalled-
@@ -187,7 +189,7 @@ interface ReturnVisit {
 	/** done: nothing more for this attempt (returned, or needs the operator); wait: re-check at dueAt. */
 	state: "eligible" | "wait" | "done";
 }
-type Work = { kind: "observe"; row: SchedulingRow; observation: ObservationKind; lastAt: number } | { kind: "return"; row: SchedulingRow; lastAt: number };
+type Work = { kind: "observe"; row: SchedulingRow; observation: ObservationKind; lastAt: number } | { kind: "return" | "custody"; row: SchedulingRow; lastAt: number };
 
 export class FleetDaemon {
 	readonly owner = randomUUID();
@@ -422,7 +424,7 @@ export class FleetDaemon {
 		const work = this.next(lane.id, now);
 		if (!work || !lane.gate.tryAcquire(work.kind)) return;
 		this.inFlight.add(work.row.id);
-		this.track(work.kind === "observe" ? this.observe(lane, work.row, work.observation) : this.returnTask(lane, work.row));
+		this.track(work.kind === "observe" ? this.observe(lane, work.row, work.observation) : work.kind === "custody" ? this.collectCustody(lane, work.row) : this.returnTask(lane, work.row));
 	}
 	/** Least recently visited due work of this node (never visited first, then index order). */
 	private next(nodeId: string, now: number): Work | undefined {
@@ -435,12 +437,44 @@ export class FleetDaemon {
 				const visit = this.visit(row.id);
 				if (visit.dueAt <= now) work = { kind: "observe", row, observation, lastAt: visit.lastAt ?? -1 };
 			} else if (!this.rollback) {
-				const ret = this.returnDecision(row, now);
-				if (ret && ret.state === "eligible" && ret.dueAt <= now) work = { kind: "return", row, lastAt: ret.lastAt ?? -1 };
+				if (this.custodyDue(row)) work = { kind: "custody", row, lastAt: -1 };
+				else {
+					const ret = this.returnDecision(row, now);
+					if (ret && ret.state === "eligible" && ret.dueAt <= now) work = { kind: "return", row, lastAt: ret.lastAt ?? -1 };
+				}
 			}
 			if (work && (!best || work.lastAt < best.lastAt)) best = work;
 		}
 		return best;
+	}
+	private custodyDue(row: SchedulingRow): boolean {
+		if (!row.autoCustody || row.resultStored || !row.attemptId) return false;
+		if (!["completed_unverified", "succeeded"].includes(row.phase) || !row.executionTerminal) {
+			this.note(row.id, "custody_waits_for_successful_terminal_execution");
+			return false;
+		}
+		const claim = this.store.getOperation(row.id, "auto-custody");
+		if (claim) {
+			if (!claim.receipt) this.note(row.id, "custody_claimed_without_saved_manifest_operator_recovery_required_no_replay");
+			return false;
+		}
+		const refusal = this.store.autoCustodyRefusal(row.id);
+		if (refusal) { this.note(row.id, `custody_refused_${refusal}`); return false; }
+		return true;
+	}
+	private async collectCustody(lane: NodeLane, row: SchedulingRow): Promise<void> {
+		const started = Date.now();
+		let ok = true;
+		try {
+			await this.fleet.automaticCustody(row.id);
+			this.log("custody_saved", { taskId: row.id, nodeId: lane.id });
+		} catch (error) {
+			ok = false;
+			this.note(row.id, `custody_failed_${errorCode(error)}_operator_recovery_required`);
+		} finally {
+			this.inFlight.delete(row.id);
+			this.finishCall(lane, started, ok);
+		}
 	}
 	private visit(id: string): Visit {
 		let visit = this.visits.get(id);

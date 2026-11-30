@@ -49,7 +49,38 @@ per node.
   connection and tool catalog, then closed); only when it succeeds is a poll issued, so an unreachable node
   adds no `abandoned_poll` row and no task-row rewrite per retry. Unchanged tasks back off 30 s .. 120 s,
   and a change resets the task to 30 s. A slow node delays only its own tasks.
-- **(c) Return.** After settlement, `returnResources` runs for a task whose result is collected, whose original
+- **(c) Selected custody (opt-in).** Task submission may include
+  `"autoCustody": {"paths": ["RESULT.md", "selection.patch"]}`. Paths must be sorted, unique,
+  portable exact relative regular-file names under the existing selected-result rules (1..1024;
+  no globs, excluded secrets, traversal, aliases or identity marker). The immutable input digest binds
+  this instruction at submission, before an attempt exists. It is explicit collection authority, not
+  inferred intent from a prompt or a previous failed collection. No field means no automatic collection.
+
+  Only `completed_unverified` or `succeeded` with authoritative terminal success, an exact original
+  `terminal_ok` runtime receipt (agent provenance, not cancellation), the bound session/turn/command,
+  workspace identity and exclusive original session authority can enter. Live, unknown, failed,
+  cancelled, archived/disposed, receipt-less, foreign/unowned and approval-contract attempts are refused.
+  Cancellation claims and operator resource release also fence collection. The store rechecks these
+  facts in the same transaction as the claim and before saving. An accepted late receipt does not
+  bypass the receipt-less settlement refusal.
+
+  One node gate and the existing pacing/lease/rollback rules apply. `Fleet.automaticCustody` calls the
+  existing selected `Fleet.result` path with only the submitted paths and **no verifier**. Foreground
+  collection of opted-in tasks shares the unique per-attempt `auto-custody` operation claim; it cannot
+  change the selector or start a verifier before initial custody. Once saved, existing explicit cached
+  verifier upgrades remain operator-driven. Tasks without the field retain existing behavior.
+  On opted-in tasks, omitting the selector in foreground `result` (including export/watch callers)
+  uses the submitted selection, never full-workspace collection; an explicit different selector is refused.
+
+  The durable claim is made before node contact. Missing files, invalid replies, timeout or a crash
+  without saved custody retain it: **no retry, reset, mutation replay or uncertain duplicate**. A successor
+  records `custody_claimed_without_saved_manifest_operator_recovery_required_no_replay`; failures also
+  have a bounded `custody_failed_CODE_operator_recovery_required` daemon note. Inspect `show`, `events`
+  and retained operation evidence; an absent manifest requires operator investigation, not automatic
+  re-execution or claim removal. Saved validated custody is authoritative even if the process died before
+  writing the operation receipt: cached `result TASK --select ...` and daemon restart do not recollect.
+  `custody_saved` logs and the node lane's `inFlight: "custody"` expose successful/in-progress work.
+- **(d) Return.** After settlement, `returnResources` runs for a task whose result is collected, whose original
   session authority is recorded, with no cancellation, operator release or node block. The daemon sends at
   most the first idle-only close of an attempt. After an acknowledged close it only re-lists: every outcome
   recorded after that close counts (still listed, listing unavailable, foreign incarnation, liveness unproven,
@@ -61,8 +92,8 @@ per node.
 
 ## Never
 
-The daemon has no new effect kinds. It never sends a prompt, answers a question or approval, archives,
-verifies, collects a result, resends anything, or releases a reservation by operator override. Approval-contract
+The daemon never sends a prompt, answers a question or approval, archives, verifies, dispatches review,
+deploys, deletes, collects undeclared outputs, resends anything, or releases a reservation by operator override. Approval-contract
 tasks are not observed: their original UI channel belongs to the process that started them.
 
 ## Single instance, crash and takeover
@@ -74,7 +105,7 @@ can never be a node id. The row holds `{owner, pid, host, startedAt, status}`, i
 - A second `daemon run` is refused (`Another daemon holds the owner lease`, exit 1) while the lease is live.
 - A holder that is a dead process on this host is replaced at once. Any other holder is replaced only after
   its lease expired, followed by a quiet period of one lease before the first node call.
-- The lease is **not** the effect fence; durable claims are. A close is claimed (`UNIQUE(attempt_id,kind)`)
+- The lease is **not** the effect fence; durable claims are. A close or opted-in collection is claimed (`UNIQUE(attempt_id,kind)`)
   before it is sent, and an unanswered claim is never re-sent, by this daemon or any successor. An
   observation is fenced by the store's poll sequence.
 - If renewal fails or the lease is lost, the daemon starts no new call, lets in-flight calls finish, and exits

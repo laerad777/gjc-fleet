@@ -60,7 +60,7 @@ import {
 } from "./core";
 import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "./admission";
 import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic, prototypeChain } from "./diagnostic";
-import { EXECUTION_FAILURE_REPORTED } from "./execution";
+import { EXECUTION_FAILURE_REPORTED, settledExecution } from "./execution";
 import { PROGRESS_EPISODE_COALESCE_SECONDS, PROGRESS_PHASES, type ProgressRead, type ProgressReading, progressHint, progressOrderToleranceMs, progressSettled, progressVerdict } from "./progress";
 import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "./result-store";
 import { assertFleetCommit, fleetCommitSubject, inputOptions, isRoleTask, OUTPUT_HEAD_CREATED, OUTPUT_HEAD_UNPROVEN, type OutputHeadProof, recordInSave, type WorkUnitAccess } from "./work-unit";
@@ -122,6 +122,7 @@ export interface SchedulingRow {
 	approvalContract?: string;
 	executionTerminal: boolean;
 	resultStatus?: string;
+	autoCustody?: boolean;
 	settledAt?: string;
 	lateObservationUntil?: string;
 	lateReceipt: boolean;
@@ -2228,7 +2229,7 @@ export class FleetStore {
 					json_extract(data,'$.attemptId') AS attempt_id, json_extract(data,'$.sessionId') AS session_id,
 					json_extract(data,'$.turnId') AS turn_id, json_extract(data,'$.held') AS held, json_extract(data,'$.reason') AS reason,
 					json_extract(data,'$.input.approvalContract') AS approval, json_extract(data,'$.result.executionTerminal') AS terminal,
-					json_extract(data,'$.result.status') AS status, json_extract(data,'$.result.settlement.settledAt') AS settled_at,
+					json_extract(data,'$.result.status') AS status, json_type(data,'$.input.autoCustody') IS NOT NULL AS auto_custody, json_extract(data,'$.result.settlement.settledAt') AS settled_at,
 					json_extract(data,'$.result.settlement.lateObservationUntil') AS late_until,
 					json_type(data,'$.result.lateReceipt') IS NOT NULL AS late_receipt,
 					(json_type(data,'$.resultManifest') IS NOT NULL OR json_type(data,'$.resultExternal') IS NOT NULL) AS result_stored,
@@ -2249,6 +2250,7 @@ export class FleetStore {
 				...(str(row.approval) !== undefined ? { approvalContract: str(row.approval) } : {}),
 				executionTerminal: row.terminal === 1,
 				...(str(row.status) !== undefined ? { resultStatus: str(row.status) } : {}),
+				...(row.auto_custody === 1 ? { autoCustody: true } : {}),
 				...(str(row.settled_at) !== undefined ? { settledAt: str(row.settled_at) } : {}),
 				...(str(row.late_until) !== undefined ? { lateObservationUntil: str(row.late_until) } : {}),
 				lateReceipt: row.late_receipt === 1,
@@ -2784,6 +2786,23 @@ export class FleetStore {
 			"OPERATION_BINDING", "Stored operation does not match original claim");
 		return { task, intent };
 	}
+	/** Rechecked transactionally by the collection claim, not just by the scheduler projection. */
+	autoCustodyRefusal(taskId: string): string | undefined {
+		const task = this.requireTask(taskId);
+		if (!task.input.autoCustody) return "not_authorized";
+		if (!["completed_unverified", "succeeded"].includes(task.phase) || task.disposition) return "phase_not_successful";
+		if (!task.attemptId || !task.nodeId || !task.sessionId || !task.turnId || !task.workspace) return "executed_identity_missing";
+		if (!task.result?.executionTerminal || task.result.settlement || !["completed_unverified", "succeeded"].includes(task.result.status)) return "successful_settlement_required";
+		if (task.input.approvalContract) return "approval_contract_requires_operator";
+		if (this.getOperation(taskId, "cancel") || this.getOperation(taskId, "resource-return-override")) return "retirement_owned_elsewhere";
+		const evidence = task.result.evidence as any;
+		const receipt = evidence?.execution;
+		const turn = evidence?.publicTurn?.turn;
+		const delivery = turn?.delivery;
+		if (!settledExecution(receipt) || receipt.kind !== "prompt" || receipt.status !== "terminal_ok" || receipt.outcome.provenance !== "agent" || receipt.outcome.reason === "cancelled" || turn?.session_id !== task.sessionId || turn?.turn_id !== task.turnId || typeof delivery?.runtime_command_id !== "string" || !delivery.runtime_command_id.trim() || typeof delivery?.runtime_turn_id !== "string" || !delivery.runtime_turn_id.trim() || receipt.commandId !== delivery.runtime_command_id || receipt.turnId !== delivery.runtime_turn_id) return "exact_success_receipt_required";
+		try { this.authority(task); } catch { return "original_session_authority_missing"; }
+		return undefined;
+	}
 	private operation(
 		taskId: string,
 		kind: string,
@@ -2823,13 +2842,19 @@ export class FleetStore {
 					"Cancellation fences other effect claims",
 				);
 				demand(!((kind === "result-test" || kind === "verify-test") && task.disposition), "ARCHIVED_TASK", "A disposed task is an operator record; it is never tested");
-				if (kind === "result-test") {
+				if (kind === "auto-custody") {
+					demand(claimOnly, "INVALID_INPUT", "Custody is claim-only");
+					const refusal = this.autoCustodyRefusal(taskId);
+					demand(!refusal, "AUTO_CUSTODY_REFUSED", refusal ?? "Custody refused");
+					demand(canonicalJson(payload) === canonicalJson({ inputDigest: task.inputDigest, paths: task.input.autoCustody!.paths }), "RESULT_CONFLICT", "Exact submission custody binding required");
+				} else if (kind === "result-test") {
 					const manifest = task.resultManifest as any;
 					demand(claimOnly && task.result?.executionTerminal && (!task.held || this.deferTerminalRelease) && manifest?.status === "not_run" && Array.isArray(manifest.tests) && manifest.tests.length === 0, "NOT_TERMINAL", "Verification upgrade requires settled immutable unverified artifact");
 					demand(!this.getOperation(taskId, "verify-test") && task.testReceipt === undefined, "TEST_UNKNOWN", "Original verifier already exists; never bypass its outcome");
 					object(payload);
 					demand(canonicalJson(payload) === canonicalJson(resultTestBinding(task, (payload as any).argv)), "VERIFICATION_CONFLICT", "Exact artifact and original execution binding required");
 				} else if (kind === "verify-test" || kind === "stop") {
+					if (kind === "verify-test" && task.input.autoCustody) demand(task.resultManifest, "CUSTODY_FIRST", "Submission-authorized custody must be saved before any explicit verifier");
 					demand(
 						claimOnly &&
 							task.result?.executionTerminal &&
@@ -4108,6 +4133,7 @@ export class FleetStore {
 			const task = this.requireTask(taskId);
 			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");
 			const request = { attemptId: task.attemptId, paths };
+			if (task.input.autoCustody) demand(canonicalJson(paths) === canonicalJson(task.input.autoCustody.paths), "RESULT_CONFLICT", "Submission selector is immutable");
 			if (task.resultCustodyRequest) {
 				demand(canonicalJson(task.resultCustodyRequest) === canonicalJson(request), "RESULT_CONFLICT", "Result custody request is immutable");
 				return;
@@ -4129,6 +4155,10 @@ export class FleetStore {
 			nonemptyEvidence(manifest);
 			const task = this.requireTask(taskId);
 			// A collection that was in flight when a disposition committed never lands on the disposed record.
+			if (task.input.autoCustody) {
+				demand(!this.autoCustodyRefusal(taskId), "AUTO_CUSTODY_REFUSED", "Custody eligibility changed before save");
+				demand(canonicalJson((manifest as any).custody?.paths ?? null) === canonicalJson(task.input.autoCustody.paths), "RESULT_CONFLICT", "Manifest differs from submission selector");
+			}
 			if (task.resultCustodyRequest) demand(task.resultCustodyRequest.attemptId === task.attemptId && canonicalJson((manifest as any).custody?.paths ?? null) === canonicalJson(task.resultCustodyRequest.paths), "RESULT_CONFLICT", "Manifest differs from durable custody request");
 			demand(!task.disposition, "ARCHIVED_TASK", "A disposed task is an operator record; a late collected result is never saved onto it");
 			demand(
