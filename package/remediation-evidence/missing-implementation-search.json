@@ -1,0 +1,23 @@
+{
+  "src/headroom-ranking.ts": [
+    {
+      "source": "C:\\Users\\Administrator\\fleet-verification-1570325147586404373\\workspaces\\a5f8eb70-5e5a-40ca-a260-ead33fe56c94-9138ede1-a3d2-4b35-b0f4-0acd3e7641a3\\lane6-snapshot\\src\\headroom-ranking.ts",
+      "sha256": "83178f33eff6b590419ec662c114ad53ea8ff77c8e09c015e87b0fdd28704d23",
+      "preservedTo": "remediation-evidence/recovered-workspace-artifacts/83178f33eff6b590419ec662c114ad53ea8ff77c8e09c015e87b0fdd28704d23/headroom-ranking.ts"
+    },
+    {
+      "source": "C:\\Users\\Administrator\\fleet-verification-1570325147586404373\\workspaces\\fadc367a-63c6-4098-9565-62f3ec0ad909-dbd4bdcd-7847-4d64-93d0-20f2a8911367\\verification\\snapshots\\a948f4c0-a749-4891-aed8-3be0b60f0841\\src\\headroom-ranking.ts",
+      "sha256": "83178f33eff6b590419ec662c114ad53ea8ff77c8e09c015e87b0fdd28704d23",
+      "preservedTo": "remediation-evidence/recovered-workspace-artifacts/83178f33eff6b590419ec662c114ad53ea8ff77c8e09c015e87b0fdd28704d23/headroom-ranking.ts"
+    }
+  ],
+  "test/headroom-ranking.test.ts": [],
+  "src/node-diagnostics.ts": [],
+  "test/node-diagnostics.test.ts": [],
+  "src/source-transfer.ts": [],
+  "test/source-transfer.test.ts": [],
+  "src/supervision.ts": [],
+  "test/supervision.test.ts": [],
+  "test/clawhip-live.test.ts": [],
+  "scripts/clawhip-live-proof.ts": []
+}

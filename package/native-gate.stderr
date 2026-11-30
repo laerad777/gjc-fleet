@@ -1,0 +1,20 @@
+
+test\windows-native.test.ts:
+252 | 					],
+253 | 					repo,
+254 | 					1024 * 1024,
+255 | 					isolatedGitEnvironment(repo),
+256 | 				);
+257 | 				if (result.exit !== 0) throw Error(result.stderr);
+                                       ^
+error: fatal: cannot change to 'C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\native-temp\fleet-native-cQgjby\imports\99a47425-1a77-40f7-82e5-7f6b8543491d-3f446128-3bba-4ff2-96ec-6c92f08ceb98': Filename too long
+
+      at git (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:257:34)
+      at async <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:260:10)
+      at async owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:115:9)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > actual Windows Git prepares full task identifiers with a short owned administrative directory [29.49ms]
+
+ 10 pass
+ 1 fail
+ 90 expect() calls
+Ran 11 tests across 1 file. [2.52s]

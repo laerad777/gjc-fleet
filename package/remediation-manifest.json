@@ -1,0 +1,3199 @@
+{
+  "schemaVersion": 1,
+  "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+  "candidateDigestAlgorithm": "SHA256 of UTF-8 JSON path-to-SHA256 mapping, sorted keys, no spaces, ensure_ascii=False, relative POSIX paths; excludes generated .local only",
+  "candidateFileCount": 83,
+  "reviewedArchiveSha256": "671eb8677527985fb822d46256f94202d8d9f557fe590defe56598d3fc61110c",
+  "inputsSha256": "490c6ef0d2405732c7f9f4f5e95c2470490b9a5a7367b1d2f91c059a669d4fd3",
+  "outcomesSha256": "4a59f47ec06e2e0f761cb2078e11f697db62720b96e71d1cb359dfc9942e5b72",
+  "patchSha256": "6c14c99ee4306c7166b85f249010ba066edee29766b6c8d1a69308be1c7d730a",
+  "independentReview": "PENDING: parent arranges different Fleet session after implementation",
+  "originalTaskDbServicesAuthDefaults": "unchanged",
+  "items": [
+    {
+      "lane": 1,
+      "originalId": "1daf4244-bd34-41a2-b4d3-4b5484dff837",
+      "verifierTaskId": "69a501da-dd96-4702-a59b-4390aff66543",
+      "originalInputDigest": "f534875cf22468d74a97d3b881e2647d637523cb1e659d02817cc16fc9f723e4",
+      "scope": "UI validation and registration cleanup",
+      "classifications": [
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "6cd21dbe876f53cbfb25e67b18ffa213f2f8a9d78e8b3bebdfe853537ac2d063",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Reviewed API exists; historical missing recordOperationReceipt error does not reproduce. Windows fixture correction exercises real admission and API paths.",
+      "testFiles": [
+        "test/operator.test.ts",
+        "test/sdk-ui.test.ts",
+        "test/operation-receipts.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Independent review of corrected inventory; authenticated original terminal/result receipt if original completion is required.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "57adef76-a868-4ee6-8e67-43e6545a536d",
+        "sessionId": "a4571583-8ebb-4e8f-8f7b-a4b3dad21450",
+        "turnId": "turn-e5ff87e2-4ec5-4017-a181-766d7c11a220",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459091215,
+              "commandId": "59738da7-362e-4e5f-b6b1-b5d42b86c991",
+              "content": {
+                "byteLength": 1138,
+                "text": "Implemented within the permitted files:\n\n- **Contracts/validation:** declared `TaskInput.approvalContract` using the existing contract type; strict validation accepts only `sdk-ui-waiter-v1`. Unknown contracts and fields still reject.\n- **Cleanup:** preserves registration failure as the first error and cause; retains both lease-release and Router-stop exceptions. Close preserves channel and cleanup failures together.\n- **Tests:** added contract-validation and exception-cause/diagnostic assertions without removing existing assertions.\n- **Receipt:** `RESULT.md` records changes, exact test attempts, and verification gaps.\n\n**Verification**\n```text\n$ bun test test/operator.test.ts test/sdk-ui.test.ts\nerror: command not found: bun\n\n$ bun test test\nerror: command not found: bun\n```\n\nBaseline reproduction was blocked by the same missing runtime. `git diff --check` passed, but **the ten failures and full-suite success remain unverified**. No runtime or dependencies were installed.\n\nOnly the five permitted source/test files and `RESULT.md` were changed. `.fleet-identity.json` and the separate source-transfer work were untouched.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794459091231,
+              "status": "terminal_ok",
+              "terminalAt": 1794459159582,
+              "turnId": "bb927a31-f589-4f4d-ab34-9fa0bda00988"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 10,
+                  "last_activity_at": "2026-11-12T04:52:33.016Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 36,
+                  "tool": "write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T04:52:45.559Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "a4571583-8ebb-4e8f-8f7b-a4b3dad21450",
+                "state": "completed",
+                "updated_at": "2026-11-12T04:52:45.559Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T04:52:45.380Z",
+                "created_at": "2026-11-12T04:51:30.535Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:a4571583-8ebb-4e8f-8f7b-a4b3dad21450:11:turn.acknowledged:turn:turn-e5ff87e2-4ec5-4017-a181-766d7c11a220:inc:acb89b5b7f75233ef56d45b75f0527a8bcf74e6d43ebb49ce41d063c5cb1938c",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T04:51:31.250Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "59738da7-362e-4e5f-b6b1-b5d42b86c991",
+                  "runtime_turn_id": "bb927a31-f589-4f4d-ab34-9fa0bda00988",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Implemented within the permitted files:\n\n- **Contracts/validation:** declared `TaskInput.approvalContract` using the existing contract type; strict validation accepts only `sdk-ui-waiter-v1`. Unknown contracts and fields still reject.\n- **Cleanup:** preserves registration failure as the first error and cause; retains both lease-release and Router-stop exceptions. Close preserves channel and cleanup failures together.\n- **Tests:** added contract-validation and exception-cause/diagnostic assertions without removing existing assertions.\n- **Receipt:** `RESULT.md` records changes, exact test attempts, and verification gaps.\n\n**Verification**\n```text\n$ bun test test/operator.test.ts test/sdk-ui.test.ts\nerror: command not found: bun\n\n$ bun test test\nerror: command not found: bun\n```\n\nBaseline reproduction was blocked by the same missing runtime. `git diff --check` passed, but **the ten failures and full-suite success remain unverified**. No runtime or dependencies were installed.\n\nOnly the five permitted source/test files and `RESULT.md` were changed. `.fleet-identity.json` and the separate source-transfer work were untouched.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T04:51:30.535Z",
+                  "source": "mcp",
+                  "text": "Jerome authorizes necessary Fleet improvements in parallel, no new dependencies. Prior candidate modules already merged into this isolated snapshot. Work only current Fleet-created worktree. Other lanes own other files; do not touch them. No other agents, commit/push/deploy/install/auth/trust changes or shared services. Own ONLY src/core.ts,src/contracts.ts,src/sdk-ui.ts, existing test/operator.test.ts,test/sdk-ui.test.ts and RESULT.md. Fix baseline 10 UI input-validation/registration cleanup failures by tracing real contracts; no removing assertions, weakening validation, stubs or hiding warnings. Reproduce first, preserve approval authority and cleanup exception causes. Run focused and FULL suite with exact output. Do not edit other files. Existing remote-transfer MACBOOK task fceb2d92 runs separately; do not duplicate its src/source-transfer.ts work. Return exact working artifacts/tests/remaining gaps, not plans. Preserve .fleet-identity.json. All code reuse requires actual applicable license notices; prefer existing Fleet/Git/Bun, no third-party copying."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "a4571583-8ebb-4e8f-8f7b-a4b3dad21450",
+                "started_at": "2026-11-12T04:51:30.535Z",
+                "status": "completed",
+                "turn_id": "turn-e5ff87e2-4ec5-4017-a181-766d7c11a220",
+                "updated_at": "2026-11-12T04:52:45.380Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T04:52:45.823Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "b4543b8b55b42a5ad52783943b3a83efec9173b2a24ea703e613a241ce269cb1"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 2,
+      "originalId": "d7e44342-67b8-41cc-a8ae-39a8831f4266",
+      "verifierTaskId": "7670ace7-47cb-4b49-b843-e078dff69727",
+      "originalInputDigest": "f38e42a20aa18340e9b0f9f5bb8468968fc27fad35e1b280f097e011af4133e5",
+      "scope": "Public admission and Clawhip exports",
+      "classifications": [
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "e2d0c339e652309fbf782523dbba2ea9e934f85153ae03a76137f5cb7b4d64fc",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Reviewed implementation included; fixture correction restores drive-letter admission without changing production policy.",
+      "testFiles": [
+        "test/integration-wiring.test.ts",
+        "test/placement-preflight.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Independent exact-candidate review and real target/transport acceptance for nonlocal claims.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "9bc9d4fc-bdb1-4edc-b541-179f230e0825",
+        "sessionId": "73b8d9a9-ce22-4522-88ae-f7cb2c3bf14d",
+        "turnId": "turn-53326308-a2c2-4099-a511-dff67cab6211",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459090987,
+              "commandId": "7d7f294c-d5d1-4e96-b467-00999d0938c0",
+              "content": {
+                "byteLength": 1560,
+                "text": "Implemented in the current Fleet worktree, limited to the four authorized artifacts:\n\n- **`src/index.ts`** — public async `submitPlacement(...)`, existing placement API exports, and existing Clawhip control API exports.\n- **`src/cli.ts`** — submit now performs readiness preflight using existing resources; adds explicit `--local-node-id ID`. Matching OS/architecture never implies locality. Unadmitted submit exits 1 with diagnostics. Preserves `node unregister`.\n- **`test/integration-wiring.test.ts`** — five integration tests using real CLI subprocesses, temporary SQLite databases, Git fixtures, and controlled transports.\n- **`RESULT.md`** — exact changes, verification, boundaries, and remaining gaps.\n\n**Verification**\n- Focused integration/placement/unregister/Clawhip tests: **54 passed, 0 failed**.\n- Build: **passed**.\n- License check: **passed**, no dependencies or copied third-party files.\n- `git diff --check`: **passed**.\n- Full suite: **320 passed, 11 skipped, 12 failed**.\n\n**Remaining gaps**\n- Nine UI operator failures encounter approval-input rejection in unchanged contract validation.\n- One SDK UI cleanup failure expects an `AggregateError`.\n- Two existing CLI tests still expect admission without the new readiness/local-identity setup; those non-owned tests remain unchanged.\n- Existing synchronous `Fleet.submit` remains a lower-level primitive; public readiness admission uses **`submitPlacement`**.\n\n`.fleet-identity.json` preserved. No other agents, dependencies, commits/pushes, service changes, or remote-transfer work.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794459091002,
+              "status": "terminal_ok",
+              "terminalAt": 1794459399063,
+              "turnId": "870d2478-8848-44f6-af07-e02dfe296f5c"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 974,
+                  "last_activity_at": "2026-11-12T04:56:32.264Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 96,
+                  "tool": "bash"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T04:56:45.048Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "73b8d9a9-ce22-4522-88ae-f7cb2c3bf14d",
+                "state": "completed",
+                "updated_at": "2026-11-12T04:56:45.048Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T04:56:44.911Z",
+                "created_at": "2026-11-12T04:51:30.641Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:73b8d9a9-ce22-4522-88ae-f7cb2c3bf14d:10:turn.acknowledged:turn:turn-53326308-a2c2-4099-a511-dff67cab6211:inc:85bdcebaa1f4605f9c8d06d2d2edc6cf2f4ec31a510509a5aafd4aa2e1afe111",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T04:51:31.014Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "7d7f294c-d5d1-4e96-b467-00999d0938c0",
+                  "runtime_turn_id": "870d2478-8848-44f6-af07-e02dfe296f5c",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Implemented in the current Fleet worktree, limited to the four authorized artifacts:\n\n- **`src/index.ts`** — public async `submitPlacement(...)`, existing placement API exports, and existing Clawhip control API exports.\n- **`src/cli.ts`** — submit now performs readiness preflight using existing resources; adds explicit `--local-node-id ID`. Matching OS/architecture never implies locality. Unadmitted submit exits 1 with diagnostics. Preserves `node unregister`.\n- **`test/integration-wiring.test.ts`** — five integration tests using real CLI subprocesses, temporary SQLite databases, Git fixtures, and controlled transports.\n- **`RESULT.md`** — exact changes, verification, boundaries, and remaining gaps.\n\n**Verification**\n- Focused integration/placement/unregister/Clawhip tests: **54 passed, 0 failed**.\n- Build: **passed**.\n- License check: **passed**, no dependencies or copied third-party files.\n- `git diff --check`: **passed**.\n- Full suite: **320 passed, 11 skipped, 12 failed**.\n\n**Remaining gaps**\n- Nine UI operator failures encounter approval-input rejection in unchanged contract validation.\n- One SDK UI cleanup failure expects an `AggregateError`.\n- Two existing CLI tests still expect admission without the new readiness/local-identity setup; those non-owned tests remain unchanged.\n- Existing synchronous `Fleet.submit` remains a lower-level primitive; public readiness admission uses **`submitPlacement`**.\n\n`.fleet-identity.json` preserved. No other agents, dependencies, commits/pushes, service changes, or remote-transfer work.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T04:51:30.641Z",
+                  "source": "mcp",
+                  "text": "Jerome authorizes necessary Fleet improvements in parallel, no new dependencies. Prior candidate modules already merged into this isolated snapshot. Work only current Fleet-created worktree. Other lanes own other files; do not touch them. No other agents, commit/push/deploy/install/auth/trust changes or shared services. Own ONLY src/index.ts,src/cli.ts, NEW test/integration-wiring.test.ts and RESULT.md. Wire existing placement-preflight API into public submit/admission using existing resources and explicit actual local identity, never guess remote is local from platform; keep fail-closed behavior. Expose existing Clawhip control API through package exports as appropriate and preserve node unregister CLI. Do not rewrite underlying modules or change global defaults/services. Run real CLI/SQLite tests plus build. Do not alter package dependencies. Existing remote-transfer MACBOOK task fceb2d92 runs separately; do not duplicate its src/source-transfer.ts work. Return exact working artifacts/tests/remaining gaps, not plans. Preserve .fleet-identity.json. All code reuse requires actual applicable license notices; prefer existing Fleet/Git/Bun, no third-party copying."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "73b8d9a9-ce22-4522-88ae-f7cb2c3bf14d",
+                "started_at": "2026-11-12T04:51:30.641Z",
+                "status": "completed",
+                "turn_id": "turn-53326308-a2c2-4099-a511-dff67cab6211",
+                "updated_at": "2026-11-12T04:56:44.911Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T04:56:45.299Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "de6a5307b30e565df590690ce799e7c510fdcf8ece625b03b5173dc4d5edc093"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 3,
+      "originalId": "3fb33741-de19-4b34-b9cc-0da8359cff47",
+      "verifierTaskId": "2ce252be-1527-43da-bc8c-f353109119d8",
+      "originalInputDigest": "1021e170a36349328a52dab4166accfc559e7d120ba00a1a47bec26a6bc4e207",
+      "scope": "Live Clawhip/GJC proof",
+      "classifications": [
+        "missing_archive"
+      ],
+      "suppliedArchiveSha256": "84df89dc2b24923b738271ce4b7fd9fea670f06a196bb675367551ee3adec228",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": null,
+      "candidateCoverage": "Requested test/clawhip-live.test.ts and scripts/clawhip-live-proof.ts absent; controlled adapter tests are not live proof.",
+      "testFiles": [],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "unresolved_missing_candidate_or_report_only",
+      "remainingExactEvidence": "Recover exact implementation and RESULT.md from original MINI workspace, then isolated real Clawhip/GJC stage/start/inspect/collect receipts with task/session/turn correlation.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": true,
+        "attemptId": "4667ddec-ee79-4e2c-930b-4e286ae4576e",
+        "sessionId": "b7cd7552-becf-4003-a908-7e2583cef02b",
+        "turnId": "turn-d62e6b8d-e672-4e1a-b744-424f0e404b1d",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459091221,
+              "commandId": "a35d59b7-6f28-437f-a29e-5294476c36a2",
+              "kind": "prompt",
+              "receiptState": "absent",
+              "startedAt": 1794459091242,
+              "status": "in_flight",
+              "turnId": "f2476f51-8a16-41aa-ae1e-8a5521e4d176"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 3605025,
+                  "last_activity_at": "2026-11-12T05:52:18.926Z",
+                  "outcome": "failure",
+                  "phase": "finished",
+                  "seq": 44,
+                  "tool": "read"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T07:14:55.526Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "b7cd7552-becf-4003-a908-7e2583cef02b",
+                "state": "completed",
+                "updated_at": "2026-11-12T07:14:55.526Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T07:14:55.327Z",
+                "created_at": "2026-11-12T04:51:30.481Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:b7cd7552-becf-4003-a908-7e2583cef02b:10:turn.acknowledged:turn:turn-d62e6b8d-e672-4e1a-b744-424f0e404b1d:inc:342e4a2818a5657f9abce148bffdf90441f0b382cce11bf6d8554f26f3685701",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T04:51:31.254Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "a35d59b7-6f28-437f-a29e-5294476c36a2",
+                  "runtime_turn_id": "f2476f51-8a16-41aa-ae1e-8a5521e4d176",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": {
+                  "code": "unavailable",
+                  "message": "Coordinator service is unavailable."
+                },
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": null,
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f19a9e3cd319e5e1e93168a3f6f6e457",
+                  "profile": "thread-clawhip-mini",
+                  "repo": "fleet"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T04:51:30.481Z",
+                  "source": "mcp",
+                  "text": "Jerome authorizes necessary Fleet improvements in parallel, no new dependencies. Prior candidate modules already merged into this isolated snapshot. Work only current Fleet-created worktree. Other lanes own other files; do not touch them. No other agents, commit/push/deploy/install/auth/trust changes or shared services. Own ONLY NEW test/clawhip-live.test.ts, scripts/clawhip-live-proof.ts and RESULT.md. Exercise actual installed Clawhip subprocess with isolated config/port/state, its websocket subscription adapter from existing src/clawhip-control.ts and actual Fleet APIs. Need real stage→Clawhip ingest→Fleet start→GJC output→inspect→collect verifier with task/session/turn correlation. Use isolated DB/fixture and existing MINI broker, no fake executor as E2E. Refuse wrong thread and duplicate start. Stop owned temporary process safely; no live service restart or production config/DB writes. If missing contract is real, preserve exact error and return precise minimal fix instead of fake pass. Read installed public contracts, keep code dependency-free. Never impersonate gajae or use tmux injection. Existing remote-transfer MACBOOK task fceb2d92 runs separately; do not duplicate its src/source-transfer.ts work. Return exact working artifacts/tests/remaining gaps, not plans. Preserve .fleet-identity.json. All code reuse requires actual applicable license notices; prefer existing Fleet/Git/Bun, no third-party copying."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "b7cd7552-becf-4003-a908-7e2583cef02b",
+                "started_at": "2026-11-12T04:51:30.481Z",
+                "status": "failed",
+                "turn_id": "turn-d62e6b8d-e672-4e1a-b744-424f0e404b1d",
+                "updated_at": "2026-11-12T07:14:55.327Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T07:14:56.198Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": false,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "d3bd4101d01f0bc504c80a5eb989a6477390c692497456d48fdd0cdf50fdb0e5"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 4,
+      "originalId": "bfc4fa6f-2cc7-423e-ad62-5bb70f4412f2",
+      "verifierTaskId": "d3739c10-b924-413e-a795-364a6499f64d",
+      "originalInputDigest": "3ebe9ab059932f1b45d63f0309e957d2b37f994363463db12cb5d276c76ba99f",
+      "scope": "Linux security/portability review",
+      "classifications": [
+        "report_only",
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "97829782a4109faf3ea757e7e90f3e74e5effbd8f964c2be02e21ae7446b0ac7",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Report retained; related reviewed code and Windows fixture correction covered locally, not a new Linux verdict.",
+      "testFiles": [
+        "test/clawhip-control.test.ts",
+        "test/placement-preflight.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Independent corrected-byte Linux review and test receipts for claimed Linux scope.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "c228f6b8-0108-42ab-af65-d2ac84a9ed40",
+        "sessionId": "f61772bc-6040-4425-a20c-768385885070",
+        "turnId": "turn-a57e1f53-1e71-4788-88a1-a651bdfc0183",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459212689,
+              "commandId": "c9e42318-63cb-4a7f-97a5-d273dbf99b61",
+              "content": {
+                "byteLength": 2834,
+                "text": "Review complete. Summary of what was done and found:\n\n**Actual Linux test results (this run, this host):**\n- Exact command: `PATH=/home/ubuntu/.local/bin:/usr/bin:/bin /home/ubuntu/.local/bin/bun test test/clawhip-control.test.ts test/placement-preflight.test.ts`\n- Result: **38 pass, 0 fail, 174 expect() calls, 2 files, 5.39s** on Linux arm64 with bun 1.3.1; tree clean before the run (only pre-existing untracked `.fleet-identity.json`).\n- **Separately from GJC E2E:** these are not live E2E — the clawhip-control suite injects the executor explicitly, and placement-preflight drives a CONTROLLED fixture labelled `CONTROLLED-not-real-GJC` over real child stdio/Git/SQLite. A green report proves prerequisites and bookkeeping only, not remote execution or paid-provider readiness. Nothing was refused by a runtime/provider this run; no paid provider was touched.\n\n**Blocking issues: none.** All four requested areas hold:\n1. **Exact thread binding** — snowflake-only policy thread re-verified against the persisted canonical policy on every open; `exact()` blocks extra keys and accessor properties; binding changes fail closed with \"execution mismatch\"/\"Stale command binding\" before any executor call.\n2. **Duplicate/unknown, no replay** — duplicate stage idempotent only on exact digest; second start key refused via `owners`; `run` executes only a digest-matching `pending` row; concurrent/restart/replay paths all observe `unknown_no_replay` with exactly one execution; `claimed`/`unknown` states downgrade everything else to observation only; callback error text never persisted.\n3. **Path/input integrity** — canonical absolute DB paths, `nlink===1` non-symlink checks on DB and WAL/SHM/journal siblings, exclusive `O_EXCL` init; input packages must be complete, repo/base-bound, and explicitly authorized; per-invocation `isolatedGitEnvironment` (global git config untouched); dangling workspace symlinks can't borrow parent writability; structured-clone snapshot freeze plus re-digest guards against mid-probe caller mutation.\n4. **Subprocess lifecycle** — one-shot bounded protocol with per-stream 1 MiB caps, timeout kill, and `child.kill()` in `finally`; failing or unbound (nonce/digest-mismatch) probe responses fail closed and never masquerade as green.\n\n**Self-fixture reproduction (non-test, this run):** uninitialized zero-byte control DB via the real CLI with the restricted PATH → exit 1, generic `Fleet control rejected`, empty stdout — the persisted-policy gate refuses a fresh DB without leaking details.\n\n**Non-blocking observations** (late-result rows staying `unknown` by design, stdin end() flush race, and the probe's narrower git isolation than `workspace.ts`'s internal `git()` — harmless for read-only `rev-parse`) are detailed with code paths in **REVIEW.md**, the only file written.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794459212731,
+              "status": "terminal_ok",
+              "terminalAt": 1794460391694,
+              "turnId": "c4605ec2-8cf0-4070-994c-aaeb3bd5e09f"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 639,
+                  "last_activity_at": "2026-11-12T05:12:55.379Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 76,
+                  "tool": "bash"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:13:13.765Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "f61772bc-6040-4425-a20c-768385885070",
+                "state": "completed",
+                "updated_at": "2026-11-12T05:13:13.765Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:13:13.035Z",
+                "created_at": "2026-11-12T04:53:32.267Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:f61772bc-6040-4425-a20c-768385885070:10:turn.acknowledged:turn:turn-a57e1f53-1e71-4788-88a1-a651bdfc0183:inc:8871f16f9d55a02e9ec85aa798188662d1e69cc4b0a590a4eadcc686ceb28cdc",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T04:53:32.781Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "c9e42318-63cb-4a7f-97a5-d273dbf99b61",
+                  "runtime_turn_id": "c4605ec2-8cf0-4070-994c-aaeb3bd5e09f",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Review complete. Summary of what was done and found:\n\n**Actual Linux test results (this run, this host):**\n- Exact command: `PATH=/home/ubuntu/.local/bin:/usr/bin:/bin /home/ubuntu/.local/bin/bun test test/clawhip-control.test.ts test/placement-preflight.test.ts`\n- Result: **38 pass, 0 fail, 174 expect() calls, 2 files, 5.39s** on Linux arm64 with bun 1.3.1; tree clean before the run (only pre-existing untracked `.fleet-identity.json`).\n- **Separately from GJC E2E:** these are not live E2E — the clawhip-control suite injects the executor explicitly, and placement-preflight drives a CONTROLLED fixture labelled `CONTROLLED-not-real-GJC` over real child stdio/Git/SQLite. A green report proves prerequisites and bookkeeping only, not remote execution or paid-provider readiness. Nothing was refused by a runtime/provider this run; no paid provider was touched.\n\n**Blocking issues: none.** All four requested areas hold:\n1. **Exact thread binding** — snowflake-only policy thread re-verified against the persisted canonical policy on every open; `exact()` blocks extra keys and accessor properties; binding changes fail closed with \"execution mismatch\"/\"Stale command binding\" before any executor call.\n2. **Duplicate/unknown, no replay** — duplicate stage idempotent only on exact digest; second start key refused via `owners`; `run` executes only a digest-matching `pending` row; concurrent/restart/replay paths all observe `unknown_no_replay` with exactly one execution; `claimed`/`unknown` states downgrade everything else to observation only; callback error text never persisted.\n3. **Path/input integrity** — canonical absolute DB paths, `nlink===1` non-symlink checks on DB and WAL/SHM/journal siblings, exclusive `O_EXCL` init; input packages must be complete, repo/base-bound, and explicitly authorized; per-invocation `isolatedGitEnvironment` (global git config untouched); dangling workspace symlinks can't borrow parent writability; structured-clone snapshot freeze plus re-digest guards against mid-probe caller mutation.\n4. **Subprocess lifecycle** — one-shot bounded protocol with per-stream 1 MiB caps, timeout kill, and `child.kill()` in `finally`; failing or unbound (nonce/digest-mismatch) probe responses fail closed and never masquerade as green.\n\n**Self-fixture reproduction (non-test, this run):** uninitialized zero-byte control DB via the real CLI with the restricted PATH → exit 1, generic `Fleet control rejected`, empty stdout — the persisted-policy gate refuses a fresh DB without leaking details.\n\n**Non-blocking observations** (late-result rows staying `unknown` by design, stdin end() flush race, and the probe's narrower git isolation than `workspace.ts`'s internal `git()` — harmless for read-only `rev-parse`) are detailed with code paths in **REVIEW.md**, the only file written.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_1e9a5abd597e1d799817f84474d7c7e4",
+                  "profile": "fleet-linux-proof",
+                  "repo": "fleet-integrate"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T04:53:32.267Z",
+                  "source": "mcp",
+                  "text": "READ ONLY independent Linux security/portability review of src/clawhip-control.ts and src/placement-preflight.ts. Work in this Fleet worktree, write only REVIEW.md. Run /home/ubuntu/.local/bin/bun test test/clawhip-control.test.ts test/placement-preflight.test.ts using explicit Bun path and PATH=/home/ubuntu/.local/bin:/usr/bin:/bin for children. Inspect exact thread binding, duplicate/unknown no replay, path/input integrity and subprocess lifecycle. Report blocking issues with code paths and reproduce safely in own fixture, no product edits/global config/install/auth/service changes/other agents. State actual Linux test results separately from GJC E2E. No paid provider changes. If runtime/provider refuses, stop with exact evidence."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "f61772bc-6040-4425-a20c-768385885070",
+                "started_at": "2026-11-12T04:53:32.267Z",
+                "status": "completed",
+                "turn_id": "turn-a57e1f53-1e71-4788-88a1-a651bdfc0183",
+                "updated_at": "2026-11-12T05:13:13.035Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:13:14.495Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "ffeae3b5e51f98db674c830f38e962fb5238a97940ddc9cff9a398eeced4747a"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 5,
+      "originalId": "bdba41cb-346b-4fc3-ba8b-0a4fd70752ff",
+      "verifierTaskId": "b1607228-90f8-4d1d-85a4-501ffe8a9ca5",
+      "originalInputDigest": "25f71bc51efb09e0bcdf5e1cac9d1966cfe7137b90852a625a24f54657dff379",
+      "scope": "Recovery/state correctness audit",
+      "classifications": [
+        "report_only",
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "4275ebd398e63433e653a188a13e97058b96fd710c82a7b355448509887e6a2c",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Reviewed recovery corrections retained; real Windows suite passes; audit prose itself is not original completion.",
+      "testFiles": [
+        "test/recovery-regressions.test.ts",
+        "test/rollback.test.ts",
+        "test/node-unregister.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Independent exact-candidate review and original execution settlement evidence; GROK snapshot remains historical.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "853e6e46-58cf-49f2-8dde-b05fbf577c88",
+        "sessionId": "ac2dcf8e-5226-4d9b-9bf4-9f33a0345872",
+        "turnId": "turn-b06ad6eb-c7fa-4d27-bfae-9a4a507bb529",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459333481,
+              "commandId": "9c5e0f31-35ba-4171-99e3-97aa6305051b",
+              "content": {
+                "byteLength": 1410,
+                "text": "Created **[REVIEW.md](REVIEW.md)** with exact source locations, reproduced outputs, and smallest fixes.\n\n**Verdict: blocked — five reproduced defects:**\n\n| Priority | Finding |\n|---|---|\n| P1 | Same-platform remote nodes without `workspaceTransport` silently use the hub filesystem. |\n| P1 | Missing runtime command ID bypasses a configured SDK result query, releases the attempt, and prevents further inspection. |\n| P2 | Unsettled `completed_unverified` tasks are labeled completed and folded into ended tasks. |\n| P1 | An interrupted, claimed **inspect** permanently blocks collection despite being read-only. |\n| P1 | Unknown collection state prevents adapter recovery even when Fleet already durably holds the verified result. |\n\nNo additional unregister defect or unknown-side-effect replay was demonstrated within the audited scope.\n\n**Verification using `/usr/local/bin/bun`:**\n- Combined focused suites: **127 passed, 9 failed**. Existing approval tests fail because `approvalContract` is rejected as an unexpected field.\n- Isolated recovery suites: **78 passed, 0 failed**.\n- Targeted operator recovery tests: **7 passed, 0 failed**.\n- Five additional controlled reproductions confirmed the findings.\n\nEvidence is from **this separate Linux x64 host only**—not real model or remote E2E. Only `REVIEW.md` was added; tracked product files and the pre-existing `.fleet-identity.json` were untouched.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794459333500,
+              "status": "terminal_ok",
+              "terminalAt": 1794459825473,
+              "turnId": "de32fa34-1f05-445b-8895-1087ca627f00"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 0,
+                  "last_activity_at": "2026-11-12T05:03:31.305Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 104,
+                  "tool": "todo_write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:03:55.328Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "ac2dcf8e-5226-4d9b-9bf4-9f33a0345872",
+                "state": "completed",
+                "updated_at": "2026-11-12T05:03:55.328Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:03:55.199Z",
+                "created_at": "2026-11-12T04:55:33.326Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:ac2dcf8e-5226-4d9b-9bf4-9f33a0345872:10:turn.acknowledged:turn:turn-b06ad6eb-c7fa-4d27-bfae-9a4a507bb529:inc:21b07906fcebe85f0b4ab60c25a42623910348544fc9894baf16386d889b2df1",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T04:55:33.517Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "9c5e0f31-35ba-4171-99e3-97aa6305051b",
+                  "runtime_turn_id": "de32fa34-1f05-445b-8895-1087ca627f00",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Created **[REVIEW.md](REVIEW.md)** with exact source locations, reproduced outputs, and smallest fixes.\n\n**Verdict: blocked — five reproduced defects:**\n\n| Priority | Finding |\n|---|---|\n| P1 | Same-platform remote nodes without `workspaceTransport` silently use the hub filesystem. |\n| P1 | Missing runtime command ID bypasses a configured SDK result query, releases the attempt, and prevents further inspection. |\n| P2 | Unsettled `completed_unverified` tasks are labeled completed and folded into ended tasks. |\n| P1 | An interrupted, claimed **inspect** permanently blocks collection despite being read-only. |\n| P1 | Unknown collection state prevents adapter recovery even when Fleet already durably holds the verified result. |\n\nNo additional unregister defect or unknown-side-effect replay was demonstrated within the audited scope.\n\n**Verification using `/usr/local/bin/bun`:**\n- Combined focused suites: **127 passed, 9 failed**. Existing approval tests fail because `approvalContract` is rejected as an unexpected field.\n- Isolated recovery suites: **78 passed, 0 failed**.\n- Targeted operator recovery tests: **7 passed, 0 failed**.\n- Five additional controlled reproductions confirmed the findings.\n\nEvidence is from **this separate Linux x64 host only**—not real model or remote E2E. Only `REVIEW.md` was added; tracked product files and the pre-existing `.fleet-identity.json` were untouched.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_d971cc2c8b8ae88d086f1b283f05937a",
+                  "profile": "fleet-linux-review",
+                  "repo": "fleet-integrate"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T04:55:33.326Z",
+                  "source": "mcp",
+                  "text": "Independent recovery/state correctness audit. Own only REVIEW.md in this Fleet worktree. Inspect Fleet inspect/result semantics, dashboard completed_unverified labeling, current Clawhip adapter claimed/unknown and node unregister. Find concrete bugs that can claim completion early, lose result collection, replay unknown side effects or silently use hub filesystem for a remote node. Run focused existing Bun tests with /usr/local/bin/bun. Return exact blocking findings/repro and smallest fixes, or clean scoped verdict. No product edits, config/auth/install/service changes, no other agents. This is actual separate Linux host; do not claim other hosts. Distinguish tests from real model/remote E2E."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "ac2dcf8e-5226-4d9b-9bf4-9f33a0345872",
+                "started_at": "2026-11-12T04:55:33.326Z",
+                "status": "completed",
+                "turn_id": "turn-b06ad6eb-c7fa-4d27-bfae-9a4a507bb529",
+                "updated_at": "2026-11-12T05:03:55.199Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:03:55.709Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "2d0e3112e586046f105e4d4227b17ebf5acde3bac2869da06ed47308500a2278"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 6,
+      "originalId": "a948f4c0-a749-4891-aed8-3be0b60f0841",
+      "verifierTaskId": "a5f8eb70-5e5a-40ca-a260-ead33fe56c94",
+      "originalInputDigest": "c00da5d40c7b5647a9ffb484ae5b38700d157b3e5b719ef2a6d052d7604db3f7",
+      "scope": "Fresh-headroom ranking",
+      "classifications": [
+        "missing_archive",
+        "current_input_mismatch"
+      ],
+      "suppliedArchiveSha256": "bb976eabdf855bfc9b2b8e82769b7f6801ce30e62a4687a623851647e2d88d36",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": null,
+      "candidateCoverage": "Partial archived ranking module is not in reviewed assembly and lacks its requested tests; no invented implementation or merge.",
+      "testFiles": [],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "unresolved_missing_candidate_or_report_only",
+      "remainingExactEvidence": "Recover complete exact src/headroom-ranking.ts, test/headroom-ranking.test.ts and RESULT.md; fix/review JSON serialization, eligibility output and CPU comparator against that candidate.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": true,
+        "attemptId": "e77a56d3-16e3-4aca-859f-9dd5c98feace",
+        "sessionId": "a1789416-eb44-4d80-9306-01576906e9c8",
+        "turnId": "turn-4caf997c-7f56-4110-b87a-30655acf2d36",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459538505,
+              "commandId": "c8878fbb-0824-4017-9fcf-3a30c7022117",
+              "error": {
+                "code": "agent_error",
+                "message": "Agent run failed after execution started."
+              },
+              "kind": "prompt",
+              "outcome": {
+                "category": "agent_runtime",
+                "code": "prompt_failed",
+                "kind": "failed",
+                "message": "Agent run failed after execution started.",
+                "phase": "post_start",
+                "provenance": "agent_failed"
+              },
+              "receiptState": "missing",
+              "startedAt": 1794459538569,
+              "status": "failed",
+              "terminalAt": 1794459722161,
+              "turnId": "b60834ca-5f05-4284-96dd-9429f1b3a7b1"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": true,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 614,
+                  "last_activity_at": "2026-11-12T05:00:02.033Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 4,
+                  "tool": "bash"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:02:10.314Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "a1789416-eb44-4d80-9306-01576906e9c8",
+                "state": "errored",
+                "updated_at": "2026-11-12T05:02:10.314Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:02:09.467Z",
+                "created_at": "2026-11-12T04:58:57.679Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:a1789416-eb44-4d80-9306-01576906e9c8:10:turn.acknowledged:turn:turn-4caf997c-7f56-4110-b87a-30655acf2d36:inc:8c2fc5b68fd7964a19a7e1af93b4926703e117f0b5c271418de3a6f529427d3c",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T04:58:58.659Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "c8878fbb-0824-4017-9fcf-3a30c7022117",
+                  "runtime_turn_id": "b60834ca-5f05-4284-96dd-9429f1b3a7b1",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": {
+                  "code": "unavailable",
+                  "message": "Coordinator service is unavailable."
+                },
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": null,
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_1e9a5abd597e1d799817f84474d7c7e4",
+                  "profile": "fleet-linux-proof",
+                  "repo": "fleet-integrate"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T04:58:57.679Z",
+                  "source": "mcp",
+                  "text": "Jerome requests use spare host capacity aggressively for necessary Fleet work. Work only isolated Fleet worktree, no other agents/install/deps/commit/push/global config/shared services or production writes. Implement fresh-headroom based placement ranking in ONLY NEW src/headroom-ranking.ts and test/headroom-ranking.test.ts plus RESULT.md. Read actual core/admission/store. Eligible nodes first, then CPU available, memory/disk headroom and unmeasured reservations; no fixed per-node slots, no global cap, no killing existing work. Avoid overcounting shared physical environments. Return composable deterministic API and tests of changing fresh measurements, stale/future/NaN fail closed, no preference overriding eligibility, race reservations. No unrelated source changes. Run real Bun tests using absolute path: HUB /home/ubuntu/.local/bin/bun; GROK /usr/local/bin/bun. Scope all findings honestly."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "a1789416-eb44-4d80-9306-01576906e9c8",
+                "started_at": "2026-11-12T04:58:57.679Z",
+                "status": "failed",
+                "turn_id": "turn-4caf997c-7f56-4110-b87a-30655acf2d36",
+                "updated_at": "2026-11-12T05:02:09.467Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:36:05.660Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": false,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "80248674cee2c82979f846a145af25c94f6d4dba108c177e27beb12051c6c883"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 7,
+      "originalId": "20d489fd-e374-4575-8660-e4f2d2487397",
+      "verifierTaskId": "3540bddb-dff0-4efe-85f0-874540266272",
+      "originalInputDigest": "66b7cdb2aa6637251e468afe6e98a51a3954e3d00f3c14412f52bdc93659f371",
+      "scope": "Dashboard completion labels",
+      "classifications": [
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "cabff74c220bcd3c6f5340dcf3368b443caa0da182ea14c4496070a74aad903d",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Reviewed labels retained; new SQLite-backed rendered test verifies explicit verifier exclusion while original unknown/unverified state persists.",
+      "testFiles": [
+        "test/dashboard-completion-labels.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Independent exact-candidate dashboard review; separate deployment approval remains required.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "e23ac2ec-8a4e-4b7f-bae2-c9b97086dff7",
+        "sessionId": "86b4ca07-580f-4213-ad04-377e244800cb",
+        "turnId": "turn-52d63cf0-6613-4b5e-b62e-8bb5bbc5d7c9",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459538730,
+              "commandId": "0e6ea26e-6f19-41fb-949c-2b042f5c546f",
+              "content": {
+                "byteLength": 1156,
+                "text": "Implemented in the existing isolated Fleet worktree, changing only:\n- `src/dashboard-page.ts`\n- New `test/dashboard-completion-labels.test.ts`\n- `RESULT.md`\n\n**Labels now distinguish:**\n- `completed_unverified`: execution ended, awaiting supervisor verification.\n- `succeeded`: verified completion—not deployment.\n- `blocked_unknown`: unknown state, not confirmed failure; warning/waiting styling replaces failure styling.\n\nUpdated related totals, details, and held-assignment wording. Existing bright-contrast CSS is unchanged.\n\n**Verification**\n```sh\n/usr/local/bin/bun test test/dashboard-completion-labels.test.ts test/dashboard-contrast.test.ts test/dashboard.test.ts\n```\n**18 passed, 0 failed; 316 assertions.** `git diff --check` passed.\n\nNew tests execute the emitted dashboard script and inspect rendered HTML/state transitions—not source-file regexes. This is not a browser visual audit or live Fleet validation. The HUB Bun path was unavailable; no claim of testing both hosts.\n\nNo agents, installs, dependency changes, commits, pushes, shared-service changes, production writes, or deployment. Existing `.fleet-identity.json` was untouched.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794459538750,
+              "status": "terminal_ok",
+              "terminalAt": 1794459865812,
+              "turnId": "e7065597-8335-4b84-a18f-68d5e433f989"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 0,
+                  "last_activity_at": "2026-11-12T05:04:15.113Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 62,
+                  "tool": "todo_write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:04:39.077Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "86b4ca07-580f-4213-ad04-377e244800cb",
+                "state": "completed",
+                "updated_at": "2026-11-12T05:04:39.077Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:04:38.947Z",
+                "created_at": "2026-11-12T04:58:58.560Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:86b4ca07-580f-4213-ad04-377e244800cb:10:turn.acknowledged:turn:turn-52d63cf0-6613-4b5e-b62e-8bb5bbc5d7c9:inc:09423e127e6709fbcd34e4c6e99e49600feeb684a8610974831c224e9e8022a2",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T04:58:58.771Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "0e6ea26e-6f19-41fb-949c-2b042f5c546f",
+                  "runtime_turn_id": "e7065597-8335-4b84-a18f-68d5e433f989",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Implemented in the existing isolated Fleet worktree, changing only:\n- `src/dashboard-page.ts`\n- New `test/dashboard-completion-labels.test.ts`\n- `RESULT.md`\n\n**Labels now distinguish:**\n- `completed_unverified`: execution ended, awaiting supervisor verification.\n- `succeeded`: verified completion—not deployment.\n- `blocked_unknown`: unknown state, not confirmed failure; warning/waiting styling replaces failure styling.\n\nUpdated related totals, details, and held-assignment wording. Existing bright-contrast CSS is unchanged.\n\n**Verification**\n```sh\n/usr/local/bin/bun test test/dashboard-completion-labels.test.ts test/dashboard-contrast.test.ts test/dashboard.test.ts\n```\n**18 passed, 0 failed; 316 assertions.** `git diff --check` passed.\n\nNew tests execute the emitted dashboard script and inspect rendered HTML/state transitions—not source-file regexes. This is not a browser visual audit or live Fleet validation. The HUB Bun path was unavailable; no claim of testing both hosts.\n\nNo agents, installs, dependency changes, commits, pushes, shared-service changes, production writes, or deployment. Existing `.fleet-identity.json` was untouched.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_d971cc2c8b8ae88d086f1b283f05937a",
+                  "profile": "fleet-linux-review",
+                  "repo": "fleet-integrate"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T04:58:58.560Z",
+                  "source": "mcp",
+                  "text": "Jerome requests use spare host capacity aggressively for necessary Fleet work. Work only isolated Fleet worktree, no other agents/install/deps/commit/push/global config/shared services or production writes. Implement accurate dashboard completion labels in ONLY src/dashboard-page.ts and NEW test/dashboard-completion-labels.test.ts plus RESULT.md. completed_unverified must clearly mean execution ended awaiting supervisor verification, succeeded means verified not deployed, blocked_unknown unknown not failed; preserve existing bright contrast changes. Test actual render output/state behavior, not source file regex. No other lane files. No deployment. Run real Bun tests using absolute path: HUB /home/ubuntu/.local/bin/bun; GROK /usr/local/bin/bun. Scope all findings honestly."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "86b4ca07-580f-4213-ad04-377e244800cb",
+                "started_at": "2026-11-12T04:58:58.560Z",
+                "status": "completed",
+                "turn_id": "turn-52d63cf0-6613-4b5e-b62e-8bb5bbc5d7c9",
+                "updated_at": "2026-11-12T05:04:38.947Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:04:39.475Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "e52d22305cfa525da1c7de759cd8495a25d3f2a2318bfcc578f4799abe81c608"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 8,
+      "originalId": "c7d2954f-226e-45d5-b7f6-8fe5a6cf4137",
+      "verifierTaskId": "72347888-973f-4ea7-beee-27a02aa2f4ba",
+      "originalInputDigest": "837e4b54c65ae183d57a688eed97814d64ca5b0a8443fa0da03d7c7778d786ab",
+      "scope": "Node diagnostics implementation",
+      "classifications": [
+        "missing_archive"
+      ],
+      "suppliedArchiveSha256": "e75a9fe83c24f690f41f1e5fbebfb527c0f69fb37c7b58cf85ffb083a9ac38ef",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": null,
+      "candidateCoverage": "src/node-diagnostics.ts and test/node-diagnostics.test.ts absent; baseline build cannot verify them.",
+      "testFiles": [],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "unresolved_missing_candidate_or_report_only",
+      "remainingExactEvidence": "Recover exact diagnostics implementation/test/RESULT.md from original HUB workspace and rerun declared diagnostics behavior.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": true,
+        "attemptId": "60b2751f-64c4-44c5-b00b-e9b5a3984bfa",
+        "sessionId": "eb922bbb-225a-4acb-b609-d2054497f624",
+        "turnId": "turn-c189150b-3fcc-45bf-9a57-97fba856146a",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459539335,
+              "commandId": "10f5dd39-dd70-49da-8489-1248a50e9ce7",
+              "error": {
+                "code": "agent_error",
+                "message": "Agent run failed after execution started."
+              },
+              "kind": "prompt",
+              "outcome": {
+                "category": "agent_runtime",
+                "code": "prompt_failed",
+                "kind": "failed",
+                "message": "Agent run failed after execution started.",
+                "phase": "post_start",
+                "provenance": "agent_failed"
+              },
+              "receiptState": "missing",
+              "startedAt": 1794459539377,
+              "status": "failed",
+              "terminalAt": 1794460146812,
+              "turnId": "f8a89f5a-52f1-4bbe-ad5a-8ae1e3f3257e"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 745,
+                  "last_activity_at": "2026-11-12T05:07:06.654Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 26,
+                  "tool": "bash"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:09:19.536Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "eb922bbb-225a-4acb-b609-d2054497f624",
+                "state": "errored",
+                "updated_at": "2026-11-12T05:09:19.536Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:09:07.731Z",
+                "created_at": "2026-11-12T04:58:57.945Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:eb922bbb-225a-4acb-b609-d2054497f624:11:turn.acknowledged:turn:turn-c189150b-3fcc-45bf-9a57-97fba856146a:inc:dee50b0f79d13618087fe323ecf843782ab6881c60250f02cf717e3ec1f0c579",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T04:58:59.702Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "10f5dd39-dd70-49da-8489-1248a50e9ce7",
+                  "runtime_turn_id": "f8a89f5a-52f1-4bbe-ad5a-8ae1e3f3257e",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": {
+                  "code": "unavailable",
+                  "message": "Coordinator service is unavailable."
+                },
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": null,
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_1e9a5abd597e1d799817f84474d7c7e4",
+                  "profile": "fleet-linux-proof",
+                  "repo": "fleet-integrate"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T04:58:57.945Z",
+                  "source": "mcp",
+                  "text": "Jerome requests use spare host capacity aggressively for necessary Fleet work. Work only isolated Fleet worktree, no other agents/install/deps/commit/push/global config/shared services or production writes. Implement dependency-free read-only node execution diagnostics ONLY NEW src/node-diagnostics.ts test/node-diagnostics.test.ts RESULT.md. Separate SSH reachability, executable path/version, workspace helper, Coordinator catalog, broker session query, model declaration vs proven execution; no automatic restart/lock deletion/trust/auth or installs. Inspect public contracts existing code. Safe bounded child commands via args no secret echo. Actual fixture subprocess tests and structured remediation suggestions. Include ILULI uncertain_after_send and MUSE missing configured gjc path cases without pretending fixed. Run real Bun tests using absolute path: HUB /home/ubuntu/.local/bin/bun; GROK /usr/local/bin/bun. Scope all findings honestly."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "eb922bbb-225a-4acb-b609-d2054497f624",
+                "started_at": "2026-11-12T04:58:57.945Z",
+                "status": "failed",
+                "turn_id": "turn-c189150b-3fcc-45bf-9a57-97fba856146a",
+                "updated_at": "2026-11-12T05:09:07.731Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:35:54.410Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": false,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "660d5e072553bffcaa4afd89697a0496fe8e366e1312c5a0efa0411504df555c"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 9,
+      "originalId": "8e9af74b-5782-4d94-a81b-47380cf8ee50",
+      "verifierTaskId": "a8d46f51-267e-4a56-9ca2-fb50dda0e899",
+      "originalInputDigest": "579a1dcff4cd10715d293d775c6f6d9cb5c7b9263defb14bae0d1337f3e97abb",
+      "scope": "Unregister independent review",
+      "classifications": [
+        "report_only",
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "f8043de73efdee29a7e41a94c975b354f479243cd994fce96f53f446a35e8565",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Real SQLite and spawned CLI tests pass after drive fixture and fileURLToPath correction.",
+      "testFiles": [
+        "test/node-unregister.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Independent exact-candidate review; original historical missing terminal receipt remains missing.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": true,
+        "attemptId": "e07dca55-95b9-4bb2-adb4-b439415f0c96",
+        "sessionId": "18e78019-7cea-48e5-b662-f3970a5863df",
+        "turnId": "turn-78b423d1-6fb0-44c0-94c4-86756cbb517a",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459830529,
+              "commandId": "ba19a680-6f08-4fb2-9843-127f0154962b",
+              "error": {
+                "code": "agent_error",
+                "message": "Agent run failed after execution started."
+              },
+              "kind": "prompt",
+              "outcome": {
+                "category": "agent_runtime",
+                "code": "prompt_failed",
+                "kind": "failed",
+                "message": "Agent run failed after execution started.",
+                "phase": "post_start",
+                "provenance": "agent_failed"
+              },
+              "receiptState": "missing",
+              "startedAt": 1794459830571,
+              "status": "failed",
+              "terminalAt": 1794460094778,
+              "turnId": "66162196-c2df-4e46-9785-2b00e45c3315"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 5,
+                  "last_activity_at": "2026-11-12T05:06:14.629Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 8,
+                  "tool": "read"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:08:27.556Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "18e78019-7cea-48e5-b662-f3970a5863df",
+                "state": "errored",
+                "updated_at": "2026-11-12T05:08:27.556Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:08:26.166Z",
+                "created_at": "2026-11-12T05:03:49.508Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:18e78019-7cea-48e5-b662-f3970a5863df:10:turn.acknowledged:turn:turn-78b423d1-6fb0-44c0-94c4-86756cbb517a:inc:feeac66d691edb16918c5979010c81424dd9a52e868075007391115d9421a0e2",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T05:03:50.672Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "ba19a680-6f08-4fb2-9843-127f0154962b",
+                  "runtime_turn_id": "66162196-c2df-4e46-9785-2b00e45c3315",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": {
+                  "code": "unavailable",
+                  "message": "Coordinator service is unavailable."
+                },
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": null,
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_1e9a5abd597e1d799817f84474d7c7e4",
+                  "profile": "fleet-linux-proof",
+                  "repo": "fleet-integrate"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T05:03:49.508Z",
+                  "source": "mcp",
+                  "text": "Independent READ ONLY code review of another Fleet worker candidate in current worktree. Own only REVIEW.md. src/store.ts unregisterNode and src/cli.ts node unregister, test/node-unregister.test.ts. Check disabled/live-state guards, preserved task snapshots/operations/receipts, transaction failure, idempotent repeated unregister, legacy remove compatibility. Run actual focused tests. Return BLOCKING findings with exact paths/lines, reproduction and minimum fix, or scoped CLEAN. No implementation or test weakening. Confirm immutable source commit in report; clean verdict is not production activation or live E2E. No other agents/install/global config/services/auth/commit/push. Use Bun absolute path HUB /home/ubuntu/.local/bin/bun GROK /usr/local/bin/bun, children PATH appropriately."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "18e78019-7cea-48e5-b662-f3970a5863df",
+                "started_at": "2026-11-12T05:03:49.508Z",
+                "status": "failed",
+                "turn_id": "turn-78b423d1-6fb0-44c0-94c4-86756cbb517a",
+                "updated_at": "2026-11-12T05:08:26.166Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:36:08.703Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": false,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "41eef990622b9f656f6e8b87f192576e3368e149d008ee5323b85ae06389e490"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 10,
+      "originalId": "b72776ea-99b3-46fe-b03a-d97636416608",
+      "verifierTaskId": "58b360ab-022b-4485-ada7-4e7a2df6ef14",
+      "originalInputDigest": "8675abed702acff7644c5fd94a3d24aa6666bae7315d7adbbc8d4580bee47724",
+      "scope": "Source-transfer independent review",
+      "classifications": [
+        "report_only",
+        "missing_archive"
+      ],
+      "suppliedArchiveSha256": "0d83e035e285744eda23e313c7a360ea3073d4428ca0f5bea8d692446e136a0f",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": null,
+      "candidateCoverage": "Review report preserved; separate source-transfer implementation remains excluded from reviewed candidate.",
+      "testFiles": [],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "unresolved_missing_candidate_or_report_only",
+      "remainingExactEvidence": "Recover worker exact source-transfer.ts/test/RESULT.md and reproduce review findings against those hashes.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "f8828569-0002-4903-b759-30124b372cae",
+        "sessionId": "587f96a4-e968-409a-b728-1d337552951f",
+        "turnId": "turn-12950d40-73bb-47a3-90d6-d9262d80d508",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459901596,
+              "commandId": "501b76ab-bedf-47bb-96ab-288431c0153c",
+              "content": {
+                "byteLength": 1087,
+                "text": "Wrote **`REVIEW.md`** in the current Fleet worktree. The original worker source was not changed.\n\n**Verdict: BLOCKED**\n- **P1:** Git transfer operations have no deadline; transport termination does not guarantee descendant termination or staging cleanup. Exact source references are in the review.\n- **P2:** The 32 MiB bundle cap is checked only after full ancestry fetch, bundle creation, allocation, and base64 encoding—so it does not bound staging resources.\n\n**Checks actually run with `/opt/homebrew/bin/bun`:**\n- Source-transfer test: **1 pass, 0 fail**.\n- Related tests: **26 pass, 11 skip, 0 fail**.\n- Independent fixtures: truncated pack with recomputed digest refused; eight traversal cases refused; standalone subprocess delivery succeeded.\n- Confirmed bundles disclose deleted historical content outside the authorized package’s object array, consistent with RESULT’s separate history-disclosure prerequisite.\n\nFunctional base/digest/package binding was **scoped CLEAN**. Live SSH, Windows execution, and timeout/descendant cleanup remain unproven—not passing checks.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794459901612,
+              "status": "terminal_ok",
+              "terminalAt": 1794460013330,
+              "turnId": "7a95a771-70a6-4b18-b533-5fa3b42493a7"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 10,
+                  "last_activity_at": "2026-11-12T05:06:47.463Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 28,
+                  "tool": "write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:06:55.810Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "587f96a4-e968-409a-b728-1d337552951f",
+                "state": "completed",
+                "updated_at": "2026-11-12T05:06:55.810Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:06:55.664Z",
+                "created_at": "2026-11-12T05:05:01.322Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:587f96a4-e968-409a-b728-1d337552951f:10:turn.acknowledged:turn:turn-12950d40-73bb-47a3-90d6-d9262d80d508:inc:11eaebacf7591e177ee6ca5e8756d7672fa828ecb5cfc97195edac6e132882aa",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T05:05:01.627Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "501b76ab-bedf-47bb-96ab-288431c0153c",
+                  "runtime_turn_id": "7a95a771-70a6-4b18-b533-5fa3b42493a7",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Wrote **`REVIEW.md`** in the current Fleet worktree. The original worker source was not changed.\n\n**Verdict: BLOCKED**\n- **P1:** Git transfer operations have no deadline; transport termination does not guarantee descendant termination or staging cleanup. Exact source references are in the review.\n- **P2:** The 32 MiB bundle cap is checked only after full ancestry fetch, bundle creation, allocation, and base64 encoding—so it does not bound staging resources.\n\n**Checks actually run with `/opt/homebrew/bin/bun`:**\n- Source-transfer test: **1 pass, 0 fail**.\n- Related tests: **26 pass, 11 skip, 0 fail**.\n- Independent fixtures: truncated pack with recomputed digest refused; eight traversal cases refused; standalone subprocess delivery succeeded.\n- Confirmed bundles disclose deleted historical content outside the authorized package’s object array, consistent with RESULT’s separate history-disclosure prerequisite.\n\nFunctional base/digest/package binding was **scoped CLEAN**. Live SSH, Windows execution, and timeout/descendant cleanup remain unproven—not passing checks.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T05:05:01.322Z",
+                  "source": "mcp",
+                  "text": "Independent READ ONLY review of completed source-transfer worker at /Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/fceb2d92-7be5-49f4-ac19-21ede200cc96-753bd810-22ff-44e5-9647-b349e0d1266a. Read its source-transfer.ts, test and RESULT. Do NOT change that original. Write only REVIEW.md in your current Fleet worktree. Verify bundle base/digest/authorized input binding, corrupt bundle tests, traversal and timeout/leaks, SSH transport and Windows portability. Execute tests with /opt/homebrew/bin/bun, independent scratch fixtures if necessary. Return blocking findings with exact lines or scoped CLEAN. No source modifications. No new dependencies, agents, install, auth/trust change, service restart, commit/push. Keep other workers intact. Report actual checks not promises."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "587f96a4-e968-409a-b728-1d337552951f",
+                "started_at": "2026-11-12T05:05:01.322Z",
+                "status": "completed",
+                "turn_id": "turn-12950d40-73bb-47a3-90d6-d9262d80d508",
+                "updated_at": "2026-11-12T05:06:55.664Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:06:56.443Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "3120c528df1932e956f7dce01a04051787cce3aab368fa210161ed02075662ae"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 11,
+      "originalId": "14c56d1e-ad19-4fa8-b405-f4ed643cca8b",
+      "verifierTaskId": "805fd998-7276-4b4a-b133-1af2f1728900",
+      "originalInputDigest": "8eadb4b491c2ea4408addf10d70d8393b7174a68d3693dc659b11c557bf1304c",
+      "scope": "Explicit node onboarding",
+      "classifications": [
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "d15ac3fb79adaf6fdd880349f2d2be582618cdf8a181d447ed4fca8ae5e2b7b7",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Reviewed onboarding included; POSIX node generator now uses target POSIX separators even when tested on Windows.",
+      "testFiles": [
+        "test/onboarding.test.ts",
+        "test/discovery.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Real authorized target probes, Windows canonical-path evidence, authenticated broker/model readiness receipts; no activation performed.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "c2cf3869-ff02-4d4d-a2af-6d5650fbac81",
+        "sessionId": "773a8609-f2b0-416f-95bc-b6b799c81701",
+        "turnId": "turn-bce3edb2-2b5c-49d3-af5b-819c8e442316",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794459926906,
+              "commandId": "af4dfa48-529f-4963-896e-b10b2444adeb",
+              "content": {
+                "byteLength": 1101,
+                "text": "Implemented only the three owned files:\n- `src/onboarding.ts`\n- `test/onboarding.test.ts`\n- `RESULT.md`\n\nProvides standalone **validate → discover → preview → explicit enroll** stages, actionable diagnostics, physical-host/shared-capacity confirmation, and atomic SQLite insertion without overwriting existing nodes. Default preview is read-only; enrollment always creates **disabled, unready inventory**, not activation. Coordinator catalog, broker authority, and model execution remain separate proof boundaries.\n\n`RESULT.md` contains integration commands, registration fields, safety boundaries, and verification details.\n\n**Verification with `/opt/homebrew/bin/bun`:**\n- Focused onboarding tests: **4 pass, 0 fail**, 15 assertions.\n- Existing build: **passed**.\n- Standalone onboarding build: **passed**.\n- Full suite: **321 pass, 11 skip, 10 fail**. Failures are in SDK UI cleanup and operator UI/task-input validation outside the owned files; no green-suite or baseline attribution claimed.\n\nNo dependencies, CLI edits, production enrollment, service mutations, agents, commits, or pushes.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794459926920,
+              "status": "terminal_ok",
+              "terminalAt": 1794460103927,
+              "turnId": "31def706-22b2-4feb-a474-d72540b718d1"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 4,
+                  "last_activity_at": "2026-11-12T05:08:18.940Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 46,
+                  "tool": "write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:08:29.427Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "773a8609-f2b0-416f-95bc-b6b799c81701",
+                "state": "completed",
+                "updated_at": "2026-11-12T05:08:29.427Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:08:29.280Z",
+                "created_at": "2026-11-12T05:05:26.657Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:773a8609-f2b0-416f-95bc-b6b799c81701:10:turn.acknowledged:turn:turn-bce3edb2-2b5c-49d3-af5b-819c8e442316:inc:0270ac06a6410dbf736ad938fd3b4fe48f9c405f9a055b820ed0e076c9960b74",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T05:05:26.932Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "af4dfa48-529f-4963-896e-b10b2444adeb",
+                  "runtime_turn_id": "31def706-22b2-4feb-a474-d72540b718d1",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Implemented only the three owned files:\n- `src/onboarding.ts`\n- `test/onboarding.test.ts`\n- `RESULT.md`\n\nProvides standalone **validate → discover → preview → explicit enroll** stages, actionable diagnostics, physical-host/shared-capacity confirmation, and atomic SQLite insertion without overwriting existing nodes. Default preview is read-only; enrollment always creates **disabled, unready inventory**, not activation. Coordinator catalog, broker authority, and model execution remain separate proof boundaries.\n\n`RESULT.md` contains integration commands, registration fields, safety boundaries, and verification details.\n\n**Verification with `/opt/homebrew/bin/bun`:**\n- Focused onboarding tests: **4 pass, 0 fail**, 15 assertions.\n- Existing build: **passed**.\n- Standalone onboarding build: **passed**.\n- Full suite: **321 pass, 11 skip, 10 fail**. Failures are in SDK UI cleanup and operator UI/task-input validation outside the owned files; no green-suite or baseline attribution claimed.\n\nNo dependencies, CLI edits, production enrollment, service mutations, agents, commits, or pushes.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T05:05:26.657Z",
+                  "source": "mcp",
+                  "text": "Implement explicit zero-new-dependency node registration onboarding. Own NEW src/onboarding.ts test/onboarding.test.ts and RESULT.md only in current Fleet worktree. Reuse existing NodeConfig/store/diagnostics contracts, preserve existing nodes. Provide usable staged discover/validate/preview/enroll flow: known authenticated transport and explicit physical host ID; executable/Bun/Git paths; source/base/workspace helper; Coordinator catalog vs broker vs model proof separately. Missing fields produce exact actionable diagnostics, never report executable-ready just from reachable. No guessing username, accepting host keys, copying secrets, autoinstall/restart or overriding existing node. Duplicate physical host warning/confirmation including VM-vs-host shared capacity; thread labels not nodes. Default dry-run; enrollment explicit and atomic, test with actual temporary SQLite and controlled subprocess. Configured settings not activation. Expose standalone module entrypoint without editing cli.ts owned by another lane; output integration instructions. No global config/production DB/service mutations, no other agents/commit/push/install. Run /opt/homebrew/bin/bun tests/build; report exact results."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "773a8609-f2b0-416f-95bc-b6b799c81701",
+                "started_at": "2026-11-12T05:05:26.657Z",
+                "status": "completed",
+                "turn_id": "turn-bce3edb2-2b5c-49d3-af5b-819c8e442316",
+                "updated_at": "2026-11-12T05:08:29.280Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:08:29.900Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "b42e50baf223719b83971267626b61f6dd3af2632eabfe8a7e306f78742856dc"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 12,
+      "originalId": "9cf90f03-64c8-4eb8-b6ea-339680f71621",
+      "verifierTaskId": "5acabe37-2088-471e-bc6b-f6c96b0f07d8",
+      "originalInputDigest": "5fc3fdd070f8d8782f49973bfad7fb716f17f8ff1ca0b50f35aec6a7eca32058",
+      "scope": "Historical consolidation",
+      "classifications": [
+        "current_input_mismatch",
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "a8549d52bc149a7b2c14313fa68886ae15d290f6fd99317ff97d13b048c88079",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Corrected reviewed assembly supersedes related consolidation code only; historical snapshot differs.",
+      "testFiles": [
+        "test/recovery-regressions.test.ts",
+        "test/result-upgrade.test.ts",
+        "test/placement-preflight.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Independent review bound to new candidate digest; exact omitted-feature candidates and original terminal receipt, not inherited CLEAN prose.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": true,
+        "attemptId": "c5eb6fe9-c9bb-4e7f-ad0d-225f4d931938",
+        "sessionId": "85f0280a-5438-4f50-8bbd-2877113d3e0c",
+        "turnId": "turn-cd4f9a42-9bd9-493d-9b7f-2a2abccb0fa3",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794460291965,
+              "commandId": "50a9b799-573b-461a-b562-420378fca8ce",
+              "kind": "prompt",
+              "receiptState": "absent",
+              "startedAt": 1794460291979,
+              "status": "in_flight",
+              "turnId": "a67754b5-6dee-43e9-9f8d-c19fb4e59481"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": true,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 0,
+                  "last_activity_at": "2026-11-12T05:42:10.344Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 324,
+                  "tool": "todo_write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:49:20.753Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "85f0280a-5438-4f50-8bbd-2877113d3e0c",
+                "state": "completed",
+                "updated_at": "2026-11-12T05:49:20.753Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:49:20.607Z",
+                "created_at": "2026-11-12T05:11:31.693Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:85f0280a-5438-4f50-8bbd-2877113d3e0c:10:turn.acknowledged:turn:turn-cd4f9a42-9bd9-493d-9b7f-2a2abccb0fa3:inc:b26a7242ce49a75f6ea2fee9aa09a2ac729c7de80be48ca3dd60d314e349ff72",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T05:11:31.990Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "50a9b799-573b-461a-b562-420378fca8ce",
+                  "runtime_turn_id": "a67754b5-6dee-43e9-9f8d-c19fb4e59481",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Fixed the cached-`not_run` dead end in the same consolidation.\n\n### Verification upgrade\n`Fleet.result(id, explicitArgv)` now:\n- Claims one durable **`result-test`**, bound to the original artifact, attempt, workspace, session/turn and argv.\n- Verifies artifact bytes match the immutable collection before and after execution.\n- Retains a separate command receipt; **never overwrites the collected manifest**.\n- Reuses completed receipts without rerunning.\n- Refuses unknown prior tests, conflicting argv and replay after interrupted execution.\n- Checks workspace routing before claiming, so a missing local-identity flag cannot consume the once-only claim.\n\nThe five previous blocker fixes remain intact, including interrupted-inspect recovery and adapter recovery without replay.\n\n### Verification\n- Initial upgrade reproduction: **7 failed**.\n- Final focused suite: **85 passed, 0 failed**.\n- `/opt/homebrew/bin/bun test test`: **369 passed, 11 skipped, 0 failed**, 3,527 assertions.\n- `/opt/homebrew/bin/bun run build`: **passed**.\n- `git diff --check`: **passed**.\n\nAdded `test/result-upgrade.test.ts`; updated affected operator/adapter regressions, README and `RESULT.md`.\n\n**Evidence boundary:** report verification is an artifact command receipt—not review **CLEAN**, model-success proof or deployment approval. The four named real tasks were not rerun or relabeled; no production database was modified. Source-transfer remains excluded.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T05:11:31.693Z",
+                  "source": "mcp",
+                  "text": "Consolidate existing Fleet candidates; no new unrelated work. Current source includes candidate integration, UI repair, onboarding, labels and report-*.md from independent reviewers. Own src/fleet.ts,src/clawhip-control.ts,src/dashboard.ts,src/dashboard-page.ts,test/operator.test.ts and NEW focused regression tests plus RESULT.md. Read report-bdba41cb-346b-4fc3-ba8b-0a4fd70752ff.md ALL five reproduced blockers: explicit workspace host identity not same-OS fallback, configured SDK missing command ID must retain held, provisional completed metadata must not be folded as ended, interrupted inspect claim cannot permanently block collect, remaining R5. Reproduce then fix fully preserving approval/unknown/no replay. Reconcile new CLI preflight with directly affected tests (two CLI failures) without weakening contracts. Run explicit /opt/homebrew/bin/bun test test and build until genuinely green or precise blocker. Do not integrate source-transfer (review blocked resource bounds); no unsafe stubs. Work ONLY current worktree, no production DB/source/service edits, no installs/deps/other agents/push. Review metadata available report files. Return exact diffs/tests and blockers; this is candidate not deployment."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "85f0280a-5438-4f50-8bbd-2877113d3e0c",
+                "started_at": "2026-11-12T05:11:31.693Z",
+                "status": "completed",
+                "turn_id": "turn-cd4f9a42-9bd9-493d-9b7f-2a2abccb0fa3",
+                "updated_at": "2026-11-12T05:49:20.607Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T06:03:58.528Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": false,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "active",
+        "terminal": false,
+        "evidenceDigest": "bf5182546d951388a7dab3aa0d73481fe00dd1c91761f9e69e1a79ede519785c"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 13,
+      "originalId": "c710e792-fc34-4289-8155-23cd11f7e82c",
+      "verifierTaskId": "6c281614-8aac-4477-97d6-1b3cfc5b6daa",
+      "originalInputDigest": "557622d2997bedf3081f142c1e0969f1b3e87a5e17f98e65435d90c6fcee2375",
+      "scope": "Rejected source-transfer correction",
+      "classifications": [
+        "missing_archive",
+        "current_input_mismatch"
+      ],
+      "suppliedArchiveSha256": "db7ca0df34233714b18d6262db988ce60d40fce0f3c961a766f24d6f6cb7b16d",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": null,
+      "candidateCoverage": "Supplied snapshot lacks src/source-transfer.ts and its test; reviewed assembly explicitly excludes this implementation.",
+      "testFiles": [],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "unresolved_missing_candidate_or_report_only",
+      "remainingExactEvidence": "Recover immutable source-transfer correction archive identified in original lane receipt, including exact hash, tests and RESULT.md; seven historical failures stay unresolved.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "63ef723c-e652-4415-af7b-1b34d753ca58",
+        "sessionId": "962d839b-6eb7-48d7-9add-cfa9fa475aef",
+        "turnId": "turn-fdaa460e-1c97-4cd1-ac31-b545211c2b2d",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794460455842,
+              "commandId": "89524146-ffa4-44b7-9f91-be7cd35070d7",
+              "content": {
+                "byteLength": 1852,
+                "text": "Repaired and frozen for independent re-review in isolated worktree:\n\n`/Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/source-transfer-bounds`\n\nOnly the four authorized files changed. Original candidate untouched; no agents, dependencies, commits, pushes, or deployments.\n\n### Fixes\n- Removed whole-history bundles and pack ingestion. Transfers now carry only the verified, authorized current-tree object package.\n- Enforced wire/content limits before serialization, cloning, or decoding.\n- Added a 30-second local subprocess deadline, process-group termination, pipe destruction, and direct-child reaping.\n- Tested silent children, descendants holding pipes, timeout cleanup, corruption, wrong digest/base, deleted-history refusal, and target/index preservation.\n\n### Verification\n- Focused tests: **3 passed, 0 failed, 34 expectations**.\n- Build: **passed**, including source-transfer entry.\n- Full suite: **337 passed, 11 skipped, 7 failed**. All failures were in unchanged `test/operator.test.ts`; details are in `RESULT.md`. **Overall acceptance remains blocked.**\n\n### Explicit remaining limits\n- Each receive requires a **new, single-use workspace root**; shared/existing roots are refused.\n- Remote delivery and Windows are explicitly unsupported. Darwin tested; Linux unverified.\n- Cleanup covers descendants remaining in the process group, not malicious group escape. No hard RSS/filesystem quota or remote exactly-once guarantee.\n\n### Immutable candidate\nFour-file archive, verified byte-for-byte against the worktree, read-only with macOS immutable flag set:\n\n```text\n/private/var/folders/0j/w_3jm7ps6gq49phk4fzdk25r0000gn/T/source-transfer-rereview-4047iu4y/candidate-99719d8c3febc89440ffa47f114616f5a11f19a9eed73ba3999e0bcf9e74cb66.tar\n```\n\nSHA256:\n```text\n99719d8c3febc89440ffa47f114616f5a11f19a9eed73ba3999e0bcf9e74cb66\n```",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794460455860,
+              "status": "terminal_ok",
+              "terminalAt": 1794460942955,
+              "turnId": "6411c1a0-9cde-417e-a7ea-6fd023395ef8"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 0,
+                  "last_activity_at": "2026-11-12T05:22:14.379Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 80,
+                  "tool": "todo_write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:22:31.128Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "962d839b-6eb7-48d7-9add-cfa9fa475aef",
+                "state": "completed",
+                "updated_at": "2026-11-12T05:22:31.128Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:22:30.950Z",
+                "created_at": "2026-11-12T05:14:15.539Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:962d839b-6eb7-48d7-9add-cfa9fa475aef:10:turn.acknowledged:turn:turn-fdaa460e-1c97-4cd1-ac31-b545211c2b2d:inc:435a5c6e6f02b8b8082d7b84695dbb94b026052a2977a484d0b0ab16f830ee5a",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T05:14:15.874Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "89524146-ffa4-44b7-9f91-be7cd35070d7",
+                  "runtime_turn_id": "6411c1a0-9cde-417e-a7ea-6fd023395ef8",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Repaired and frozen for independent re-review in isolated worktree:\n\n`/Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/source-transfer-bounds`\n\nOnly the four authorized files changed. Original candidate untouched; no agents, dependencies, commits, pushes, or deployments.\n\n### Fixes\n- Removed whole-history bundles and pack ingestion. Transfers now carry only the verified, authorized current-tree object package.\n- Enforced wire/content limits before serialization, cloning, or decoding.\n- Added a 30-second local subprocess deadline, process-group termination, pipe destruction, and direct-child reaping.\n- Tested silent children, descendants holding pipes, timeout cleanup, corruption, wrong digest/base, deleted-history refusal, and target/index preservation.\n\n### Verification\n- Focused tests: **3 passed, 0 failed, 34 expectations**.\n- Build: **passed**, including source-transfer entry.\n- Full suite: **337 passed, 11 skipped, 7 failed**. All failures were in unchanged `test/operator.test.ts`; details are in `RESULT.md`. **Overall acceptance remains blocked.**\n\n### Explicit remaining limits\n- Each receive requires a **new, single-use workspace root**; shared/existing roots are refused.\n- Remote delivery and Windows are explicitly unsupported. Darwin tested; Linux unverified.\n- Cleanup covers descendants remaining in the process group, not malicious group escape. No hard RSS/filesystem quota or remote exactly-once guarantee.\n\n### Immutable candidate\nFour-file archive, verified byte-for-byte against the worktree, read-only with macOS immutable flag set:\n\n```text\n/private/var/folders/0j/w_3jm7ps6gq49phk4fzdk25r0000gn/T/source-transfer-rereview-4047iu4y/candidate-99719d8c3febc89440ffa47f114616f5a11f19a9eed73ba3999e0bcf9e74cb66.tar\n```\n\nSHA256:\n```text\n99719d8c3febc89440ffa47f114616f5a11f19a9eed73ba3999e0bcf9e74cb66\n```",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T05:14:15.539Z",
+                  "source": "mcp",
+                  "text": "Fix rejected source-transfer candidate immediately. Own src/source-transfer.ts test/source-transfer.test.ts package.json RESULT.md in YOUR isolated worktree only. Candidate original at /Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/fceb2d92-7be5-49f4-ac19-21ede200cc96-753bd810-22ff-44e5-9647-b349e0d1266a; copy only its source/test first, do not edit original. Read exact independent review /Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/b72776ea-99b3-46fe-b03a-d97636416608-f8828569-0002-4903-b759-30124b372cae/REVIEW.md. Fix P1 unbounded Git lifetime/descendant pipes and P2 unbounded reachable ancestry pack disk/memory before cap. Prefer existing authorized object package narrow tree over whole-history bundle; never disclose deleted history. Bound bytes before allocation, temp disk/export policy and subprocess deadlines cleanup/reaping. Test silent child, descendant holding pipes, timeout, corrupted pack, wrong digest/base, history disclosure refusal, target/index preserved. Avoid POSIX /dev/null hardcode; Windows support must be actual evidence or explicit unsupported refusal. No new dependencies, no other agents, no production/shared service/auth changes, commit/push/deploy. Run explicit /opt/homebrew/bin/bun focused/full tests/build; report exact remaining limits and new immutable candidate for independent re-review. Do not weaken tests or fake cleanup/remote exactly-once."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "962d839b-6eb7-48d7-9add-cfa9fa475aef",
+                "started_at": "2026-11-12T05:14:15.539Z",
+                "status": "completed",
+                "turn_id": "turn-fdaa460e-1c97-4cd1-ac31-b545211c2b2d",
+                "updated_at": "2026-11-12T05:22:30.950Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:22:31.529Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "042ec81a2a777e4c60051c63e00e92a9496c26b763268b57dfea452099836860"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 14,
+      "originalId": "062f1934-3b76-442f-b58a-e987a3d42af0",
+      "verifierTaskId": "871b5699-a197-45c4-a3b6-af57cca7f680",
+      "originalInputDigest": "65261aa1cb547683f0f0ab51f064c8301a81687f5dc7c1181c273828c80dfb75",
+      "scope": "Unified lifecycle supervision",
+      "classifications": [
+        "missing_archive"
+      ],
+      "suppliedArchiveSha256": "8a2b13543f32495a32d80bd336dfc3794b7f779a4d170b72ba003558b9eefaae",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": null,
+      "candidateCoverage": "src/supervision.ts and test/supervision.test.ts absent; quota/missing receipt remains failed/unknown. New evidence relationship does not impersonate the missing adapter.",
+      "testFiles": [],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "unresolved_missing_candidate_or_report_only",
+      "remainingExactEvidence": "Recover original implementation/test/RESULT.md or original failed execution receipt; separately verify supported supervision methods against exact candidate.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": true,
+        "attemptId": "d8b23a30-5d9c-4bf9-8685-9ea891afca9c",
+        "sessionId": "cd805ba9-5abe-481d-9ff7-a47f66023eeb",
+        "turnId": "turn-05b4a789-5aa6-4ce7-8de1-fa4a2f998df5",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794461519883,
+              "commandId": "8665b3eb-0197-45ef-b769-f03d8c975747",
+              "error": {
+                "code": "agent_error",
+                "message": "Agent run failed after execution started."
+              },
+              "kind": "prompt",
+              "outcome": {
+                "category": "unknown",
+                "code": "prompt_failed",
+                "kind": "failed",
+                "message": "Agent run failed after execution started.",
+                "phase": "post_start",
+                "provenance": "agent_failed",
+                "providerCode": "usage_limit_reached"
+              },
+              "receiptState": "missing",
+              "startedAt": 1794461519934,
+              "status": "failed",
+              "terminalAt": 1794461521841,
+              "turnId": "d0e41c1f-5488-4564-a26f-600850040de6"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T05:49:22.757Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "cd805ba9-5abe-481d-9ff7-a47f66023eeb",
+                "state": "errored",
+                "updated_at": "2026-11-12T05:49:22.757Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T05:49:22.197Z",
+                "created_at": "2026-11-12T05:31:59.141Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:cd805ba9-5abe-481d-9ff7-a47f66023eeb:10:turn.acknowledged:turn:turn-05b4a789-5aa6-4ce7-8de1-fa4a2f998df5:inc:9bbc2da83cdf7a7083ac9a0f91b7ef7ecbb51f70fb0fe442b963586787f58d0f",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T05:32:00.015Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "8665b3eb-0197-45ef-b769-f03d8c975747",
+                  "runtime_turn_id": "d0e41c1f-5488-4564-a26f-600850040de6",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": {
+                  "code": "unavailable",
+                  "message": "Coordinator service is unavailable."
+                },
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": null,
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_1e9a5abd597e1d799817f84474d7c7e4",
+                  "profile": "fleet-linux-proof",
+                  "repo": "fleet-integrate"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T05:31:59.141Z",
+                  "source": "mcp",
+                  "text": "Jerome authorized unified full-lifecycle Fleet supervision in Discord thread 1569213398762131521. Build WORKING dependency-free adapter, not just plan. Own ONLY new src/supervision.ts, test/supervision.test.ts and RESULT.md; existing consolidation worker owns store/fleet/cli/core. Reuse public Fleet/Coordinator SDK contracts. Provide task-bound API for exact original session/attempt: status + current model/profile read, safe queued follow-up with durable request key/digest, structured ordinary asks/permissions/workflow gates distinct, answer only explicit validated authority, supported cancellation distinctions, observation/result recovery and review/correction/integration lifecycle receipts. No raw endpoints/private files/tmux, no global settings, silent autoapproval or automatic unknown replays. Native supported operations only; capability discovery and precise unsupported response rather than stubs. State transmission/acceptance/consumption/terminal/verified/reviewed/integrated/deployed independently. Bind all control to original nodeSnapshot/authenticated transport and thread; never accept arbitrary session retarget. Durable journal SQLite and restart recovery for pending controls, unknown mutation held; completion does not follow merely agent_end. New session default codex-medium explicit, inspect actual returned effective model where supported. Include real SQLite/concurrent process and subprocess protocol tests; label mocked remote responses, do not call tests live E2E. Existing long-running jobs must not be interrupted; exercise mutations only test-owned fixture runtime if needed. Document integration calls for consolidation owner without touching others files. Read current code first; no new npm/Python/Go dependencies, no agents/install/services/auth/trust changes, no production DB edits or deploy/push. Return runnable entrypoint, real test/build outputs and exact remaining live gaps. This task itself is Fleet managed; do not duplicate existing recovery/controller jobs."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "cd805ba9-5abe-481d-9ff7-a47f66023eeb",
+                "started_at": "2026-11-12T05:31:59.141Z",
+                "status": "failed",
+                "turn_id": "turn-05b4a789-5aa6-4ce7-8de1-fa4a2f998df5",
+                "updated_at": "2026-11-12T05:49:22.197Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T05:49:24.086Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": false,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "420d448fe19ee9239568b08347ceea63ad1f4ed48f648ee0e38fe27875b5245f"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 15,
+      "originalId": "ce9c36ad-e22e-45bd-b324-381a01d4876d",
+      "verifierTaskId": "585fc70c-f202-4eda-b615-3f4673974667",
+      "originalInputDigest": "a8c1493a657b3a303e804dd011f008043f863c3f6239ffe78869ec75294567a5",
+      "scope": "Historical consolidation independent review",
+      "classifications": [
+        "report_only",
+        "current_input_mismatch",
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "fd7e27becfe628434753695d1adce37aa3937fadd83f0c898d2e769c584a397b",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Prior report P1/P2 scope is corrected in reviewed assembly; old reviewed candidate is not equivalent.",
+      "testFiles": [
+        "test/placement-preflight.test.ts",
+        "test/result-upgrade.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "New independent review bound to corrected digest and scope; original settlement remains unknown.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": true,
+        "attemptId": "994d2b0f-870f-49f5-8115-778e24fc4a73",
+        "sessionId": "6547c2d8-ff96-4522-8785-3301bb02afe2",
+        "turnId": "turn-532723a4-3465-4d0c-a971-3ab2ba5f5060",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794462678709,
+              "commandId": "2240046f-e82b-47ef-a3d3-6412c6fd30de",
+              "kind": "prompt",
+              "receiptState": "absent",
+              "startedAt": 1794462678730,
+              "status": "in_flight",
+              "turnId": "500a509f-ae4e-4b0e-a478-6a1535e8d095"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": true,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 0,
+                  "last_activity_at": "2026-11-12T06:00:34.437Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 156,
+                  "tool": "todo_write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T06:00:45.291Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "6547c2d8-ff96-4522-8785-3301bb02afe2",
+                "state": "completed",
+                "updated_at": "2026-11-12T06:00:45.291Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T06:00:45.118Z",
+                "created_at": "2026-11-12T05:51:18.390Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:6547c2d8-ff96-4522-8785-3301bb02afe2:10:turn.acknowledged:turn:turn-532723a4-3465-4d0c-a971-3ab2ba5f5060:inc:8f09a4edbd17a7ca59f6c7dbba841ec8d588c08db790872a7b19607745996678",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T05:51:18.744Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "2240046f-e82b-47ef-a3d3-6412c6fd30de",
+                  "runtime_turn_id": "500a509f-ae4e-4b0e-a478-6a1535e8d095",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Extended the **same [REVIEW.md](REVIEW.md)** with pre-review integration lineage, baseline reproductions, exact paths/lines, minimal fixes, and deployment boundaries.\n\n**Verdict remains BLOCKED.**\n\n### Confirmed remaining defects\n- **P1:** Readiness preflight transmits source bytes to disabled nodes. Inherited from `9a651071`, not introduced by the consolidation diff.\n- **New P2:** Initial result verification claims `verify-test` before checking workspace-route availability. A pre-dispatch route refusal leaves an unexecuted claim permanently quarantined as `TEST_UNKNOWN`, even after restoring the correct route. Reproduced locally: **1 pass, 5 assertions** demonstrating the defect.\n- Documented inherited query-error diagnostic loss and stale concurrency-limit guidance separately.\n\n### Integration findings\n- Exact base `9a651071` independently produced **334 pass, 11 skip, 7 fail**. Missing receipt persistence, stale approval expectations, and obsolete CLI fixtures explain those failures; current consolidation repairs them.\n- Included new onboarding/integration tests and overlapping UI changes were traced against local siblings. No current omission of the consolidation’s three untracked regression files was found.\n- **c710 remains NO FIX.** A distinct `source-transfer-bounds` implementation exists locally, but is **not integrated, accepted, or independently re-reviewed here**.\n- Root snapshots cannot establish historical patch ordering. Collection is **not** treated as proof of production deployment or damage.\n\nCandidate hashes/status remained unchanged from the original review. No original/live-worker edits, session replay, central export, provider calls, or shared-service changes occurred. All evidence remains node-local.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T05:51:18.390Z",
+                  "source": "mcp",
+                  "text": "Urgent Jerome approved close stalled work. Independent READ-ONLY review on SAME MACBOOK before central collection. Review existing consolidation workspace /Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/9cf90f03-64c8-4eb8-b6ea-339680f71621-c5eb6fe9-c9bb-4e7f-ad0d-225f4d931938. Original session 85f0280a-5438-4f50-8bbd-2877113d3e0c reported completion but original receipt in_flight; do not edit original or interrupt/replay sessions. First inspect git status and file digests; ensure stable during review, otherwise explicitly mark review incomplete. Execute /opt/homebrew/bin/bun test test and bun run build against isolated copy of candidate INSIDE your owned workspace (exclude .git/.gjc/.local/secrets). No installs/deps/services/global configuration/push. Check earlier blockers: immutable result manifest upgrade with exact once result-test, unknown effect quarantine, interrupted inspect and Clawhip recovery, approval API exports/store methods, remote transport identity, no unreviewed source transfer. Return REVIEW.md with actionable file/line findings and actual test outputs; CLEAN only if justified. Also read-only inspect sibling source-transfer fix workspace c710e792-fc34-4289-8155-23cd11f7e82c-63ef723c-e652-4415-af7b-1b34d753ca58, whose collected manifest had zero changed files; explicitly classify no fix vs implementation and report. Do not centrally export candidate before review passed. Retain results on this node, report summary. If provider quota failure report exact code, no indefinite wait. Use node local configured model, no shared default changes."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "6547c2d8-ff96-4522-8785-3301bb02afe2",
+                "started_at": "2026-11-12T05:51:18.390Z",
+                "status": "completed",
+                "turn_id": "turn-532723a4-3465-4d0c-a971-3ab2ba5f5060",
+                "updated_at": "2026-11-12T06:00:45.118Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T06:03:59.479Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": false,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "active",
+        "terminal": false,
+        "evidenceDigest": "75ce53c3a86a1d1cfe161390617209db5116dfd1c5289da22ca23087213bde92"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 16,
+      "originalId": "19e1b36a-19f0-405b-871d-17f16efc8e66",
+      "verifierTaskId": "1b774dae-f50e-4248-8fd5-468b98815f83",
+      "originalInputDigest": "fe6514d50e28e37adc2ae049f42591ec776fafdd63e30575d5d0f0fc74f3980b",
+      "scope": "Reviewed correction base",
+      "classifications": [
+        "platform_defect",
+        "actual_code_defect"
+      ],
+      "suppliedArchiveSha256": "8058e78afd4976e988135e8af05f8109af8a7627f6bd8700be71dc7840030030",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Exact reviewed assembly used, including intended untracked files. Windows fixture and POSIX generator corrections plus explicit durable verifier relationships are covered by full local suite.",
+      "testFiles": [
+        "test/operation-receipts.test.ts",
+        "test/recovery-regressions.test.ts",
+        "test/verification-relationship.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Parent-arranged independent review in a different Fleet session against this new digest; central collection receipt remains separately required.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "dc98685d-c9f3-44cf-a760-1aead633e615",
+        "sessionId": "9cbe2179-137c-4a27-b168-8bf868c337ba",
+        "turnId": "turn-2329535b-de15-4aa2-b96e-1707d2bfceb4",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794463479492,
+              "commandId": "9d440cf6-b096-4c31-afbd-c63d8aa04c2b",
+              "content": {
+                "byteLength": 250,
+                "text": "These completion notices were already incorporated into the final tests and `RESULT.md`; they add no new changes or verification evidence. The candidate remains locally verified and awaits the parent’s separate Fleet review before central recovery.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794463479511,
+              "status": "terminal_ok",
+              "terminalAt": 1794464030673,
+              "turnId": "62dcab53-672b-4ef7-91c4-ea359f5b5d8b"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 895,
+                  "last_activity_at": "2026-11-12T06:13:38.784Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 124,
+                  "tool": "bash"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T06:30:30.280Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "9cbe2179-137c-4a27-b168-8bf868c337ba",
+                "state": "completed",
+                "updated_at": "2026-11-12T06:30:30.280Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T06:30:30.088Z",
+                "created_at": "2026-11-12T06:04:39.236Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:9cbe2179-137c-4a27-b168-8bf868c337ba:10:turn.acknowledged:turn:turn-2329535b-de15-4aa2-b96e-1707d2bfceb4:inc:7b843b197894aab78e814027e8d9ce309d089c3dbd0e53f04e567f920726d590",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T06:04:39.522Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "9d440cf6-b096-4c31-afbd-c63d8aa04c2b",
+                  "runtime_turn_id": "62dcab53-672b-4ef7-91c4-ea359f5b5d8b",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "These completion notices were already incorporated into the final tests and `RESULT.md`; they add no new changes or verification evidence. The candidate remains locally verified and awaits the parent’s separate Fleet review before central recovery.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T06:04:39.236Z",
+                  "source": "mcp",
+                  "text": "Close unverified backlog with WORKING fixes and evidence. Original consolidation session reports completed but receipt remains in_flight and accepted followups show no queue or movement. Do not replay it or edit its workspace. Read-only snapshot candidate from /Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/9cf90f03-64c8-4eb8-b6ea-339680f71621-c5eb6fe9-c9bb-4e7f-ad0d-225f4d931938 into YOUR task-owned workspace excluding .git/.gjc/.local and identities; include new/untracked source/test files. Check source hashes stable; preserve original untouched. Read independent REVIEW.md in sibling ce9c36ad-e22e-45bd-b324-381a01d4876d-994d2b0f-870f-49f5-8115-778e24fc4a73. Reproduce/fix remaining P1 disabled node source transmission and P2 verify-test claim before route preflight, diagnostic loss and stale docs. Preserve cached verification upgrade/unknown-effect fences. Run full Bun tests/build absolute /opt/homebrew/bin/bun. Provide runnable local-only verification/backlog classification tool for collected reports and code candidates, never relabel production rows success. Reports artifact existence != CLEAN; no-fix source-transfer c710 excluded, failed quota runs blocked, missing receipts unknown. Write RESULT.md exact paths/tests/hashes and remaining blockers. No production DB writes/services/installs/push/central export. After fixing request independent review on this node; parent will dispatch separate Fleet reviewer before any central recovery. This is new isolated correction ownership, NOT restart of original task. Do not touch any other workspaces."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "9cbe2179-137c-4a27-b168-8bf868c337ba",
+                "started_at": "2026-11-12T06:04:39.236Z",
+                "status": "completed",
+                "turn_id": "turn-2329535b-de15-4aa2-b96e-1707d2bfceb4",
+                "updated_at": "2026-11-12T06:30:30.088Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T06:30:30.559Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "active",
+        "terminal": false,
+        "evidenceDigest": "7b70dce0958885cd1c5da69acf6eaefe49940f79aecdaa975e68c090b3cc18aa"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 17,
+      "originalId": "fc2f7172-11f1-4811-9565-ba49c5e30d92",
+      "verifierTaskId": "d6b6250b-52e4-4db4-b641-d07ad1c2ae8f",
+      "originalInputDigest": "9f404ff9fa6134e01c395bba2d070ac16f3fef31783e7189d5a4ad3c31260354",
+      "scope": "Independent CLEAN review of prior correction",
+      "classifications": [
+        "report_only",
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "8e4bb74108e1166143b5a7a209c6a37b338b5b0699ab746632d45af239e52e40",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Historical CLEAN remains scoped only to prior bytes; current Windows fixture failures corrected and native DLL gate executed.",
+      "testFiles": [
+        "test/operation-receipts.test.ts",
+        "test/recovery-regressions.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Different-session independent verdict and receipt digest for current candidate, not a carried-forward prior CLEAN.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "1a3bb765-9893-48fc-b2ba-3fd4b797423b",
+        "sessionId": "9c02dbd6-5cd0-4613-81fd-075d8546a4ad",
+        "turnId": "turn-c4571354-c4b3-410f-8836-54be47bac333",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794465051123,
+              "commandId": "f196db0a-a454-414f-b552-769500a68228",
+              "content": {
+                "byteLength": 1238,
+                "text": "**CLEAN — eligible for central recovery of the exact reviewed candidate bytes.**\n\nWrote independent findings and evidence to [REVIEW.md](REVIEW.md) in this workspace. Candidate remained unchanged; no delegation or central export occurred.\n\n- **P1 closed:** disabled/hard-ineligible nodes receive no probes; nonselected readiness requests contain metadata only, not source/object bytes.\n- **P2 closed:** route validation precedes the initial durable `verify-test` claim. Restoring routing permits one execution; unknown-after-send outcomes remain fenced against replay.\n- Immutable result upgrades, receipt binding, and collected/reviewed/verified/deployed distinctions passed inspection and controlled tests.\n\n**Independent isolated verification**\n- Full suite: **375 pass, 11 skip, 0 fail**, 3,617 assertions.\n- Build: **exit 0**, 21 modules.\n- Focused safety tests, including two reviewer-authored repros: **52 pass, 0 fail**.\n\n**Unchanged candidate digest**\n```text\n88a11f8ac53caddfd59cf088e3bb529c0b7a8df36e939f7c1b159674270afdc9\n```\n\nThe report records setup failures and successful reruns explicitly. This verdict permits byte-bound central recovery—not production activation, deployment verification, or global backlog closure.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794465051140,
+              "status": "terminal_ok",
+              "terminalAt": 1794465428992,
+              "turnId": "9026a823-f09d-430e-8038-3716e8842a68"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 1,
+                  "last_activity_at": "2026-11-12T06:37:01.480Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 92,
+                  "tool": "todo_write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T06:37:18.385Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "9c02dbd6-5cd0-4613-81fd-075d8546a4ad",
+                "state": "completed",
+                "updated_at": "2026-11-12T06:37:18.385Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T06:37:18.196Z",
+                "created_at": "2026-11-12T06:30:50.905Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:9c02dbd6-5cd0-4613-81fd-075d8546a4ad:10:turn.acknowledged:turn:turn-c4571354-c4b3-410f-8836-54be47bac333:inc:722e7d4332a4983b970b32da50b8c9791b0ea3da01ac659f7bd9686c5f87e968",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T06:30:51.154Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "f196db0a-a454-414f-b552-769500a68228",
+                  "runtime_turn_id": "9026a823-f09d-430e-8038-3716e8842a68",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "**CLEAN — eligible for central recovery of the exact reviewed candidate bytes.**\n\nWrote independent findings and evidence to [REVIEW.md](REVIEW.md) in this workspace. Candidate remained unchanged; no delegation or central export occurred.\n\n- **P1 closed:** disabled/hard-ineligible nodes receive no probes; nonselected readiness requests contain metadata only, not source/object bytes.\n- **P2 closed:** route validation precedes the initial durable `verify-test` claim. Restoring routing permits one execution; unknown-after-send outcomes remain fenced against replay.\n- Immutable result upgrades, receipt binding, and collected/reviewed/verified/deployed distinctions passed inspection and controlled tests.\n\n**Independent isolated verification**\n- Full suite: **375 pass, 11 skip, 0 fail**, 3,617 assertions.\n- Build: **exit 0**, 21 modules.\n- Focused safety tests, including two reviewer-authored repros: **52 pass, 0 fail**.\n\n**Unchanged candidate digest**\n```text\n88a11f8ac53caddfd59cf088e3bb529c0b7a8df36e939f7c1b159674270afdc9\n```\n\nThe report records setup failures and successful reruns explicitly. This verdict permits byte-bound central recovery—not production activation, deployment verification, or global backlog closure.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T06:30:50.905Z",
+                  "source": "mcp",
+                  "text": "Independent read-only review BEFORE central collection. Candidate is task 19e1b36a-19f0-405b-871d-17f16efc8e66 at /Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/19e1b36a-19f0-405b-871d-17f16efc8e66-dc98685d-c9f3-44cf-a760-1aead633e615. Original correction now executionTerminal true. Read RESULT.md and prior sibling ce9c36ad REVIEW.md. Check P1 disabled node source transmission and P2 route preflight before verify-test durable claim; also immutable result upgrade and unknown-after-send fences, collected-only vs reviewed vs verified semantics. Do not modify candidate. Hash before/after. Run real /opt/homebrew/bin/bun full tests and build in owned isolated snapshot including untracked source/tests, no secrets/state. Write REVIEW.md in YOUR workspace with CLEAN or BLOCKED, exact findings/repros/test evidence and candidate digest. No installs/global config/services/DB mutation/push/export centrally. Reports are not production activation. Review must be independent, do not delegate to implementation session. If original remains unchanged and gates pass, explicitly state eligibility for central recovery; otherwise concrete blockers."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "9c02dbd6-5cd0-4613-81fd-075d8546a4ad",
+                "started_at": "2026-11-12T06:30:50.905Z",
+                "status": "completed",
+                "turn_id": "turn-c4571354-c4b3-410f-8836-54be47bac333",
+                "updated_at": "2026-11-12T06:37:18.196Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T06:37:18.674Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "c486b28aa0a571f2132e2554697d708cd3a603a7fe657201bfd3eeeb9c9a64d5"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 18,
+      "originalId": "b69b8ff5-a332-4242-941f-174e4c0fab5e",
+      "verifierTaskId": "d6f4fe18-5a62-429c-af48-196e349d3616",
+      "originalInputDigest": "0b793bd79969e06d5a402fafe36157c369119eea52bf4e68b25d89ec5fd772c3",
+      "scope": "Operational dashboard UX candidate",
+      "classifications": [
+        "current_input_mismatch",
+        "platform_defect"
+      ],
+      "suppliedArchiveSha256": "c3aff367d7dc467015f237373c072f746f99b0509fd26447c2d2ebfb10e63369",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Related CLI drive-letter regression passes. Reviewed base plus explicit verification relationships is covered, not the separate blockers-grouping dashboard implementation.",
+      "testFiles": [
+        "test/dashboard-completion-labels.test.ts",
+        "test/recovery-regressions.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Recover exact full dashboard candidate/inventory, browser evidence, missing tests/RESULT.md and independent verdict. Scope/UI freshness and blocker grouping remain unverified.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "01f20cda-87bf-485a-a581-9bfa717cf6ff",
+        "sessionId": "d9e03b5a-acd4-43e0-9157-98e6b8e21a09",
+        "turnId": "turn-a631c7a6-924c-41d3-a545-313e7f11a7cf",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794466059541,
+              "commandId": "c646c5a6-72c2-4123-8d08-5a535a627962",
+              "content": {
+                "byteLength": 1637,
+                "text": "Implemented the operational dashboard in the owned workspace only.\n\n- Immediate blocker groups: broker uncertainty/stale endpoint, admission CPU, repository/transport, quota, missing receipt, and explicit unknowns.\n- Affected task counts and nodes, latest/oldest evidence timestamps, stale evidence, and unknown observation ages.\n- Unverified and attention-needed work stays visible; terminal history remains collapsed with expansion choices preserved.\n- Resource headroom is separate from executable readiness. Accepted turns, productive execution, verification, review, and deployment are not conflated.\n- Expandable task, attempt, session, and timeline evidence retained. No automatic node exclusion added.\n\n**Verification**\n- Dashboard tests: **27 passed, 0 failed**, including stored-fixture HTTP/WebSocket smoke and executed page-script behavior tests.\n- Build and diff checks passed.\n- Full suite: **342 passed, 11 skipped, 7 failed**. The same seven operator failures reproduced against the exact unchanged base.\n- No real-browser/layout verification claimed.\n\n**Binding and review**\n- Bound to exact base `9a6510713d5e7727249289374f84c8f0404c782e`. The corrected sibling’s receipt did not establish central CLEAN review, so no sibling source was imported.\n- Independent local review findings were corrected and re-reviewed. **Separate Fleet review remains required before central integration; this is not a CLEAN certification.**\n- Release worker and production untouched. No deployment, restart, install, push, or DB relabel.\n\n`RESULT.md` records exact files, hashes, tests, review scope, and the remaining live-adoption gap.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794466059556,
+              "status": "terminal_ok",
+              "terminalAt": 1794466665269,
+              "turnId": "132adce2-d42d-4e9e-b8e9-0b4e5b354c93"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 0,
+                  "last_activity_at": "2026-11-12T06:57:37.637Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 138,
+                  "tool": "todo_write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T06:58:00.881Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "d9e03b5a-acd4-43e0-9157-98e6b8e21a09",
+                "state": "completed",
+                "updated_at": "2026-11-12T06:58:00.881Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T06:57:45.423Z",
+                "created_at": "2026-11-12T06:47:39.310Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:d9e03b5a-acd4-43e0-9157-98e6b8e21a09:10:turn.acknowledged:turn:turn-a631c7a6-924c-41d3-a545-313e7f11a7cf:inc:02ba224b8571f282d0b65b7504edb71f1c9c0207f17e58445f363ec1e532eb1b",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T06:47:39.570Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "c646c5a6-72c2-4123-8d08-5a535a627962",
+                  "runtime_turn_id": "132adce2-d42d-4e9e-b8e9-0b4e5b354c93",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Implemented the operational dashboard in the owned workspace only.\n\n- Immediate blocker groups: broker uncertainty/stale endpoint, admission CPU, repository/transport, quota, missing receipt, and explicit unknowns.\n- Affected task counts and nodes, latest/oldest evidence timestamps, stale evidence, and unknown observation ages.\n- Unverified and attention-needed work stays visible; terminal history remains collapsed with expansion choices preserved.\n- Resource headroom is separate from executable readiness. Accepted turns, productive execution, verification, review, and deployment are not conflated.\n- Expandable task, attempt, session, and timeline evidence retained. No automatic node exclusion added.\n\n**Verification**\n- Dashboard tests: **27 passed, 0 failed**, including stored-fixture HTTP/WebSocket smoke and executed page-script behavior tests.\n- Build and diff checks passed.\n- Full suite: **342 passed, 11 skipped, 7 failed**. The same seven operator failures reproduced against the exact unchanged base.\n- No real-browser/layout verification claimed.\n\n**Binding and review**\n- Bound to exact base `9a6510713d5e7727249289374f84c8f0404c782e`. The corrected sibling’s receipt did not establish central CLEAN review, so no sibling source was imported.\n- Independent local review findings were corrected and re-reviewed. **Separate Fleet review remains required before central integration; this is not a CLEAN certification.**\n- Release worker and production untouched. No deployment, restart, install, push, or DB relabel.\n\n`RESULT.md` records exact files, hashes, tests, review scope, and the remaining live-adoption gap.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T06:47:39.310Z",
+                  "source": "mcp",
+                  "text": "Jerome authorizes improve Fleet dashboard. Implement working operational UX, not plan. FIRST inspect current local candidate and existing task ownership; source only your owned workspace, do not alter release worker fa87dc89 or shared production. Dashboard should immediately show actionable blockers grouped by root cause (broker uncertain_after_send/endpoint_stale vs admission CPU vs repo/transport vs quota vs receipt missing), affected task count and nodes; latest observation timestamp/staleness. Distinguish productive execution from live endpoint, accepted from actual start, provisional completed_unverified from terminal verified, and reviewed vs deployed. Prioritize attention-needed and unverified backlog, meaningful titles and actionable next safe step. Node resources separate from actual executable readiness so 96GB HOMEPC does not look healthy while broker blocked; preserve no auto-exclusion policy. Expandable original IDs/attempt/session and timeline. No speculative fake fields; derive from real stored public evidence/API, unknown explicit. Preserve collapsed history and user expansion, equal-width bars/no reset animation. Own src/dashboard.ts/src/dashboard-page.ts and relevant tests in your workspace only. Bind against already CLEAN corrected 19e1b36a candidate if available read-only sibling, otherwise exact base and disclose gap; do not integrate unreviewed source transfer. Add behavior tests not source-regex snapshots. Run tests/build; use fixture API + browser/HTTP smoke if possible. No dependencies/install/service restart/deploy/push/DB relabel. Write RESULT.md exact changed files, tests and remaining live adoption gap. Must undergo independent Fleet review before central integration; do not self-certify review CLEAN. Keep portable, no personal IDs/hosts in shipped source."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "d9e03b5a-acd4-43e0-9157-98e6b8e21a09",
+                "started_at": "2026-11-12T06:47:39.310Z",
+                "status": "completed",
+                "turn_id": "turn-a631c7a6-924c-41d3-a545-313e7f11a7cf",
+                "updated_at": "2026-11-12T06:57:45.423Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T06:58:01.218Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "1d6a97f8e952c33fd0b41343658e076f749a33037b8176b27561471ab1373747"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 19,
+      "originalId": "0af452a6-76d7-43cb-92e1-d9840723b4e9",
+      "verifierTaskId": "37611649-543e-4482-91b3-23fef65d2f81",
+      "originalInputDigest": "a240c33bd892736613a85c1b2cdc0363ae6e92406e046f05b45e1c8b4260cf58",
+      "scope": "Independent dashboard review",
+      "classifications": [
+        "report_only",
+        "current_input_mismatch",
+        "missing_archive"
+      ],
+      "suppliedArchiveSha256": "144fdf5cc860452d1af4ff131a09d4e1afbdc07fd0c2e52b703fbf0931d1c5eb",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "NOT CLEAN historical verdict preserved; no acceptance of mismatched dashboard inventory.",
+      "testFiles": [
+        "test/dashboard-completion-labels.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Recover exact inventoried dashboard bytes (three missing files/five mismatches per lane19), rerun candidate-specific review and rendered/browser tests.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "0e20787b-dd9a-4942-9a0c-c026fea66466",
+        "sessionId": "6b3e252f-e16b-4c4a-a06e-8b83dc274b46",
+        "turnId": "turn-34b2ab5e-fb06-482c-ba91-d730f5fd3e47",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794467231292,
+              "commandId": "6e71eb5f-fb0b-4ea7-a18b-819e59b7061d",
+              "content": {
+                "byteLength": 1255,
+                "text": "**Verdict: NOT CLEAN — changes required before central recovery.**\n\nWritten to [REVIEW.md](REVIEW.md), including findings, lineage, exact test results, skips, runtime activation gap and digest bindings.\n\nTwo reproduced blockers:\n1. **False execution-ended labels:** missing/false `executionTerminal` proof still renders “execution ended,” unlike CLEAN correction 19e1b36a.\n2. **Lost query diagnostics:** structured quota-shaped query evidence is discarded instead of retaining the correction’s bounded source/error codes.\n\nThe candidate remains based on the older base, not CLEAN 19e1b36a. Wholesale recovery would lose accepted safety corrections.\n\n**Independent verification in an isolated snapshot**\n- Dashboard tests: **27 passed, 0 failed**\n- Full suite: **343 passed, 11 skipped, 7 failed**\n- Same seven operator failures reproduced on the exact old base\n- Narrow correction regressions: **2 failed**, confirming both blockers\n- Build and candidate `git diff --check`: **passed**\n- Fixture HTTP/WebSocket and executed page-script evidence passed; no real-browser certification\n\nCandidate’s **79-file before/after inventory remained identical**. No original edits, central export, production DB access, restart, deployment or push occurred.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794467231311,
+              "status": "terminal_ok",
+              "terminalAt": 1794467511407,
+              "turnId": "f6e383fb-5c40-4490-ae02-f74302c85f23"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 0,
+                  "last_activity_at": "2026-11-12T07:11:45.112Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 76,
+                  "tool": "todo_write"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T07:14:56.290Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "6b3e252f-e16b-4c4a-a06e-8b83dc274b46",
+                "state": "completed",
+                "updated_at": "2026-11-12T07:14:56.290Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T07:14:55.651Z",
+                "created_at": "2026-11-12T07:07:11.058Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:6b3e252f-e16b-4c4a-a06e-8b83dc274b46:10:turn.acknowledged:turn:turn-34b2ab5e-fb06-482c-ba91-d730f5fd3e47:inc:a8e4b7002699d5451582972d8b5f52e088cff0a2aec8f4d54dc71e0395be91e6",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T07:07:11.325Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "6e71eb5f-fb0b-4ea7-a18b-819e59b7061d",
+                  "runtime_turn_id": "f6e383fb-5c40-4490-ae02-f74302c85f23",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "**Verdict: NOT CLEAN — changes required before central recovery.**\n\nWritten to [REVIEW.md](REVIEW.md), including findings, lineage, exact test results, skips, runtime activation gap and digest bindings.\n\nTwo reproduced blockers:\n1. **False execution-ended labels:** missing/false `executionTerminal` proof still renders “execution ended,” unlike CLEAN correction 19e1b36a.\n2. **Lost query diagnostics:** structured quota-shaped query evidence is discarded instead of retaining the correction’s bounded source/error codes.\n\nThe candidate remains based on the older base, not CLEAN 19e1b36a. Wholesale recovery would lose accepted safety corrections.\n\n**Independent verification in an isolated snapshot**\n- Dashboard tests: **27 passed, 0 failed**\n- Full suite: **343 passed, 11 skipped, 7 failed**\n- Same seven operator failures reproduced on the exact old base\n- Narrow correction regressions: **2 failed**, confirming both blockers\n- Build and candidate `git diff --check`: **passed**\n- Fixture HTTP/WebSocket and executed page-script evidence passed; no real-browser certification\n\nCandidate’s **79-file before/after inventory remained identical**. No original edits, central export, production DB access, restart, deployment or push occurred.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T07:07:11.058Z",
+                  "source": "mcp",
+                  "text": "Independently review finished dashboard candidate BEFORE recovery on same node: /Users/mose/fleet-pilot-1570298978543599708/.local/workspaces/b69b8ff5-a332-4242-941f-174e4c0fab5e-01f20cda-87bf-485a-a581-9bfa717cf6ff. Read RESULT.md, inspect actual diff against base and lineage to CLEAN 19e1b36a correction. Check blockers grouping uses real evidence, no false productive/healthy/verified/deployed labels, state freshness, no autoexclude or control authority widening, XSS/secret leaks and retained UI expansion. Run relevant/full tests/build and fixture HTTP/browser evidence if available in own isolated snapshot; no installs. Hash before/after candidate, read-only original, do not centrally export until CLEAN. Write REVIEW.md exact verdict/findings/test outputs/digest; distinguish skips and runtime activation gap. No services/restarts/production DB/other worker edits/push."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "6b3e252f-e16b-4c4a-a06e-8b83dc274b46",
+                "started_at": "2026-11-12T07:07:11.058Z",
+                "status": "completed",
+                "turn_id": "turn-34b2ab5e-fb06-482c-ba91-d730f5fd3e47",
+                "updated_at": "2026-11-12T07:14:55.651Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T07:14:57.048Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "758975c223ff73361fad6d0ec8fdf3c552037012aa2737415498d125c469fdb9"
+      },
+      "noTaskDbMutation": true
+    },
+    {
+      "lane": 20,
+      "originalId": "fec5b6e8-6587-4021-a69b-2e88e3636787",
+      "verifierTaskId": "84139fd2-260f-4b2c-873b-f436984794fa",
+      "originalInputDigest": "4240bb7e406a4a060d0ba709a2a3eba3a7a50a631fc4d329af75b7722ed23a08",
+      "scope": "HOMEPC PR7741 runtime investigation",
+      "classifications": [
+        "report_only"
+      ],
+      "suppliedArchiveSha256": "a4bc23f7b5166c52d837c7f3b97ee5bc681a6a19acbad2f13f885a38b60ec481",
+      "archiveManifestMismatchPaths": [],
+      "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+      "candidateCoverage": "Fleet filesystem/native acceptance is not PR7741 addon activation proof; historical uncertain_after_send diagnosis not relabeled.",
+      "testFiles": [
+        "test/windows-reader.test.ts",
+        "test/windows-writer.test.ts",
+        "test/windows-native.test.ts"
+      ],
+      "exactCommandReceipts": "final-command-receipts.json",
+      "independentVerdict": {
+        "status": "pending_different_fleet_session",
+        "historicalVerdictNotReused": true
+      },
+      "disposition": "locally_tested_scoped_only",
+      "remainingExactEvidence": "Authenticated post-startup mapped-image/native-addon hashes, compatible runtime activation receipt, original session/turn correlated execution/settlement; separately authorized activation only.",
+      "originalStatePreserved": {
+        "phase": "completed_unverified",
+        "held": false,
+        "attemptId": "a08687db-3d92-47e3-88fc-fa24fd877e3c",
+        "sessionId": "992b26c1-d28b-4cd3-9983-482e9eb42306",
+        "turnId": "turn-67875a55-fd49-46d9-a67a-72ab128a3070",
+        "result": {
+          "evidence": {
+            "execution": {
+              "acceptedAt": 1794467317306,
+              "commandId": "f09bc8d9-9aa0-4dc5-8ab4-002c02c88e7f",
+              "content": {
+                "byteLength": 1751,
+                "text": "Created **[ROOT_CAUSE.md](ROOT_CAUSE.md)** with the live evidence, source review, limitations, and safe activation recommendation.\n\n**Actionable finding: HOMEPC’s patch did not remain activated.** PID **42672** loads the expected addon pathname, but that file is **byte-identical to both original backups**, not the patched artifact:\n\n| Artifact | Bytes | SHA256 prefix |\n|---|---:|---|\n| Current addon and original backups | 55,927,808 | `6ED72A3EE39C4931…` |\n| Supplied patched addon | 42,966,528 | `7ADD679BF9F64699…` |\n\nThe current file was modified **419.625 ms after broker startup**. Exact PR loader source re-extracts embedded bytes when the cached addon’s size or digest differs. **Startup overwriting the manually installed patch is therefore the strongest explanation**, though no writer-level trace or in-memory module hash was collected.\n\nThe broker is **alive, not simply down**:\n- `broker.lock` owner is PID **42672**.\n- Its own pending session-index lock tree remains present.\n- PID-specific logs repeatedly report **`Failed to remove staged file-lock tree: sharing_violation`**, approximately every 102 ms.\n- Older addon-holding processes remain alive; their contribution to conflicting handles is unresolved.\n\n**Minimal durable fix:** activate a compatible runtime that **embeds the fixed addon and matching manifest**, rather than replacing the extraction-cache file beneath the unchanged executable. Validate in an owned temporary fixture, then perform separately authorized graceful activation and verify the addon hash **after startup**.\n\nUsed the existing MacBook → Mini → HOMEPC control-master route. No processes were killed, locks removed, binaries replaced, services restarted, or blocked Fleet effects replayed.",
+                "truncated": false,
+                "type": "text",
+                "version": 1
+              },
+              "kind": "prompt",
+              "outcome": {
+                "kind": "stopped",
+                "provenance": "agent",
+                "reason": "end_turn"
+              },
+              "receiptState": "present",
+              "startedAt": 1794467317319,
+              "status": "terminal_ok",
+              "terminalAt": 1794467642015,
+              "turnId": "aee1a7de-6c59-4e34-aec0-504a0bf148ad"
+            },
+            "publicTurn": {
+              "advisory_status": {
+                "authority": "sdk",
+                "is_streaming": false,
+                "live": true
+              },
+              "ok": true,
+              "session_state": {
+                "activity": {
+                  "active_tool_count": 0,
+                  "active_tools": [],
+                  "elapsed_ms": 797,
+                  "last_activity_at": "2026-11-12T07:13:53.346Z",
+                  "outcome": "success",
+                  "phase": "finished",
+                  "seq": 78,
+                  "tool": "bash"
+                },
+                "current_turn_id": null,
+                "ended_at": "2026-11-12T07:14:23.116Z",
+                "last_turn_id": null,
+                "ready_for_input": false,
+                "session_id": "992b26c1-d28b-4cd3-9983-482e9eb42306",
+                "state": "completed",
+                "updated_at": "2026-11-12T07:14:23.116Z"
+              },
+              "turn": {
+                "completed_at": "2026-11-12T07:14:02.678Z",
+                "created_at": "2026-11-12T07:08:37.100Z",
+                "delivery": {
+                  "acknowledgement_intent_id": "txn:992b26c1-d28b-4cd3-9983-482e9eb42306:10:turn.acknowledged:turn:turn-67875a55-fd49-46d9-a67a-72ab128a3070:inc:af22bafd6aa8c661b1ea54a2e61d04ced3167b9db8fcd0c8300ca8c92d5a4a11",
+                  "attempts": [
+                    {
+                      "channel": "runtime_ack",
+                      "created_at": "2026-11-12T07:08:37.332Z",
+                      "delivered": true,
+                      "reason": null
+                    }
+                  ],
+                  "delivered": true,
+                  "prompt_acknowledged": true,
+                  "queued": false,
+                  "runtime_command_id": "f09bc8d9-9aa0-4dc5-8ab4-002c02c88e7f",
+                  "runtime_turn_id": "aee1a7de-6c59-4e34-aec0-504a0bf148ad",
+                  "state": "acknowledged",
+                  "target": null
+                },
+                "error": null,
+                "evidence": [],
+                "final_response": {
+                  "artifact_path": null,
+                  "format": "markdown",
+                  "source": "agent_end",
+                  "text": "Created **[ROOT_CAUSE.md](ROOT_CAUSE.md)** with the live evidence, source review, limitations, and safe activation recommendation.\n\n**Actionable finding: HOMEPC’s patch did not remain activated.** PID **42672** loads the expected addon pathname, but that file is **byte-identical to both original backups**, not the patched artifact:\n\n| Artifact | Bytes | SHA256 prefix |\n|---|---:|---|\n| Current addon and original backups | 55,927,808 | `6ED72A3EE39C4931…` |\n| Supplied patched addon | 42,966,528 | `7ADD679BF9F64699…` |\n\nThe current file was modified **419.625 ms after broker startup**. Exact PR loader source re-extracts embedded bytes when the cached addon’s size or digest differs. **Startup overwriting the manually installed patch is therefore the strongest explanation**, though no writer-level trace or in-memory module hash was collected.\n\nThe broker is **alive, not simply down**:\n- `broker.lock` owner is PID **42672**.\n- Its own pending session-index lock tree remains present.\n- PID-specific logs repeatedly report **`Failed to remove staged file-lock tree: sharing_violation`**, approximately every 102 ms.\n- Older addon-holding processes remain alive; their contribution to conflicting handles is unresolved.\n\n**Minimal durable fix:** activate a compatible runtime that **embeds the fixed addon and matching manifest**, rather than replacing the extraction-cache file beneath the unchanged executable. Validate in an owned temporary fixture, then perform separately authorized graceful activation and verify the addon hash **after startup**.\n\nUsed the existing MacBook → Mini → HOMEPC control-master route. No processes were killed, locks removed, binaries replaced, services restarted, or blocked Fleet effects replayed.",
+                  "truncated": false
+                },
+                "liveness": {
+                  "checked_at": null,
+                  "live": null,
+                  "reason": null
+                },
+                "namespace": {
+                  "identity": "ns1_f832835f27be765f6e1d7e6eb77a0459",
+                  "profile": "fleet-transfer-pilot",
+                  "repo": "fleet-improve"
+                },
+                "prompt": {
+                  "created_at": "2026-11-12T07:08:37.100Z",
+                  "source": "mcp",
+                  "text": "Jerome explicitly requests Fleet root-cause investigation of HOMEPC broker still uncertain_after_send after PR7741 native patch. Perform actual bounded read-only investigation, not planning or repeated session-list loops. HOMEPC transport from Mini is ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=192.168.50.157 -o ControlPath=/Users/jerome/.ssh/fleet-home.sock Jerome@100.100.1.20 ; do NOT assume that socket exists on MacBook. Use existing proven MacBook-to-Mini SSH route if discoverable, then remote HOMEPC control master; no new keys/trust/auth/secret export. If access unavailable, report exact route gap and do local source analysis while parent supplies bounded observations. Source PR https://github.com/Yeachan-Heo/gajae-code/pull/7741 HEAD d1cc71cf6561f5b0f2b63dfe1a64c038dfcade74. Exact PR path_identity.rs SHA256 4cc65c1577e7df5f10a90a5b127269c9199408196e668f19193f9698258b3f64 rebuilt on ILULI from base897b4f902 with final file; new module SHA256 7ADD679BF9F64699D7405099437A3A138DABA9FBA48209477CE54EAE9A7BA763 length42966528. Installed HOMEPC C:\\Users\\Administrator\\.gjc\\natives\\0.19.3\\pi_natives.win32-x64-modern.node; original backup suffix .before-pr7741-1570330896895184980 and loaded-old preserved. New broker after swap PID42672 observed. Still uncertain_after_send. Verify actual broker module path/hash/loading vs replaced disk bytes, active old session/addon holders and lock ownership/start times, stale pending tree, broker startup/exit reason and native ABI/runtime compatibility. Could be old sessions holding old module, replacement overwritten, or different bug; hypotheses only until evidence. Inspect no secrets (broker.json raw has tokens; never print). Do not kill sessions/broker, restart services, remove locks, update binaries or mutate live state. No procmon installs without need/authority. Existing native Win regression and exact API calls may use isolated owned temp fixture only, no production lock manipulations. Review PR source and runtime version provenance, distinguish evidence vs inference; produce ROOT_CAUSE.md with concrete cause or narrow unresolved evidence, minimal fix recommendation and safe activation needed. Preserve blocked Fleet task/session effects, no replay. No product implementation or source edits beyond report/test-owned diagnostics. Use existing Git/Bun/SDK only. Return exact actionable conclusion, not generic broker down."
+                },
+                "question_ids": [],
+                "runtime_provenance": null,
+                "schema_version": 1,
+                "session_id": "992b26c1-d28b-4cd3-9983-482e9eb42306",
+                "started_at": "2026-11-12T07:08:37.100Z",
+                "status": "completed",
+                "turn_id": "turn-67875a55-fd49-46d9-a67a-72ab128a3070",
+                "updated_at": "2026-11-12T07:14:02.678Z"
+              }
+            },
+            "questions": {
+              "diagnostics": [],
+              "ok": true,
+              "questions": [],
+              "reconciliation": {
+                "attempted": false,
+                "complete": true,
+                "observed_at": "2026-11-12T07:14:23.662Z",
+                "reason": null,
+                "revision": null
+              },
+              "schema_version": 1
+            }
+          },
+          "executionTerminal": true,
+          "status": "completed_unverified",
+          "verified": false
+        }
+      },
+      "verifierSnapshot": {
+        "phase": "completed_unverified",
+        "terminal": true,
+        "evidenceDigest": "d9d0d686d91646da622b60897fefeba5d898e2acd81474e62c0b295e708fae5c"
+      },
+      "noTaskDbMutation": true
+    }
+  ]
+}

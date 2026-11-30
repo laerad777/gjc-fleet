@@ -1,0 +1,5 @@
+
+> @gjc/fleet@0.1.0 test
+> bun test test
+
+bun test v1.4.2 (744846f84)

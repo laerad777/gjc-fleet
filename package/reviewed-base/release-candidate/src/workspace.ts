@@ -1,0 +1,449 @@
+import { createHash } from "node:crypto";
+import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { readAnchored, readAnchoredFile } from "./safe-reader";
+import { canonicalJson } from "./core";
+
+export const sha256 = (data: string | Uint8Array) =>
+	createHash("sha256").update(data).digest("hex");
+export function safeRelative(path: string): string {
+	if (
+		!path ||
+		isAbsolute(path) ||
+		path.includes("\\") ||
+		/[<>:"|?*]/.test(path) ||
+		/[\x00-\x1f\x7f]/.test(path) ||
+		path
+			.split("/")
+			.some(
+				(p) =>
+					p === ".." ||
+					p === "." ||
+					!p ||
+					/[. ]$/.test(p) ||
+					/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p),
+			)
+	)
+		throw new Error("unsafe_relative_path");
+	return path;
+}
+export function excluded(path: string): boolean {
+	return path
+		.split("/")
+		.some((p) =>
+			/^(\.env.*|\.ssh|\.gjc|\.git|node_modules|\.cache|\.npmrc|\.pypirc|\.netrc|\.git-credentials|id_(rsa|ecdsa|ed25519)(\.pub)?|credentials?(\.(json|ya?ml|toml|db))?|secrets?\.(json|ya?ml|toml)|tokens?\.(json|db)|auth\.(json|db)|.*\.(pem|key|p12))$/i.test(
+				p,
+			),
+		);
+}
+export async function run(
+	argv: string[],
+	cwd: string,
+	maxBytes = 4 * 1024 * 1024,
+	env?: Record<string, string | undefined>,
+): Promise<{ argv: string[]; exit: number; stdout: string; stderr: string }> {
+	if (
+		!argv.length ||
+		argv.some((x) => typeof x !== "string" || x.includes("\0"))
+	)
+		throw new Error("invalid_argv");
+	const child = Bun.spawn(argv, {
+		cwd,
+		...(env ? { env: { ...process.env, ...env } } : {}),
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const read = async (stream: ReadableStream<Uint8Array>) => {
+		const reader = stream.getReader();
+		let size = 0;
+		const chunks: Uint8Array[] = [];
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			size += value.length;
+			if (size > maxBytes) {
+				child.kill();
+				throw new Error("command_output_limit");
+			}
+			chunks.push(value);
+		}
+		return Buffer.concat(chunks).toString("utf8");
+	};
+	const [stdout, stderr, exit] = await Promise.all([
+		read(child.stdout),
+		read(child.stderr),
+		child.exited,
+	]);
+	return { argv, exit, stdout, stderr };
+}
+/** Per-invocation Git isolation; never edits system, user, or repository config. */
+export function isolatedGitEnvironment(
+	repo: string,
+): Record<string, string | undefined> {
+	return {
+		...Object.fromEntries(
+			Object.keys(process.env)
+				.filter((key) => /^GIT_/i.test(key))
+				.map((key) => [key, undefined]),
+		),
+		PATH: process.env.PATH,
+		HOME: repo,
+		...(process.platform === "win32"
+			? {
+					SystemRoot: process.env.SystemRoot,
+					WINDIR: process.env.WINDIR,
+					TEMP: process.env.TEMP,
+					TMP: process.env.TMP,
+				}
+			: {}),
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+		GIT_NO_REPLACE_OBJECTS: "1",
+		GIT_NO_LAZY_FETCH: "1",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_OPTIONAL_LOCKS: "0",
+	};
+}
+async function git(repo: string, args: string[]): Promise<string> {
+	const r = await run(
+		[
+			"git",
+			...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+			"-c",
+			"core.hooksPath=" + (process.platform === "win32" ? "NUL" : "/dev/null"),
+			"-c",
+			"core.fsmonitor=false",
+			"-C",
+			repo,
+			...args,
+		],
+		repo,
+		4 * 1024 * 1024,
+		isolatedGitEnvironment(repo),
+	);
+	if (r.exit !== 0) throw new Error("git_failed");
+	return args[0] === "diff" ? r.stdout : r.stdout.trimEnd();
+}
+export interface WorkspaceIdentity {
+	schemaVersion: 1;
+	taskId: string;
+	attemptId: string;
+	nodeId: string;
+	inputDigest: string;
+	inputPackageDigest?: string;
+	repo: string;
+	baseCommit: string;
+	path: string;
+}
+export async function prepareWorkspace(input: {
+	taskId: string;
+	attemptId: string;
+	nodeId: string;
+	inputDigest: string;
+	inputPackageDigest?: string;
+	repo: string;
+	baseCommit: string;
+	workspaceRoot: string;
+}): Promise<WorkspaceIdentity> {
+	for (const id of [input.taskId, input.attemptId, input.nodeId])
+		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error("invalid_identity");
+	if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.baseCommit))
+		throw new Error("exact_commit_required");
+	if (!/^[a-f0-9]{64}$/.test(input.inputDigest))
+		throw new Error("input_digest_required");
+	if (
+		input.inputPackageDigest !== undefined &&
+		!/^[a-f0-9]{64}$/.test(input.inputPackageDigest)
+	)
+		throw new Error("input_package_digest_required");
+	const repo = await realpath(input.repo);
+	if (repo !== resolve(input.repo))
+		throw new Error("repository_symlink_forbidden");
+	if (
+		(await realpath(await git(repo, ["rev-parse", "--show-toplevel"]))) !== repo
+	)
+		throw new Error("repository_root_required");
+	if (
+		(await git(repo, ["rev-parse", input.baseCommit + "^{commit}"])) !==
+		input.baseCommit
+	)
+		throw new Error("base_commit_mismatch");
+	// No checkout filters, fsmonitor or hooks may run during source preparation.
+	const filters = await run(
+		["git", "-C", repo, "config", "--get-regexp", "^filter[.]"],
+		repo,
+		4 * 1024 * 1024,
+		isolatedGitEnvironment(repo),
+	);
+	if (filters.exit !== 1 || filters.stdout)
+		throw new Error("checkout_filters_not_authorized");
+	const tree = await git(repo, [
+		"ls-tree",
+		"-rz",
+		"--full-tree",
+		input.baseCommit,
+	]);
+	const names = new Map<string, string>();
+	const leaves = new Set<string>();
+	for (const row of tree.split("\0").filter(Boolean)) {
+		const tab = row.indexOf("\t");
+		const name = safeRelative(row.slice(tab + 1));
+		if (name === ".fleet-identity.json")
+			throw new Error("reserved_identity_path");
+		if (excluded(name)) throw new Error("excluded_input:" + name);
+		if (leaves.has(name)) throw new Error("case_collision");
+		leaves.add(name);
+		const components = name.split("/");
+		for (let length = 1; length <= components.length; length++) {
+			const prefix = components.slice(0, length).join("/");
+			const lower = prefix.normalize("NFC").toLowerCase();
+			if (names.has(lower) && names.get(lower) !== prefix)
+				throw new Error("case_collision");
+			names.set(lower, prefix);
+		}
+		if (!row.startsWith("100644 ") && !row.startsWith("100755 "))
+			throw new Error("unsupported_tree_entry:" + name);
+	}
+	await mkdir(input.workspaceRoot, { recursive: true, mode: 0o700 });
+	const root = await realpath(input.workspaceRoot);
+	if (root !== resolve(input.workspaceRoot))
+		throw new Error("workspace_root_symlink_forbidden");
+	const path = join(root, input.taskId + "-" + input.attemptId);
+	try {
+		await lstat(path);
+		throw new Error("workspace_exists_conflict");
+	} catch (e: any) {
+		if (e.code !== "ENOENT") throw e;
+	}
+	// Git for Windows derives its administrative directory from the first
+	// checkout basename. Keep that identity short, then use Git's supported move
+	// so the final public task/attempt path remains unchanged. No retry/fallback:
+	// both paths are new, exclusively owned preparation directories.
+	const checkout =
+		process.platform === "win32"
+			? join(
+					root,
+					".fleet-prepare-" +
+						sha256(input.taskId + "\0" + input.attemptId).slice(0, 24),
+				)
+			: path;
+	await mkdir(checkout, { mode: 0o700 });
+	await git(repo, ["worktree", "add", "--detach", checkout, input.baseCommit]);
+	if (checkout !== path) await git(repo, ["worktree", "move", checkout, path]);
+	if ((await git(path, ["rev-parse", "HEAD"])) !== input.baseCommit)
+		throw new Error("prepared_head_mismatch");
+	const identity: WorkspaceIdentity = {
+		schemaVersion: 1,
+		taskId: input.taskId,
+		attemptId: input.attemptId,
+		nodeId: input.nodeId,
+		inputDigest: input.inputDigest,
+		...(input.inputPackageDigest
+			? { inputPackageDigest: input.inputPackageDigest }
+			: {}),
+		repo,
+		baseCommit: input.baseCommit,
+		path,
+	};
+	await writeFile(
+		join(path, ".fleet-identity.json"),
+		JSON.stringify(identity),
+		{ flag: "wx", mode: 0o600 },
+	);
+	return identity;
+}
+export async function readOwnedFile(
+	root: string,
+	file: string,
+	limit = 4 * 1024 * 1024,
+): Promise<Buffer> {
+	safeRelative(file);
+	if (excluded(file)) throw new Error("excluded_artifact");
+	await lstat(join(root, file));
+	return readAnchored(root, file.split("/"), limit);
+}
+export interface TestEvidence {
+	argv: string[];
+	cwd: string;
+	exit: number;
+	stdout: string;
+	stderr: string;
+	stdoutDigest: string;
+	stderrDigest: string;
+	startedAt: string;
+	endedAt: string;
+}
+export interface ResultManifest {
+	schemaVersion: 1;
+	identity: WorkspaceIdentity;
+	outputHead: string;
+	producer: { platform: string; arch: string; bun: string };
+	patch: string;
+	patchDigest: string;
+	files: {
+		path: string;
+		bytes: number;
+		sha256: string;
+		contentBase64: string;
+		deleted: boolean;
+		mode: number;
+		type: "regular" | "deleted";
+	}[];
+	tests: TestEvidence[];
+	status: "verified" | "tests_failed" | "not_run";
+}
+export async function collectResult(
+	identity: WorkspaceIdentity,
+	tests: TestEvidence[],
+): Promise<ResultManifest> {
+	const marker = JSON.parse(
+		(await readOwnedFile(identity.path, ".fleet-identity.json")).toString(),
+	);
+	if (canonicalJson(marker) !== canonicalJson(identity))
+		throw new Error("workspace_identity_mismatch");
+	const head = await git(identity.path, ["rev-parse", "HEAD"]);
+	// Binary diff is bounded by run(); truncated command output is never accepted.
+	const patch = await git(identity.path, [
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--binary",
+		identity.baseCommit,
+		"--",
+		".",
+		":(exclude).fleet-identity.json",
+	]);
+	const tracked = await git(identity.path, [
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--name-only",
+		"-z",
+		identity.baseCommit,
+	]);
+	const untracked = await git(identity.path, [
+		"ls-files",
+		"--others",
+		"--exclude-standard",
+		"--exclude=.gjc/",
+		"-z",
+	]);
+	const deleted = new Set(
+		(
+			await git(identity.path, [
+				"diff",
+				"--no-ext-diff",
+				"--no-textconv",
+				"--diff-filter=D",
+				"--name-only",
+				"-z",
+				identity.baseCommit,
+			])
+		).split("\0"),
+	);
+	const files: ResultManifest["files"] = [];
+	const names = [
+		...new Set(
+			[...tracked.split("\0"), ...untracked.split("\0")].filter(
+				(p) => p && p !== ".fleet-identity.json",
+			),
+		),
+	];
+	if (names.length > 1024) throw new Error("artifact_count_limit");
+	let total = 0;
+	for (const path of names) {
+		safeRelative(path);
+		if (excluded(path)) throw new Error("excluded_result:" + path);
+		try {
+			await lstat(join(identity.path, path));
+			const { bytes, mode } = readAnchoredFile(
+				identity.path,
+				path.split("/"),
+				4 * 1024 * 1024,
+			);
+			total += bytes.length;
+			if (total > 16 * 1024 * 1024) throw new Error("artifact_total_limit");
+			files.push({
+				path,
+				bytes: bytes.length,
+				sha256: sha256(bytes),
+				contentBase64: bytes.toString("base64"),
+				deleted: false,
+				mode,
+				type: "regular",
+			});
+		} catch (e: any) {
+			if (e.code !== "ENOENT" || !deleted.has(path)) throw e;
+			files.push({
+				path,
+				bytes: 0,
+				sha256: sha256(""),
+				contentBase64: "",
+				deleted: true,
+				mode: 0,
+				type: "deleted",
+			});
+		}
+	}
+	if (
+		(await git(identity.path, ["rev-parse", "HEAD"])) !== head ||
+		(await git(identity.path, [
+			"diff",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--binary",
+			identity.baseCommit,
+			"--",
+			".",
+			":(exclude).fleet-identity.json",
+		])) !== patch ||
+		(await git(identity.path, [
+			"ls-files",
+			"--others",
+			"--exclude-standard",
+			"--exclude=.gjc/",
+			"-z",
+		])) !== untracked
+	)
+		throw new Error("result_changed_during_collection");
+	return {
+		schemaVersion: 1,
+		identity,
+		outputHead: head,
+		producer: {
+			platform: process.platform,
+			arch: process.arch,
+			bun: Bun.version,
+		},
+		patch,
+		patchDigest: sha256(patch),
+		files,
+		tests,
+		status: !tests.length
+			? "not_run"
+			: tests.every((t) => t.exit === 0)
+				? "verified"
+				: "tests_failed",
+	};
+}
+export async function testWorkspace(
+	identity: WorkspaceIdentity,
+	argv: string[],
+): Promise<TestEvidence> {
+	const marker = JSON.parse(
+		(await readOwnedFile(identity.path, ".fleet-identity.json")).toString(),
+	);
+	if (canonicalJson(marker) !== canonicalJson(identity))
+		throw new Error("workspace_identity_mismatch");
+	const startedAt = new Date().toISOString();
+	const r = await run(argv, identity.path);
+	return {
+		...r,
+		cwd: identity.path,
+		stdoutDigest: sha256(r.stdout),
+		stderrDigest: sha256(r.stderr),
+		startedAt,
+		endedAt: new Date().toISOString(),
+	};
+}

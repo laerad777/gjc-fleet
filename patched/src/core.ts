@@ -1,0 +1,439 @@
+import { createHash } from "node:crypto";
+import { SDK_UI_APPROVAL_CONTRACT } from "./approval";
+import { posix, win32 } from "node:path";
+import type {
+	Json,
+	NodeConfig,
+	Observation,
+	Phase,
+	Selection,
+	TaskInput,
+	TaskRecord,
+} from "./contracts";
+import { type AdmissionContext, resourceReasons, unmeasuredTasks } from "./admission";
+
+export class FleetError extends Error {
+	constructor(
+		public readonly code: string,
+		message: string,
+	) {
+		super(message);
+		this.name = "FleetError";
+	}
+}
+export function demand(
+	condition: unknown,
+	code: string,
+	message: string,
+): asserts condition {
+	if (!condition) throw new FleetError(code, message);
+}
+export function object(
+	value: unknown,
+): asserts value is Record<string, unknown> {
+	demand(
+		value !== null &&
+			typeof value === "object" &&
+			!Array.isArray(value) &&
+			(Object.getPrototypeOf(value) === Object.prototype ||
+				Object.getPrototypeOf(value) === null),
+		"INVALID_INPUT",
+		"Expected a plain object",
+	);
+}
+function keys(value: Record<string, unknown>, allowed: string[]): void {
+	demand(
+		Object.keys(value).every((key) => allowed.includes(key)),
+		"INVALID_INPUT",
+		"Unexpected field",
+	);
+}
+export function text(value: unknown): asserts value is string {
+	demand(
+		typeof value === "string" && value.trim().length > 0,
+		"INVALID_INPUT",
+		"Expected a nonempty string",
+	);
+}
+function strings(value: unknown): asserts value is string[] {
+	demand(Array.isArray(value), "INVALID_INPUT", "Expected an array");
+	for (const item of value) text(item);
+}
+export function positiveCap(value: unknown): asserts value is number {
+	demand(
+		Number.isSafeInteger(value) && (value as number) > 0,
+		"INVALID_INPUT",
+		"Concurrency must be a positive safe integer",
+	);
+}
+export function canonicalJson(value: unknown): string {
+	const seen = new Set<object>();
+	function encode(item: unknown): string {
+		if (item === null || typeof item === "boolean" || typeof item === "string")
+			return JSON.stringify(item);
+		if (typeof item === "number") {
+			demand(
+				Number.isFinite(item),
+				"INVALID_INPUT",
+				"JSON numbers must be finite",
+			);
+			return JSON.stringify(item);
+		}
+		demand(
+			typeof item === "object" && item !== null,
+			"INVALID_INPUT",
+			"Value is not JSON",
+		);
+		demand(!seen.has(item), "INVALID_INPUT", "Cyclic JSON");
+		seen.add(item);
+		let encoded: string;
+		if (Array.isArray(item)) {
+			demand(
+				Object.keys(item).length === item.length,
+				"INVALID_INPUT",
+				"Sparse or extended arrays are not JSON",
+			);
+			encoded = `[${item.map(encode).join(",")}]`;
+		} else {
+			object(item);
+			demand(
+				Object.getOwnPropertySymbols(item).length === 0,
+				"INVALID_INPUT",
+				"Symbol fields are not JSON",
+			);
+			encoded = `{${Object.keys(item)
+				.sort()
+				.map((key) => {
+					const descriptor = Object.getOwnPropertyDescriptor(item, key)!;
+					demand(
+						"value" in descriptor,
+						"INVALID_INPUT",
+						"Accessors are not JSON",
+					);
+					return `${JSON.stringify(key)}:${encode(descriptor.value)}`;
+				})
+				.join(",")}}`;
+		}
+		seen.delete(item);
+		return encoded;
+	}
+	return encode(value);
+}
+export function digest(value: unknown): string {
+	return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+export function validateTaskInput(value: unknown): asserts value is TaskInput {
+	demand(
+		Buffer.byteLength(canonicalJson(value)) <= 32 * 1024 * 1024,
+		"INVALID_INPUT",
+		"Task input exceeds total byte limit",
+	);
+	object(value);
+	keys(value, [
+		"schemaVersion",
+		"key",
+		"caller",
+		"repoId",
+		"baseCommit",
+		"prompt",
+		"required",
+		"preferences",
+		"approvalContract",
+		"inputPackage",
+	]);
+	demand(
+		value.schemaVersion === 1,
+		"SCHEMA_VERSION",
+		"Task schemaVersion must be 1",
+	);
+	for (const field of ["key", "caller", "repoId", "baseCommit", "prompt"])
+		text(value[field]);
+	demand(
+		Buffer.byteLength(value.prompt as string) <= 256 * 1024 &&
+			[value.key, value.caller, value.repoId].every(
+				(field) => Buffer.byteLength(field as string) <= 256,
+			),
+		"INVALID_INPUT",
+		"Task identity or prompt exceeds its byte limit",
+	);
+	demand(
+		/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.baseCommit as string),
+		"INVALID_INPUT",
+		"baseCommit must be a full lowercase immutable commit hash",
+	);
+	object(value.required);
+	keys(value.required, [
+		"os",
+		"arch",
+		"model",
+		"modelProfile",
+		"nodeId",
+		"operations",
+	]);
+	for (const field of ["os", "arch", "model", "modelProfile", "nodeId"])
+		if (field in value.required) text(value.required[field]);
+	if ("operations" in value.required) strings(value.required.operations);
+	if ("preferences" in value) strings(value.preferences);
+	if ("approvalContract" in value)
+		demand(
+			value.approvalContract === SDK_UI_APPROVAL_CONTRACT,
+			"INVALID_INPUT",
+			"Unknown approval contract",
+		);
+	if (value.inputPackage !== undefined) {
+		object(value.inputPackage);
+		object(value.inputPackage.authorization);
+		demand(
+			Array.isArray(value.inputPackage.changes) &&
+				value.inputPackage.changes.length <= 1024 &&
+				value.inputPackage.changes.every(
+					(change) =>
+						change !== null &&
+						typeof change === "object" &&
+						!Array.isArray(change) &&
+						typeof change.path === "string",
+				),
+			"INVALID_INPUT",
+			"Bounded input changes require explicit paths",
+		);
+		demand(
+			value.inputPackage.schemaVersion === 1 &&
+				value.inputPackage.repoId === value.repoId &&
+				value.inputPackage.baseCommit === value.baseCommit &&
+				typeof value.inputPackage.digest === "string" &&
+				/^[a-f0-9]{64}$/.test(value.inputPackage.digest) &&
+				value.inputPackage.authorization.digest === value.inputPackage.digest &&
+				typeof value.inputPackage.authorization.reference === "string" &&
+				value.inputPackage.authorization.reference.trim().length > 0,
+			"INPUT_AUTHORIZATION",
+			"Input package must match exact repository/base and explicit digest-bound authorization",
+		);
+	}
+}
+export function validateNode(value: unknown): asserts value is NodeConfig {
+	canonicalJson(value);
+	object(value);
+	keys(value, [
+		"id",
+		"os",
+		"arch",
+		"roots",
+		"workspaceRoot",
+		"maxConcurrency",
+		"enabled",
+		"draining",
+		"reachable",
+		"sdkReady",
+		"modelReady",
+		"models",
+		"modelProfiles",
+		"transport",
+		"workspaceTransport",
+		"sdkTransport",
+		"operations",
+	]);
+	for (const field of ["id", "os", "arch", "workspaceRoot"]) text(value[field]);
+	demand(
+		/^[a-zA-Z0-9_-]{1,128}$/.test(value.id as string),
+		"INVALID_INPUT",
+		"Node id must be a stable safe identifier",
+	);
+	const absolute = (path: unknown) => {
+		text(path);
+		demand(
+			posix.isAbsolute(path) || win32.isAbsolute(path),
+			"INVALID_INPUT",
+			"Repository and workspace paths must be absolute",
+		);
+	};
+	absolute(value.workspaceRoot);
+	object(value.roots);
+	for (const [repo, path] of Object.entries(value.roots)) {
+		text(repo);
+		absolute(path);
+	}
+	if (value.maxConcurrency !== undefined) positiveCap(value.maxConcurrency);
+	for (const field of [
+		"enabled",
+		"draining",
+		"reachable",
+		"sdkReady",
+		"modelReady",
+	])
+		demand(
+			typeof value[field] === "boolean",
+			"INVALID_INPUT",
+			`Expected boolean ${field}`,
+		);
+	strings(value.models);
+	if (value.modelProfiles !== undefined) strings(value.modelProfiles);
+	strings(value.operations);
+	object(value.transport);
+	keys(value.transport, ["command", "args"]);
+	text(value.transport.command);
+	demand(
+		Array.isArray(value.transport.args) &&
+			value.transport.args.every((arg) => typeof arg === "string"),
+		"INVALID_INPUT",
+		"Transport args must be strings",
+	);
+	for (const key of ["workspaceTransport", "sdkTransport"])
+		if (value[key] !== undefined) {
+			const transport = value[key];
+			object(transport);
+			keys(transport, ["command", "args"]);
+			text(transport.command);
+			demand(
+				Array.isArray(transport.args) &&
+					transport.args.every((arg) => typeof arg === "string"),
+				"INVALID_INPUT",
+				"Optional transport args must be strings",
+			);
+		}
+}
+export const observationPhases: readonly Phase[] = [
+	"preparing",
+	"dispatching",
+	"active",
+	"approval_required",
+	"blocked_unknown",
+	"cancel_unknown",
+	"completed_unverified",
+	"succeeded",
+	"failed",
+	"cancelled",
+];
+export function observationDigest(
+	value: Omit<Observation, "eventId" | "digest">,
+): string {
+	return digest(value);
+}
+export function nonemptyEvidence(value: unknown): void {
+	canonicalJson(value);
+	demand(
+		(typeof value === "string" && value.trim().length > 0) ||
+			(typeof value === "object" &&
+				value !== null &&
+				Object.keys(value).length > 0),
+		"INVALID_EVIDENCE",
+		"Evidence must be nonempty structured data or text",
+	);
+}
+export function validateObservation(
+	value: unknown,
+): asserts value is Observation {
+	canonicalJson(value);
+	object(value);
+	keys(value, [
+		"eventId",
+		"digest",
+		"sessionId",
+		"turnId",
+		"status",
+		"terminal",
+		"evidence",
+	]);
+	text(value.eventId);
+	text(value.sessionId);
+	text(value.digest);
+	if ("turnId" in value) text(value.turnId);
+	demand(
+		observationPhases.includes(value.status as Phase),
+		"INVALID_INPUT",
+		"Unknown observation status",
+	);
+	demand(
+		typeof value.terminal === "boolean" && "evidence" in value,
+		"INVALID_INPUT",
+		"Observation requires terminal and evidence",
+	);
+	const { eventId: _id, digest: supplied, ...body } = value;
+	demand(
+		supplied === digest(body),
+		"DIGEST_MISMATCH",
+		"Observation digest does not match its canonical content",
+	);
+	demand(
+		!["succeeded", "failed", "cancelled"].includes(value.status as string) ||
+			value.terminal,
+		"INVALID_INPUT",
+		"Terminal status requires an authoritative terminal receipt",
+	);
+	demand(
+		!value.terminal ||
+			["succeeded", "failed", "cancelled", "completed_unverified"].includes(
+				value.status as string,
+			),
+		"INVALID_INPUT",
+		"Terminal receipt requires a terminal execution status",
+	);
+	if (value.terminal) nonemptyEvidence(value.evidence);
+}
+export function selectNode(
+	input: TaskInput,
+	nodes: NodeConfig[],
+	tasks: TaskRecord[],
+	admission?: AdmissionContext,
+): Selection {
+	// No slot limits: a node's new work is bounded only by measured resource headroom.
+	// Without an admission context (in-process callers and tests) only the hard filters apply.
+	const held = tasks.filter((task) => task.held);
+	const exclusions: Selection["exclusions"] = [];
+	const eligible: { node: NodeConfig; load: number; preference: number }[] = [];
+	for (const node of nodes) {
+		const reasons: string[] = [];
+		if (!node.enabled) reasons.push("disabled");
+		if (node.draining) reasons.push("draining");
+		if (!node.reachable) reasons.push("unreachable");
+		if (!node.sdkReady) reasons.push("sdk_not_ready");
+		if (!node.modelReady) reasons.push("model_not_ready");
+		if (!Object.hasOwn(node.roots, input.repoId))
+			reasons.push("repo_unavailable");
+		if (input.required.os && input.required.os !== node.os)
+			reasons.push("os_mismatch");
+		if (input.required.arch && input.required.arch !== node.arch)
+			reasons.push("arch_mismatch");
+		if (input.required.model && !node.models.includes(input.required.model))
+			reasons.push("model_unavailable");
+		if (
+			input.required.modelProfile &&
+			!node.modelProfiles?.includes(input.required.modelProfile)
+		)
+			reasons.push("model_profile_unavailable");
+		if (input.required.nodeId && input.required.nodeId !== node.id)
+			reasons.push("manual_node_mismatch");
+		for (const operation of input.required.operations ?? [])
+			if (!node.operations.includes(operation))
+				reasons.push(`operation_unavailable:${operation}`);
+		const load = held.filter((task) => task.nodeId === node.id).length;
+		if (admission)
+			reasons.push(
+				...resourceReasons(
+					node.workspaceRoot,
+					admission.samples.get(node.id),
+					unmeasuredTasks(admission.held.get(node.id), admission.samples.get(node.id)?.at),
+					admission.now,
+					admission.policy,
+				),
+			);
+		if (reasons.length) exclusions.push({ nodeId: node.id, reasons });
+		else {
+			const index = input.preferences?.indexOf(node.id) ?? -1;
+			eligible.push({
+				node,
+				load,
+				preference: index === -1 ? Number.MAX_SAFE_INTEGER : index,
+			});
+		}
+	}
+	eligible.sort(
+		(a, b) =>
+			a.preference - b.preference ||
+			a.load - b.load ||
+			(a.node.id < b.node.id ? -1 : a.node.id > b.node.id ? 1 : 0),
+	);
+	return {
+		...(eligible[0] ? { nodeId: eligible[0].node.id } : {}),
+		exclusions,
+	};
+}

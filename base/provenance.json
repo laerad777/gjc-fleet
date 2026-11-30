@@ -1,0 +1,32 @@
+{
+	"schemaVersion": 1,
+	"canonicalPlan": "stage-05-final.md",
+	"canonicalPlanSha256": "0d36633823a5f3050a831389743d2650ae4312a12950d293489f02a06384a39a",
+	"incorporatedPlanPackages": {
+		"stage-04-final.md": "9b7184244fef24c6030e54f1f961cfe0d26d1a8dd49c8a07bb1bbbc376c4d2f3",
+		"stage-04-revision.md": "c7db9751d2d5b2839d377927a4e8b3f274256dda8a829f9c130584d44fd65a08",
+		"stage-03-revision.md": "ae4f99e576cc24242934d041e625f3ac15cf68fb31bb54e7f0e3383659525671",
+		"stage-03-final.md": "8f9521270958071235579b29cc50b5efee75a5b4781afd0ddafac5ce003c38bc",
+		"stage-02-final.md": "91f31f5255497fa742dd32787ad5e5e89af67e2eb062f478887077e9fac44ceb",
+		"stage-02-revision.md": "f00b5ba04db14085f8bcb02800c196f2951c9c1411bb30024bb81a8ef9f55dff"
+	},
+	"sourceReviewProvenanceOnly": {
+		"architect": {
+			"artifact": "stage-04-architect.md",
+			"sha256": "df4dee6438fafebc94f5b02523ada448a56d1deb6255047d549fea9fdf7c1255",
+			"verdict": "CLEAR/APPROVE"
+		},
+		"critic": {
+			"artifact": "stage-04-critic.md",
+			"sha256": "25a76a455a10b91aa841fabf5ec21b1035a92ba6ffe5a7cff16c10faf55b32ab",
+			"verdict": "OKAY"
+		},
+		"satisfiesTargetExecutionOrCompletion": false
+	},
+	"upstreamSourceInspected": "3a8783c44f5067ff105cc698cbca47dd39de7f2a",
+	"upstreamOriginDevObjectPreviouslyAvailable": "fe4898419c5261d5089ab982c60e15d9dc42b99f",
+	"implementationCommitsCreated": false,
+	"upstreamModified": false,
+	"remoteRepositoryCreated": false,
+	"deploymentPerformed": false
+}

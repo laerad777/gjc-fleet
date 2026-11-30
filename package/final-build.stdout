@@ -1,0 +1,10 @@
+
+> @gjc/fleet@0.1.0 build
+> bun build src/index.ts src/cli.ts src/node.ts --target=bun --outdir=.local/build
+
+Bundled 21 modules in 13ms
+
+  index.js  0.33 MB   (entry point)
+  cli.js    0.35 MB   (entry point)
+  node.js   78.21 KB  (entry point)
+

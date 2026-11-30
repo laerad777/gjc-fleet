@@ -1,0 +1,68 @@
+[
+  {
+    "after": "2811e924cd2aa2ac5050fc3a56394d76c9125ea78ea780cb25238a8756f6e698",
+    "before": "74003881d49e513003e3eaa3063f2c8d9805a540cb9acb77c2790fcb465ff1d3",
+    "intendedUntracked": false,
+    "path": "README.md"
+  },
+  {
+    "after": "263262e52a5461960ea6221129faf5f3ead6bcc1662625a8abfbf685e684d635",
+    "before": "a001cd47d2dd3949d4abd888d07d688ab315036edf4df4c29aa707ea4190ee06",
+    "intendedUntracked": false,
+    "path": "scripts/local-node.ts"
+  },
+  {
+    "after": "f92d17bbec9f1ec06a4bbfed716868e8b4c0c1dca7173cefb440dc6b0ca58364",
+    "before": "f137f6d6d0c02bda3be8997301de7d3bf2abf4e8567b2d59a8924f48507599a7",
+    "intendedUntracked": false,
+    "path": "src/cli.ts"
+  },
+  {
+    "after": "772c0cadd0b0b97febb5e39a146590a6028187ab5ffa4874c975cd3759ebf277",
+    "before": "1a537e50f100df10e0351b1c481d18a28fd4aba875501d6e32ff205d4299aec7",
+    "intendedUntracked": false,
+    "path": "src/contracts.ts"
+  },
+  {
+    "after": "d57472446bcd80a1ae05df108fac1af883e2554d9fe483306b94aeae2c895f03",
+    "before": "e554c7091f0c156f24abe8f21a8e17ecd7b85fdfcef8621fa61c808e24fc4632",
+    "intendedUntracked": false,
+    "path": "src/dashboard-page.ts"
+  },
+  {
+    "after": "f0b4a08e0429c989a7681a3a55eeaa6ab3dcd409b357fbff9b206a8d0e03a396",
+    "before": "96afb783a6a133b16ce0999911fd407eef81a8894744901c369401b6b31ef985",
+    "intendedUntracked": false,
+    "path": "src/dashboard.ts"
+  },
+  {
+    "after": "4cf024e26942bac2c8cb0a1d17f42dfb87701de534944054a83e475c4d184b73",
+    "before": "bc3796a482446a2f5966f0ade409a6aa76d8e494b73c94532ab43cc340b1802e",
+    "intendedUntracked": false,
+    "path": "src/store.ts"
+  },
+  {
+    "after": "9e8ec88c97da2620ec4fb3441819c87615b7c05361aff4bf5b37382b9a35c8e0",
+    "before": "c9c413183bf975bb9bc1c44df158bba835976a57f92fe5f6aca1f26d06aa7932",
+    "intendedUntracked": false,
+    "path": "test/admission-fixture.ts"
+  },
+  {
+    "after": "4ebe15e9c7e2d9806a754922036cd985f7ebccf301c48d58972f79aa5232b477",
+    "before": "05679ebfddd1068a0b2a733f2f2e7f8eae8f7e50fda89d7d3a8d717bf2950975",
+    "intendedUntracked": false,
+    "path": "test/dashboard-completion-labels.test.ts"
+  },
+  {
+    "after": "49655f9ffbd62d3c72d05930e54b25b68638904757d3d2afc5eab8ef2dc6fc4c",
+    "before": "f7d16688162f9389643eaaeecdf29a565a93da3c837092b12603461b39e9abe6",
+    "intendedUntracked": false,
+    "path": "test/node-unregister.test.ts"
+  },
+  {
+    "after": "fda2484f6709381dc0bfbe9a4c39ece2db2e1121c291bb2253d9da3fd2c33ff9",
+    "before": null,
+    "intendedUntracked": true,
+    "path": "test/verification-relationship.test.ts"
+  }
+]

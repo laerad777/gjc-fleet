@@ -1,0 +1,38 @@
+[
+  {
+    "candidate": "base",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "test",
+      "test"
+    ],
+    "exit": 0
+  },
+  {
+    "candidate": "base",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "run",
+      "build"
+    ],
+    "exit": 0
+  },
+  {
+    "candidate": "patched",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "test",
+      "test"
+    ],
+    "exit": 0
+  },
+  {
+    "candidate": "patched",
+    "command": [
+      "/Users/jerome/.bun/bin/bun",
+      "run",
+      "build"
+    ],
+    "exit": 0
+  }
+]

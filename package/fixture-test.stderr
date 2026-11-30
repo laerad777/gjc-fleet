@@ -1,0 +1,44 @@
+
+test\discovery.test.ts:
+284 | 		).toBe(false);
+285 | 		expect(node.sdkTransport.args).toEqual(["GJC_SDK_BROKER_AUTOSTART=0", "gjc"]);
+286 | 		expect(node.transport.command).toBe("env");
+287 | 		expect(node.transport.args).toContain("--attach-only");
+288 | 		expect(node.transport.args).toContain("GJC_SDK_BROKER_AUTOSTART=0");
+289 | 		expect(node.transport.args).toContain(
+                                    ^
+error: expect(received).toContain(expected)
+
+Expected to contain: "GJC_COORDINATOR_MCP_STATE_ROOT=/controlled/fleet/.local/coordinator/controlled-node"
+Received: [
+  "GJC_SDK_BROKER_AUTOSTART=0", "GJC_COORDINATOR_MCP_WORKDIR_ROOTS=/controlled/workspaces",
+  "GJC_COORDINATOR_MCP_STATE_ROOT=\\controlled\\fleet\\.local\\coordinator\\controlled-node",
+  "GJC_COORDINATOR_MCP_PROFILE=fleet", "GJC_COORDINATOR_MCP_REPO=controlled-repo", "GJC_COORDINATOR_MCP_MUTATIONS=sessions,questions",
+  "GJC_COORDINATOR_MCP_SESSION_COMMAND=gjc", "GJC_COORDINATOR_MCP_REQUIRE_WORKTREE=false",
+  "gjc", "mcp-serve", "coordinator", "--attach-only"
+]
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\discovery.test.ts:289:31)
+(fail) controlled local-node generator argv contracts > existing explicit attestation remains optional; profiles are repeatable declarations [0.54ms]
+
+test\node-unregister.test.ts:
+309 | test("CLI exposes explicit unregister, preserves history, rejects unsafe usage and repeats idempotently", async () => {
+310 | 	const f = fixture();
+311 | 	const id = reserved(f.store, "cli-unknown");
+312 | 	f.store.markUnknown(id, "uncertain");
+313 | 	const help = await cli(f.path, "--help");
+314 | 	expect(help.code).toBe(0);
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: 0
+Received: 1
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\node-unregister.test.ts:314:20)
+(fail) CLI exposes explicit unregister, preserves history, rejects unsafe usage and repeats idempotently [32.94ms]
+
+ 371 pass
+ 13 skip
+ 2 fail
+ 3592 expect() calls
+Ran 386 tests across 31 files. [150.58s]

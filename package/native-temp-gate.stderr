@@ -1,0 +1,116 @@
+
+test\windows-native.test.ts:
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > real fixture ACL denial refuses native replacement/deletion and restores exact file and parent DACLs [1.04ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > actual writer directory handle denies ancestor rename until its exact handle closes [0.39ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > actual Windows Git prepares full task identifiers with a short owned administrative directory [0.36ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > default native writer creates exact binary bytes and default reader/kernelApi read held file [0.36ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > default native writer replaces expected before bytes, deletes and handles empty content [0.35ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > native relative parent creation and UTF-16 non-ASCII components round-trip bytes [0.35ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > native existing-byte, absent-before and unexpected-existing conflicts preserve destination [0.35ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > real hardlinks are detected and neither linked name is modified or deleted [0.35ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > real directory leaf and regular-file ancestor cannot be overwritten or traversed [0.35ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > real same-root junction cannot redirect an artifact read into an owned excluded-looking directory [0.34ms]
+94 | 	if (
+95 | 		!info.isDirectory() ||
+96 | 		info.isSymbolicLink() ||
+97 | 		unprefix(realpathSync.native(approvedRoot)) !== approvedRoot
+98 | 	) {
+99 | 		throw new Error(
+                 ^
+error: FLEET_NATIVE_TEST_ROOT must be a canonical non-reparse directory
+      at owned (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\corrected-candidate\test\windows-native.test.ts:99:13)
+(fail) Windows native DLL acceptance (real kernel32/ntdll, exclusive preparation only) > real unprivileged directory junction is refused as ancestor, leaf and root [0.37ms]
+
+ 0 pass
+ 11 fail
+Ran 11 tests across 1 file. [23.00ms]

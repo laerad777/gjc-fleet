@@ -1,0 +1,1223 @@
+import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks } from "./admission";
+import type { AuditEvent, NodeConfig, Phase, TaskRecord } from "./contracts";
+import { DASHBOARD_HTML } from "./dashboard-page";
+import type { FleetStore } from "./store";
+
+declare const Bun: any;
+
+/** Ordered pipeline stages. A task reaches a stage when one of its audit kinds is recorded. */
+export const PIPELINE_STAGES = [
+	{ key: "submitted", label: "접수", kinds: ["submitted"] },
+	{ key: "assigned", label: "배정", kinds: ["reserved"] },
+	{ key: "workspace", label: "준비", kinds: ["workspace_recorded"] },
+	{ key: "session", label: "세션", kinds: ["session_recorded"] },
+	{ key: "turn", label: "실행", kinds: ["turn_recorded"] },
+	{ key: "result", label: "결과", kinds: ["result_saved"] },
+	{ key: "verified", label: "검증", kinds: ["result_verified"] },
+] as const;
+
+const RUNNING: Phase[] = ["preparing", "dispatching", "active"];
+const TROUBLE: Phase[] = ["failed", "blocked_unknown", "cancel_unknown"];
+const TASK_LIMIT = 40;
+const SESSION_LIMIT = 15;
+
+export interface GjcRuntimeStatus {
+	installed: boolean;
+	version?: string;
+	brokerDiscovery?: string;
+	mcpCoordinatorReady?: boolean;
+	/** Live sessions known to the hub broker across every workspace (--scope all). */
+	activeSessionsCount?: number;
+	totalSessionsCount?: number;
+	lastCheckedAt: string;
+}
+
+export type SessionState = "ended" | "waiting_answer" | "waiting_permission" | "waiting_workflow" | "working" | "idle" | "stale" | "unknown";
+
+export interface NodeSessionSummary {
+	sessionId: string;
+	live: boolean;
+	cwd?: string;
+	activity?: string;
+	/**
+	 * GJC-derived state: ended (endpoint gone), waiting_answer (pending ordinary ask), waiting_permission
+	 * (pending tool permission), working (heartbeat activity active), idle, or stale (live but heartbeat old).
+	 */
+	state?: SessionState;
+	/** Pending ask/permission request count behind a waiting_* state. */
+	pending?: number;
+	/** Bounded read-only query diagnostics; absent counts remain unknown, not zero. */
+	requestErrors?: Array<{ source: string; code: string }>;
+	lastHeartbeatAt?: number;
+	/** First user prompt of the session, read from its transcript on the node; says what the work is. */
+	title?: string;
+	/** Fleet task that recorded this session, when the hub DB knows it. */
+	taskId?: string;
+	taskKey?: string;
+	taskTitle?: string;
+}
+
+/** System resources streamed from the node itself with read-only OS commands. */
+export interface NodeResources {
+	ok: boolean;
+	error?: string;
+	cores?: number;
+	physicalCores?: number;
+	threads?: number;
+	/** 1-minute load average; absent on Windows. */
+	load1?: number;
+	/** CPU busy percent: Linux /proc/stat delta, Windows LoadPercentage, macOS iostat 1s busy. Absent until measured. */
+	cpuPct?: number;
+	/** Epoch ms the hub received this sample (set by the stream reader). */
+	sampledAt?: number;
+	memTotal?: number;
+	/** Memory in real use. On a ballooned VM this excludes what the host has taken back. */
+	memUsed?: number;
+	/**
+	 * Linux only: memory the host took back through a virtio balloon. The guest kernel counts it as
+	 * in use, but no process holds it; it returns only if the host can deflate the balloon.
+	 */
+	memReclaimed?: number;
+	/** One entry per real partition/volume on the node (boot, loop and virtual mounts are left out). */
+	disks?: Array<{ path: string; total: number; used: number }>;
+}
+
+/** Result of actually calling GJC through the node's registered sdkTransport. */
+export interface NodeProbe {
+	nodeId: string;
+	checkedAt: string;
+	/** false when the node has no sdkTransport, so nothing could be measured. */
+	probed: boolean;
+	ok: boolean;
+	version?: string;
+	error?: string;
+	elapsedMs?: number;
+	sessionsOk?: boolean;
+	sessionsError?: string;
+	totalSessions?: number;
+	liveSessions?: number;
+	sessions?: NodeSessionSummary[];
+}
+
+export interface DashboardTask {
+	id: string;
+	verification?: TaskRecord["verification"];
+	verificationDisposition?: TaskRecord["verificationDisposition"];
+	key: string;
+	/** First line of the task prompt. */
+	title: string;
+	caller: string;
+	phase: Phase;
+	nodeId?: string;
+	held: boolean;
+	executionTerminal: boolean;
+	reason?: string;
+	archivedFrom?: TaskRecord["archivedFrom"];
+	archivedAt?: string;
+	resultStatus?: string;
+	verified?: boolean;
+	sessionId?: string;
+	turnId?: string;
+	required: TaskRecord["input"]["required"];
+	preferences: string[];
+	/** ISO time each pipeline stage was first reached, null when not reached. */
+	stages: Array<string | null>;
+	/** Index of the furthest reached stage, -1 when no audit trail exists. */
+	stageIndex: number;
+	submittedAt?: string;
+	lastEventAt?: string;
+	selection?: {
+		outcome?: string;
+		nodeId?: string;
+		globalFull?: boolean;
+		exclusions: Array<{ nodeId: string; reasons: string[] }>;
+	};
+	timeline: Array<{ at: string; kind: string; detail?: string; count?: number }>;
+}
+
+export interface DashboardNode {
+	id: string;
+	os: string;
+	arch: string;
+	enabled: boolean;
+	draining: boolean;
+	reachable: boolean;
+	sdkReady: boolean;
+	modelReady: boolean;
+	currentLoad: number;
+	/** Whether a new task would be admitted by measured headroom now; null when not measuring live. */
+	admission: { open: boolean; reasons: string[] } | null;
+	modelProfiles: string[];
+	operations: string[];
+	/** Tasks currently holding a slot on this node. */
+	holding: Array<{ id: string; key: string; phase: Phase; executionTerminal: boolean }>;
+	assignedTotal: number;
+	succeeded: number;
+	troubled: number;
+	/** How often this node was skipped during selection, by reason. */
+	exclusions: Record<string, number>;
+	probe: NodeProbe | null;
+	/** Latest streamed measurement; null when streaming is off or no sample has arrived yet. */
+	resources: NodeResources | null;
+}
+
+export interface DashboardState {
+	generatedAt: string;
+	/** true when the server measures nodes live (SSH resource streams and GJC probes). */
+	live: boolean;
+	summary: {
+		totalNodes: number;
+		healthyNodes: number;
+		activeTasks: number;
+		queuedTasks: number;
+		succeededTasks: number;
+		failedTasks: number;
+		heldTasks: number;
+		/** Nodes that would take a new task right now by measured headroom; null when not measuring live. */
+		openNodes: number | null;
+		totalTasks: number;
+		verificationJobs: number;
+	};
+	pipeline: {
+		stages: Array<{ key: string; label: string; inFlight: number; reached: number }>;
+		outcome: { succeeded: number; unverified: number; troubled: number; cancelled: number; approval: number };
+	};
+	gjcRuntime: GjcRuntimeStatus;
+	nodes: DashboardNode[];
+	tasks: DashboardTask[];
+	archivedTasks: DashboardTask[];
+}
+
+/** One SSH connection per destination at a time; parallel logins to one host get refused. */
+const sshQueues = new Map<string, Promise<unknown>>();
+
+function run(
+	cmd: string[],
+	timeoutMs: number,
+	env?: Record<string, string | undefined>,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+	if (cmd[0] !== "ssh") return spawnOnce(cmd, timeoutMs, env);
+	const destination = cmd.slice(0, -1).join("\u0000");
+	// Exit 255 is SSH's own connection failure, seen intermittently on back-to-back logins.
+	// Every command sent here is a read-only query, so one retry cannot duplicate an effect.
+	const attempt = async () => {
+		const first = await spawnOnce(cmd, timeoutMs, env);
+		if (first.code !== 255) return first;
+		await new Promise((resolve) => setTimeout(resolve, 700));
+		return spawnOnce(cmd, timeoutMs, env);
+	};
+	const next = (sshQueues.get(destination) ?? Promise.resolve()).then(attempt, attempt);
+	sshQueues.set(destination, next);
+	return next;
+}
+
+async function spawnOnce(
+	cmd: string[],
+	timeoutMs: number,
+	env?: Record<string, string | undefined>,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+	const proc = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: timeoutMs, env: env ?? process.env });
+	const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+	await proc.exited;
+	return { code: proc.exitCode, stdout: stdout.trim(), stderr: stderr.trim() };
+}
+
+function failure(result: { code: number | null; stderr: string }): string {
+	const tail = result.stderr.split("\n").filter(Boolean).at(-1)?.slice(0, 160);
+	return result.code === null ? "timeout" : tail ? `exit ${result.code}: ${tail}` : `exit ${result.code}`;
+}
+
+interface RawSession {
+	sessionId: string;
+	live?: boolean;
+	deleted?: boolean;
+	locator?: { cwd?: string };
+	activity?: { state?: string };
+	lastHeartbeatAt?: number;
+}
+
+/** GJC reports command failures as JSON on stdout; turn the code into a short reason. */
+function commandError(stdout: string): string | undefined {
+	try {
+		const code = JSON.parse(stdout)?.error?.code;
+		if (code === "broker_unavailable") return "브로커 꺼짐";
+		return typeof code === "string" ? code : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function parseSessions(stdout: string): RawSession[] | undefined {
+	try {
+		const json = JSON.parse(stdout);
+		const sessions = json?.ok ? json.result?.sessions : undefined;
+		return Array.isArray(sessions) ? sessions : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function probeGjcRuntime(): Promise<GjcRuntimeStatus> {
+	const result: GjcRuntimeStatus = { installed: false, lastCheckedAt: new Date().toISOString() };
+	try {
+		const ver = await run(["gjc", "--version"], 5000);
+		if (ver.code !== 0 || !ver.stdout) return result;
+		result.installed = true;
+		result.version = ver.stdout;
+	} catch {
+		return result;
+	}
+	try {
+		const mcp = await run(["gjc", "mcp-serve", "coordinator", "--check", "--json", "--attach-only"], 8000);
+		if (mcp.code === 0 && mcp.stdout) {
+			const json = JSON.parse(mcp.stdout);
+			result.mcpCoordinatorReady = json.catalog?.ready === true;
+			result.brokerDiscovery = json.broker?.discovery_status ?? "unknown";
+		}
+	} catch {}
+	try {
+		const list = await run(["gjc", "sdk", "session", "list", "--scope", "all", "--json"], 15000, {
+			...process.env,
+			GJC_SDK_BROKER_AUTOSTART: "0",
+		});
+		const sessions = list.code === 0 ? parseSessions(list.stdout) : undefined;
+		if (sessions) {
+			result.totalSessionsCount = sessions.length;
+			result.activeSessionsCount = sessions.filter((s) => s.live).length;
+		}
+	} catch {}
+	return result;
+}
+
+/**
+ * Build a GJC invocation through the node's registered sdkTransport.
+ * `guarded` is true only when broker autostart could be disabled for the call;
+ * session listing is skipped otherwise so a read-only dashboard never starts a broker.
+ */
+function gjcInvocation(
+	node: NodeConfig,
+	args: string[],
+): { cmd: string[]; env: Record<string, string | undefined>; guarded: boolean } | undefined {
+	const transport = node.sdkTransport;
+	if (!transport) return undefined;
+	const env = { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" };
+	if (transport.command !== "ssh") return { cmd: [transport.command, ...transport.args, ...args], env, guarded: true };
+	const head = transport.args.slice(0, -1);
+	const remote = transport.args.at(-1) ?? "";
+	const suffix = ` ${args.join(" ")}`;
+	if (node.os === "win32") {
+		const cmdPrefix = /^cmd\.exe \/c /i;
+		const guarded = cmdPrefix.test(remote);
+		const guardedRemote = guarded
+			? `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(cmdPrefix, "")}${suffix}"`
+			: remote + suffix;
+		return { cmd: ["ssh", ...head, guardedRemote], env, guarded };
+	}
+	return { cmd: ["ssh", ...head, `env GJC_SDK_BROKER_AUTOSTART=0 ${remote}${suffix}`], env, guarded: true };
+}
+
+/**
+ * Several read-only GJC calls in one connection, outputs split by a marker line.
+ * Undefined when broker autostart cannot be disabled for the node's transport.
+ */
+const BATCH_SEP = "==FLEET-BATCH-SEP==";
+function gjcBatch(node: NodeConfig, calls: string[][]): { cmd: string[]; env: Record<string, string | undefined> } | undefined {
+	const transport = node.sdkTransport;
+	if (!transport || !calls.length) return undefined;
+	const env = { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" };
+	const safe = calls.every((call) => call.every((arg) => /^[\w.:/=-]+$/.test(arg)));
+	if (!safe) return undefined;
+	if (transport.command !== "ssh") {
+		const base = [transport.command, ...transport.args].join(" ");
+		if (!/^[\w.:/= -]+$/.test(base)) return undefined;
+		return { cmd: ["sh", "-c", calls.map((call) => `${base} ${call.join(" ")}`).join(`; echo ${BATCH_SEP}; `)], env };
+	}
+	const head = transport.args.slice(0, -1);
+	const remote = transport.args.at(-1) ?? "";
+	if (node.os === "win32") {
+		const prefix = /^cmd\.exe \/c /i;
+		if (!prefix.test(remote)) return undefined;
+		const exe = remote.replace(prefix, "");
+		const body = calls.map((call) => `${exe} ${call.join(" ")}`).join(` & echo ${BATCH_SEP} & `);
+		return { cmd: ["ssh", ...head, `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${body}"`], env };
+	}
+	const body = calls.map((call) => `env GJC_SDK_BROKER_AUTOSTART=0 ${remote} ${call.join(" ")}`).join(`; echo ${BATCH_SEP}; `);
+	return { cmd: ["ssh", ...head, body], env };
+}
+
+/** How long a live session may go without a broker heartbeat before it is shown as not responding. */
+const HEARTBEAT_STALE_MS = 120_000;
+const STATE_QUERY_LIMIT = 12;
+
+/** Pending ask and permission requests per live session, via the session's own read-only queries. */
+async function sessionRequests(node: NodeConfig, ids: string[]): Promise<Map<string, { counts?: { asks: number; permissions: number; gates: number }; errors: Array<{ source: string; code: string }> }>> {
+	const out = new Map<string, { counts?: { asks: number; permissions: number; gates: number }; errors: Array<{ source: string; code: string }> }>();
+	const targets = ids.filter((id) => SESSION_ID.test(id) || /^[0-9a-f-]{36}$/.test(id)).slice(0, STATE_QUERY_LIMIT);
+	if (!targets.length) return out;
+	const calls = targets.flatMap((id) => [
+		["sdk", "session", "raw", "query", id, "--query", "ask.requests.list", "--json"],
+		["sdk", "session", "raw", "query", id, "--query", "permission.requests.list", "--json"],
+		["sdk", "session", "raw", "query", id, "--query", "workflow.gates.list", "--json"],
+	]);
+	const batch = gjcBatch(node, calls);
+	let parts: string[] = [];
+	let batchError: string | undefined;
+	if (!batch) batchError = "query_unavailable";
+	else try {
+		const result = await run(batch.cmd, 25_000, batch.env);
+		parts = result.stdout.split(BATCH_SEP).map((part) => part.trim());
+		if (result.code !== 0) batchError = result.code === null ? "query_timeout" : "query_exit";
+	} catch {
+		batchError = "query_threw";
+	}
+	const count = (text: string | undefined, pick: (json: any) => unknown): { count?: number; code?: string } => {
+		try {
+			const json = JSON.parse(text ?? "");
+			if (json?.ok !== true) {
+				const code = json?.error?.code;
+				return { code: typeof code === "string" && /^[a-zA-Z0-9_.:-]{1,80}$/.test(code) ? code : "query_failed" };
+			}
+			if (batchError) return { code: batchError };
+			const items = pick(json);
+			return Array.isArray(items) ? { count: items.length } : { code: "query_malformed" };
+		} catch {
+			return { code: batchError ?? "query_malformed" };
+		}
+	};
+	targets.forEach((id, index) => {
+		const values = [count(parts[index * 3], (json) => json.page?.items), count(parts[index * 3 + 1], (json) => json.result?.requests), count(parts[index * 3 + 2], (json) => json.page?.items)];
+		const sources = ["ask.requests.list", "permission.requests.list", "workflow.gates.list"];
+		const errors = values.flatMap((value, i) => value.code ? [{ source: sources[i]!, code: value.code }] : []);
+		const [asks, permissions, gates] = values.map((value) => value.count);
+		// All three must parse; otherwise the session's state is unknown rather than guessed.
+		out.set(id, { counts: asks !== undefined && permissions !== undefined && gates !== undefined ? { asks, permissions, gates } : undefined, errors });
+	});
+	return out;
+}
+
+export function sessionState(
+	session: { live: boolean; activity?: string; lastHeartbeatAt?: number },
+	requests: { asks: number; permissions: number; gates?: number } | undefined,
+	now = Date.now(),
+): { state: SessionState; pending?: number } {
+	if (!session.live) return { state: "ended" };
+	if (requests?.gates) return { state: "waiting_workflow", pending: requests.gates };
+	if (requests?.asks) return { state: "waiting_answer", pending: requests.asks };
+	if (requests?.permissions) return { state: "waiting_permission", pending: requests.permissions };
+	if (session.lastHeartbeatAt && now - session.lastHeartbeatAt > HEARTBEAT_STALE_MS) return { state: "stale" };
+	// Without a complete read of pending requests, neither "working" nor "idle" can be claimed.
+	if (!requests) return { state: "unknown" };
+	if (session.activity === "active") return { state: "working" };
+	if (session.activity === "idle") return { state: "idle" };
+	return { state: "unknown" };
+}
+
+/** How to run a fixed read-only shell command on the node's host (not through GJC). */
+function hostShell(node: NodeConfig): { remote: boolean; argv: (command: string) => string[] } {
+	const transport = node.sdkTransport ?? node.transport;
+	if (transport.command !== "ssh") return { remote: false, argv: (command) => ["sh", "-c", command] };
+	const head = ["ssh", ...transport.args.slice(0, -1)];
+	const wsl = /^(wsl\.exe .*? -- )/i.exec(transport.args.at(-1) ?? "")?.[1] ?? "";
+	return { remote: true, argv: (command) => [...head, wsl + command] };
+}
+
+function powershell(script: string): string {
+	return `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`;
+}
+
+/** First non-empty line, whitespace collapsed, capped. */
+function headline(text: string | undefined, max = 110): string {
+	const line = (text ?? "").split("\n").map((part) => part.replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
+	return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+/** Pull the first user text out of a (possibly truncated) transcript line. */
+function promptFromTranscriptLine(line: string): string | undefined {
+	const from = line.indexOf('"role":"user"');
+	if (from < 0) return undefined;
+	const match = /"(?:text|content)":"((?:[^"\\]|\\.)*)/.exec(line.slice(from));
+	if (!match?.[1]) return undefined;
+	let raw = match[1].replace(/\\u[0-9a-fA-F]{0,3}$|\\$/, "");
+	try {
+		raw = JSON.parse(`"${raw}"`);
+	} catch {
+		raw = raw.replace(/\\n/g, "\n").replace(/\\"/g, '"');
+	}
+	return headline(raw) || undefined;
+}
+
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Read each session's first user prompt from the node's own transcript files.
+ * GJC exposes no session title, so this is the only way to say what a session is doing.
+ */
+async function sessionTitles(node: NodeConfig, sessionIds: string[]): Promise<Map<string, string>> {
+	const titles = new Map<string, string>();
+	const ids = sessionIds.filter((id) => SESSION_ID.test(id));
+	if (!ids.length) return titles;
+	const shell = hostShell(node);
+	let stdout = "";
+	if (node.os === "win32") {
+		if (!shell.remote) return titles;
+		const script =
+			`$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;` +
+			`foreach($i in @(${ids.map((id) => `'${id}'`).join(",")})){` +
+			`$f=Get-ChildItem "$env:USERPROFILE\\.gjc\\agent\\sessions\\*\\*_$i.jsonl" -ErrorAction SilentlyContinue|Select-Object -First 1;` +
+			`if($f){$m=Select-String -LiteralPath $f.FullName -Pattern '"role":"user"' -SimpleMatch -List;` +
+			`if($m){$l=$m.Line;if($l.Length -gt 900){$l=$l.Substring(0,900)};"_$i.jsonl:$l"}}}`;
+		stdout = (await run(shell.argv(powershell(script)), 25000)).stdout;
+	} else {
+		const agentDir = node.sdkTransport?.args.find((arg) => arg.startsWith("GJC_CODING_AGENT_DIR="))?.slice("GJC_CODING_AGENT_DIR=".length);
+		const root = agentDir && /^[\w./-]+$/.test(agentDir) ? agentDir : "$HOME/.gjc/agent";
+		const globs = ids.map((id) => `${root}/sessions/*/*_${id}.jsonl`).join(" ");
+		stdout = (await run(shell.argv(`grep -m1 -H '"role":"user"' ${globs} 2>/dev/null | cut -c1-1100; true`), 20000)).stdout;
+	}
+	for (const line of stdout.split("\n")) {
+		const id = /_([0-9a-f-]{36})\.jsonl:/.exec(line)?.[1];
+		const title = id ? promptFromTranscriptLine(line) : undefined;
+		if (id && title) titles.set(id, title);
+	}
+	return titles;
+}
+
+/** Carried between probes of one node: the GJC version is re-read rarely, titles once per session. */
+export interface ProbeCache {
+	version?: string;
+	versionAt?: number;
+	titles: Map<string, string | null>;
+}
+const VERSION_TTL_MS = 60_000;
+
+export async function probeNode(node: NodeConfig, cache: ProbeCache = { titles: new Map() }): Promise<NodeProbe> {
+	const probe: NodeProbe = { nodeId: node.id, checkedAt: new Date().toISOString(), probed: false, ok: false };
+	const version = gjcInvocation(node, ["--version"]);
+	if (!version) {
+		probe.error = "sdkTransport 미설정";
+		return probe;
+	}
+	probe.probed = true;
+	const started = Date.now();
+	if (cache.version && Date.now() - (cache.versionAt ?? 0) < VERSION_TTL_MS) {
+		probe.ok = true;
+		probe.version = cache.version;
+	} else try {
+		const result = await run(version.cmd, 12000, version.env);
+		probe.elapsedMs = Date.now() - started;
+		if (result.code !== 0 || !result.stdout) {
+			probe.error = failure(result);
+			return probe;
+		}
+		probe.ok = true;
+		probe.version = result.stdout.split("\n").at(-1)?.trim();
+		cache.version = probe.version;
+		cache.versionAt = Date.now();
+	} catch (error) {
+		probe.error = error instanceof Error ? error.message.slice(0, 160) : "spawn_failed";
+		return probe;
+	}
+	const list = gjcInvocation(node, ["sdk", "session", "list", "--scope", "all", "--json"]);
+	if (!list?.guarded) {
+		probe.sessionsError = "브로커 자동시작 차단 불가 — 조회 생략";
+		return probe;
+	}
+	try {
+		const result = await run(list.cmd, 20000, list.env);
+		const sessions = result.code === 0 ? parseSessions(result.stdout) : undefined;
+		if (!sessions) {
+			probe.sessionsOk = false;
+			probe.sessionsError = result.code === 0 ? "응답 해석 실패" : (commandError(result.stdout) ?? failure(result));
+			return probe;
+		}
+		const visible = sessions.filter((s) => !s.deleted);
+		probe.sessionsOk = true;
+		probe.totalSessions = visible.length;
+		probe.liveSessions = visible.filter((s) => s.live).length;
+		probe.sessions = visible
+			.sort((a, b) => Number(b.live ?? false) - Number(a.live ?? false) || (b.lastHeartbeatAt ?? 0) - (a.lastHeartbeatAt ?? 0))
+			.slice(0, SESSION_LIMIT)
+			.map((s) => ({
+				sessionId: s.sessionId,
+				live: s.live === true,
+				cwd: s.locator?.cwd,
+				activity: s.activity?.state,
+				lastHeartbeatAt: s.lastHeartbeatAt,
+			}));
+		const live = probe.sessions.filter((s) => s.live).map((s) => s.sessionId);
+		const requests = await sessionRequests(node, live);
+		const now = Date.now();
+		for (const session of probe.sessions) {
+			const { state, pending } = sessionState(
+				session,
+				requests.get(session.sessionId)?.counts ?? (session.live ? undefined : { asks: 0, permissions: 0, gates: 0 }),
+				now,
+			);
+			session.state = state;
+			const errors = requests.get(session.sessionId)?.errors;
+			if (errors?.length) session.requestErrors = errors;
+			if (pending) session.pending = pending;
+		}
+		try {
+			const missing = probe.sessions.map((s) => s.sessionId).filter((id) => !cache.titles.has(id));
+			if (missing.length) {
+				const titles = await sessionTitles(node, missing);
+				for (const id of missing) cache.titles.set(id, titles.get(id) ?? null);
+			}
+			for (const session of probe.sessions) session.title = cache.titles.get(session.sessionId) ?? undefined;
+		} catch {}
+	} catch (error) {
+		probe.sessionsOk = false;
+		probe.sessionsError = error instanceof Error ? error.message.slice(0, 160) : "spawn_failed";
+	}
+	return probe;
+}
+
+function eventDetail(event: AuditEvent): string | undefined {
+	const data = (event.data ?? {}) as Record<string, any>;
+	switch (event.kind) {
+		case "selection": {
+			const skipped = Array.isArray(data.exclusions) ? data.exclusions.length : 0;
+			return `${data.outcome ?? "?"}${data.nodeId ? ` → ${data.nodeId}` : ""}${skipped ? ` · 제외 ${skipped}` : ""}${data.globalFull ? " · 전체 한도 도달" : ""}`;
+		}
+		case "reserved":
+			return data.nodeId;
+		case "operation_intent":
+			return data.kind;
+		case "session_recorded":
+			return typeof data.sessionId === "string" ? data.sessionId.slice(0, 8) : undefined;
+		case "turn_recorded":
+			return typeof data.turnId === "string" ? data.turnId.slice(0, 13) : undefined;
+		case "unknown":
+			return [data.failure?.errorType, data.failure?.source].filter(Boolean).join(" · ") || undefined;
+		case "unknown_reconciled":
+			return `${data.before} → ${data.after}`;
+		case "blocked":
+			return typeof data.reason === "string" ? data.reason : undefined;
+		default:
+			return undefined;
+	}
+}
+
+function projectTask(task: TaskRecord, events: AuditEvent[]): DashboardTask {
+	const stages: Array<string | null> = PIPELINE_STAGES.map(() => null);
+	let stageIndex = -1;
+	let selection: DashboardTask["selection"];
+	const timeline: DashboardTask["timeline"] = [];
+	for (const event of events) {
+		const index = PIPELINE_STAGES.findIndex((stage) => (stage.kinds as readonly string[]).includes(event.kind));
+		if (index >= 0) {
+			stages[index] ??= event.at;
+			stageIndex = Math.max(stageIndex, index);
+		}
+		if (event.kind === "selection") {
+			const data = (event.data ?? {}) as Record<string, any>;
+			selection = {
+				outcome: data.outcome,
+				nodeId: data.nodeId,
+				globalFull: data.globalFull === true,
+				exclusions: Array.isArray(data.exclusions)
+					? data.exclusions.map((x: any) => ({ nodeId: String(x.nodeId), reasons: Array.isArray(x.reasons) ? x.reasons.map(String) : [] }))
+					: [],
+			};
+		}
+		const last = timeline.at(-1);
+		if (last && last.kind === event.kind && event.kind === "observation") {
+			last.count = (last.count ?? 1) + 1;
+			last.at = event.at;
+		} else {
+			timeline.push({ at: event.at, kind: event.kind, detail: eventDetail(event) });
+		}
+	}
+	return {
+		id: task.id,
+		verification: task.verification,
+		verificationDisposition: task.verificationDisposition,
+		key: task.input.key,
+		title: headline(task.input.prompt),
+		caller: task.input.caller,
+		phase: task.phase,
+		nodeId: task.nodeId,
+		held: task.held,
+		executionTerminal: task.result?.executionTerminal === true,
+		reason: task.reason,
+		archivedFrom: task.archivedFrom,
+		archivedAt: task.archivedAt,
+		resultStatus: task.result?.status,
+		verified: task.result?.verified,
+		sessionId: task.sessionId,
+		turnId: task.turnId,
+		required: task.input.required ?? {},
+		preferences: task.input.preferences ?? [],
+		stages,
+		stageIndex,
+		submittedAt: events[0]?.at,
+		lastEventAt: events.at(-1)?.at,
+		selection,
+		timeline,
+	};
+}
+
+export function getDashboardState(
+	store: FleetStore,
+	gjcStatus?: GjcRuntimeStatus,
+	probes: ReadonlyMap<string, NodeProbe> = new Map(),
+	resources?: (nodeId: string) => NodeResources | undefined,
+): DashboardState {
+	const allTasks = store.tasks();
+	const allNodes = store.nodes();
+	const projected = allTasks.map((task) => projectTask(task, store.events(task.id)));
+	projected.sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""));
+	const visible = projected.filter((task) => task.phase !== "archived");
+	const archived = projected.filter((task) => task.phase === "archived");
+
+	const sessionOwner = new Map<string, DashboardTask>();
+	for (const task of projected) if (task.sessionId) sessionOwner.set(task.sessionId, task);
+
+	// Same rule the CLI applies at submit time, evaluated on the live stream sample.
+	const now = Date.now();
+	const held = resources ? store.heldCharges() : new Map<string, HeldCharge[]>();
+	const admissionView = (n: (typeof allNodes)[number]) => {
+		if (!resources) return null;
+		const latest = resources(n.id);
+		const reasons = [
+			...(!n.enabled ? ["disabled"] : []),
+			...(n.draining ? ["draining"] : []),
+			...(!n.reachable ? ["unreachable"] : []),
+			...(!n.sdkReady ? ["sdk_not_ready"] : []),
+			...(!n.modelReady ? ["model_not_ready"] : []),
+			...resourceReasons(
+				n.workspaceRoot,
+				latest ? { ...latest, at: latest.sampledAt ?? Number.NaN } : undefined,
+				unmeasuredTasks(held.get(n.id), latest?.sampledAt),
+				now,
+			),
+		];
+		return { open: reasons.length === 0, reasons };
+	};
+
+	const nodes: DashboardNode[] = allNodes.map((n) => {
+		const mine = projected.filter((t) => t.nodeId === n.id);
+		const exclusions: Record<string, number> = {};
+		for (const task of projected)
+			for (const skipped of task.selection?.exclusions ?? [])
+				if (skipped.nodeId === n.id) for (const reason of skipped.reasons) exclusions[reason] = (exclusions[reason] ?? 0) + 1;
+		const raw = probes.get(n.id);
+		const probe: NodeProbe | null = raw
+			? {
+					...raw,
+					sessions: raw.sessions?.map((s) => {
+						const owner = sessionOwner.get(s.sessionId);
+						return owner ? { ...s, taskId: owner.id, taskKey: owner.key, taskTitle: owner.title } : s;
+					}),
+				}
+			: null;
+		return {
+			id: n.id,
+			os: n.os,
+			arch: n.arch,
+			enabled: n.enabled,
+			draining: n.draining,
+			reachable: n.reachable,
+			sdkReady: n.sdkReady,
+			modelReady: n.modelReady,
+			currentLoad: mine.filter((t) => t.held).length,
+			admission: admissionView(n),
+			modelProfiles: n.modelProfiles ?? [],
+			operations: n.operations ?? [],
+			holding: mine.filter((t) => t.held).map((t) => ({ id: t.id, key: t.key, phase: t.phase, executionTerminal: t.executionTerminal })),
+			assignedTotal: mine.length,
+			succeeded: mine.filter((t) => t.phase === "succeeded").length,
+			troubled: mine.filter((t) => TROUBLE.includes(t.phase)).length,
+			exclusions,
+			probe,
+			resources: resources?.(n.id) ?? null,
+		};
+	});
+
+	const provisional = (t: { phase: Phase; result?: TaskRecord["result"] }) => t.phase === "completed_unverified" && t.result?.executionTerminal !== true;
+	const terminal = (t: DashboardTask) => !(t.phase === "completed_unverified" && !t.executionTerminal) && !RUNNING.includes(t.phase) && t.phase !== "queued" && t.phase !== "approval_required";
+	const count = (phases: Phase[]) => allTasks.filter((t) => phases.includes(t.phase)).length;
+	const originals = allTasks.filter(t => !t.verification);
+	const originalCount = (phases: Phase[]) => originals.filter(t => phases.includes(t.phase)).length;
+	return {
+		generatedAt: new Date().toISOString(),
+		live: resources !== undefined,
+		summary: {
+			totalNodes: allNodes.length,
+			healthyNodes: allNodes.filter((n) => n.enabled && n.reachable && n.sdkReady && n.modelReady && !n.draining).length,
+			activeTasks: count(RUNNING) + allTasks.filter(provisional).length,
+			queuedTasks: count(["queued"]),
+			succeededTasks: count(["succeeded"]),
+			failedTasks: count(TROUBLE),
+			heldTasks: allTasks.filter((t) => t.held).length,
+			openNodes: resources ? nodes.filter((n) => n.admission?.open).length : null,
+			totalTasks: allTasks.length,
+			verificationJobs: allTasks.length - originals.length,
+		},
+		pipeline: {
+			stages: PIPELINE_STAGES.map((stage, index) => ({
+				key: stage.key,
+				label: stage.label,
+				inFlight: visible.filter((t) => !terminal(t) && t.stageIndex === index).length,
+				reached: visible.filter((t) => t.stages[index] !== null).length,
+			})),
+			outcome: {
+				succeeded: originalCount(["succeeded"]),
+				unverified: originals.filter(t => t.phase === "completed_unverified" && t.result?.executionTerminal === true).length,
+				troubled: originalCount(TROUBLE),
+				cancelled: originalCount(["cancelled"]),
+				approval: originalCount(["approval_required"]),
+			},
+		},
+		gjcRuntime: gjcStatus ?? { installed: false, lastCheckedAt: new Date().toISOString() },
+		nodes,
+		tasks: visible.slice(0, TASK_LIMIT),
+		archivedTasks: archived,
+	};
+}
+
+const SAMPLE_MS = 2_000;
+/**
+ * POSIX nodes: the remote loop takes one sample per line the hub writes and quits after this many
+ * silent seconds, so it always ends itself after a disconnect.
+ */
+const TICK_TIMEOUT_SECONDS = 15;
+/** Re-send a tick when a sample has not come back, well inside the remote timeout. */
+const TICK_RETRY_MS = 8_000;
+/** Backstop for a Windows loop whose session watch somehow fails; the hub simply reconnects. */
+const WINDOWS_LIFETIME_SECONDS = 600;
+/** A sample older than this means the stream stalled even though the process is still there. */
+const SAMPLE_STALE_MS = 12_000;
+
+const LINUX_STREAM = `n=$(grep -c '^cpu[0-9]' /proc/stat)
+p=$(LC_ALL=C lscpu -p=SOCKET,CORE 2>/dev/null | awk '!/^#/ && !seen[$0]++ {n++} END{print n+0}')
+while read -r -t ${TICK_TIMEOUT_SECONDS} _; do
+set -- $(head -1 /proc/stat)
+idle=$(( $5 + $6 )); total=$(( $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 ))
+mem=$(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{print t, a}' /proc/meminfo)
+mi=$(awk 'BEGIN{b=-1}/^Balloon:/{b=$2}END{print b}' /proc/meminfo)
+disk=$(df -kP | awk 'NR>1 && index($1,"/dev/")==1 && index($1,"loop")==0 && $2>=1048576 {m=$6; for(i=7;i<=NF;i++) m=m" "$i; if(index(m,"/boot")==1 || index(m,"/usr/src")==1) next; printf "|%s %s %s", $2, $4, m}')
+load=$(cut -d' ' -f1 /proc/loadavg)
+echo "L $n $load $idle $total $mem $p $mi$disk" || exit 0
+done
+`;
+
+// APFS volumes share one container, so the user data volume stands for "/"; external volumes follow.
+// Volumes under 1GB (mounted installers) and ones sharing a listed container's space (Recovery) are skipped.
+const DARWIN_STREAM = `n=$(sysctl -n hw.logicalcpu); p=$(sysctl -n hw.physicalcpu); m=$(sysctl -n hw.memsize)
+while read -r -t ${TICK_TIMEOUT_SECONDS} _; do
+load=$(sysctl -n vm.loadavg | awk '{print $2}')
+idle=$(iostat -n 0 -c 2 -w 1 | awk 'END{print $3}')
+avail=$(vm_stat | awk '/page size of/{p=$8}/^Pages (free|inactive|speculative)/{gsub(/[.]/,"",$NF); s+=$NF}END{printf "%.0f", s*p}')
+disk=$(df -kP | awk 'NR>1 && index($1,"/dev/")==1 {m=$6; for(i=7;i<=NF;i++) m=m" "$i; if(m=="/System/Volumes/Data") m="/"; else if(index(m,"/Volumes/")!=1) next; if($2<1048576 || seen[$2" "$4]++) next; printf "|%s %s %s", $2, $4, m}')
+echo "D $n $load $m $avail $p $idle$disk" || exit 0
+done
+`;
+
+/**
+ * Windows cannot be tick-driven: powershell.exe swallows redirected stdin, and Windows sshd neither
+ * closes pipes nor kills children on disconnect. The loop instead watches the sshd session process
+ * that launched it (parent of its cmd.exe) and quits when that is gone, with a lifetime cap as backstop.
+ */
+const WINDOWS_STREAM =
+	`$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';` +
+	`$me=Get-CimInstance Win32_Process -Filter "ProcessId=$PID";` +
+	`$par=Get-CimInstance Win32_Process -Filter "ProcessId=$($me.ParentProcessId)";` +
+	`$g=Get-CimInstance Win32_Process -Filter "ProcessId=$($par.ParentProcessId)";` +
+	`if(-not $g -or $g.Name -ne 'sshd.exe'){[Console]::Out.WriteLine('E no-sshd-session');exit};` +
+	`$gid=$g.ProcessId;$gc=$g.CreationDate;$end=(Get-Date).AddSeconds(${WINDOWS_LIFETIME_SECONDS});` +
+	`$procs=Get-CimInstance Win32_Processor;$n=($procs|Measure-Object NumberOfLogicalProcessors -Sum).Sum;$p=($procs|Measure-Object NumberOfCores -Sum).Sum;` +
+	`while((Get-Date) -lt $end){$q=Get-CimInstance Win32_Process -Filter "ProcessId=$gid";if(-not $q -or $q.CreationDate -ne $gc){exit};` +
+	`$o=Get-CimInstance Win32_OperatingSystem;` +
+	`$c=(Get-CimInstance Win32_Processor|Measure-Object LoadPercentage -Average).Average;` +
+	`$d=(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3"|ForEach-Object{"|$($_.Size) $($_.FreeSpace) $($_.DeviceID)"}) -join '';` +
+	`[Console]::Out.WriteLine("W $n $c $($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory) $p$d");` +
+	`[Console]::Out.Flush();Start-Sleep -Milliseconds ${SAMPLE_MS}}`;
+
+/**
+ * Linux memory from /proc/meminfo (KiB): MemTotal, MemAvailable and the kernel's own `Balloon:` line
+ * (-1/NaN when the kernel does not report it). Only the reported balloon is split out; memory merely
+ * unaccounted for by other categories is not guessed to be a balloon.
+ */
+export function linuxMemory(totalKiB: number, availableKiB: number, balloonKiB: number) {
+	const reclaimedKiB = Number.isFinite(balloonKiB) && balloonKiB > 0 && balloonKiB < totalKiB ? balloonKiB : 0;
+	return {
+		memTotal: totalKiB * 1024,
+		memUsed: Math.max(0, totalKiB - availableKiB - reclaimedKiB) * 1024,
+		...(reclaimedKiB ? { memReclaimed: reclaimedKiB * 1024 } : {}),
+	};
+}
+
+/**
+ * Parse one stream line: space-separated counters, then one `|total free path` entry per partition.
+ * `previous` carries Linux CPU counters so busy percent is a real delta.
+ */
+export function parseResourceLine(
+	line: string,
+	previous: { idle: number; total: number } | undefined,
+): { resources: NodeResources; counters?: { idle: number; total: number } } | undefined {
+	const [head = "", ...diskParts] = line.trim().split("|");
+	const parts = head.trim().split(/\s+/);
+	const num = (index: number) => Number(parts[index]);
+	const disks = (unit: number) =>
+		diskParts.flatMap((part) => {
+			const match = /^(\d+) (\d+) (.+)$/.exec(part.trim());
+			if (!match) return [];
+			const total = Number(match[1]) * unit;
+			return total > 0 ? [{ path: match[3]!, total, used: total - Number(match[2]) * unit }] : [];
+		});
+	if (parts[0] === "L" && parts.length >= 7) {
+		const cores = num(1);
+		const load1 = num(2);
+		const counters = { idle: num(3), total: num(4) };
+		const span = previous ? counters.total - previous.total : 0;
+		// Only a real /proc/stat delta counts; the first sample has none, so CPU stays unmeasured.
+		const cpuPct = span > 0 ? (1 - (counters.idle - previous!.idle) / span) * 100 : undefined;
+		return {
+			counters,
+			resources: { ok: true, cores, threads: cores, physicalCores: num(7) > 0 ? num(7) : undefined, load1, cpuPct, ...linuxMemory(num(5), num(6), parts.length >= 9 ? num(8) : Number.NaN), disks: disks(1024) },
+		};
+	}
+	if (parts[0] === "D" && parts.length >= 5) {
+		const cores = num(1);
+		const load1 = num(2);
+		return {
+			resources: {
+				ok: true,
+				cores,
+				threads: cores,
+				physicalCores: num(5) > 0 ? num(5) : undefined,
+				load1,
+				cpuPct: parts.length >= 7 && Number.isFinite(num(6)) && num(6) >= 0 && num(6) <= 100 ? 100 - num(6) : undefined,
+				memTotal: num(3),
+				memUsed: num(3) - num(4),
+				disks: disks(1024),
+			},
+		};
+	}
+	if (parts[0] === "W" && parts.length >= 5) {
+		return {
+			resources: { ok: true, cores: num(1), threads: num(1), physicalCores: num(5) > 0 ? num(5) : undefined, cpuPct: num(2), memTotal: num(3) * 1024, memUsed: (num(3) - num(4)) * 1024, disks: disks(1) },
+		};
+	}
+	return undefined;
+}
+
+function streamCommand(node: NodeConfig): { argv: string[]; script?: string } | undefined {
+	const shell = hostShell(node);
+	const keepalive = (argv: string[]) =>
+		argv[0] === "ssh" ? ["ssh", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2", ...argv.slice(1)] : argv;
+	if (node.os === "win32") return shell.remote ? { argv: keepalive(shell.argv(powershell(WINDOWS_STREAM))) } : undefined;
+	// bash, not sh: the loop needs `read -t` to end itself when ticks stop.
+	if (node.os === "linux") return { argv: keepalive(shell.argv("bash -s")), script: LINUX_STREAM };
+	if (node.os === "darwin") return { argv: keepalive(shell.argv("bash -s")), script: DARWIN_STREAM };
+	return undefined;
+}
+
+export interface ResourceStreams {
+	/** Latest measurement per node; a stalled or dead stream reports ok:false instead of an old value. */
+	latest(nodeId: string): NodeResources | undefined;
+	stop(): void;
+}
+
+/**
+ * Keep one long-lived process per node that prints a resource sample per hub tick.
+ * Remote nodes use the SSH destination they are registered with; nothing is installed on the node
+ * and the remote loop ends on EOF or when ticks stop.
+ */
+export function startResourceStreams(
+	nodes: () => NodeConfig[],
+	onSample: (nodeId: string, resources: NodeResources) => void,
+): ResourceStreams {
+	interface Entry {
+		proc?: any;
+		resources?: NodeResources;
+		at: number;
+		failures: number;
+		timer?: ReturnType<typeof setTimeout>;
+	}
+	const entries = new Map<string, Entry>();
+	let stopped = false;
+
+	const publish = (nodeId: string, entry: Entry, resources: NodeResources) => {
+		entry.resources = resources;
+		entry.at = Date.now();
+		onSample(nodeId, resources);
+	};
+
+	const launch = (nodeId: string) => {
+		const entry = entries.get(nodeId);
+		const node = nodes().find((candidate) => candidate.id === nodeId);
+		if (stopped || !entry || !node) return;
+		const command = streamCommand(node);
+		if (!command) {
+			publish(nodeId, entry, { ok: false, error: `자원 스트림 미지원: ${node.os}` });
+			return;
+		}
+		let proc: any;
+		try {
+			proc = Bun.spawn(command.argv, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		} catch (error) {
+			publish(nodeId, entry, { ok: false, error: error instanceof Error ? error.message.slice(0, 160) : "spawn_failed" });
+			return;
+		}
+		entry.proc = proc;
+		// One tick per answered sample, so a slow node is never sent a backlog it would keep working through.
+		let lastTick = 0;
+		let awaiting = false;
+		const tick = () => {
+			const now = Date.now();
+			if (now - lastTick < SAMPLE_MS || (awaiting && now - lastTick < TICK_RETRY_MS)) return;
+			lastTick = now;
+			awaiting = true;
+			try {
+				proc.stdin.write("\n");
+				proc.stdin.flush();
+			} catch {}
+		};
+		if (command.script) proc.stdin.write(command.script);
+		tick();
+		const ticker = setInterval(command.script ? tick : () => {}, 250);
+		proc.exited.then(() => clearInterval(ticker));
+		const stderr = new Response(proc.stderr).text().catch(() => "");
+		(async () => {
+			let counters: { idle: number; total: number } | undefined;
+			let sampled = false;
+			let buffer = "";
+			const decoder = new TextDecoder();
+			try {
+				for await (const chunk of proc.stdout as AsyncIterable<Uint8Array>) {
+					buffer += decoder.decode(chunk, { stream: true });
+					let newline = buffer.indexOf("\n");
+					while (newline >= 0) {
+						const line = buffer.slice(0, newline).trim();
+						const parsed = parseResourceLine(line, counters);
+						buffer = buffer.slice(newline + 1);
+						newline = buffer.indexOf("\n");
+						if (line.startsWith("E ")) publish(nodeId, entry, { ok: false, error: `자원 스트림 거부: ${line.slice(2, 80)}` });
+						if (!parsed) continue;
+						counters = parsed.counters;
+						awaiting = false;
+						sampled = true;
+						entry.failures = 0;
+						publish(nodeId, entry, parsed.resources);
+					}
+				}
+			} catch {}
+			await proc.exited;
+			if (stopped || entries.get(nodeId) !== entry || entry.proc !== proc) return;
+			if (proc.exitCode === 0 && sampled) {
+				// Planned end (lifetime cap): reconnect at once; the stale check covers the gap.
+				launch(nodeId);
+				return;
+			}
+			const tail = (await stderr).split("\n").filter(Boolean).at(-1)?.slice(0, 140);
+			publish(nodeId, entry, { ok: false, error: `스트림 끊김${tail ? ` — ${tail}` : ` (exit ${proc.exitCode})`} · 재연결 중` });
+			entry.failures += 1;
+			entry.timer = setTimeout(() => launch(nodeId), Math.min(30_000, 2_000 * 2 ** Math.min(entry.failures - 1, 4)));
+		})();
+	};
+
+	const drop = (entry: Entry) => {
+		if (entry.timer) clearTimeout(entry.timer);
+		const proc = entry.proc;
+		entry.proc = undefined;
+		try {
+			proc?.stdin?.end();
+		} catch {}
+		try {
+			proc?.kill();
+		} catch {}
+	};
+
+	const reconcile = () => {
+		if (stopped) return;
+		const ids = new Set(nodes().map((node) => node.id));
+		for (const [id, entry] of entries)
+			if (!ids.has(id)) {
+				drop(entry);
+				entries.delete(id);
+			}
+		for (const id of ids)
+			if (!entries.has(id)) {
+				entries.set(id, { at: 0, failures: 0 });
+				launch(id);
+			}
+	};
+	reconcile();
+	const reconcileTimer = setInterval(reconcile, 15_000);
+	const stop = () => {
+		if (stopped) return;
+		stopped = true;
+		clearInterval(reconcileTimer);
+		for (const entry of entries.values()) drop(entry);
+		entries.clear();
+	};
+	process.once("exit", stop);
+
+	return {
+		latest(nodeId) {
+			const entry = entries.get(nodeId);
+			if (!entry?.resources) return undefined;
+			const age = Date.now() - entry.at;
+			if (entry.resources.ok && age > SAMPLE_STALE_MS)
+				return { ok: false, error: `스트림 지연 · 마지막 값 ${Math.round(age / 1000)}초 전` };
+			return { ...entry.resources, sampledAt: entry.at };
+		},
+		stop,
+	};
+}
+
+export function renderDashboardHtml(): string {
+	return DASHBOARD_HTML;
+}
+
+const RUNTIME_TTL_MS = 10_000;
+/** Session list and per-session state refresh; version and titles are cached separately. */
+const NODE_PROBE_TTL_MS = 3_000;
+/**
+ * Windows brokers have twice left their session-index lock wedged ("uncertain_after_send") under
+ * frequent listing, so Windows nodes are probed less often.
+ */
+const WINDOWS_PROBE_TTL_MS = 15_000;
+
+/** Serve a stale value immediately and refresh in the background, so a request never waits on SSH. */
+function background<T>(ttlMs: number, load: () => Promise<T>): () => T | undefined {
+	let value: T | undefined;
+	let loadedAt = 0;
+	let inflight = false;
+	return () => {
+		if (!inflight && Date.now() - loadedAt >= ttlMs) {
+			inflight = true;
+			load()
+				.then((next) => {
+					value = next;
+				})
+				.catch(() => {})
+				.finally(() => {
+					loadedAt = Date.now();
+					inflight = false;
+				});
+		}
+		return value;
+	};
+}
+
+export function startDashboardServer(
+	store: FleetStore,
+	port = 8080,
+	hostname = "127.0.0.1",
+	options: { probeNodes?: boolean } = {},
+) {
+	const runtime = background(RUNTIME_TTL_MS, probeGjcRuntime);
+	// One loader per node, so a slow host never delays the others' results.
+	const loaders = new Map<string, () => NodeProbe | undefined>();
+	const probes = (): Map<string, NodeProbe> => {
+		const current = new Map<string, NodeProbe>();
+		for (const node of store.nodes()) {
+			if (options.probeNodes === false) {
+				current.set(node.id, { nodeId: node.id, checkedAt: new Date().toISOString(), probed: false, ok: false, error: "실측 꺼짐 (--no-probe)" });
+				continue;
+			}
+			let loader = loaders.get(node.id);
+			if (!loader) {
+				const cache: ProbeCache = { titles: new Map() };
+				loader = background(node.os === "win32" ? WINDOWS_PROBE_TTL_MS : NODE_PROBE_TTL_MS, () => probeNode(store.nodes().find((n) => n.id === node.id) ?? node, cache));
+				loaders.set(node.id, loader);
+			}
+			const probe = loader();
+			if (probe) current.set(node.id, probe);
+		}
+		return current;
+	};
+	const live = options.probeNodes !== false;
+	const TOPIC = "fleet";
+	let server: any;
+	const streams = live
+		? startResourceStreams(
+				() => store.nodes(),
+				(nodeId, resources) => server?.publish(TOPIC, JSON.stringify({ type: "resources", nodeId, resources })),
+			)
+		: undefined;
+	const snapshot = () => getDashboardState(store, runtime(), probes(), streams ? (nodeId) => streams.latest(nodeId) : undefined);
+	// Push the full state to connected browsers; nothing runs while nobody is watching.
+	const pushTimer = setInterval(() => {
+		if (server?.subscriberCount(TOPIC) > 0) server.publish(TOPIC, JSON.stringify({ type: "state", state: snapshot() }));
+	}, 2_000);
+	server = Bun.serve({
+		port,
+		hostname,
+		fetch(req: Request, srv: any) {
+			const url = new URL(req.url);
+			if (url.pathname === "/ws") {
+				if (srv.upgrade(req)) return undefined;
+				return new Response("WebSocket upgrade required", { status: 426 });
+			}
+			if (url.pathname === "/" || url.pathname === "/index.html") {
+				return new Response(renderDashboardHtml(), {
+					headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+				});
+			}
+			if (url.pathname === "/api/state") {
+				return new Response(JSON.stringify(snapshot()), {
+					headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+				});
+			}
+			return new Response("Not Found", { status: 404 });
+		},
+		websocket: {
+			open(ws: any) {
+				ws.subscribe(TOPIC);
+				ws.send(JSON.stringify({ type: "state", state: snapshot() }));
+			},
+			// View-only channel: inbound messages are ignored.
+			message() {},
+			close(ws: any) {
+				ws.unsubscribe(TOPIC);
+			},
+		},
+	});
+	const stopServer = server.stop.bind(server);
+	server.stop = (...args: unknown[]) => {
+		clearInterval(pushTimer);
+		streams?.stop();
+		return stopServer(...args);
+	};
+	return server;
+}
+
+/**
+ * One fresh measurement per node for an admission decision, using the same read-only stream as the
+ * dashboard. Linux needs a second sample for a real CPU delta. Nodes without a result by the deadline
+ * are reported ok:false, so they are excluded (fail-closed).
+ */
+export async function sampleResourcesOnce(
+	nodes: NodeConfig[],
+	timeoutMs = 15_000,
+): Promise<Map<string, ResourceSample>> {
+	const samples = new Map<string, ResourceSample>();
+	const counts = new Map<string, number>();
+	const need = (node: NodeConfig) => (node.os === "linux" ? 2 : 1);
+	const pending = () => nodes.filter((node) => (counts.get(node.id) ?? 0) < need(node) && !samples.get(node.id)?.error);
+	let finish!: () => void;
+	const done = new Promise<void>((resolve) => (finish = resolve));
+	const streams = startResourceStreams(
+		() => nodes,
+		(nodeId, resources) => {
+			if (resources.ok) counts.set(nodeId, (counts.get(nodeId) ?? 0) + 1);
+			samples.set(nodeId, { ...resources, at: Date.now() } as ResourceSample);
+			if (!pending().length) finish();
+		},
+	);
+	const timer = setTimeout(finish, timeoutMs);
+	await done;
+	clearTimeout(timer);
+	streams.stop();
+	for (const node of nodes) {
+		const sample = samples.get(node.id);
+		const enough = (counts.get(node.id) ?? 0) >= need(node);
+		if (!sample || !enough)
+			samples.set(node.id, { ok: false, at: Date.now(), error: sample?.error ?? "측정 시간 초과" });
+	}
+	return samples;
+}

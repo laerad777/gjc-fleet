@@ -1,0 +1,655 @@
+diff --git a/README.md b/README.md
+index 7a29dea..287cc77 100644
+--- a/README.md
++++ b/README.md
+@@ -21,6 +21,16 @@ bun run build
+ 
+ ## 먼저 기존 노드 상태 확인
+ 
++### 불명·실패 작업을 활성 화면에서 보관 이력으로 이동
++
++`bun src/cli.ts --db /absolute/own/fleet.sqlite task archive TASK_ID [--notes /absolute/notes.json]`은 `blocked_unknown`, `cancel_unknown`, `failed`만 `archived`로 전환합니다. 실행을 취소하거나 세션을 종료하지 않습니다. 작업·결과·작업 의도·감사 기록을 삭제하지 않고 `archivedFrom`에 원래 상태·사유·결과를 보존하며, 보유 예약만 해제합니다. 활성 목록과 파이프라인 집계에서는 빠지고 대시보드의 접힌 보관 이력에서 확인할 수 있습니다.
++
++API는 `await new Fleet(store).archive(id, {notes?, operatorOverride?, noSessionConfirmation?}, actor = "operator")`입니다. Fleet가 보관 시점에 작업의 기록된 `nodeSnapshot.sdkTransport`로 `sdk session list --scope all --json`을 직접 조회하며 로컬·SSH 원격 broker 자동시작을 차단합니다. 노드 레지스트리의 현재 transport로 대체하지 않습니다. 제출한 JSON·시각·목록은 조회 권한 증거가 아니며 notes는 감사용 주석일 뿐입니다. `store.archive` 직접 호출에는 Fleet 내부 일회용 권한이 필요하므로 공개 증거 JSON은 거절됩니다. 성공한 전체 broker 목록, 명시적인 live/locator, Fleet 측 조회 시작 시각 기준 5분 이내를 요구합니다. 살아 있는 원래 sessionId나 작업/시도 ID locator가 있으면 거절합니다. 감사 이벤트는 노드 ID, 실제 명령, 원본 응답 SHA256, Fleet 시각, actor, 주석과 예외 사유를 보존합니다. 같은 요청·actor 재호출은 재조회하지만 중복 이벤트를 만들지 않습니다. 조회는 15초 timeout, stdout 8 MiB와 stderr 1 MiB 상한을 초과하면 거절합니다.
++
++퇴역 노드에 sessionId/create receipt도 없으면 `node_retired`만으로 충분하지 않습니다. 별도로 `--no-session-confirmation never_started --no-session-reason '미생성 확인 근거'` 또는 `--no-session-confirmation create_outcome_unknown_operator_confirmed --no-session-reason '생성 결과 불명 확인 근거'`가 필요합니다. API의 `noSessionConfirmation`은 `{kind, reason}` 형태이며 두 사유를 모두 감사 이력에 남깁니다.
++
++sessionId도 create 결과 receipt도 없으면 `--operator-override never_started --reason '실행하지 않았음을 확인한 근거'` 또는 `--operator-override create_outcome_unknown_operator_confirmed --reason '생성 결과 불명에 대한 운영자 확인 근거'`를 명시해야 합니다. 등록 노드가 없으면 자동 허용하지 않으며 `--operator-override node_retired --reason '노드 퇴역 확인 근거'` 경로만 허용합니다. 이 퇴역 예외는 원격 조회가 불가능하다는 운영자 책임의 행정 판단이지 세션 부재의 기술적 증명이 아닙니다. 어떤 경로에서도 작업의 비어 있지 않은 원래 nodeId가 필수입니다. schema/user_version 2로 구 writer 재열기를 차단하고 archived phase 변경 trigger로 이미 열린 구 writer의 상태 복귀도 차단합니다. 구 schema 1 DB의 첫 쓰기 열기는 트랜잭션으로 metadata만 이관하며 기존 이력은 유지합니다. 신뢰 경계는 등록된 SDK 실행 파일/SSH와 운영자 권한이며 악의적인 transport 자체나 DB 직접 변조는 방어 대상이 아닙니다.
++
+ ```sh
+ gjc --version
+ gjc sdk diagnostics broker --json --timeout-ms 3000
+diff --git a/src/cli.ts b/src/cli.ts
+index df712f8..059a3b4 100644
+--- a/src/cli.ts
++++ b/src/cli.ts
+@@ -31,6 +31,9 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
+   rollback                      permanently suppress local new admissions/effect claims
+   cancel TASK_ID                exact fresh exclusively owned ephemeral session abort and close
+   stop TASK_ID                  supported close of a proven settled owned session
++  task archive ID [--notes FILE] [--operator-override KIND --reason TEXT]
++                  [--no-session-confirmation KIND --no-session-reason TEXT]
++                                query original node and archive failed/unknown task
+   ui [--port PORT] [--host IP] [--no-probe]
+                                 serve single-hub web dashboard (default: 127.0.0.1:8080);
+                                 --no-probe skips live SSH/GJC node measurement
+@@ -265,6 +268,24 @@ export async function cli(argv: string[]): Promise<number> {
+ 		const fleet = new Fleet(store, { localNodeId });
+ 		let value: unknown;
+ 		switch (command) {
++			case "task":
++				if (first !== "archive" || !second) throw new Error("usage_task_archive_ID");
++				{
++					const options: Record<string, string> = {};
++					for (let i = 3; i < args.length; i += 2) {
++						const flag = args[i]!;
++						if (!["--notes", "--operator-override", "--reason", "--no-session-confirmation", "--no-session-reason"].includes(flag) || !args[i+1] || options[flag]) throw new Error("invalid_archive_option");
++						options[flag] = args[i+1]!;
++					}
++					if (!!options["--operator-override"] !== !!options["--reason"]) throw new Error("archive_override_requires_reason");
++					if (!!options["--no-session-confirmation"] !== !!options["--no-session-reason"]) throw new Error("archive_confirmation_requires_reason");
++					value = summary(await fleet.archive(second, {
++						...(options["--notes"] ? {notes: await json(options["--notes"])} : {}),
++						...(options["--no-session-confirmation"] ? {noSessionConfirmation: {kind: options["--no-session-confirmation"] as any, reason: options["--no-session-reason"]!}} : {}),
++						...(options["--operator-override"] ? {operatorOverride: {kind: options["--operator-override"] as any, reason: options["--reason"]!}} : {}),
++					}));
++				}
++				break;
+ 			case "node":
+ 				if (first === "add") {
+ 					store.putNode(await json(second));
+@@ -410,7 +431,7 @@ export async function cli(argv: string[]): Promise<number> {
+ 							...stateObj,
+ 						}));
+ 					}
+-					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown"].includes(task.phase);
++					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown", "archived"].includes(task.phase);
+ 					if (terminal) break;
+ 					await new Promise((r) => setTimeout(r, interval));
+ 				}
+diff --git a/src/contracts.ts b/src/contracts.ts
+index 454e463..29f239e 100644
+--- a/src/contracts.ts
++++ b/src/contracts.ts
+@@ -68,7 +68,18 @@ export type Phase =
+ 	| "completed_unverified"
+ 	| "succeeded"
+ 	| "failed"
++	| "archived"
+ 	| "cancelled";
++export interface ArchiveEvidence {
++	/** Caller-supplied annotations, never authorization or broker evidence. */
++	notes?: Json;
++	/** Required in addition to node_retired when no session/create outcome exists. */
++	noSessionConfirmation?: { kind: "never_started" | "create_outcome_unknown_operator_confirmed"; reason: string };
++	operatorOverride?: {
++		kind: "never_started" | "create_outcome_unknown_operator_confirmed" | "node_retired";
++		reason: string;
++	};
++}
+ export interface TaskResult {
+ 	status: Phase;
+ 	evidence: Json;
+@@ -103,6 +114,10 @@ export interface TaskRecord {
+ 	nodeSnapshot?: NodeConfig;
+ 	attemptId?: string;
+ 	phase: Phase;
++	archivedFrom?: { phase: Phase; reason?: string; result?: TaskResult };
++	archivedAt?: string;
++	archiveActor?: string;
++	archiveEvidenceDigest?: string;
+ 	sessionId?: string;
+ 	sessionValidated?: boolean;
+ 	turnId?: string;
+@@ -135,7 +150,7 @@ export interface Observation {
+ 	digest: string;
+ 	sessionId: string;
+ 	turnId?: string;
+-	status: Exclude<Phase, "queued">;
++	status: Exclude<Phase, "queued" | "archived">;
+ 	terminal: boolean;
+ 	evidence: Json;
+ }
+diff --git a/src/dashboard-page.ts b/src/dashboard-page.ts
+index 19c009b..ac01e85 100644
+--- a/src/dashboard-page.ts
++++ b/src/dashboard-page.ts
+@@ -367,7 +367,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
+ 		return h;
+ 	}
+ 	function taskHtml(t,i){
+-		var p=PHASE[t.phase]||['info',t.phase],t0=t.submittedAt?Date.parse(t.submittedAt):0;
++		var p=t.phase==='archived'?['mute','보관됨']:(PHASE[t.phase]||['info',t.phase]),t0=t.submittedAt?Date.parse(t.submittedAt):0;
+ 		if(t.phase==='completed_unverified'&&!t.executionTerminal)p=['warn','종료 미확인 · 실행 슬롯 유지'];
+ 		var total=t0&&t.lastEventAt?dur(Date.parse(t.lastEventAt)-t0):'';
+ 		var labels=STAGES.map(function(l,k){var at=t.stages[k];return '<span class="'+(at?'hit':'')+'">'+l+(at&&t0?'<br>+'+dur(Date.parse(at)-t0):'')+'</span>'}).join('');
+@@ -383,6 +383,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
+ 			(t.sessionId?'<dt>세션</dt><dd class="mono">'+esc(t.sessionId)+'</dd>':'')+(t.turnId?'<dt>턴</dt><dd class="mono">'+esc(t.turnId)+'</dd>':'')+
+ 			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:esc(t.resultStatus)+' · 미검증')+'</dd>':'')+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'')+
+ 			(t.verification?'<dt>검증 원본</dt><dd>'+esc(t.verification.originalId)+'</dd><dt>후보 SHA256</dt><dd>'+esc(t.verification.candidateDigest)+'</dd><dt>검증 범위</dt><dd>'+esc(t.verification.scope)+'</dd><dt>증거 판정 · 원본 상태 불변</dt><dd>'+esc(t.verificationDisposition?t.verificationDisposition.status:'unknown')+'</dd>':'');
++		if(t.archivedFrom)ids+='<dt>보관 전 상태</dt><dd>'+esc(t.archivedFrom.phase)+'</dd><dt>원래 사유</dt><dd>'+esc(t.archivedFrom.reason||'없음')+'</dd>';
+ 		var tl=t.timeline.map(function(e){
+ 			var cls=KEYKIND[e.kind]?'key':e.kind==='blocked'?'bad':'';
+ 			return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(e.count>1?' ×'+e.count:'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
+@@ -400,11 +401,12 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
+ 		return '<button class="fold'+(folds[name]?' open':'')+'" data-fold="'+name+'"><span>'+label+'</span><span class="caret"></span></button><div class="folded"><div>'+inner+'</div></div>';
+ 	}
+ 	function isDone(t){return !(t.phase==='completed_unverified'&&!t.executionTerminal)&&!RUN[t.phase]&&t.phase!=='queued'&&t.phase!=='approval_required'}
+-	function tasksHtml(tasks){
+-		if(!tasks.length)return '<div class="empty">이 허브 DB에는 아직 접수된 작업이 없습니다</div>';
++	function tasksHtml(tasks,archived){
++		if(!tasks.length&&!archived.length)return '<div class="empty">이 허브 DB에는 아직 접수된 작업이 없습니다</div>';
+ 		var live=tasks.filter(function(t){return !isDone(t)}),done=tasks.filter(isDone);
+ 		var h=live.length?live.map(taskHtml).join(''):'<div class="empty">진행 중인 작업이 없습니다</div>';
+ 		if(done.length)h+=fold('tasks','결과 / 상태 확인 작업 '+done.length+'건',done.map(taskHtml).join(''));
++		if(archived.length)h+=fold('archived','보관된 작업 '+archived.length+'건',archived.map(taskHtml).join(''));
+ 		return h;
+ 	}
+ 	function probeChip(n){
+@@ -506,7 +508,7 @@ footer{text-align:center;font-size:11px;color:var(--dim)}
+ 		put('flow',d.pipeline,flowHtml(d.pipeline));
+ 		$('flow').className='flow'+(s.activeTasks>0?' busy':'');
+ 		put('outcome',[d.pipeline.outcome,s.queuedTasks,s.activeTasks],outcomeHtml(d));
+-		put('tasks',d.tasks,tasksHtml(d.tasks));
++		put('tasks',[d.tasks,d.archivedTasks],tasksHtml(d.tasks,d.archivedTasks));
+ 
+ 		$('n-count').textContent=s.totalNodes+'대';
+ 		put('nodes',d.nodes.map(function(n){var c={};for(var k in n)c[k]=n[k];delete c.resources;c.probe=n.probe&&{o:n.probe.ok,p:n.probe.probed,v:n.probe.version,e:n.probe.error,l:n.probe.liveSessions,t:n.probe.totalSessions,se:n.probe.sessionsError,ms:Math.round((n.probe.elapsedMs||0)/200)};return c}),
+diff --git a/src/dashboard.ts b/src/dashboard.ts
+index 26a4ca8..4c27e08 100644
+--- a/src/dashboard.ts
++++ b/src/dashboard.ts
+@@ -112,6 +112,8 @@ export interface DashboardTask {
+ 	held: boolean;
+ 	executionTerminal: boolean;
+ 	reason?: string;
++	archivedFrom?: TaskRecord["archivedFrom"];
++	archivedAt?: string;
+ 	resultStatus?: string;
+ 	verified?: boolean;
+ 	sessionId?: string;
+@@ -183,6 +185,7 @@ export interface DashboardState {
+ 	gjcRuntime: GjcRuntimeStatus;
+ 	nodes: DashboardNode[];
+ 	tasks: DashboardTask[];
++	archivedTasks: DashboardTask[];
+ }
+ 
+ /** One SSH connection per destination at a time; parallel logins to one host get refused. */
+@@ -637,6 +640,8 @@ function projectTask(task: TaskRecord, events: AuditEvent[]): DashboardTask {
+ 		held: task.held,
+ 		executionTerminal: task.result?.executionTerminal === true,
+ 		reason: task.reason,
++		archivedFrom: task.archivedFrom,
++		archivedAt: task.archivedAt,
+ 		resultStatus: task.result?.status,
+ 		verified: task.result?.verified,
+ 		sessionId: task.sessionId,
+@@ -662,6 +667,8 @@ export function getDashboardState(
+ 	const allNodes = store.nodes();
+ 	const projected = allTasks.map((task) => projectTask(task, store.events(task.id)));
+ 	projected.sort((a, b) => (b.submittedAt ?? "").localeCompare(a.submittedAt ?? ""));
++	const visible = projected.filter((task) => task.phase !== "archived");
++	const archived = projected.filter((task) => task.phase === "archived");
+ 
+ 	const sessionOwner = new Map<string, DashboardTask>();
+ 	for (const task of projected) if (task.sessionId) sessionOwner.set(task.sessionId, task);
+@@ -751,8 +758,8 @@ export function getDashboardState(
+ 			stages: PIPELINE_STAGES.map((stage, index) => ({
+ 				key: stage.key,
+ 				label: stage.label,
+-				inFlight: projected.filter((t) => !terminal(t) && t.stageIndex === index).length,
+-				reached: projected.filter((t) => t.stages[index] !== null).length,
++				inFlight: visible.filter((t) => !terminal(t) && t.stageIndex === index).length,
++				reached: visible.filter((t) => t.stages[index] !== null).length,
+ 			})),
+ 			outcome: {
+ 				succeeded: originalCount(["succeeded"]),
+@@ -764,7 +771,8 @@ export function getDashboardState(
+ 		},
+ 		gjcRuntime: gjcStatus ?? { installed: false, lastCheckedAt: new Date().toISOString() },
+ 		nodes,
+-		tasks: projected.slice(0, TASK_LIMIT),
++		tasks: visible.slice(0, TASK_LIMIT),
++		archivedTasks: archived,
+ 	};
+ }
+ 
+diff --git a/src/fleet.ts b/src/fleet.ts
+index 2627cba..658e1c7 100644
+--- a/src/fleet.ts
++++ b/src/fleet.ts
+@@ -1,4 +1,4 @@
+-import type { NodeConfig, TaskInput, TaskRecord, OperationIntent, Json } from "./contracts";
++import type { ArchiveEvidence, NodeConfig, TaskInput, TaskRecord, OperationIntent, Json } from "./contracts";
+ import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
+ import { FleetStore, resultTestBinding, type FailureContext } from "./store";
+ import {
+@@ -199,7 +199,70 @@ export function retainedResult(task: TaskRecord, testArgv: string[], resultTest?
+ 	demand(manifest.tests.some(test => canonicalJson(test.argv) === canonicalJson(testArgv)), "VERIFICATION_CONFLICT", "Cached result does not verify the newly requested command");
+ 	return manifest;
+ }
++const archiveObservations = new WeakMap<object, { store: FleetStore; taskDigest: string; evidence: any }>();
++/** Consume only: callers cannot mint observations, replay them, or move them between tasks/stores. */
++export function consumeArchiveObservation(token: object, store: FleetStore, task: TaskRecord): any {
++	const observation = archiveObservations.get(token);
++	archiveObservations.delete(token);
++	demand(observation?.store === store && observation.taskDigest === digest(task), "ARCHIVE_AUTHORITY", "Trusted Fleet archive observation required");
++	return observation.evidence;
++}
+ export class Fleet {
++	async archive(id: string, request: ArchiveEvidence = {}, actor = "operator"): Promise<TaskRecord> {
++		request = JSON.parse(canonicalJson(request));
++		const task = this.store.task(id);
++		demand(task, "TASK_NOT_FOUND", "Unknown task");
++		demand(typeof task.nodeId === "string" && task.nodeId.trim().length > 0, "ARCHIVE_NODE", "Present original nodeId required");
++		const node = this.store.nodes().find(node => node.id === task.nodeId);
++		const override = request.operatorOverride;
++		if (request.noSessionConfirmation) demand(["never_started", "create_outcome_unknown_operator_confirmed"].includes(request.noSessionConfirmation.kind) && typeof request.noSessionConfirmation.reason === "string" && request.noSessionConfirmation.reason.trim().length > 0, "ARCHIVE_OVERRIDE", "Explicit no-session classification and audited reason required");
++		if (override) demand(["never_started", "create_outcome_unknown_operator_confirmed", "node_retired"].includes(override.kind) && typeof override.reason === "string" && override.reason.trim().length > 0, "ARCHIVE_OVERRIDE", "Explicit operator classification and audited reason required");
++		const capturedAt = new Date().toISOString();
++		let command: string[] = [], raw = "", sessionList: any;
++		if (!node) {
++			demand(override?.kind === "node_retired", "ARCHIVE_NODE", "Missing registry node requires explicit audited node_retired override");
++		} else {
++			demand(override?.kind !== "node_retired", "ARCHIVE_NODE", "node_retired requires a missing registry node");
++			const transport = task.nodeSnapshot?.sdkTransport;
++			demand(transport && task.nodeSnapshot?.id === task.nodeId, "ARCHIVE_NODE", "Recorded original node SDK transport required");
++			const args = ["sdk", "session", "list", "--scope", "all", "--json"];
++			command = [transport.command, ...transport.args, ...args];
++			if (transport.command === "ssh") {
++				const remote = transport.args.at(-1) ?? "";
++				let guarded: string;
++				if (task.nodeSnapshot.os === "win32") {
++					demand(/^cmd\.exe \/c /i.test(remote), "ARCHIVE_TRANSPORT", "Cannot disable remote broker autostart");
++					guarded = `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(/^cmd\.exe \/c /i, "") } ${args.join(" ")}"`;
++				} else guarded = `env GJC_SDK_BROKER_AUTOSTART=0 ${remote} ${args.join(" ")}`;
++				command = ["ssh", ...transport.args.slice(0, -1), guarded];
++			}
++			const child = Bun.spawn(command, { env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" }, stdout: "pipe", stderr: "pipe" });
++			const timer = setTimeout(() => child.kill(), 15000);
++			async function bounded(stream: ReadableStream<Uint8Array>, limit: number): Promise<string> {
++				const reader = stream.getReader(), parts: Uint8Array[] = [];
++				let size = 0;
++				try {
++					for (;;) {
++						const {done, value} = await reader.read();
++						if (done) return Buffer.concat(parts).toString();
++						size += value.byteLength;
++						demand(size <= limit, "ARCHIVE_OUTPUT_LIMIT", "Original node session query exceeded output limit");
++						parts.push(value);
++					}
++				} catch (error) { child.kill(); throw error; }
++				finally { reader.releaseLock(); }
++			}
++			try {
++				const outputs = await Promise.all([bounded(child.stdout, 8 * 1024 * 1024), bounded(child.stderr, 1024 * 1024), child.exited]);
++				demand(outputs[2] === 0, "ARCHIVE_QUERY", "Original node session query failed");
++				raw = outputs[0];
++				sessionList = JSON.parse(raw);
++			} finally { clearTimeout(timer); }
++		}
++		const token = {};
++		archiveObservations.set(token, { store: this.store, taskDigest: digest(task), evidence: { capturedAt, nodeId: task.nodeId, command, rawResponseDigest: sha256(raw), sessionList, request } });
++		return this.store.archive(id, token, actor);
++	}
+ 	private readonly approvalBackends = new Map<string, TaskApprovalBackend>();
+ 	private readonly approvalChannels = new Map<string, TaskApprovalChannel>();
+ 	private readonly localNodeId?: string;
+diff --git a/src/store.ts b/src/store.ts
+index d41f38c..fa18857 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -1,4 +1,5 @@
+ import { Database } from "bun:sqlite";
++import { consumeArchiveObservation } from "./fleet";
+ import { createHash, randomUUID } from "node:crypto";
+ import {
+ 	chmodSync,
+@@ -244,7 +245,7 @@ export class FleetStore {
+ 				.query<{ user_version: number }, []>("PRAGMA user_version")
+ 				.get()!.user_version;
+ 			demand(
+-				version === 1 || (!this.readOnly && version === 0),
++				version === 2 || version === 1 || (!this.readOnly && version === 0),
+ 				"SCHEMA_VERSION",
+ 				"Unsupported database schemaVersion",
+ 			);
+@@ -266,7 +267,7 @@ export class FleetStore {
+ 				"Refusing an unrelated database",
+ 			);
+ 			if (this.readOnly) {
+-				this.validateMetadata();
++				this.validateMetadata(version);
+ 				return;
+ 			}
+ 			chmodSync(dbPath, 0o600);
+@@ -274,21 +275,30 @@ export class FleetStore {
+ 				"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",
+ 			);
+ 			try {
++				if (version === 1) {
++					this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v1;
++					CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=2), global_cap INTEGER NOT NULL CHECK(global_cap>0));
++					INSERT INTO fleet_meta SELECT id,2,global_cap FROM fleet_meta_v1;
++					DROP TABLE fleet_meta_v1;`);
++				}
+ 				this.db.exec(`
+-          CREATE TABLE IF NOT EXISTS fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=1), global_cap INTEGER NOT NULL CHECK(global_cap>0));
++          CREATE TABLE IF NOT EXISTS fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=2), global_cap INTEGER NOT NULL CHECK(global_cap>0));
+           CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+           CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, caller TEXT NOT NULL, request_key TEXT NOT NULL, input_digest TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(caller,request_key));
+           CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), attempt_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(attempt_id,kind));
+           CREATE TABLE IF NOT EXISTS receipts (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), data TEXT NOT NULL);
+           CREATE TABLE IF NOT EXISTS audit (sequence INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL);
+           CREATE INDEX IF NOT EXISTS audit_global_kind ON audit(kind) WHERE task_id IS NULL;
++          CREATE TRIGGER IF NOT EXISTS archived_phase_fence BEFORE UPDATE OF data ON tasks
++          WHEN json_extract(OLD.data,'$.phase')='archived' AND json_extract(NEW.data,'$.phase') IS NOT 'archived'
++          BEGIN SELECT RAISE(ABORT,'Archived phase is immutable'); END;
+         `);
+ 				this.db
+-					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,1,?)")
++					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)")
+ 					.run(globalCap);
+ 				this.validateMetadata();
+ 				this.db.exec(
+-					"PRAGMA application_id=1195789396; PRAGMA user_version=1; COMMIT;",
++					"PRAGMA application_id=1195789396; PRAGMA user_version=2; COMMIT;",
+ 				);
+ 			} catch (error) {
+ 				try {
+@@ -306,14 +316,14 @@ export class FleetStore {
+ 		for (const file of [path, `${path}-wal`, `${path}-shm`])
+ 			if (existsSync(file)) chmodSync(file, 0o600);
+ 	}
+-	private validateMetadata(): void {
++	private validateMetadata(expectedVersion = 2): void {
+ 		const meta = this.db
+ 			.query<{ schema_version: number; global_cap: number }, []>(
+ 				"SELECT schema_version,global_cap FROM fleet_meta WHERE id=1",
+ 			)
+ 			.get();
+ 		demand(
+-			meta?.schema_version === 1 && meta.global_cap === this.globalCap,
++			meta?.schema_version === expectedVersion && meta.global_cap === this.globalCap,
+ 			"SCHEMA_VERSION",
+ 			"Database schemaVersion or global cap differs from configuration",
+ 		);
+@@ -810,6 +820,7 @@ export class FleetStore {
+ 		try {
+ 			const result = this.transaction("reserve", taskId, () => {
+ 				const task = this.requireTask(taskId);
++				demand(task.phase !== "archived", "ARCHIVED_TASK", "Archived tasks cannot be reserved");
+ 				if (task.attemptId) return task;
+ 				this.assertDispatchEnabled();
+ 				const origin = this.enqueueOrigins.get(taskId);
+@@ -1292,6 +1303,7 @@ export class FleetStore {
+ 	finishCancellation(taskId: string, closeReceipt: Json): TaskRecord {
+ 		return this.transaction("finishCancellation", taskId, () => {
+ 			const task = this.requireTask(taskId);
++			if (task.phase === "archived") return task;
+ 			const receipt = closeReceipt as any;
+ 			const close = this.getOperation(taskId, "cancel-close");
+ 			const original = this.authority(task).payload as any;
+@@ -1360,6 +1372,59 @@ export class FleetStore {
+ 			return this.save(task);
+ 		});
+ 	}
++	archive(taskId: string, token: object, actor = "operator"): TaskRecord {
++		return this.transaction("archive", taskId, () => {
++			const task = this.requireTask(taskId);
++			text(actor);
++			const evidence = consumeArchiveObservation(token, this, task);
++			const evidenceDigest = digest({nodeId: evidence.nodeId, request: evidence.request});
++			if (task.phase === "archived") {
++				demand(task.archiveEvidenceDigest === evidenceDigest && task.archiveActor === actor,
++					"ARCHIVE_CONFLICT", "Archive identity differs from retained evidence or actor");
++				return task;
++			}
++			demand(["blocked_unknown", "cancel_unknown", "failed"].includes(task.phase),
++				"ARCHIVE_PHASE", "Only unknown or failed tasks may be archived");
++			const age = Date.now() - Date.parse(evidence.capturedAt);
++			const list = evidence.sessionList as any;
++			demand(typeof task.nodeId === "string" && task.nodeId.trim().length > 0 && evidence.nodeId === task.nodeId, "ARCHIVE_NODE", "Present equal nodeId required");
++			const retired = evidence.request.operatorOverride?.kind === "node_retired";
++			demand(Number.isFinite(age) && age >= 0 && age <= 300000 && (retired || (
++				list?.ok === true && list.result?.version === 2 && list.result.source === "broker" &&
++				list.result.scope === "all" && list.result.selection?.scope === "all" &&
++				Array.isArray(list.result.sessions) && Array.isArray(list.result.warnings) &&
++				list.result.warnings.length === 0 && list.result.truncated !== true && list.result.hasMore !== true &&
++				list.result.partial !== true && list.result.complete !== false && !list.result.nextCursor)),
++				"ARCHIVE_EVIDENCE", "Fresh complete all-scope broker session-list evidence for the task node required");
++			const workspace = task.workspace as any;
++			if (!task.sessionId && this.getOperation(taskId, "create")?.receipt === undefined) {
++				const confirmation = evidence.request.noSessionConfirmation ?? evidence.request.operatorOverride;
++				demand(["never_started", "create_outcome_unknown_operator_confirmed"].includes(confirmation?.kind), "ARCHIVE_CREATE_UNKNOWN", "No session or create outcome requires explicit operator classification and reason");
++			}
++			for (const session of list?.result?.sessions ?? []) {
++				demand(session && typeof session.sessionId === "string" && session.sessionId.length > 0 &&
++					typeof session.live === "boolean" && session.locator &&
++					typeof session.locator.cwd === "string" && typeof session.locator.worktreeRoot === "string",
++					"ARCHIVE_EVIDENCE", "Incomplete session identity or liveness");
++				const paths = [session.cwd, ...Object.values(session.locator)].filter((path): path is string => typeof path === "string");
++				const matches = session.sessionId === task.sessionId || session.taskId === task.id ||
++					(task.attemptId && session.attemptId === task.attemptId) || paths.some((path: string) =>
++						path === workspace?.path || path.includes(task.id) || (!!task.attemptId && path.includes(task.attemptId)));
++				demand(!(matches && session.live), "ARCHIVE_LIVE_SESSION", "Original task or attempt session is still live");
++			}
++			task.archivedFrom = { phase: task.phase, ...(task.reason !== undefined ? { reason: task.reason } : {}),
++				...(task.result !== undefined ? { result: task.result } : {}) };
++			task.archivedAt = new Date().toISOString();
++			task.archiveActor = actor;
++			task.archiveEvidenceDigest = evidenceDigest;
++			task.phase = "archived";
++			if (task.held) this.audit("released", { attemptId: task.attemptId ?? null, cause: "archived" }, taskId);
++			task.held = false;
++			this.audit("archived", { archivedFrom: task.archivedFrom as unknown as Json,
++				archivedAt: task.archivedAt, actor, evidenceDigest, observation: {nodeId: evidence.nodeId, capturedAt: evidence.capturedAt, command: evidence.command, rawResponseDigest: evidence.rawResponseDigest}, request: evidence.request }, taskId);
++			return this.save(task);
++		});
++	}
+ 	private attachSession(
+ 		taskId: string,
+ 		sessionId: string,
+@@ -1540,6 +1605,7 @@ export class FleetStore {
+ 				},
+ 				taskId,
+ 			);
++			if (task.phase === "archived") return task;
+ 			if (this.getOperation(taskId, "cancel")) {
+ 				// Retain native late evidence, but cancellation owns retirement and release.
+ 				if (observation.terminal && !task.result?.executionTerminal)
+@@ -1652,6 +1718,7 @@ export class FleetStore {
+ 			() => {
+ 				text(reason);
+ 				const task = this.requireTask(taskId);
++				if (task.phase === "archived") return task;
+ 				if (pollSequence !== undefined) {
+ 					demand(
+ 						Number.isSafeInteger(pollSequence) &&
+diff --git a/test/archive-security.test.ts b/test/archive-security.test.ts
+new file mode 100644
+index 0000000..834843d
+--- /dev/null
++++ b/test/archive-security.test.ts
+@@ -0,0 +1,36 @@
++import {afterEach,expect,test,spyOn} from "bun:test";
++import {Database} from "bun:sqlite";
++import {copyFileSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
++import {tmpdir} from "node:os";
++import {join} from "node:path";
++import {FleetStore} from "../src/store";
++import {Fleet} from "../src/fleet";
++const cleanup:Array<()=>void>=[];afterEach(()=>{for(const close of cleanup.splice(0))close();});
++for(const os of ["linux","win32"])test(`SSH ${os} invocation guards remote broker autostart`,async()=>{const f=fixture();f.task.nodeSnapshot.os=os;f.task.nodeSnapshot.sdkTransport={command:"ssh",args:["fixture-host",os==="win32"?"cmd.exe /c gjc":"gjc"]};f.save();const spawn=Bun.spawn.bind(Bun);let observed:any;const mock=spyOn(Bun,"spawn").mockImplementation(((command:any,options:any)=>{observed={command,env:options.env};return spawn([process.execPath,join(f.dir,"sdk.ts")],options);}) as any);try{expect((await f.fleet.archive(f.task.id,{})).phase).toBe("archived");expect(observed.env.GJC_SDK_BROKER_AUTOSTART).toBe("0");expect(observed.command[0]).toBe("ssh");expect(observed.command.at(-1)).toContain(os==="win32"?"set GJC_SDK_BROKER_AUTOSTART=0&&":"env GJC_SDK_BROKER_AUTOSTART=0");expect(observed.command.at(-1)).toContain("sdk session list --scope all --json");}finally{mock.mockRestore();}});
++for(const offset of [300100,-60000])test(`trusted Fleet query rejects stale/future observation ${offset}`,async()=>{const f=fixture();const clock=spyOn(Date,"now").mockImplementation(()=>new Date().getTime()+offset);try{await expect(f.fleet.archive(f.task.id,{})).rejects.toThrow();expect(f.store.task(f.task.id)?.held).toBe(true);}finally{clock.mockRestore();}});
++test("oversized SDK response refuses archive and retains reservation",async()=>{const f=fixture();writeFileSync(join(f.dir,"list.json")," ".repeat(8*1024*1024+1));await expect(f.fleet.archive(f.task.id,{})).rejects.toThrow("output limit");expect(f.store.task(f.task.id)?.held).toBe(true);});
++test("failed SDK command refuses archive and retains reservation",async()=>{const f=fixture();writeFileSync(join(f.dir,"sdk.ts"),"process.exit(19)");await expect(f.fleet.archive(f.task.id,{})).rejects.toThrow();expect(f.store.task(f.task.id)?.held).toBe(true);});
++test("recorded node identity mismatch refuses archive",async()=>{const f=fixture();f.task.nodeSnapshot.id="other";f.save();await expect(f.fleet.archive(f.task.id,{})).rejects.toThrow();expect(f.store.task(f.task.id)?.held).toBe(true);});
++test("retired node without session/create outcome still requires separate audited classification",async()=>{const f=fixture();delete f.task.sessionId;f.save();f.db.query("DELETE FROM nodes").run();const operatorOverride={kind:"node_retired" as const,reason:"Retirement confirmed"};await expect(f.fleet.archive(f.task.id,{operatorOverride})).rejects.toThrow();expect((await f.fleet.archive(f.task.id,{operatorOverride,noSessionConfirmation:{kind:"never_started",reason:"Operator confirmed no create attempt occurred"}})).phase).toBe("archived");expect(JSON.stringify(f.store.events(f.task.id))).toContain("no create attempt");});
++function fixture(){
++ const dir=mkdtempSync(join(tmpdir(),"archive-security-")),path=join(dir,"fleet.sqlite"),store=new FleetStore(path,2),db=new Database(path),script=join(dir,"sdk.ts"),response=join(dir,"list.json");
++ cleanup.push(()=>{db.close();store.close();rmSync(dir,{recursive:true,force:true});});
++ writeFileSync(script,`if(process.env.GJC_SDK_BROKER_AUTOSTART!=="0")process.exit(7);console.log(await Bun.file(${JSON.stringify(response)}).text());`);
++ const node:any={id:"node",sdkTransport:{command:process.execPath,args:[script]}};
++ const task:any={id:"task",input:{schemaVersion:1,key:"key",caller:"review",repoId:"repo",baseCommit:"a".repeat(40),prompt:"review",required:{}},inputDigest:"digest",nodeId:"node",nodeSnapshot:node,attemptId:"attempt",sessionId:"session",phase:"blocked_unknown",held:true,reason:"retained reason"};
++ db.query("INSERT INTO nodes VALUES (?,?)").run(node.id,JSON.stringify(node));db.query("INSERT INTO tasks VALUES (?,?,?,?,?)").run(task.id,"review","key","digest",JSON.stringify(task));
++ const list:any={ok:true,result:{version:2,source:"broker",scope:"all",selection:{scope:"all"},warnings:[],sessions:[]}};
++ const save=()=>{writeFileSync(response,JSON.stringify(list));db.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify(task),task.id);};save();return {dir,path,store,db,task,list,save,fleet:new Fleet(store)};
++}
++test("review F1 invented and redated public evidence cannot authorize store transition",()=>{const f=fixture();for(const capturedAt of [new Date().toISOString(),new Date(Date.now()-600000).toISOString()])expect(()=>f.store.archive(f.task.id,{capturedAt,nodeId:"node",sessionList:f.list} as any)).toThrow();expect(f.store.task(f.task.id)?.held).toBe(true);});
++test("review F1 caller notes cannot hide a live session queried by Fleet",async()=>{const f=fixture();f.list.result.sessions=[{sessionId:"session",live:true,locator:{cwd:"/other",worktreeRoot:"/other"}}];f.save();await expect(f.fleet.archive(f.task.id,{notes:{capturedAt:new Date().toISOString(),sessionList:{sessions:[]}}})).rejects.toThrow();expect(f.store.task(f.task.id)?.held).toBe(true);});
++test("review F2 missing original node identity never equals omitted evidence identity",async()=>{const f=fixture();delete f.task.nodeId;f.save();expect(()=>f.store.archive(f.task.id,{capturedAt:new Date().toISOString(),sessionList:f.list} as any)).toThrow();await expect(f.fleet.archive(f.task.id,{})).rejects.toThrow();expect(f.store.task(f.task.id)?.held).toBe(true);});
++test("no session or create outcome requires explicit audited operator classification",async()=>{const f=fixture();delete f.task.sessionId;f.save();await expect(f.fleet.archive(f.task.id,{})).rejects.toThrow();await expect(f.fleet.archive(f.task.id,{operatorOverride:{kind:"never_started",reason:""}})).rejects.toThrow();expect((await f.fleet.archive(f.task.id,{operatorOverride:{kind:"create_outcome_unknown_operator_confirmed",reason:"Operator checked retained intent and accepts ambiguity"}})).phase).toBe("archived");expect(JSON.stringify(f.store.events(f.task.id))).toContain("accepts ambiguity");});
++test("retired registry node requires explicit audited node_retired path",async()=>{const f=fixture();f.db.query("DELETE FROM nodes").run();await expect(f.fleet.archive(f.task.id,{})).rejects.toThrow();expect((await f.fleet.archive(f.task.id,{operatorOverride:{kind:"node_retired",reason:"Registry retirement confirmed by operator"}})).phase).toBe("archived");expect(JSON.stringify(f.store.events(f.task.id))).toContain("Registry retirement");});
++test("recorded transport, not mutable registry transport, is queried",async()=>{const f=fixture();f.db.query("UPDATE nodes SET data=?").run(JSON.stringify({id:"node",sdkTransport:{command:"nonexistent",args:[]}}));expect((await f.fleet.archive(f.task.id,{})).phase).toBe("archived");const event:any=f.store.events(f.task.id).find(e=>e.kind==="archived");expect(JSON.stringify(event)).toContain("rawResponseDigest");expect(JSON.stringify(event)).toContain("sdk.ts");});
++test("review F3 copied old-shape DB migrates history and fences old/new active writers",async()=>{
++ const f=fixture();f.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");const old=join(f.dir,"old.sqlite");copyFileSync(f.path,old);const legacy=new Database(old);legacy.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;`);legacy.close();
++ const copied=join(f.dir,"copied.sqlite");copyFileSync(old,copied);const activeOld=new Database(copied);const migrated=new FleetStore(copied,2);try{const events=migrated.events(f.task.id);await new Fleet(migrated).archive(f.task.id,{});expect(migrated.events(f.task.id).slice(0,events.length)).toEqual(events);expect(migrated.task(f.task.id)?.archivedFrom?.reason).toBe("retained reason");expect((activeOld.query("PRAGMA user_version").get() as any).user_version).toBe(2);expect(()=>activeOld.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify(f.task),f.task.id)).toThrow();const source=new Database(old,{readonly:true});try{expect((source.query("PRAGMA user_version").get() as any).user_version).toBe(1);}finally{source.close();}}finally{activeOld.close();migrated.close();}
++});
++test("late observations and reserve cannot resurrect archived history",async()=>{const f=fixture();await f.fleet.archive(f.task.id,{});f.store.markUnknown(f.task.id,"late");expect(f.store.task(f.task.id)?.phase).toBe("archived");expect(()=>f.store.reserve(f.task.id)).toThrow();});
++test("later verification preserves archivedFrom result snapshot",async()=>{const f=fixture();f.task.phase="failed";f.task.result={status:"failed",evidence:{original:true},executionTerminal:true,verified:false};f.save();await f.fleet.archive(f.task.id,{});f.store.verifyResult(f.task.id,{checked:true});expect(f.store.task(f.task.id)?.phase).toBe("archived");expect(f.store.task(f.task.id)?.archivedFrom?.result).toEqual(f.task.result);});
+diff --git a/test/archive.test.ts b/test/archive.test.ts
+new file mode 100644
+index 0000000..e3ed711
+--- /dev/null
++++ b/test/archive.test.ts
+@@ -0,0 +1,53 @@
++import { afterEach, expect, test } from "bun:test";
++import { Database } from "bun:sqlite";
++import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import type { Phase, TaskRecord } from "../src/contracts";
++import { FleetStore } from "../src/store";
++import { Fleet } from "../src/fleet";
++import { getDashboardState, startDashboardServer, renderDashboardHtml } from "../src/dashboard";
++import { runInNewContext } from "node:vm";
++const cleanup: Array<() => void> = [];
++afterEach(() => { for (const close of cleanup.splice(0)) close(); });
++export function fixture(phase: Phase = "blocked_unknown", held = true) {
++ const dir = mkdtempSync(join(tmpdir(), "fleet-archive-")), path = join(dir,"fleet.sqlite");
++ const store = new FleetStore(path,2), db = new Database(path);
++ cleanup.push(() => { db.close(); store.close(); rmSync(dir,{recursive:true,force:true}); });
++ const response = join(dir,"response.json"), script = join(dir,"sdk.ts");
++ writeFileSync(script,`if(process.env.GJC_SDK_BROKER_AUTOSTART!=="0"||JSON.stringify(process.argv.slice(2))!==JSON.stringify(["sdk","session","list","--scope","all","--json"]))process.exit(9);console.log(await Bun.file(${JSON.stringify(response)}).text());`);
++ const node:any = {id:"node",sdkTransport:{command:process.execPath,args:[script]}};
++ const task:TaskRecord = {id:"task-original",input:{schemaVersion:1,key:"key",caller:"test",repoId:"repo",baseCommit:"a".repeat(40),prompt:"archive test",required:{}},inputDigest:"digest",nodeId:"node",nodeSnapshot:node,attemptId:"attempt-original",sessionId:"session-original",phase,held,reason:"original unknown",workspace:{path:"/owned/task-original-attempt-original"},result:{status:"failed",evidence:{original:true},executionTerminal:false,verified:false}};
++ db.query("INSERT INTO nodes VALUES (?,?)").run(node.id,JSON.stringify(node));
++ db.query("INSERT INTO tasks VALUES (?,?,?,?,?)").run(task.id,"test","key","digest",JSON.stringify(task));
++ db.query("INSERT INTO operations VALUES (?,?,?,?,?)").run("op",task.id,task.attemptId!,"create",JSON.stringify({id:"op",kind:"create",payload:{original:true}}));
++ db.query("INSERT INTO audit(task_id,kind,at,data) VALUES (?,?,?,?)").run(task.id,"submitted",new Date().toISOString(),JSON.stringify({original:true}));
++ const list:any={ok:true,result:{version:2,source:"broker",scope:"all",selection:{scope:"all"},warnings:[],sessions:[]}};
++ function save(){writeFileSync(response,JSON.stringify(list));}
++ save();
++ const fleet=new Fleet(store);
++ return {store,db,task,list,save,fleet,dir,path,archive:()=>{save();return fleet.archive(task.id,{},"tester");}};
++}
++for(const phase of ["blocked_unknown","cancel_unknown","failed"] as const)test(`archives ${phase}, preserves history and idempotency`,async()=>{
++ const f=fixture(phase), events=f.store.events(f.task.id),operations=f.db.query("SELECT * FROM operations").all();
++ const before=getDashboardState(f.store);expect(before.summary.failedTasks).toBe(1);expect(before.summary.heldTasks).toBe(1);
++ const archived=await f.archive();expect(archived.phase).toBe("archived");expect(archived.held).toBe(false);expect(archived.archivedFrom).toEqual({phase,reason:f.task.reason,result:f.task.result});expect(archived.result).toEqual(f.task.result);expect(archived.archiveActor).toBe("tester");expect(archived.archiveEvidenceDigest).toHaveLength(64);
++ expect(f.store.events(f.task.id).slice(0,events.length)).toEqual(events);expect(f.db.query("SELECT * FROM operations").all()).toEqual(operations);expect(f.db.query("SELECT * FROM tasks").all()).toHaveLength(1);
++ const after=f.store.events(f.task.id);expect(after.filter(e=>e.kind==="archived")).toHaveLength(1);expect(after.filter(e=>e.kind==="released")).toHaveLength(1);expect(await f.archive()).toEqual(archived);expect(f.store.events(f.task.id)).toEqual(after);
++ await expect(f.fleet.archive(f.task.id,{notes:"different"},"tester")).rejects.toThrow("Archive identity");
++ const state=getDashboardState(f.store);expect(state.tasks).toHaveLength(0);expect(state.archivedTasks).toHaveLength(1);expect(state.summary.failedTasks).toBe(0);expect(state.summary.heldTasks).toBe(0);expect(state.summary.totalTasks).toBe(1);expect(state.pipeline.stages.every(s=>s.reached===0)).toBe(true);
++});
++for(const phase of ["queued","preparing","dispatching","active","approval_required","completed_unverified","succeeded","cancelled"] as const)test(`rejects archive from ${phase}`,async()=>{const f=fixture(phase);await expect(f.archive()).rejects.toThrow("Only unknown or failed");expect(f.store.task(f.task.id)?.phase).toBe(phase);});
++test("unheld archive does not release twice",async()=>{const f=fixture("failed",false);await f.archive();expect(f.store.events(f.task.id).filter(e=>e.kind==="released")).toHaveLength(0);});
++for(const identity of ["session","cwd","attempt","stateRoot","topCwd"])test(`rejects live original matched by ${identity}`,async()=>{
++ const f=fixture();const session:any={sessionId:identity==="session"?f.task.sessionId:"other",live:true,locator:{cwd:identity==="cwd"?(f.task.workspace as any).path:"/other",worktreeRoot:identity==="attempt"?`/owned/${f.task.attemptId}`:"/other"}};
++ if(identity==="stateRoot")session.locator.stateRoot=`/owned/${f.task.id}/state`;if(identity==="topCwd")session.cwd=`/owned/${f.task.attemptId}`;f.list.result.sessions=[session];await expect(f.archive()).rejects.toThrow("still live");expect(f.store.task(f.task.id)?.held).toBe(true);
++});
++test("dead session with stale active activity is not live",async()=>{const f=fixture();f.list.result.sessions=[{sessionId:f.task.sessionId,live:false,locator:{cwd:"/other",worktreeRoot:"/other"},activity:{state:"active"}}];expect((await f.archive()).phase).toBe("archived");});
++for(const mutation of ["warnings","scope","missingLive","pagination","partial","failed"])test(`rejects incomplete queried evidence ${mutation}`,async()=>{const f=fixture(),list=f.list.result;if(mutation==="warnings")list.warnings=["partial"];if(mutation==="scope")list.scope="cwd";if(mutation==="pagination")list.nextCursor="more";if(mutation==="partial")list.complete=false;if(mutation==="failed")f.list.ok=false;if(mutation==="missingLive")list.sessions=[{sessionId:f.task.sessionId,locator:{cwd:"/owned",worktreeRoot:"/owned"}}];await expect(f.archive()).rejects.toThrow();expect(f.store.task(f.task.id)?.held).toBe(true);});
++test("dashboard API and page render archived history collapsed with original reason",async()=>{
++ const f=fixture();await f.archive();const server=startDashboardServer(f.store,0,"127.0.0.1",{probeNodes:false});
++ try{const response=await fetch(`http://127.0.0.1:${server.port}/api/state`);expect(response.status).toBe(200);const state:any=await response.json();expect(state.tasks).toEqual([]);expect(state.archivedTasks[0].archivedFrom.reason).toBe(f.task.reason);
++ const elements=new Map<string,any>();const element=(id:string)=>{if(!elements.has(id))elements.set(id,{innerHTML:"",textContent:"",className:"",lastElementChild:{textContent:""},classList:{add(){},remove(){}},addEventListener(){}});return elements.get(id);};const html=renderDashboardHtml();runInNewContext(html.slice(html.indexOf("<script>")+8,html.indexOf("</script>")),{document:{getElementById:element,querySelector:()=>element("main"),body:element("body")},fetch:async()=>({ok:true,json:async()=>state}),WebSocket:class{},location:{protocol:"http:",host:"localhost"},setInterval(){},setTimeout(){}});await new Promise(resolve=>setImmediate(resolve));expect(element("tasks").innerHTML).toContain('class="fold" data-fold="archived"');expect(element("tasks").innerHTML).not.toContain('class="fold open" data-fold="archived"');expect(element("tasks").innerHTML).toContain("original unknown");}finally{server.stop(true);}
++});
++test("CLI queries trusted transport; read-only refuses",async()=>{const f=fixture("failed");const argv=[process.execPath,join(import.meta.dir,"../src/cli.ts"),"--db",f.path];const ro=Bun.spawn([...argv,"--read-only","task","archive",f.task.id],{stdout:"pipe",stderr:"pipe"});expect(await ro.exited).toBe(1);expect(f.store.task(f.task.id)?.phase).toBe("failed");const child=Bun.spawn([...argv,"task","archive",f.task.id],{stdout:"pipe",stderr:"pipe"});const output=await new Response(child.stdout).text();expect(await child.exited).toBe(0);expect(JSON.parse(output).phase).toBe("archived");});
+diff --git a/test/core.test.ts b/test/core.test.ts
+index d7d7dfd..e9edd1c 100644
+--- a/test/core.test.ts
++++ b/test/core.test.ts
+@@ -656,7 +656,7 @@ test("durable database uses WAL, schema checks and POSIX private file modes", ()
+ 	expect(
+ 		(db.query("PRAGMA user_version").get() as { user_version: number })
+ 			.user_version,
+-	).toBe(1);
++	).toBe(2);
+ 	db.close();
+ 	// Windows inherited-DACL privacy is outside this POSIX mode-bit assertion's scope.
+ 	if (process.platform !== "win32")
+@@ -664,7 +664,7 @@ test("durable database uses WAL, schema checks and POSIX private file modes", ()
+ 	expect(() => open(path, 3)).toThrow("global cap");
+ 	const badPath = dbPath();
+ 	const bad = new Database(badPath, { create: true });
+-	bad.exec("PRAGMA user_version=2");
++	bad.exec("PRAGMA user_version=3");
+ 	bad.close();
+ 	expect(() => open(badPath)).toThrow("schemaVersion");
+ 	const linkPath = join(directories[0], "link.sqlite");
+diff --git a/test/dashboard-completion-labels.test.ts b/test/dashboard-completion-labels.test.ts
+index dabc3eb..9d7111a 100644
+--- a/test/dashboard-completion-labels.test.ts
++++ b/test/dashboard-completion-labels.test.ts
+@@ -129,6 +129,7 @@ function state(tasks: DashboardTask[]): DashboardState {
+ 			exclusions: {}, probe: null, resources: null,
+ 		}],
+ 		tasks,
++		archivedTasks: [],
+ 	};
+ }
+ 
+diff --git a/test/read-only.test.ts b/test/read-only.test.ts
+index 4b9a10c..b7cf239 100644
+--- a/test/read-only.test.ts
++++ b/test/read-only.test.ts
+@@ -425,7 +425,9 @@ describe("explicit compatible local read-only observation", () => {
+ 	test("unrelated, unsupported, uninitialized and cap-mismatched databases fail without repair", async () => {
+ 		for (const kind of [
+ 			"unrelated",
+-			"schema2",
++			"schema3",
++			"version2-meta1",
++			"version1-meta2",
+ 			"uninitialized",
+ 			"cap",
+ 			"appid",
+@@ -439,7 +441,7 @@ describe("explicit compatible local read-only observation", () => {
+ 				db.exec("PRAGMA journal_mode=DELETE");
+ 				if (kind !== "uninitialized") {
+ 					db.exec(
+-						`PRAGMA application_id=${kind === "appid" || kind === "unrelated" ? 42 : 0x47464c54}; PRAGMA user_version=${kind === "schema2" ? 2 : 1};`,
++						`PRAGMA application_id=${kind === "appid" || kind === "unrelated" ? 42 : 0x47464c54}; PRAGMA user_version=${kind === "schema3" ? 3 : kind === "version2-meta1" ? 2 : 1};`,
+ 					);
+ 					if (kind !== "missing-meta") {
+ 						db.exec(
+@@ -447,7 +449,7 @@ describe("explicit compatible local read-only observation", () => {
+ 						);
+ 						if (kind !== "empty-meta")
+ 							db.exec(
+-								`INSERT INTO fleet_meta VALUES(1,1,${kind === "cap" ? 3 : 2})`,
++								`INSERT INTO fleet_meta VALUES(1,${kind === "version1-meta2" ? 2 : 1},${kind === "cap" ? 3 : 2})`,
+ 							);
+ 					}
+ 				}
+diff --git a/test/storage-faults.test.ts b/test/storage-faults.test.ts
+index c1b2bdf..e577979 100644
+--- a/test/storage-faults.test.ts
++++ b/test/storage-faults.test.ts
+@@ -386,11 +386,11 @@ test("constructor preserves native CHECK auto-abort error identity and closes th
+ 			const describe = (error) => error ? { name: error.name, code: error.code, errno: error.errno, native: error instanceof SQLiteError } : null;
+ 			try {
+ 				Database.prototype.query = function(sql, ...args) {
+-					if (hits === 0 && sql === "INSERT OR IGNORE INTO fleet_meta VALUES (1,1,?)") {
++					if (hits === 0 && sql === "INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)") {
+ 						hits++;
+ 						faultDatabase = this;
+ 						try {
+-							originalQuery.call(this, "INSERT OR ROLLBACK INTO fleet_meta VALUES (0,1,2)").run();
++							originalQuery.call(this, "INSERT OR ROLLBACK INTO fleet_meta VALUES (0,2,2)").run();
+ 						} catch (error) {
+ 							primary = error;
+ 							inTransactionAtFault = this.inTransaction;

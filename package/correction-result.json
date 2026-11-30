@@ -1,0 +1,191 @@
+{
+  "status": "IMPLEMENTED_AND_LOCALLY_VERIFIED; independent different-Fleet-session review PENDING with parent",
+  "candidateDigest": "407b16fc65fec4f1345f402aa77843968a513b217b6b6682f296ab51f0e7c93d",
+  "candidateFileCount": 83,
+  "patchSha256": "6c14c99ee4306c7166b85f249010ba066edee29766b6c8d1a69308be1c7d730a",
+  "correctedFiles": [
+    "README.md",
+    "scripts/local-node.ts",
+    "src/cli.ts",
+    "src/contracts.ts",
+    "src/dashboard-page.ts",
+    "src/dashboard.ts",
+    "src/store.ts",
+    "test/admission-fixture.ts",
+    "test/dashboard-completion-labels.test.ts",
+    "test/node-unregister.test.ts",
+    "test/verification-relationship.test.ts"
+  ],
+  "changes": [
+    "Shared fixture includes actual cwd drive root in addition to POSIX remote root; production admission unchanged.",
+    "CLI test uses fileURLToPath, not URL.pathname, for real Windows subprocess invocation.",
+    "POSIX-only local-node generator uses POSIX target separators, not host separators.",
+    "Existing-verifier parent binding and immutable scoped evidence disposition persist in SQLite with transactional audit; no original task/result/phase/held effects changed.",
+    "Public CLI ingestion and dashboard project explicit relationship, scope, candidate digest, and failed/unknown disposition; verifier jobs are counted separately from original outcomes.",
+    "Actual method/SQLite/command/rendered-script tests exercise immutable claims, conflicts, read-only rejection, rollback, drive admission and duplicate backlog behavior."
+  ],
+  "verification": {
+    "exactReviewedBaseline": {
+      "exit": 1,
+      "pass": 331,
+      "skip": 13,
+      "fail": 42
+    },
+    "correctedNpmRunTest": {
+      "exit": 0,
+      "pass": 379,
+      "skip": 13,
+      "fail": 0,
+      "assertions": 3662,
+      "files": 32,
+      "tests": 392
+    },
+    "correctedNpmRunBuild": {
+      "exit": 0,
+      "modules": 21
+    },
+    "nativeCanonicalOwnedTempGate": {
+      "exit": 0,
+      "pass": 11,
+      "skip": 0,
+      "fail": 0,
+      "assertions": 96
+    },
+    "remainingStandardSuiteSkips": "11 native tests gated off in standard npm run test, separately executed successfully; 2 POSIX-only workspace privacy/FIFO tests unavailable on Windows.",
+    "patchApplication": "git -c core.autocrlf=false apply --check and apply reconstruct all 83 candidate files byte-for-byte. Host default core.autocrlf=true produced newline-only mismatches in initial disposable validation; no global/repo setting changed.",
+    "stable": "Complete before/after candidate inventory identical; reviewed archive files revalidated byte-for-byte after tests.",
+    "commandReceipts": "final-command-receipts.json"
+  },
+  "remainingFailuresAndLimits": [
+    "First enabled native gate under deeply nested owned workspace: exit 1, 10 pass/1 fail, Git Filename too long. This path-length limit is preserved, not claimed fixed. Canonical owned system-temp root: all 11 pass.",
+    "First system-temp attempt used Windows ADMINI~1 short name: exit 1, 0 pass/11 fail because explicit root gate requires canonical realpath. Resolved the same existing exclusively owned directory with realpathSync.native; did not bypass gate.",
+    "No Linux/macOS execution, live Clawhip/provider proof, broker/model readiness, PR7741 activation, production settlement, or static typecheck claimed.",
+    "Independent exact-current-candidate review has not happened. Parent must arrange a DIFFERENT Fleet session and bind its verdict, output artifacts, scope and candidate digest before ingestion/acceptance.",
+    "Missing ranking tests, diagnostics, source-transfer, supervision and live Clawhip implementations remain unresolved. Recovered partial ranking files are evidence only, not silently integrated.",
+    "Separate blockers-grouping dashboard candidate/inventory remains mismatched/incomplete; local relationship correction is not acceptance of that separate feature.",
+    "Evidence ingestion is trusted local metadata, not cryptographic authentication of external review sessions or output contents; operator must validate retained artifact hashes.",
+    "No original task database or shared services/auth/defaults/workspaces changed; no new verification tasks, push/deploy/restart or other-workspace cleanup."
+  ],
+  "all20RemediationManifest": "remediation-manifest.json",
+  "reviewedBase": "reviewed-base (preserved byte-identical; package includes original reviewed assembly for comparison)",
+  "historicalFiles": "Candidate inherited RESULT.md/reports retain historical claims only; this correction-result.json supersedes them for current local verification.",
+  "commands": [
+    {
+      "name": "exact-reviewed-baseline",
+      "cwd": "baseline-reproduction",
+      "argv": [
+        "cmd.exe",
+        "/d",
+        "/s",
+        "/c",
+        "npm run test"
+      ],
+      "exit": 1,
+      "stdoutDigest": "d98f6fbb3ccb642f7cb67f3f471dd3e2d63986398355b717dd5173eb3e5effc8",
+      "stderrDigest": "99d701817788a73bc37286aa8c023a222b1d81ff852f66d875a6d8da10306de9"
+    },
+    {
+      "name": "corrected-final-test",
+      "cwd": "corrected-candidate",
+      "argv": [
+        "cmd.exe",
+        "/d",
+        "/s",
+        "/c",
+        "npm run test"
+      ],
+      "exit": 0,
+      "stdoutDigest": "d98f6fbb3ccb642f7cb67f3f471dd3e2d63986398355b717dd5173eb3e5effc8",
+      "stderrDigest": "b797a0fd48aac590f3ffbc703ba3a5ff5421b1d30473fe03688838351cb7a47e"
+    },
+    {
+      "name": "corrected-final-build",
+      "cwd": "corrected-candidate",
+      "argv": [
+        "cmd.exe",
+        "/d",
+        "/s",
+        "/c",
+        "npm run build"
+      ],
+      "exit": 0,
+      "stdoutDigest": "66c9ac032cb7ab57f666ab5181f58e46d34c6d446429782665d7680c7874adcd",
+      "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "final-test",
+      "argv": [
+        "cmd.exe",
+        "/d",
+        "/s",
+        "/c",
+        "npm run test"
+      ],
+      "cwd": "corrected-candidate",
+      "env": {},
+      "exit": 0,
+      "stdoutDigest": "d98f6fbb3ccb642f7cb67f3f471dd3e2d63986398355b717dd5173eb3e5effc8",
+      "stderrDigest": "3894ab18550d742394af6c40b814daa4f49e5ff81381fa4643aa066a2b5bcca3"
+    },
+    {
+      "name": "final-build",
+      "argv": [
+        "cmd.exe",
+        "/d",
+        "/s",
+        "/c",
+        "npm run build"
+      ],
+      "cwd": "corrected-candidate",
+      "env": {},
+      "exit": 0,
+      "stdoutDigest": "b99fb2381eaaf2b483a71e0781259529a9da63aeccd84f8e1354be8e65bc4633",
+      "stderrDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "native-gate",
+      "argv": [
+        "bun",
+        "test",
+        "test/windows-native.test.ts"
+      ],
+      "cwd": "corrected-candidate",
+      "env": {
+        "FLEET_NATIVE_TEST_ROOT": "C:\\Users\\Administrator\\fleet-verification-1570325147586404373\\workspaces\\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\\native-temp"
+      },
+      "exit": 1,
+      "stdoutDigest": "6043908c8d26d62698476b88f737f39d5d3e91008d4155a81730902f5a37479c",
+      "stderrDigest": "ad56477bc2f135a6c0e781903ddb8d5989a74aa667c7c25de9181ef4c31129d2"
+    },
+    {
+      "name": "native-temp-gate",
+      "argv": [
+        "bun",
+        "test",
+        "test/windows-native.test.ts"
+      ],
+      "cwd": "corrected-candidate",
+      "env": {
+        "FLEET_NATIVE_TEST_ROOT": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\fleet-homepc-native-bqbi73wn"
+      },
+      "exit": 1,
+      "stdoutDigest": "6043908c8d26d62698476b88f737f39d5d3e91008d4155a81730902f5a37479c",
+      "stderrDigest": "6e87afb0901240e8d0ae3ab1ced9449daa38d84d497ee780683e0dcd551342a3"
+    },
+    {
+      "name": "native-canonical-gate",
+      "argv": [
+        "bun",
+        "test",
+        "test/windows-native.test.ts"
+      ],
+      "cwd": "corrected-candidate",
+      "env": {
+        "FLEET_NATIVE_TEST_ROOT": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\fleet-homepc-native-bqbi73wn"
+      },
+      "exit": 0,
+      "stdoutDigest": "6043908c8d26d62698476b88f737f39d5d3e91008d4155a81730902f5a37479c",
+      "stderrDigest": "72ab68a35f2e2e2663a3126d53502590a8d20b73c9c92281b06e69b0470a0871"
+    }
+  ]
+}

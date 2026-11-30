@@ -1,0 +1,7 @@
+Bundled 21 modules in 8ms
+
+  index.js  0.34 MB   (entry point)
+  cli.js    0.36 MB   (entry point)
+  node.js   78.25 KB  (entry point)
+
+$ bun build src/index.ts src/cli.ts src/node.ts --target=bun --outdir=.local/build

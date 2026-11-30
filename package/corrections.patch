@@ -1,0 +1,488 @@
+--- a/README.md
++++ b/README.md
+@@ -222,3 +222,36 @@
+ 공개 루트는 `SdkUiApprovalBackend`와 `SdkUiAttachment`, `SdkUiDispatchContext`, `SdkUiRouter`, `SdkUiRouterOptions`, `SdkUiApprovalOptions` 타입을 내보냅니다. 애플리케이션이 기존 SDK의 Router factory를 명시적으로 공급하고 `new Fleet(store, { localNodeId: 'local', approvalBackends: [backend] })`로 등록합니다. 작업 입력의 `approvalContract: 'sdk-ui-waiter-v1'` 선택은 digest에 포함되며, 다른 계약과 알 수 없는 필드는 거절합니다. 이는 자동 승인이나 새 SDK 설치 경로가 아닙니다.
+ 
+ `FleetStore.recordOperationReceipt(taskId, kind, operationId, receipt)`는 원래 task/attempt/claim에 귀속된 영속 증거만 보존합니다. 동일 receipt의 재기록만 허용하고 다른 값의 덮어쓰기는 거절합니다. rollback 후 이미 claim한 효과의 늦은 receipt는 보존할 수 있지만 새 효과 실행·슬롯 해제·원격 종료를 승인하지 않습니다. 읽기 전용 Store는 동일 receipt의 재기록도 거절합니다.
++
++### Explicit verification jobs and scoped evidence
++
++Trusted local operators can link an **existing** verifier record with
++`FleetStore.linkVerification(verifierId, binding)` or
++`verification link VERIFIER_ID BINDING.json`. The immutable binding contains
++`originalId`, `originalInputDigest`, `candidateDigest` (SHA256 of the complete
++candidate inventory), `scope`, and `implementationSession`. No job is created.
++Self-links, verifier parents, parent-to-verifier conversion, and rebinding are refused.
++No relationship is inferred from a report, prompt, phase, or historical CLEAN label.
++
++`recordVerificationDisposition(verifierId, disposition)` (CLI:
++`verification disposition VERIFIER_ID DISPOSITION.json`) records the exact binding,
++`tests` (`argv`, integer `exit`, SHA256 `stdoutDigest` and `stderrDigest`), and
++`independentReview` (`session`, `candidateDigest`, `scope`, `verdict`, `receiptDigest`).
++The review session must differ from `implementationSession`. `status` must be
++`failed` if any command failed or review failed, `covered` only for nonempty
++passing receipts and a scoped clean review, otherwise `unknown`. Records and
++audit events commit atomically; only identical repeats are allowed.
++
++These are trusted evidence-ingestion APIs, **not authentication of a review session
++or validation of external receipt bytes**. The operator must retain and independently
++check the exact output/review artifacts against their hashes before ingestion.
++`covered` means only the specified candidate/scope, never original completion,
++deployment, remote settlement, or approval to replay. Original records (including
++failed/unknown results), held execution, and verifier phase are never changed.
++Read-only stores refuse both writes. No production DB is modified by preparing this package.
++
++The dashboard retains verifier cards with original ID, candidate SHA256, scope,
++and disposition (absent evidence is `unknown`). Its outcome counters count original
++tasks only, with a separate verification-job count; resource/holding and operational
++task totals still include every job. Unlinked jobs remain in original counts rather
++than disappearing through heuristic classification.
+--- a/scripts/local-node.ts
++++ b/scripts/local-node.ts
+@@ -1,5 +1,5 @@
+ import { realpath } from "node:fs/promises";
+-import { isAbsolute, resolve, join } from "node:path";
++import { isAbsolute, resolve, posix } from "node:path";
+ import { validateNode } from "../src/core";
+ 
+ export function parseLocalNodeArgs(args: string[]) {
+@@ -85,7 +85,7 @@
+ 				...agentEnv,
+ 				"GJC_COORDINATOR_MCP_WORKDIR_ROOTS=" + workspaceRoot,
+ 				"GJC_COORDINATOR_MCP_STATE_ROOT=" +
+-					join(cwd, ".local", "coordinator", nodeId),
++					posix.join(cwd, ".local", "coordinator", nodeId),
+ 				"GJC_COORDINATOR_MCP_PROFILE=fleet",
+ 				"GJC_COORDINATOR_MCP_REPO=" + repoId,
+ 				"GJC_COORDINATOR_MCP_MUTATIONS=sessions,questions",
+--- a/src/cli.ts
++++ b/src/cli.ts
+@@ -24,6 +24,8 @@
+   ordinary TASK_ID              retained ordinary candidates, NOT answer authority
+   result TASK_ID [ARGV.json]     retrieve bound bytes; optionally run explicit test
+   events TASK_ID                task-bound audit facts
++  verification link ID JSON     bind existing verifier to original/candidate/scope; no task creation
++  verification disposition ID JSON  retain immutable evidence, never mark original succeeded
+   observability                 coherent local gauges, safe logs and coverage (not remote live)
+   backup NEW_DESTINATION        consistent local DB snapshot, never dispatch/restore
+   rollback                      permanently suppress local new admissions/effect claims
+@@ -222,6 +224,13 @@
+ 		readOnly: readOnly || command === "observability",
+ 	});
+ 	try {
++		if (command === "verification") {
++			if (args.length !== 4 || !["link", "disposition"].includes(first!)) throw new Error("usage_verification_link_or_disposition_ID_JSON");
++			const evidence = await json(args[3]);
++			const task = first === "link" ? store.linkVerification(second!, evidence) : store.recordVerificationDisposition(second!, evidence);
++			console.log(JSON.stringify(summary(task), null, 2));
++			return 0;
++		}
+ 		if (command === "rollback") {
+ 			if (args.length !== 1) throw new Error("usage_rollback");
+ 			console.log(JSON.stringify(store.enterRollback(), null, 2));
+--- a/src/contracts.ts
++++ b/src/contracts.ts
+@@ -76,6 +76,25 @@
+ 	verified: boolean;
+ 	verificationEvidence?: Json;
+ }
++export interface VerificationBinding {
++	originalId: string;
++	originalInputDigest: string;
++	candidateDigest: string;
++	scope: string;
++	implementationSession: string;
++}
++export interface VerificationDisposition {
++	binding: VerificationBinding;
++	tests: Array<{ argv: string[]; exit: number; stdoutDigest: string; stderrDigest: string }>;
++	independentReview: {
++		session: string;
++		candidateDigest: string;
++		scope: string;
++		verdict: "clean" | "failed" | "unknown";
++		receiptDigest: string;
++	};
++	status: "covered" | "failed" | "unknown";
++}
+ export interface TaskRecord {
+ 	id: string;
+ 	input: TaskInput;
+@@ -95,6 +114,9 @@
+ 	testReceipt?: Json;
+ 	pollIssued?: number;
+ 	pollApplied?: number;
++	/** Explicit verifier relationship; never inferred from task prose or terminal phase. */
++	verification?: VerificationBinding;
++	verificationDisposition?: VerificationDisposition;
+ }
+ export interface OperationIntent {
+ 	id: string;
+--- a/src/dashboard-page.ts
++++ b/src/dashboard-page.ts
+@@ -353,7 +353,7 @@
+ 		var o=d.pipeline.outcome,s=d.summary;
+ 		function c(cls,label,n){return '<span class="chip '+(n?cls:'mute')+'"><b></b><span>'+label+' '+n+'</span></span>'}
+ 		return c('warn','대기',s.queuedTasks)+c('info','진행',s.activeTasks)+c('warn','승인 대기',o.approval)+c('ok',PHASE.succeeded[1],o.succeeded)+
+-			c('warn',PHASE.completed_unverified[1],o.unverified)+c('warn','실패 / 상태 불명',o.troubled)+c('','취소',o.cancelled);
++			c('warn',PHASE.completed_unverified[1],o.unverified)+c('warn','실패 / 상태 불명',o.troubled)+c('','취소',o.cancelled)+c('info','검증 작업 · 원본 집계 제외',s.verificationJobs||0);
+ 	}
+ 	function stepsHtml(t){
+ 		var h='';
+@@ -381,7 +381,8 @@
+ 		if(t.preferences.length)alloc+='<dt>선호</dt><dd>'+esc(t.preferences.join(' · '))+'</dd>';
+ 		var ids='<dt>키</dt><dd>'+esc(t.key)+'</dd><dt>작업</dt><dd class="mono">'+esc(t.id)+'</dd><dt>요청자</dt><dd>'+esc(t.caller)+'</dd>'+
+ 			(t.sessionId?'<dt>세션</dt><dd class="mono">'+esc(t.sessionId)+'</dd>':'')+(t.turnId?'<dt>턴</dt><dd class="mono">'+esc(t.turnId)+'</dd>':'')+
+-			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:esc(t.resultStatus)+' · 미검증')+'</dd>':'')+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'');
++			(t.resultStatus?'<dt>결과</dt><dd>'+(t.phase==='completed_unverified'?p[1]:t.verified?PHASE.succeeded[1]:esc(t.resultStatus)+' · 미검증')+'</dd>':'')+(t.reason?'<dt>사유</dt><dd>'+esc(t.reason)+'</dd>':'')+
++			(t.verification?'<dt>검증 원본</dt><dd>'+esc(t.verification.originalId)+'</dd><dt>후보 SHA256</dt><dd>'+esc(t.verification.candidateDigest)+'</dd><dt>검증 범위</dt><dd>'+esc(t.verification.scope)+'</dd><dt>증거 판정 · 원본 상태 불변</dt><dd>'+esc(t.verificationDisposition?t.verificationDisposition.status:'unknown')+'</dd>':'');
+ 		var tl=t.timeline.map(function(e){
+ 			var cls=KEYKIND[e.kind]?'key':e.kind==='blocked'?'bad':'';
+ 			return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(e.count>1?' ×'+e.count:'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
+--- a/src/dashboard.ts
++++ b/src/dashboard.ts
+@@ -101,6 +101,8 @@
+ 
+ export interface DashboardTask {
+ 	id: string;
++	verification?: TaskRecord["verification"];
++	verificationDisposition?: TaskRecord["verificationDisposition"];
+ 	key: string;
+ 	/** First line of the task prompt. */
+ 	title: string;
+@@ -172,6 +174,7 @@
+ 		/** Nodes that would take a new task right now by measured headroom; null when not measuring live. */
+ 		openNodes: number | null;
+ 		totalTasks: number;
++		verificationJobs: number;
+ 	};
+ 	pipeline: {
+ 		stages: Array<{ key: string; label: string; inFlight: number; reached: number }>;
+@@ -624,6 +627,8 @@
+ 	}
+ 	return {
+ 		id: task.id,
++		verification: task.verification,
++		verificationDisposition: task.verificationDisposition,
+ 		key: task.input.key,
+ 		title: headline(task.input.prompt),
+ 		caller: task.input.caller,
+@@ -725,6 +730,8 @@
+ 	const provisional = (t: { phase: Phase; result?: TaskRecord["result"] }) => t.phase === "completed_unverified" && t.result?.executionTerminal !== true;
+ 	const terminal = (t: DashboardTask) => !(t.phase === "completed_unverified" && !t.executionTerminal) && !RUNNING.includes(t.phase) && t.phase !== "queued" && t.phase !== "approval_required";
+ 	const count = (phases: Phase[]) => allTasks.filter((t) => phases.includes(t.phase)).length;
++	const originals = allTasks.filter(t => !t.verification);
++	const originalCount = (phases: Phase[]) => originals.filter(t => phases.includes(t.phase)).length;
+ 	return {
+ 		generatedAt: new Date().toISOString(),
+ 		live: resources !== undefined,
+@@ -738,6 +745,7 @@
+ 			heldTasks: allTasks.filter((t) => t.held).length,
+ 			openNodes: resources ? nodes.filter((n) => n.admission?.open).length : null,
+ 			totalTasks: allTasks.length,
++			verificationJobs: allTasks.length - originals.length,
+ 		},
+ 		pipeline: {
+ 			stages: PIPELINE_STAGES.map((stage, index) => ({
+@@ -747,11 +755,11 @@
+ 				reached: projected.filter((t) => t.stages[index] !== null).length,
+ 			})),
+ 			outcome: {
+-				succeeded: count(["succeeded"]),
+-				unverified: allTasks.filter(t => t.phase === "completed_unverified" && t.result?.executionTerminal === true).length,
+-				troubled: count(TROUBLE),
+-				cancelled: count(["cancelled"]),
+-				approval: count(["approval_required"]),
++				succeeded: originalCount(["succeeded"]),
++				unverified: originals.filter(t => t.phase === "completed_unverified" && t.result?.executionTerminal === true).length,
++				troubled: originalCount(TROUBLE),
++				cancelled: originalCount(["cancelled"]),
++				approval: originalCount(["approval_required"]),
+ 			},
+ 		},
+ 		gjcRuntime: gjcStatus ?? { installed: false, lastCheckedAt: new Date().toISOString() },
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -21,6 +21,8 @@
+ 	SessionAuthority,
+ 	TaskInput,
+ 	TaskRecord,
++	VerificationBinding,
++	VerificationDisposition,
+ } from "./contracts";
+ import {
+ 	canonicalJson,
+@@ -543,6 +545,46 @@
+ 		const task = this.task(id);
+ 		demand(task, "NOT_FOUND", "Task does not exist");
+ 		return task;
++	}
++	/** Link only the verifier record. Original execution and success status are untouched. */
++	linkVerification(taskId: string, binding: VerificationBinding): TaskRecord {
++		return this.transaction("linkVerification", taskId, () => {
++			const task = this.requireTask(taskId);
++			const original = this.requireTask(binding.originalId);
++			demand(taskId !== original.id && !original.verification, "INVALID_INPUT", "Verification parent must be an original task");
++			demand(!this.tasks().some(t => t.verification?.originalId === taskId), "INVALID_INPUT", "An original cannot become a verifier");
++			demand(binding.originalInputDigest === original.inputDigest && /^[a-f0-9]{64}$/.test(binding.candidateDigest), "INVALID_INPUT", "Exact original and candidate digest required");
++			text(binding.scope); text(binding.implementationSession);
++			if (task.verification) demand(canonicalJson(task.verification) === canonicalJson(binding), "VERIFICATION_CONFLICT", "Verification binding is immutable");
++			else {
++				task.verification = JSON.parse(canonicalJson(binding));
++				this.audit("verification_linked", binding as unknown as Json, taskId);
++				this.save(task);
++			}
++			return task;
++		});
++	}
++	recordVerificationDisposition(taskId: string, disposition: VerificationDisposition): TaskRecord {
++		return this.transaction("recordVerificationDisposition", taskId, () => {
++			const task = this.requireTask(taskId);
++			demand(task.verification && canonicalJson(task.verification) === canonicalJson(disposition.binding), "VERIFICATION_CONFLICT", "Disposition must bind the exact verifier candidate and scope");
++			const review = disposition.independentReview;
++			text(review.session);
++			demand(review.session !== task.verification.implementationSession && review.candidateDigest === task.verification.candidateDigest && review.scope === task.verification.scope && /^[a-f0-9]{64}$/.test(review.receiptDigest), "VERIFICATION_CONFLICT", "Independent exact-candidate review receipt required");
++			demand(["clean", "failed", "unknown"].includes(review.verdict) && Array.isArray(disposition.tests), "INVALID_INPUT", "Explicit review verdict and test receipts required");
++			for (const receipt of disposition.tests) {
++				demand(Array.isArray(receipt.argv) && receipt.argv.length > 0 && receipt.argv.every(arg => typeof arg === "string" && arg.length > 0 && !arg.includes("\0")) && Number.isInteger(receipt.exit) && /^[a-f0-9]{64}$/.test(receipt.stdoutDigest) && /^[a-f0-9]{64}$/.test(receipt.stderrDigest), "INVALID_INPUT", "Exact command exits and output digests required");
++			}
++			const expected = review.verdict === "failed" || disposition.tests.some(t => t.exit !== 0) ? "failed" : review.verdict === "clean" && disposition.tests.length > 0 ? "covered" : "unknown";
++			demand(disposition.status === expected, "VERIFICATION_CONFLICT", "Failed or unknown evidence cannot be promoted");
++			if (task.verificationDisposition) demand(canonicalJson(task.verificationDisposition) === canonicalJson(disposition), "VERIFICATION_CONFLICT", "Disposition is immutable");
++			else {
++				task.verificationDisposition = JSON.parse(canonicalJson(disposition));
++				this.audit("verification_disposition", disposition as unknown as Json, taskId);
++				this.save(task);
++			}
++			return task;
++		});
+ 	}
+ 	private mutableAttempt(task: TaskRecord): void {
+ 		demand(
+--- a/test/admission-fixture.ts
++++ b/test/admission-fixture.ts
+@@ -1,4 +1,5 @@
+ import { DEFAULT_ADMISSION_POLICY, type ResourceSample } from "../src/admission";
++import { parse } from "node:path";
+ 
+ /**
+  * A fresh sample per node, taken 10s ago (inside the freshness window and before any reservation the
+@@ -10,9 +11,13 @@
+ 	const free = policy.minFreeMemBytes + (tasks - 1) * policy.taskMemReserveBytes;
+ 	const memTotal = 64 * 1024 ** 3;
+ 	const disk = { path: "/", total: 1024 ** 4, used: 0 };
++	// Remote POSIX fixtures use /; local fixtures live on the actual cwd volume.
++	const disks = process.platform === "win32"
++		? [disk, { ...disk, path: parse(process.cwd()).root }]
++		: [disk];
+ 	return {
+ 		samples: new Map(
+-			nodeIds.map((id) => [id, { ok: true, at: Date.now() - 10_000, cpuPct: 10, memTotal, memUsed: memTotal - free, disks: [disk] }]),
++			nodeIds.map((id) => [id, { ok: true, at: Date.now() - 10_000, cpuPct: 10, memTotal, memUsed: memTotal - free, disks }]),
+ 		),
+ 	};
+ }
+--- a/test/dashboard-completion-labels.test.ts
++++ b/test/dashboard-completion-labels.test.ts
+@@ -1,6 +1,12 @@
+ import { expect, test } from "bun:test";
+ import { runInNewContext } from "node:vm";
+ import { renderDashboardHtml, type DashboardState, type DashboardTask } from "../src/dashboard";
++import { getDashboardState } from "../src/dashboard";
++import { FleetStore } from "../src/store";
++import { Database } from "bun:sqlite";
++import { mkdtempSync, rmSync } from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
+ 
+ const awaiting = "실행 종료 · 감독자 검증 대기";
+ const verified = "검증 완료 · 배포 별도";
+@@ -112,7 +118,7 @@
+ 		summary: {
+ 			totalNodes: 1, healthyNodes: 1, activeTasks: count("active", "preparing", "dispatching"),
+ 			queuedTasks: count("queued"), succeededTasks: succeeded, failedTasks: troubled,
+-			heldTasks: holding.length, openNodes: null, totalTasks: tasks.length,
++			heldTasks: holding.length, openNodes: null, totalTasks: tasks.length, verificationJobs: 0,
+ 		},
+ 		pipeline: { stages: [], outcome: { succeeded, unverified: count("completed_unverified"), troubled, cancelled: count("cancelled"), approval: count("approval_required") } },
+ 		gjcRuntime: { installed: false, lastCheckedAt: "2026-01-01T00:00:00Z" },
+@@ -223,3 +229,37 @@
+ 	expect(await select(tasks, "script")).toEqual([]);
+ 	expect((await select(tasks, ".tk-head .chip"))[0].className).toBe("chip info");
+ });
++
++test("rendered SQLite-backed verification job keeps parent, digest, scope and unknown disposition visible without duplicate backlog", async () => {
++	const root = mkdtempSync(join(tmpdir(), "fleet-render-verification-"));
++	const path = join(root, "fleet.sqlite");
++	const store = new FleetStore(path);
++	const sql = new Database(path);
++	try {
++		const input = { schemaVersion: 1 as const, caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "fixture", required: {} };
++		const original = store.submit({ ...input, key: "original" });
++		const verifier = store.submit({ ...input, key: "verifier" });
++		for (const task of [original, verifier]) sql.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...task, phase: "completed_unverified", result: { status: "completed_unverified", executionTerminal: true, verified: false, evidence: { fixture: true } } }), task.id);
++		const view = await page(getDashboardState(store));
++		expect((await select(view.element("outcome").innerHTML, ".chip")).map(item => item.text)).toContain(awaiting + " 2");
++		const binding = { originalId: original.id, originalInputDigest: original.inputDigest, candidateDigest: "b".repeat(64), scope: "local <tests>", implementationSession: "owner" };
++		store.linkVerification(verifier.id, binding);
++		view.update(getDashboardState(store));
++		const rendered = view.element("tasks").innerHTML;
++		expect(rendered).toContain(original.id);
++		expect(rendered).toContain(binding.candidateDigest);
++		expect(rendered).toContain("local &lt;tests&gt;");
++		expect((await select(rendered, ".kv dd")).map(item => item.text)).toContain("unknown");
++		const chips = (await select(view.element("outcome").innerHTML, ".chip")).map(item => item.text);
++		expect(chips).toContain(awaiting + " 1");
++		expect(chips).toContain("검증 작업 · 원본 집계 제외 1");
++		store.recordVerificationDisposition(verifier.id, {
++			binding, tests: [{ argv: ["bun", "test"], exit: 1, stdoutDigest: "c".repeat(64), stderrDigest: "d".repeat(64) }],
++			independentReview: { session: "independent", candidateDigest: binding.candidateDigest, scope: binding.scope, verdict: "unknown", receiptDigest: "e".repeat(64) }, status: "failed",
++		});
++		view.update(getDashboardState(store));
++		expect((await select(view.element("tasks").innerHTML, ".kv dd")).map(item => item.text)).toContain("failed");
++		expect(getDashboardState(store).pipeline.outcome.unverified).toBe(1);
++		expect(store.task(original.id)?.phase).toBe("completed_unverified");
++	} finally { sql.close(); store.close(); rmSync(root, { recursive: true, force: true }); }
++});
+--- a/test/node-unregister.test.ts
++++ b/test/node-unregister.test.ts
+@@ -3,6 +3,7 @@
+ import { mkdtempSync, rmSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
++import { fileURLToPath } from "node:url";
+ import type { NodeConfig, Observation, TaskInput } from "../src/contracts";
+ import { observationDigest } from "../src/core";
+ import { FleetStore } from "../src/store";
+@@ -291,7 +292,7 @@
+ 	const child = Bun.spawn(
+ 		[
+ 			process.execPath,
+-			new URL("../src/cli.ts", import.meta.url).pathname,
++			fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+ 			"--db",
+ 			path,
+ 			...args,
+--- a/test/verification-relationship.test.ts
++++ b/test/verification-relationship.test.ts
+@@ -0,0 +1,120 @@
++import { afterEach, expect, test } from "bun:test";
++import { Database } from "bun:sqlite";
++import { mkdtempSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join, parse } from "node:path";
++import { FleetStore } from "../src/store";
++import { getDashboardState } from "../src/dashboard";
++import { resourceReasons, workspaceDisk } from "../src/admission";
++import { headroom } from "./admission-fixture";
++import type { VerificationDisposition } from "../src/contracts";
++
++const cleanups: Array<() => void> = [];
++afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
++export function verificationFixture() {
++ const root = mkdtempSync(join(tmpdir(), "fleet-verification-relation-"));
++ const path = join(root, "fleet.sqlite");
++ const store = new FleetStore(path);
++ const input = { schemaVersion: 1 as const, caller: "fixture", repoId: "repo", baseCommit: "a".repeat(40), prompt: "original", required: {} };
++ const original = store.submit({ ...input, key: "original" });
++ const verifier = store.submit({ ...input, key: "verifier" });
++ const binding = { originalId: original.id, originalInputDigest: original.inputDigest, candidateDigest: "b".repeat(64), scope: "local-tests-only", implementationSession: "implementation-session" };
++ cleanups.push(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
++ return { root, path, store, original, verifier, binding };
++}
++function evidence(binding: ReturnType<typeof verificationFixture>["binding"]): VerificationDisposition {
++ return { binding, tests: [{ argv: ["npm", "run", "test"], exit: 0, stdoutDigest: "c".repeat(64), stderrDigest: "d".repeat(64) }], independentReview: { session: "different-fleet-session", candidateDigest: binding.candidateDigest, scope: binding.scope, verdict: "clean", receiptDigest: "e".repeat(64) }, status: "covered" };
++}
++
++test("relationship and evidence persist in SQLite, audit once, never settle original or verifier", () => {
++ const f = verificationFixture();
++ const before = f.store.task(f.original.id);
++ f.store.linkVerification(f.verifier.id, f.binding);
++ f.store.linkVerification(f.verifier.id, { ...f.binding });
++ const receipt = evidence(f.binding);
++ f.store.recordVerificationDisposition(f.verifier.id, receipt);
++ f.store.recordVerificationDisposition(f.verifier.id, receipt);
++ expect(f.store.task(f.original.id)).toEqual(before);
++ expect(f.store.task(f.verifier.id)).toMatchObject({ phase: "queued", held: false, verification: f.binding, verificationDisposition: receipt });
++ expect(f.store.events(f.verifier.id).filter(e => e.kind === "verification_linked")).toHaveLength(1);
++ expect(f.store.events(f.verifier.id).filter(e => e.kind === "verification_disposition")).toHaveLength(1);
++ const sql = new Database(f.path, { readonly: true });
++ try { expect(JSON.parse((sql.query("SELECT data FROM tasks WHERE id=?").get(f.verifier.id) as any).data).verificationDisposition).toEqual(receipt); } finally { sql.close(); }
++ const reader = new FleetStore(f.path, 2, { readOnly: true });
++ try {
++  expect(reader.task(f.verifier.id)?.verificationDisposition).toEqual(receipt);
++  expect(() => reader.linkVerification(f.verifier.id, f.binding)).toThrow("read-only");
++  expect(() => reader.recordVerificationDisposition(f.verifier.id, receipt)).toThrow("read-only");
++ } finally { reader.close(); }
++ expect(() => f.store.recordVerificationDisposition(f.verifier.id, { ...receipt, status: "unknown" })).toThrow();
++});
++
++test("conflicting candidate, parent cycles, self review and incomplete or failed evidence cannot close backlog", () => {
++ const f = verificationFixture();
++ expect(() => f.store.linkVerification(f.original.id, { ...f.binding, originalId: f.original.id })).toThrow();
++ expect(() => f.store.linkVerification(f.verifier.id, { ...f.binding, originalInputDigest: "bad" })).toThrow();
++ f.store.linkVerification(f.verifier.id, f.binding);
++ expect(() => f.store.linkVerification(f.verifier.id, { ...f.binding, candidateDigest: "c".repeat(64) })).toThrow("immutable");
++ expect(() => f.store.linkVerification(f.original.id, { ...f.binding, originalId: f.verifier.id })).toThrow();
++ const good = evidence(f.binding);
++ for (const bad of [
++  { ...good, binding: { ...f.binding, scope: "different" } },
++  { ...good, independentReview: { ...good.independentReview, session: f.binding.implementationSession } },
++  { ...good, independentReview: { ...good.independentReview, candidateDigest: "f".repeat(64) } },
++  { ...good, independentReview: { ...good.independentReview, scope: "other" } },
++  { ...good, tests: [] },
++  { ...good, tests: [{ ...good.tests[0], exit: 1 }] },
++  { ...good, independentReview: { ...good.independentReview, verdict: "unknown" as const } },
++ ]) expect(() => f.store.recordVerificationDisposition(f.verifier.id, bad)).toThrow();
++ const failed = { ...good, tests: [{ ...good.tests[0], exit: 1 }], status: "failed" as const };
++ f.store.recordVerificationDisposition(f.verifier.id, failed);
++ expect(f.store.task(f.verifier.id)?.verificationDisposition?.status).toBe("failed");
++ expect(f.store.task(f.original.id)?.result).toBeUndefined();
++});
++
++test("unknown review is retained, SQLite failure rolls back disposition and audit", () => {
++ const f = verificationFixture();
++ f.store.linkVerification(f.verifier.id, f.binding);
++ const unknown = { ...evidence(f.binding), tests: [], status: "unknown" as const, independentReview: { ...evidence(f.binding).independentReview, verdict: "unknown" as const } };
++ const sql = new Database(f.path);
++ try {
++  sql.exec("CREATE TRIGGER reject_disposition BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT,'controlled_failure'); END;");
++  expect(() => f.store.recordVerificationDisposition(f.verifier.id, unknown)).toThrow("controlled_failure");
++  expect(f.store.task(f.verifier.id)?.verificationDisposition).toBeUndefined();
++  expect(f.store.events(f.verifier.id).filter(e => e.kind === "verification_disposition")).toHaveLength(0);
++  sql.exec("DROP TRIGGER reject_disposition");
++  f.store.recordVerificationDisposition(f.verifier.id, unknown);
++  expect(f.store.task(f.verifier.id)?.verificationDisposition?.status).toBe("unknown");
++ } finally { sql.close(); }
++});
++
++test("only explicitly linked verifier is excluded from original unverified count; unknown originals remain", () => {
++ const f = verificationFixture();
++ const sql = new Database(f.path);
++ try {
++  for (const task of [f.original, f.verifier]) sql.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...task, phase: "completed_unverified", result: { status: "completed_unverified", executionTerminal: true, verified: false, evidence: { fixture: true } } }), task.id);
++  expect(getDashboardState(f.store).pipeline.outcome.unverified).toBe(2);
++  f.store.linkVerification(f.verifier.id, f.binding);
++  const state = getDashboardState(f.store);
++  expect(state.pipeline.outcome.unverified).toBe(1);
++  expect(state.summary.verificationJobs).toBe(1);
++  expect(state.tasks).toHaveLength(2);
++  expect(state.tasks.find(t => t.id === f.verifier.id)?.verification).toEqual(f.binding);
++  sql.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...f.original, phase: "blocked_unknown", held: true }), f.original.id);
++  expect(getDashboardState(f.store).pipeline.outcome.troubled).toBe(1);
++  expect(getDashboardState(f.store).summary.heldTasks).toBe(1);
++ } finally { sql.close(); }
++});
++
++test("drive-letter disk behavior matches volumes without bypassing admission", () => {
++ const now = Date.now();
++ const base = headroom(["local"], 1).samples.get("local")!;
++ const disk = { path: "C:\\", total: 1024 ** 4, used: 0 };
++ expect(workspaceDisk("c:\\owned\\work", [disk])).toEqual(disk);
++ expect(workspaceDisk("D:\\owned", [disk])).toBeUndefined();
++ expect(resourceReasons("C:\\owned", { ...base, at: now, disks: [{ ...disk, path: "/" }] }, 0, now)).toContain("workspace_disk_unknown");
++ expect(resourceReasons("C:\\owned", { ...base, at: now, disks: [disk] }, 0, now)).toEqual([]);
++ expect(resourceReasons("C:\\owned", { ...base, at: now, disks: [{ ...disk, used: disk.total }] }, 0, now)).toContain("disk_low");
++ expect(resourceReasons(process.cwd(), base, 0, now)).toEqual([]);
++ if (process.platform === "win32") expect(workspaceDisk(process.cwd(), base.disks!)?.path).toBe(parse(process.cwd()).root);
++});

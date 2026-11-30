@@ -1,0 +1,603 @@
+
+test\clawhip-control.test.ts:
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                                         ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:37)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:73:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > ingest is durable and accepts scalar projection without starting execution [28.95ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                                         ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:37)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:85:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > wrong thread, extra keys, malformed refs and unknown references cannot enqueue [27.30ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                                         ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:37)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:92:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > command key digest conflict and alternative-key start are rejected before effects [29.66ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:99:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > duplicate start, concurrent runners and restart never resend [26.99ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:111:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > staged-but-not-ingested command cannot run [27.35ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:116:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > inspect binds original task, input digest, attempt, session and turn [27.54ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:128:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > exception after delivery retains original identity and allows observation only [28.38ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:143:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > Fleet returned blocked_unknown is not mistaken for success [28.96ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:154:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > bounded timeout ignores late completion and cannot become a retry [29.33ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:170:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > interrupted claimed command survives restart without replay; observation remains possible [28.37ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:181:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > collect requires authoritative settlement and explicit digest-bound verifier [27.89ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:194:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > unknown collection blocks other collection keys but not observation [28.29ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                                         ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:37)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:202:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > wrong policy, symlink database, and accidental reinitialization fail closed [28.45ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                                         ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:37)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:210:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > validation rejects accessor authority and non-JSON selector tricks [29.19ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:217:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > changed original session at execution is rejected without retargeting [29.75ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:227:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > CLI init and stage persist private authority without dispatch [29.54ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:238:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > CLI binding, stage, ingest, run and show use real Fleet observation without session creation [29.74ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                                         ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:37)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:255:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > stored digest tampering cannot cross the subscription ingest gate [28.31ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:262:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > real Bun subprocess obeys Clawhip env-cleared stdin/EOF and single-event stdout contract [30.29ms]
+37 | 	error: string | null;
+38 | }
+39 | const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?![\s\S])/;
+40 | const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+41 | function check(value: unknown, message: string): asserts value {
+42 | 	if (!value) throw new Error(message);
+                            ^
+error: Task needs an admitted Fleet attempt
+      at check (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:42:24)
+      at controlBinding (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\src\clawhip-control.ts:70:2)
+      at fixture (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:32:103)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\clawhip-control.test.ts:273:13)
+(fail) thread-scoped Clawhip control — SQLite and injected executor, NOT live E2E > subprocess rejects oversized/trailing/extra-field input without stdout or reflected secrets [26.72ms]
+
+test\discovery.test.ts:
+284 | 		).toBe(false);
+285 | 		expect(node.sdkTransport.args).toEqual(["GJC_SDK_BROKER_AUTOSTART=0", "gjc"]);
+286 | 		expect(node.transport.command).toBe("env");
+287 | 		expect(node.transport.args).toContain("--attach-only");
+288 | 		expect(node.transport.args).toContain("GJC_SDK_BROKER_AUTOSTART=0");
+289 | 		expect(node.transport.args).toContain(
+                                    ^
+error: expect(received).toContain(expected)
+
+Expected to contain: "GJC_COORDINATOR_MCP_STATE_ROOT=/controlled/fleet/.local/coordinator/controlled-node"
+Received: [
+  "GJC_SDK_BROKER_AUTOSTART=0", "GJC_COORDINATOR_MCP_WORKDIR_ROOTS=/controlled/workspaces",
+  "GJC_COORDINATOR_MCP_STATE_ROOT=\\controlled\\fleet\\.local\\coordinator\\controlled-node",
+  "GJC_COORDINATOR_MCP_PROFILE=fleet", "GJC_COORDINATOR_MCP_REPO=controlled-repo", "GJC_COORDINATOR_MCP_MUTATIONS=sessions,questions",
+  "GJC_COORDINATOR_MCP_SESSION_COMMAND=gjc", "GJC_COORDINATOR_MCP_REQUIRE_WORKTREE=false",
+  "gjc", "mcp-serve", "coordinator", "--attach-only"
+]
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\discovery.test.ts:289:31)
+(fail) controlled local-node generator argv contracts > existing explicit attestation remains optional; profiles are repeatable declarations [0.28ms]
+
+test\integration-wiring.test.ts:
+53 | 	const refusal = JSON.parse(refused.stdout);
+54 | 	expect(refusal.attemptId).toBeUndefined();
+55 | 	expect(refusal.placement.nodes[0].checks.workspace.code).toBe("workspace_transport_required");
+56 | 	const admitted = await f.cli("--resources", f.resources, "--local-node-id", f.node.id, "submit", f.taskFile);
+57 | 	expect(admitted.stderr).toBe("");
+58 | 	expect(admitted.exit).toBe(0);
+                            ^
+error: expect(received).toBe(expected)
+
+Expected: 0
+Received: 1
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\integration-wiring.test.ts:58:24)
+(fail) real CLI/SQLite refuses implicit locality, admits explicit locality and deduplicates [507.49ms]
+113 | 	await writeFile(config, JSON.stringify(node));
+114 | 	const store = new FleetStore(f.db);
+115 | 	try { store.putNode(node); } finally { store.close(); }
+116 | 	const result = await f.cli("--resources", f.resources, "submit", f.taskFile);
+117 | 	expect(result.stderr).toBe("");
+118 | 	expect(result.exit).toBe(0);
+                           ^
+error: expect(received).toBe(expected)
+
+Expected: 0
+Received: 1
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\integration-wiring.test.ts:118:22)
+(fail) CLI admits an explicitly transported target without claiming it is local [484.40ms]
+
+test\node-unregister.test.ts:
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:119:18)
+(fail) unregister preserves exact SQLite history, unknown held attempts and snapshots across reopen [20.15ms]
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:186:14)
+(fail) unregister refuses disabled node with preparing task without changing history [16.20ms]
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:186:14)
+(fail) unregister refuses disabled node with dispatching task without changing history [15.10ms]
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:186:14)
+(fail) unregister refuses disabled node with active task without changing history [15.30ms]
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:186:14)
+(fail) unregister refuses disabled node with approval_required task without changing history [15.11ms]
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:225:13)
+(fail) original removeNode still refuses historical and unknown tasks, but removes unreferenced inventory [15.22ms]
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:245:14)
+(fail) SQLite delete failure rolls back inventory and archive together, survives reopen and permits retry [16.53ms]
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:245:14)
+(fail) SQLite archive failure rolls back inventory and archive together, survives reopen and permits retry [14.18ms]
+68 | function reserved(store: FleetStore, key: string, withOperation = true) {
+69 | 	const task = store.reserve(
+70 | 		store.submit(input(key)).id,
+71 | 		headroom(["owned-node"], 10),
+72 | 	);
+73 | 	expect(task.phase).toBe("preparing");
+                         ^
+error: expect(received).toBe(expected)
+
+Expected: "preparing"
+Received: "queued"
+
+      at reserved (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:73:21)
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\node-unregister.test.ts:311:13)
+(fail) CLI exposes explicit unregister, preserves history, rejects unsafe usage and repeats idempotently [16.05ms]
+
+test\operator.test.ts:
+1284 | 		const added = await cli(f.db, "node", "add", config);
+1285 | 		expect(added.exit).toBe(0);
+1286 | 		expect(added.stderr).toBe("");
+1287 | 		expect(JSON.parse(added.stdout)).toEqual({ ok: true });
+1288 | 		const submitted = await cli(f.db, "submit", taskFile);
+1289 | 		expect(submitted.exit).toBe(0);
+                                ^
+error: expect(received).toBe(expected)
+
+Expected: 0
+Received: 1
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\operator.test.ts:1289:26)
+(fail) operator CLI and atomic admission > real CLI help, node add, submit/dedup and show redact the prompt without losing durable input [582.86ms]
+1352 | 			expect(submitted.placement).toBeDefined();
+1353 | 		}
+1354 | 		const tasks = store.tasks();
+1355 | 		const held = tasks.filter((task) => task.held);
+1356 | 		expect(tasks).toHaveLength(6);
+1357 | 		expect(held).toHaveLength(2);
+                      ^
+error: expect(received).toHaveLength(expected)
+
+Expected length: 2
+Received length: 0
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\operator.test.ts:1357:16)
+(fail) operator CLI and atomic admission > two eligible nodes are selected by core and independent CLI admissions cannot overbook measured headroom [693.20ms]
+
+test\placement-preflight.test.ts:
+41 | test("read-only preflight checks real child source/base and workspace, not remote execution", async () => {
+42 | 	const f = await fixture();
+43 | 	const n = await f.node("GROK");
+44 | 	const before = await readdir(f.dir);
+45 | 	const report = await preflightPlacement(f.input, [n.value], [], f.admission(["GROK"]));
+46 | 	expect(report.selection.nodeId).toBe("GROK");
+                                      ^
+error: expect(received).toBe(expected)
+
+Expected: "GROK"
+Received: undefined
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\placement-preflight.test.ts:46:34)
+(fail) read-only preflight checks real child source/base and workspace, not remote execution [422.35ms]
+59 | 	const n = await f.node("GROK");
+60 | 	const report = await preflightPlacement({ ...f.input, baseCommit: "f".repeat(40) }, [n.value], [], f.admission(["GROK"]));
+61 | 	expect(report.selection.nodeId).toBeUndefined();
+62 | 	expect(report.nodes[0].checks.source.ok).toBe(false);
+63 | 	expect(report.nodes[0].checks.coordinator.ok).toBe(true);
+64 | 	expect(report.nodes[0].checks.resources.ok).toBe(true);
+                                                  ^
+error: expect(received).toBe(expected)
+
+Expected: true
+Received: false
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\placement-preflight.test.ts:64:46)
+(fail) catalog and resource success do not hide a missing exact base [419.96ms]
+69 | 	const n = await f.node("MACBOOK", { workspaceTransport: undefined });
+70 | 	const report = await preflightPlacement(f.input, [n.value], [], f.admission(["MACBOOK"]));
+71 | 	expect(report.nodes[0].checks.workspace.code).toBe("workspace_transport_required");
+72 | 	expect(report.selection.nodeId).toBeUndefined();
+73 | 	const local = await preflightPlacement(f.input, [n.value], [], f.admission(["MACBOOK"]), { localNodeId: "MACBOOK" });
+74 | 	expect(local.nodes[0].ready).toBe(true);
+                                   ^
+error: expect(received).toBe(expected)
+
+Expected: true
+Received: false
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\placement-preflight.test.ts:74:31)
+(fail) same-platform node without workspaceTransport is not implicitly local [381.14ms]
+117 | 	admission.samples.get("GROK")!.at = Date.now() - 60_000;
+118 | 	let report = await preflightPlacement(f.input, [n.value], [], admission);
+119 | 	expect(report.nodes[0].checks.resources.code).toBe("resources_stale");
+120 | 	const charged = { ...headroom(["GROK"], 1), held: new Map([["GROK", [{ reservedAt: Date.now(), started: false }]]]), now: Date.now() };
+121 | 	report = await preflightPlacement(f.input, [n.value], [], charged);
+122 | 	expect(report.nodes[0].checks.resources.code).toBe("memory_low");
+                                                     ^
+error: expect(received).toBe(expected)
+
+Expected: "memory_low"
+Received: "memory_low+workspace_disk_unknown"
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\placement-preflight.test.ts:122:48)
+(fail) stale samples and held task memory charges still exclude ready source hosts [483.18ms]
+134 | 	const originalNodes = digest(store.nodes());
+135 | 	const task = store.submit(f.input);
+136 | 	const resources = headroom(["MINI", "GROK"], 10);
+137 | 	resources.samples.get("MINI")!.cpuPct = 99;
+138 | 	const result = await reservePlacement(store, task.id, resources);
+139 | 	expect(result.task.nodeId).toBe("GROK");
+                                  ^
+error: expect(received).toBe(expected)
+
+Expected: "GROK"
+Received: undefined
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\placement-preflight.test.ts:139:29)
+(fail) SQLite reservation selects non-MINI from actual headroom without modifying input or registry [514.86ms]
+252 | 	const store = new FleetStore(join(f.dir, "fleet.sqlite"));
+253 | 	stores.push(store);
+254 | 	store.putNode(n.value);
+255 | 	const task = store.submit(input);
+256 | 	const { report, task: reserved } = await reservePlacement(store, task.id, headroom(["GROK"], 10));
+257 | 	expect(reserved.nodeId).toBe("GROK");
+                               ^
+error: expect(received).toBe(expected)
+
+Expected: "GROK"
+Received: undefined
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\placement-preflight.test.ts:257:26)
+(fail) authorized source objects prepare a real workspace without any preexisting target repository [800.72ms]
+294 | 	const pkg = authorizeInput(preview, preview.digest, "local-only-authorization");
+295 | 	const input = { ...f.input, inputPackage: pkg };
+296 | 	const admission = f.admission(["SELECTED", "OTHER"]);
+297 | 	admission.samples.get("OTHER")!.cpuPct = 99;
+298 | 	const report = await preflightPlacement(input, [selected.value, other.value], [], admission);
+299 | 	expect(report.selection.nodeId).toBe("SELECTED");
+                                       ^
+error: expect(received).toBe(expected)
+
+Expected: "SELECTED"
+Received: undefined
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\placement-preflight.test.ts:299:34)
+(fail) eligible nonselected readiness carries only identity-bound metadata, never source or object bytes [863.67ms]
+
+test\recovery-regressions.test.ts:
+186 | 		return { stdout, exit, value: JSON.parse(stdout) };
+187 | 	}
+188 | 	const submitted = await cli("submit", taskFile);
+189 | 	expect(submitted.exit).toBe(0);
+190 | 	expect(submitted.value.attemptId).toBe(f.task.attemptId);
+191 | 	expect(submitted.value.placement.nodes[0].ready).toBe(true);
+                                                        ^
+error: expect(received).toBe(expected)
+
+Expected: true
+Received: false
+
+      at <anonymous> (C:\Users\Administrator\fleet-verification-1570325147586404373\workspaces\3c33ae55-5d6d-430d-bf13-9c8d943595aa-f8de8216-2ad8-423d-8998-f4ae84edee95\baseline-reproduction\test\recovery-regressions.test.ts:191:51)
+(fail) explicit CLI locality survives separate submit/start/result processes and retains private dedup binding [465.35ms]
+
+ 331 pass
+ 13 skip
+ 42 fail
+ 3301 expect() calls
+Ran 386 tests across 31 files. [146.78s]

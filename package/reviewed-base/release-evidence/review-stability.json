@@ -1,0 +1,18 @@
+{
+  "candidateDigest": "88a11f8ac53caddfd59cf088e3bb529c0b7a8df36e939f7c1b159674270afdc9",
+  "codeDigest": "0bf2e248e6af6c458644a3ca989218ec25a3dd1060dece8df4424f4f8733ef18",
+  "codeFiles": 63,
+  "files": 82,
+  "head": "9a6510713d5e7727249289374f84c8f0404c782e",
+  "logHashes": {
+    "build-final.log": "dd204841be3acb35698d5975f95ee88255d00c120bd78ce50e2bc090bcf615ed",
+    "build-final.stderr": "0eea0cc9b821af3ca2e1afc97df4b07bfaa96db7260b0a72c8af769862389ebb",
+    "focused-tests-final.log": "6043908c8d26d62698476b88f737f39d5d3e91008d4155a81730902f5a37479c",
+    "focused-tests-final.stderr": "9a0c461fa660b925ca1519337ea8f91b88384d3eba6c4aa1a5888425971efa5c",
+    "full-tests-final.log": "6043908c8d26d62698476b88f737f39d5d3e91008d4155a81730902f5a37479c",
+    "full-tests-final.stderr": "1d6899f990e0dd0e072e520de923fc9e31cc19f2562eccfc3c2ed686250ffd0f"
+  },
+  "snapshotCodeMatches": true,
+  "status": " M README.md\n M src/approval.ts\n M src/clawhip-control.ts\n M src/cli.ts\n M src/contracts.ts\n M src/dashboard-page.ts\n M src/dashboard.ts\n M src/fleet.ts\n M src/index.ts\n M src/placement-preflight.ts\n M src/store.ts\n M test/dashboard-completion-labels.test.ts\n M test/dashboard.test.ts\n M test/operator.test.ts\n M test/placement-preflight.test.ts\n M test/rollback.test.ts\n M test/sdk-ui.test.ts\n?? .fleet-identity.json\n?? RESULT.md\n?? scripts/local-backlog.ts\n?? snapshot-evidence.json\n?? test/local-backlog.test.ts\n?? test/operation-receipts.test.ts\n?? test/recovery-regressions.test.ts\n?? test/result-upgrade.test.ts\n",
+  "unchanged": true
+}
