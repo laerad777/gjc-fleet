@@ -147,7 +147,8 @@ test("F2: a producer started with the switch on stops probing and recording once
 
 /** A real `ui --no-probe` of the tree at `root`: its /api/state once, then stopped. */
 async function uiState(root: string, db: string) {
-	const child = Bun.spawn([process.execPath, join(root, "src/cli.ts"), "--db", db, "ui", "--port", "0", "--no-probe"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" } });
+	const preload = fileURLToPath(new URL("./fixtures/health-ui-preload.ts", import.meta.url));
+	const child = Bun.spawn([process.execPath, "--preload", preload, join(root, "src/cli.ts"), "--db", db, "ui", "--port", "0", "--no-probe"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" } });
 	try {
 		const reader = child.stdout.getReader();
 		const first = new TextDecoder().decode((await reader.read()).value);
