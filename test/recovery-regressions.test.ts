@@ -1,6 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Fleet } from "../src/fleet";
 import { FleetStore } from "../src/store";
@@ -82,8 +83,22 @@ test("queue recovers cpu_busy without replacing identity; concurrent passes rese
  } finally { db.close(); }
 });
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+// One real base repository is built once and copied per fixture: the six git child processes of a
+// fresh init+commit dominate each fixture on slow (Windows) runners. Tests never commit to the
+// tree; each copy is a full, independent repository.
+let template: { dir: string; baseCommit: string } | undefined;
+afterAll(async () => { if (template) await rm(template.dir, { recursive: true, force: true }); });
+async function freshRepository(prefix: string) {
+ if (!template) {
+  const t = await repositoryFixture("rr-tmpl-");
+  template = { dir: t.dir, baseCommit: t.baseCommit };
+ }
+ const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? prefix.slice(0, 2) : prefix)));
+ await cp(join(template.dir, "repo"), join(dir, "repo"), { recursive: true });
+ return { dir, repo: join(dir, "repo"), baseCommit: template.baseCommit, workspaceRoot: join(dir, "workspaces") };
+}
 async function fixture(sdk = false) {
- const repo = await repositoryFixture("fleet-recovery-regression-");
+ const repo = await freshRepository("fleet-recovery-regression-");
  cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
  const db = join(repo.dir, "fleet.sqlite");
  const store = new FleetStore(db);
