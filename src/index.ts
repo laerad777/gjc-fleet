@@ -102,7 +102,7 @@ export type { HealthProbe, HealthObservation, HealthPolicy, NodeHealth, HealthDe
 export type { ReserveResources } from "./store";
 export { ClawhipControl, controlBinding, validateControlCommand, clawhipControlCli } from "./clawhip-control";
 export type { ControlBinding, ControlCommand, ControlPolicy, ControlExecutor, ControlReceipt } from "./clawhip-control";
-export { Fleet, validateResult, DISPOSE_BATCH_LIMIT } from "./fleet";
+export { Fleet, validateResult, exportReviewDigest, DISPOSE_BATCH_LIMIT } from "./fleet";
 export type { DisposeResult, DisposeBatchItem } from "./fleet";
 export { exportResult, EXPORT_RECORD } from "./result-export";
 export type { ExportOptions, ExportRecord, ExportSummary, ExportedFile } from "./result-export";

@@ -310,3 +310,48 @@ test("actual helper: preflight reads Git but changes nothing in the source root 
 	expect(await Bun.file(join(root, "x")).exists()).toBe(false);
 	await expect(lstat(root)).rejects.toMatchObject({ code: "ENOENT" });
 });
+// Review e265ea63 LOW-A: collection and preparation refusals are typed, never `internal`.
+test("actual helper: operator configuration, snapshot, scan and moved-source refusals are typed", async () => {
+	const f = await fixture();
+	const input = { ...f.input, attemptId: "typed" };
+	// An excludes file that is a directory cannot be resolved: an operator configuration problem.
+	await mkdir(join(f.dir, "rules-dir"));
+	await f.git("config", "core.excludesFile", join(f.dir, "rules-dir"));
+	for (const action of ["preflight", "prepare"]) {
+		const reply = await refusal(f.call({ action, input }), "invalid_request");
+		expect(reply).not.toHaveProperty("correlationId");
+	}
+	await f.git("config", "--unset", "core.excludesFile");
+	// A collection-relevant setting outside the replayable vocabulary.
+	await f.git("config", "core.ignorecase", "");
+	await refusal(f.call({ action: "preflight", input }), "invalid_request");
+	await f.git("config", "--unset", "core.ignorecase");
+	// A tampered node snapshot.
+	const snapshot = join(f.workspaceRoot, ".collection-snapshots", "task-attempt.json");
+	const original = await readFile(snapshot);
+	await writeFile(snapshot, original.toString().replace('"info_exclude":""', '"info_exclude":"*\\n"'));
+	await refusal(f.call({ action: "collect", identity: f.identity }), "identity_mismatch", "unknown");
+	await writeFile(snapshot, original);
+	// An unreadable directory in the workspace.
+	if (process.platform !== "win32" && process.getuid?.() !== 0) {
+		const { chmod } = await import("node:fs/promises");
+		await mkdir(join(f.identity.path, "locked"));
+		await chmod(join(f.identity.path, "locked"), 0);
+		try {
+			const reply = await refusal(f.call({ action: "collect", identity: f.identity }), "unsafe_path", "unknown");
+			expect(reply).not.toHaveProperty("correlationId");
+		} finally {
+			await chmod(join(f.identity.path, "locked"), 0o700);
+		}
+		await rm(join(f.identity.path, "locked"), { recursive: true });
+	}
+	// The source repository (the trusted object store) was moved away (G12).
+	const { rename } = await import("node:fs/promises");
+	await rename(f.repo, f.repo + "-moved");
+	try {
+		const reply = await refusal(f.call({ action: "collect", identity: f.identity }), "identity_mismatch", "unknown");
+		expect(JSON.stringify(reply)).not.toContain("posix_spawn");
+	} finally {
+		await rename(f.repo + "-moved", f.repo);
+	}
+});

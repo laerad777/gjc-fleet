@@ -504,6 +504,9 @@ const resultValidationCodes = new Set([
 	"RESULT_SCHEMA",
 	"RESULT_PATH",
 	"RESULT_STATUS",
+	"RESULT_EXCLUSIONS",
+	"RESULT_COMPLETENESS",
+	"RESULT_IGNORED",
 	"TEST_EVIDENCE",
 	"VERIFICATION_CONFLICT",
 ]);
@@ -541,6 +544,51 @@ const observableRefusalCodes = new Set([
 /** The claim payload of an operator `run` start on the task's current attempt (its owner lease is separate). */
 export function operatorRunPayload(task: TaskRecord): Json {
 	return { inputDigest: task.inputDigest, nodeId: task.nodeId!, attemptId: task.attemptId! };
+}
+/** Digest an operator quotes to accept an incomplete export (task, attempt, result, exclusions). */
+export function exportReviewDigest(subject: Json): string {
+	return digest({ kind: "fleet-export-review-v1", subject });
+}
+/**
+ * The passing result-test receipt held with a pending export review: the receipt-less claim's
+ * `held`, bound by the review's `resultTestDigest`. It is held once, outside the task row
+ * (review fx-6f923f88 F3); anything that does not match is no receipt.
+ */
+export function heldResultTest(task: TaskRecord, operation: OperationIntent | undefined): Json | undefined {
+	const bound = task.result?.exportIncomplete?.resultTestDigest;
+	return operation !== undefined && operation.receipt === undefined && operation.held !== undefined && bound !== undefined && digest(operation.held) === bound ? operation.held : undefined;
+}
+/**
+ * Export completeness of the stored result, recomputed from the stored manifest
+ * and its retained result-test receipt. Store-level defense in depth: a review
+ * subject or verification must describe exactly this, never a caller value.
+ */
+function storedExport(task: TaskRecord, resultTest: OperationIntent | undefined) {
+	const stored = task.resultManifest as any;
+	// A passing verification held with the export review (review fx-093cc54b F1, see Fleet).
+	const proof = (resultTest?.receipt ?? heldResultTest(task, resultTest)) as any;
+	const retained = !proof && stored.status === "not_run" && stored.tests.length === 0 ? (task.testReceipt as any) : undefined;
+	const test = proof?.test ?? retained;
+	const effective = test ? { ...stored, tests: [test], status: test.exit === 0 ? "verified" : "tests_failed" } : stored;
+	const legacy = stored.exclusions === undefined && stored.exportComplete === undefined;
+	const observed = proof?.observedExclusions;
+	const state: { completeness: string; exclusions: Json } = !legacy
+		? stored.exportComplete === true ? { completeness: "complete", exclusions: [] } : { completeness: "incomplete", exclusions: stored.exclusions }
+		: Array.isArray(observed) ? (observed.length ? { completeness: "incomplete", exclusions: observed } : { completeness: "complete", exclusions: [] }) : { completeness: "unknown", exclusions: null };
+	return { ...state, artifactSchema: legacy ? "legacy-v1" : "exclusions-v1", manifestDigest: digest(effective), status: effective.status as string };
+}
+function subjectDescribesStored(subject: Record<string, Json>, task: TaskRecord, resultTest: OperationIntent | undefined): boolean {
+	if (task.resultManifest === undefined) return false;
+	const expected = storedExport(task, resultTest);
+	return (
+		Object.keys(subject).sort().join(",") === "artifactSchema,attemptId,completeness,exclusions,manifestDigest,taskId" &&
+		expected.status === "verified" &&
+		expected.completeness !== "complete" &&
+		subject.manifestDigest === expected.manifestDigest &&
+		subject.artifactSchema === expected.artifactSchema &&
+		subject.completeness === expected.completeness &&
+		canonicalJson(subject.exclusions) === canonicalJson(expected.exclusions)
+	);
 }
 /** Exact binding for a verifier added after immutable artifact collection. */
 export function resultTestBinding(task: TaskRecord, argv: string[]): Json {
@@ -2565,7 +2613,7 @@ export class FleetStore {
 			const intent: OperationIntent = JSON.parse(row.data);
 			demand(
 				intent.taskId === taskId && intent.attemptId === task.attemptId && intent.kind === kind &&
-					intent.id === operationId && intent.digest === digest(intent.payload) && intent.receipt === undefined &&
+					intent.id === operationId && intent.digest === digest(intent.payload) && intent.receipt === undefined && intent.held === undefined &&
 					(kind !== "verify-test" || task.testReceipt === undefined),
 				"OPERATION_BINDING",
 				"Only the exact unreceipted verifier claim can be released",
@@ -4279,7 +4327,7 @@ export class FleetStore {
 		if (task.reason === VERIFICATION_OUTCOME_UNKNOWN_REASON) delete task.reason;
 		return true;
 	}
-	verifyResult(taskId: string, evidence: Json): TaskRecord {
+	verifyResult(taskId: string, evidence: Json, exportEvidence?: Json): TaskRecord {
 		return this.transaction("verifyResult", taskId, () => {
 			canonicalJson(evidence);
 			const task = this.requireTask(taskId);
@@ -4304,8 +4352,17 @@ export class FleetStore {
 				);
 				return task;
 			}
+			// A stored legacy-v1 result (completeness unknown) is verified here as production did; Fleet
+			// itself sends one to export review before it verifies (port of r4 onto 3eb6ec2).
+			demand(
+				task.result.exportIncomplete === undefined &&
+					(task.resultManifest === undefined || storedExport(task, this.getOperation(taskId, "result-test")).completeness !== "incomplete"),
+				"EXPORT_REVIEW_REQUIRED",
+				"EXPORT_REVIEW_REQUIRED: incomplete export requires explicit operator acceptance",
+			);
 			task.result.verified = true;
 			task.result.verificationEvidence = evidence;
+			if (exportEvidence !== undefined) task.result.exportEvidence = exportEvidence;
 			if (task.phase === "completed_unverified") task.phase = "succeeded";
 			// A conflict recorded earlier on this attempt is history now: the retained evidence verified it.
 			if (task.reason === VERIFICATION_CONFLICT_REASON) delete task.reason;
@@ -4462,6 +4519,161 @@ export class FleetStore {
 					verifier: "required",
 				},
 				taskId,
+			);
+			return this.save(task);
+		});
+	}
+	/**
+	 * Passing commands with an incomplete (or legacy-unknown) export: record the
+	 * immutable review subject as `result.exportIncomplete`. The task stays
+	 * `completed_unverified` (a phase every release understands) and is never
+	 * verified until `acceptIncompleteExport`. Idempotent for the identical subject.
+	 */
+	requireExportReview(taskId: string, subject: Json, reviewDigest: string, resultTest?: Json): TaskRecord {
+		return this.transaction("requireExportReview", taskId, () => {
+			const task = this.requireTask(taskId);
+			object(subject);
+			demand(reviewDigest === exportReviewDigest(subject), "VERIFICATION_CONFLICT", "Export review digest must match its subject");
+			const recorded = task.result?.exportIncomplete;
+			if (recorded !== undefined) {
+				demand(
+					recorded.reviewDigest === reviewDigest &&
+						canonicalJson(recorded.subject) === canonicalJson(subject) &&
+						(resultTest === undefined || recorded.resultTestDigest === digest(resultTest)),
+					"VERIFICATION_CONFLICT",
+					"Export review is immutable",
+				);
+				return task;
+			}
+			// A held result-test receipt belongs to this attempt's receipt-less result-test claim on the stored result.
+			const claim = this.getOperation(taskId, "result-test");
+			if (resultTest !== undefined) {
+				object(resultTest);
+				demand(claim !== undefined && claim.receipt === undefined && claim.held === undefined && (resultTest as Record<string, Json>).manifestDigest === digest(task.resultManifest), "OPERATION_BINDING", "A held result-test receipt requires the stored result's receipt-less claim");
+			}
+			const value = subject as Record<string, Json>;
+			demand(
+				task.result?.executionTerminal &&
+					!task.result.verified &&
+					task.phase === "completed_unverified" &&
+					task.resultManifest !== undefined &&
+					value.taskId === task.id &&
+					value.attemptId === task.attemptId &&
+					["incomplete", "unknown"].includes(value.completeness as string),
+				"NOT_TERMINAL",
+				"Export review requires a settled unverified result of this attempt",
+			);
+			demand(subjectDescribesStored(value, task, resultTest === undefined ? claim : { ...claim!, receipt: resultTest }), "VERIFICATION_CONFLICT", "Export review subject must describe the stored passing result");
+			if (resultTest !== undefined) {
+				// Held once, on its claim; the task row keeps only its digest (review fx-6f923f88 F3).
+				claim!.held = resultTest;
+				this.db.query("UPDATE operations SET data=? WHERE task_id=? AND attempt_id=? AND kind=? AND id=?")
+					.run(canonicalJson(claim as unknown as Json), taskId, task.attemptId!, "result-test", claim!.id);
+			}
+			task.result!.exportIncomplete = { subject, reviewDigest, requiredAt: new Date().toISOString(), ...(resultTest === undefined ? {} : { resultTestDigest: digest(resultTest) }) };
+			this.audit(
+				"export_review_required",
+				{
+					reviewDigest,
+					manifestDigest: value.manifestDigest!,
+					completeness: value.completeness!,
+					exclusions: Array.isArray(value.exclusions) ? value.exclusions.length : null,
+				},
+				taskId,
+				task,
+			);
+			return this.save(task);
+		});
+	}
+	/**
+	 * Explicit operator acceptance of a reviewed incomplete export: records who,
+	 * when and which review digest, then verifies the `completed_unverified` task
+	 * (`succeeded`). Refused unless the digest equals the recorded review.
+	 */
+	acceptIncompleteExport(taskId: string, operator: string, reviewDigest: string, evidence: Json): TaskRecord {
+		return this.transaction("acceptIncompleteExport", taskId, () => {
+			demand(typeof operator === "string" && /^[A-Za-z0-9._@+-]{1,128}$/.test(operator), "INVALID_INPUT", "INVALID_INPUT: operator identity required");
+			demand(typeof reviewDigest === "string" && /^[a-f0-9]{64}$/.test(reviewDigest), "INVALID_INPUT", "INVALID_INPUT: reviewDigest must be a SHA256 hex digest");
+			const task = this.requireTask(taskId);
+			const review = task.result?.exportIncomplete;
+			demand(review, "EXPORT_REVIEW_NOT_REQUIRED", "EXPORT_REVIEW_NOT_REQUIRED: task has no incomplete export awaiting review");
+			if (task.result?.verified) {
+				demand(
+					review.acceptance?.operator === operator && review.acceptance.reviewDigest === reviewDigest,
+					"VERIFICATION_CONFLICT",
+					"VERIFICATION_CONFLICT: export acceptance is immutable",
+				);
+				return task;
+			}
+			const subject = review.subject as Record<string, Json>;
+			demand(
+				reviewDigest === review.reviewDigest &&
+					review.reviewDigest === exportReviewDigest(review.subject) &&
+					subject.taskId === task.id &&
+					subject.attemptId === task.attemptId,
+				"EXPORT_REVIEW_CHANGED",
+				"EXPORT_REVIEW_CHANGED: exclusion set differs from the reviewed digest",
+			);
+			demand(subjectDescribesStored(subject, task, this.getOperation(taskId, "result-test")), "VERIFICATION_CONFLICT", "Export review subject must describe the stored passing result");
+			demand(
+				task.phase === "completed_unverified" && task.result?.executionTerminal,
+				"NOT_TERMINAL",
+				"Only a settled completed_unverified task awaiting export review can be accepted",
+			);
+			demand(
+				!receiptlessUnverifiable(task.result),
+				"RECEIPTLESS_UNVERIFIABLE",
+				"Execution ended without a runtime receipt; it is never verified unless an operator accepts a genuine late receipt",
+			);
+			const acceptance = { operator, reviewDigest, acceptedAt: new Date().toISOString() };
+			// Accepted: a held result-test receipt becomes the claim's receipt. The stored result is
+			// never rewritten (review fx-397df5a5 F1: it is immutable and its stored form, inline or
+			// externalised, never changes as a side effect); a retained verifier receipt beside a
+			// held `not_run` result stays there and is joined on every read (see Fleet withResultTest).
+			const claim = this.getOperation(taskId, "result-test");
+			if (review.resultTestDigest !== undefined) {
+				const held = heldResultTest(task, claim);
+				demand(claim !== undefined && held !== undefined, "OPERATION_BINDING", "A held result-test receipt requires its receipt-less claim");
+				claim.receipt = held;
+				delete claim.held;
+				this.db.query("UPDATE operations SET data=? WHERE task_id=? AND attempt_id=? AND kind=? AND id=?")
+					.run(canonicalJson(claim as unknown as Json), taskId, task.attemptId!, "result-test", claim.id);
+				this.audit("operation_receipt", { operationId: claim.id, kind: "result-test", digest: digest(held) }, taskId);
+			}
+			review.acceptance = acceptance;
+			task.result.verified = true;
+			demand(
+				evidence && typeof evidence === "object" && !Array.isArray(evidence) && (evidence as Record<string, Json>).manifestDigest === subject.manifestDigest,
+				"VERIFICATION_CONFLICT",
+				"Verification evidence must describe the reviewed result",
+			);
+			nonemptyEvidence(evidence);
+			// The verification evidence keeps the shape every release re-derives; the
+			// acceptance and the reviewed exclusions are export evidence beside it.
+			task.result.verificationEvidence = evidence;
+			task.result.exportEvidence = {
+				manifestDigest: subject.manifestDigest!,
+				exportComplete: false,
+				artifactSchema: subject.artifactSchema!,
+				completeness: subject.completeness!,
+				exclusions: subject.exclusions!,
+				reviewDigest,
+				acceptance,
+				trust: "operator-accepted incomplete export; trusted node command evidence, not remote attestation",
+			};
+			task.phase = "succeeded";
+			this.audit(
+				"incomplete_export_accepted",
+				{
+					operator,
+					reviewDigest,
+					acceptedAt: acceptance.acceptedAt,
+					manifestDigest: subject.manifestDigest!,
+					completeness: subject.completeness!,
+					exclusions: Array.isArray(subject.exclusions) ? subject.exclusions.length : null,
+				},
+				taskId,
+				task,
 			);
 			return this.save(task);
 		});

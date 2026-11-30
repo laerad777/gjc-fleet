@@ -2,7 +2,11 @@ import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks 
 import type { AuditEvent, DispositionKind, LateReceipt, NodeConfig, Phase, ReceiptlessSettlement, TaskProgress, TaskRecord, TaskState } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
+<<<<<<< ours
 import { executionOutcome, placementView, reasonClass, shownPlacement } from "./core";
+=======
+import { executionOutcome, exportReviewPending } from "./core";
+>>>>>>> theirs
 import { diagnosticErrorClass } from "./diagnostic";
 import { progressShown } from "./progress";
 import type { FleetStore, ResourceReturnStatus } from "./store";
@@ -19,7 +23,7 @@ export const PIPELINE_STAGES = [
 	{ key: "session", label: "세션", kinds: ["session_recorded"] },
 	{ key: "turn", label: "실행", kinds: ["turn_recorded"] },
 	{ key: "result", label: "결과", kinds: ["result_saved"] },
-	{ key: "verified", label: "검증", kinds: ["result_verified"] },
+	{ key: "verified", label: "검증", kinds: ["result_verified", "incomplete_export_accepted"] },
 ] as const;
 
 const RUNNING: Phase[] = ["preparing", "dispatching", "active"];
@@ -155,6 +159,8 @@ export interface DashboardTask {
 	settlement?: ReceiptlessSettlement;
 	/** A receipt for the same turn that appeared after settlement: a recorded contradiction. */
 	lateReceipt?: LateReceipt;
+	/** Only on a task whose passing commands met an incomplete export (`result.exportIncomplete`). */
+	exportReview?: "required" | "accepted";
 	sessionId?: string;
 	turnId?: string;
 	/** Last recorded lane progress (node transcript read), with ages computed when this state was generated. */
@@ -295,6 +301,8 @@ export interface DashboardState {
 		/** Part of queuedTasks: never-admitted queued tasks whose last selection found them unplaceable. */
 		unplaceableTasks: number;
 		succeededTasks: number;
+		/** `completed_unverified` tasks whose commands passed over an incomplete export: waiting for operator acceptance. */
+		exportIncompleteTasks: number;
 		failedTasks: number;
 		heldTasks: number;
 		/** Nodes that would take a new task right now by measured headroom; null when not measuring live. */
@@ -305,6 +313,8 @@ export interface DashboardState {
 		stages: Array<{ key: string; label: string; inFlight: number; reached: number }>;
 		outcome: {
 			succeeded: number; unverified: number; unsettled: number; troubled: number; cancelled: number; approval: number;
+			/** Only while one or more `completed_unverified` tasks await export acceptance (taken out of `unverified`). */
+			exportIncomplete?: number;
 			/** Work-unit switch on only: report_collected tasks (never verified) taken out of `unverified`. */
 			reportsCollected?: number;
 			/** Work-unit switch on only: Step 1b operator-classified reports (never verified). */
@@ -816,6 +826,7 @@ function projectTask(task: TaskState, events: AuditEvent[], resourceReturn: Reso
 		verified: task.result?.verified,
 		...(task.result?.settlement ? { settlement: task.result.settlement } : {}),
 		...(task.result?.lateReceipt ? { lateReceipt: task.result.lateReceipt } : {}),
+		...(task.result?.exportIncomplete ? { exportReview: task.result.exportIncomplete.acceptance ? "accepted" as const : "required" as const } : {}),
 		sessionId: task.sessionId,
 		turnId: task.turnId,
 		// Only while the task is in a progress phase: a settled task's record is a frozen last read.
@@ -943,6 +954,9 @@ export function getDashboardState(
 	const unsettled = allTasks.filter(provisional).length;
 	const count = (phases: Phase[]) => allTasks.filter((t) => phases.includes(t.phase)).length;
 	const daemon = store.daemonStatus();
+	// An incomplete export awaiting operator acceptance is its own outcome, not plain "unverified".
+	const awaitingReview = (t: TaskRecord) => t.phase === "completed_unverified" && exportReviewPending(t.result);
+	const exportIncomplete = allTasks.filter(awaitingReview).length;
 	// Work-unit Step 1: switch not on ⇒ the very same object; on ⇒ `deliverable` fields and report counts.
 	return withDeliverables(store, allTasks, {
 		generatedAt: new Date().toISOString(),
@@ -957,6 +971,7 @@ export function getDashboardState(
 			queuedTasks: count(["queued"]),
 			unplaceableTasks: allTasks.filter((t) => shownPlacement(t)?.verdict === "unplaceable").length,
 			succeededTasks: count(["succeeded"]),
+			exportIncompleteTasks: exportIncomplete,
 			failedTasks: count(TROUBLE),
 			heldTasks: allTasks.filter((t) => t.held).length,
 			openNodes: resources ? nodes.filter((n) => n.admission?.open).length : null,
@@ -971,8 +986,9 @@ export function getDashboardState(
 			})),
 			outcome: {
 				succeeded: count(["succeeded"]),
-				unverified: allTasks.filter(t => t.phase === "completed_unverified" && t.result?.executionTerminal === true).length,
+				unverified: allTasks.filter(t => t.phase === "completed_unverified" && t.result?.executionTerminal === true && !awaitingReview(t)).length,
 				unsettled,
+				...(exportIncomplete ? { exportIncomplete } : {}),
 				troubled: count(TROUBLE),
 				cancelled: count(["cancelled"]),
 				approval: count(["approval_required"]),

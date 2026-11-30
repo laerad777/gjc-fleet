@@ -3,7 +3,11 @@ import { resolve } from "node:path";
 import { lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { FleetStore, refusalCode, type ResultListing } from "./store";
+<<<<<<< ours
 import { digest, executionOutcome, nodeRpcTimeoutMs, placementView } from "./core";
+=======
+import { digest, executionOutcome, exportReviewPending, nodeRpcTimeoutMs } from "./core";
+>>>>>>> theirs
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
@@ -58,6 +62,11 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 (EXPORT_REQUIRED_MISSING) unless each pattern matches. DEST is never created
                                 on a refusal; when no result is stored the normal collection runs and is
                                 saved first, as result does. Never verification or success
+  export review TASK_ID         export completeness, exclusions and the review digest to quote
+  export accept TASK_ID REVIEW_DIGEST --operator NAME
+                                audited operator acceptance of a completed_unverified task
+                                whose export is incomplete (result.exportIncomplete);
+                                refused if the exclusion set differs from REVIEW_DIGEST
   events TASK_ID                task-bound audit facts
   observability                 coherent local gauges, safe logs and coverage (not remote live)
   backup NEW_DESTINATION        consistent DB + NEW_DESTINATION.results; restore both together
@@ -168,6 +177,10 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
   watch --all-active [--interval MS] [--max-polls N]
                                 bounded poll of every task seen active; a failed read is reported, not
                                 marked unknown; a task ended by another actor is reported; exit codes below
+  collection-rules REPO         on the node host, read-only: print the collection rules source root
+                                REPO holds now (collection config, info/exclude, repository excludes
+                                file); review them, then record them as node configuration
+                                collectionRules[repoId] so no worker can change them
   input preview REQUEST OUT     stage explicit selected snapshots/object closure
   input authorize PKG SHA REF OUT  bind explicit authorization to exact digest
   input import PKG DEST         import only into a new task-owned repository
@@ -321,6 +334,13 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					: {}),
 			},
 		};
+	}
+	if (args[0] === "collection-rules") {
+		// Node-local and read-only: no database is opened and the repository is never written.
+		if (args.length !== 2 || !args[1]) throw new Error("usage_collection_rules_REPO");
+		const { collectionRules } = await import("./workspace");
+		console.log(JSON.stringify({ ok: true, repository: resolve(args[1]), collectionRules: await collectionRules(resolve(args[1])) }, null, 2));
+		return 0;
 	}
 	if (args[0] === "input") {
 		const { previewInput, authorizeInput, importRepository } = await import(
@@ -614,7 +634,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		}
 		const { Fleet } = await import("./fleet");
 		const fleet = new Fleet(store, { localNodeId, progress });
-		if (command === "export") {
+		if (command === "export" && first !== "review" && first !== "accept") {
 			const { exportCommand } = await import("./result-export");
 			return await exportCommand(fleet, args);
 		}
@@ -838,6 +858,13 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					second ? await json(second) : undefined,
 				);
 				break;
+			case "export": {
+				if (first === "review" && args.length === 3) value = fleet.exportReview(second!);
+				else if (first === "accept" && args.length === 6 && args[4] === "--operator")
+					value = summary(fleet.acceptIncompleteExport(second!, { operator: args[5]!, reviewDigest: args[3]! }));
+				else throw new Error("usage_export_review_or_accept");
+				break;
+			}
 			case "cancel": {
 				const result = (await fleet.cancel(first!)) as { task: TaskRecord };
 				value = { ...result, task: summary(result.task) };
@@ -910,6 +937,10 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 						turnStatus: publicTurn?.turn?.status ?? null,
 						questions: questionCount,
 						resultStatus: executionOutcome(task),
+						// Only on a task whose passing commands met an incomplete export.
+						...(task.result?.exportIncomplete
+							? { exportReview: task.result.exportIncomplete.acceptance ? "accepted" : "required" }
+							: {}),
 					};
 					const currentDigest = digest(stateObj);
 					if (currentDigest !== lastDigest) {
@@ -919,7 +950,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 							...stateObj,
 						}));
 					}
-					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown", "archived"].includes(task.phase);
+					// An incomplete export awaiting operator acceptance is decided: watching cannot change it.
+					const terminal = ["succeeded", "failed", "cancelled", "blocked_unknown", "cancel_unknown", "archived"].includes(task.phase) || exportReviewPending(task.result);
 					if (terminal) break;
 					await new Promise((r) => setTimeout(r, interval));
 				}

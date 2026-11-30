@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { ArchiveEvidence, DispositionRequest, NodeConfig, TaskDisposition, TaskInput, TaskRecord, TaskState, OperationIntent, OperationLease, Json } from "./contracts";
 import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "./approval";
-import { DISPOSITION_LIMITS, FleetStore, normaliseDisposition, resultTestBinding, type FailureContext } from "./store";
+import { DISPOSITION_LIMITS, FleetStore, exportReviewDigest, heldResultTest, normaliseDisposition, resultTestBinding, type FailureContext } from "./store";
 import { conditionDiagnostic, type DiagnosticCondition, type DiagnosticStep, type FailureDiagnostic, failureDiagnostic } from "./diagnostic";
 import {
 	canonicalJson,
@@ -12,6 +12,7 @@ import {
 	observationDigest,
 	nonemptyEvidence,
 	receiptlessUnverifiable,
+	exportReviewPending,
 	validateTaskInput,
 } from "./core";
 import { classifyCreateRefusal, nodeRpc, type StdioRpc, TransportError } from "./rpc";
@@ -52,6 +53,13 @@ import {
 	sha256,
 	safeRelative,
 	excluded,
+	EXPORT_COMPLETENESS,
+	IGNORED_LIST_LIMIT,
+	IGNORE_SOURCES,
+	pathKey,
+	ROOT_EXCLUSION,
+	TRACKED_ENTRY_LIMIT,
+	WORKSPACE_SCAN_LIMITS,
 	type WorkspaceIdentity,
 	type ResultManifest,
 } from "./workspace";
@@ -89,6 +97,101 @@ export function validateTestEvidence(
 		"TEST_EVIDENCE",
 		"Invalid command evidence",
 	);
+}
+type Exclusion = NonNullable<ResultManifest["exclusions"]>[number];
+/**
+ * Shape, bounded reason/source vocabulary, portable paths, order, uniqueness and
+ * overlap. `ignored_out_of_tree` entries carry their deciding `source`; only they
+ * may use the root marker `.` and only they may contain repository boundaries.
+ */
+const SHAPES: Record<string, string> = {
+	nested_repository: "outerTrackedEntries,path,reason",
+	gitlink: "outerTrackedEntries,path,reason",
+	ignored_out_of_tree: "outerTrackedEntries,path,reason,source",
+	unlisted: "count,outerTrackedEntries,path,reason",
+};
+/** `pathKey`, with the root marker kept. */
+const exclusionKey = (path: string) => (path === ROOT_EXCLUSION ? ROOT_EXCLUSION : pathKey(path));
+/** Whether `outer` is `inner` or one of its ancestors under `pathKey` (the root marker contains everything). */
+const atOrAbove = (outer: string, inner: string) => outer === ROOT_EXCLUSION || inner === outer || (inner !== ROOT_EXCLUSION && inner.startsWith(outer + "/"));
+/**
+ * Shape, bounded reason/source vocabulary, portable paths, order, uniqueness and
+ * overlap under `pathKey`. `ignored_out_of_tree` entries carry their deciding
+ * `source`; `unlisted` entries carry a positive `count` of withheld names below
+ * their path that cannot be listed and never withhold anything else. Only
+ * `ignored_out_of_tree` (an aggregate) and `unlisted` may use the root marker
+ * `.`. Permitted overlaps: a repository boundary inside an out-of-tree-ignored
+ * entry, and any entry inside an `unlisted` one.
+ */
+function validateExclusions(exclusions: unknown): Exclusion[] {
+	demand(Array.isArray(exclusions) && exclusions.length <= 1024, "RESULT_EXCLUSIONS", "Bounded exclusion list required");
+	const accepted: { entry: Exclusion; key: string }[] = [];
+	for (const entry of exclusions as any[]) {
+		demand(
+			entry && typeof entry === "object" &&
+				typeof entry.reason === "string" && Object.hasOwn(SHAPES, entry.reason) &&
+				Object.keys(entry).sort().join(",") === SHAPES[entry.reason] &&
+				typeof entry.path === "string" &&
+				(entry.reason !== "ignored_out_of_tree" || IGNORE_SOURCES.includes(entry.source)) &&
+				(entry.reason !== "unlisted" || (Number.isSafeInteger(entry.count) && entry.count >= 1 && entry.count <= WORKSPACE_SCAN_LIMITS.maxEntries)) &&
+				Number.isSafeInteger(entry.outerTrackedEntries) && entry.outerTrackedEntries >= 0 && entry.outerTrackedEntries <= TRACKED_ENTRY_LIMIT,
+			"RESULT_EXCLUSIONS",
+			"Invalid exclusion",
+		);
+		if (!(entry.path === ROOT_EXCLUSION && (entry.reason === "ignored_out_of_tree" || entry.reason === "unlisted"))) safeRelative(entry.path);
+		demand(!accepted.length || accepted[accepted.length - 1]!.entry.path < entry.path, "RESULT_EXCLUSIONS", "Exclusions must be sorted and unique");
+		const key = exclusionKey(entry.path);
+		const permitted = (outer: Exclusion, inner: Exclusion) =>
+			outer.reason === "unlisted" || (outer.reason === "ignored_out_of_tree" && (inner.reason === "nested_repository" || inner.reason === "gitlink"));
+		demand(
+			!accepted.some((other) =>
+				other.key === key ||
+				(atOrAbove(other.key, key) && !permitted(other.entry, entry)) ||
+				(atOrAbove(key, other.key) && !permitted(entry, other.entry)),
+			),
+			"RESULT_EXCLUSIONS",
+			"Overlapping exclusions",
+		);
+		accepted.push({ entry, key });
+	}
+	return accepted.map((item) => item.entry);
+}
+/** Ignored/junk summary: exact count, unlisted count, sorted unique portable paths, bounded list. */
+function validateIgnored(ignored: unknown): string[] {
+	const value = ignored as any;
+	demand(
+		value && typeof value === "object" && !Array.isArray(value) &&
+			Object.keys(value).sort().join(",") === "count,paths,unlisted" &&
+			Array.isArray(value.paths) && value.paths.length <= IGNORED_LIST_LIMIT &&
+			Number.isSafeInteger(value.count) && Number.isSafeInteger(value.unlisted) && value.unlisted >= 0 &&
+			(value.paths.length < IGNORED_LIST_LIMIT ? value.count === value.paths.length + value.unlisted : value.count >= value.paths.length + value.unlisted),
+		"RESULT_IGNORED",
+		"Bounded ignored-path summary required",
+	);
+	const paths: string[] = [];
+	for (const path of value.paths) {
+		demand(typeof path === "string" && (!paths.length || paths[paths.length - 1]! < path), "RESULT_IGNORED", "Ignored paths must be sorted and unique");
+		safeRelative(path.endsWith("/") ? path.slice(0, -1) : path);
+		paths.push(path);
+	}
+	return paths;
+}
+/**
+ * Artifact schema a manifest was created under. `legacy-v1` manifests predate
+ * exclusions/exportComplete/ignored/junk (all absent); `exclusions-v1` carries all four.
+ */
+export type ArtifactSchema = "legacy-v1" | "exclusions-v1";
+export function artifactSchema(manifest: ResultManifest): ArtifactSchema {
+	return manifest.exclusions === undefined && manifest.exportComplete === undefined ? "legacy-v1" : "exclusions-v1";
+}
+/**
+ * The schema of a fresh collection: `exclusions-v1`, except for an identity prepared
+ * without a collection snapshot (by a release before snapshots), whose rules were read
+ * at collection from the worker-writable source root: the node reports it as
+ * `legacy-v1`, completeness unknown, verified only after an operator accepts it.
+ */
+function freshSchema(identity: WorkspaceIdentity): ArtifactSchema {
+	return identity.collectionSnapshot === undefined ? "legacy-v1" : "exclusions-v1";
 }
 export function validateResult(
 	identity: WorkspaceIdentity,
@@ -129,15 +232,38 @@ export function validateResult(
 		"Bounded file and test lists required",
 	);
 	let total = 0;
+	const exclusions = value.exclusions === undefined ? [] : value.exclusions;
+	const exclusionEntries = validateExclusions(exclusions);
+	demand(value.exclusions === undefined ? value.exportComplete === undefined : value.exportComplete === (exclusions.length === 0), "RESULT_COMPLETENESS", "Export completeness must match exclusions; legacy completeness is unknown");
+	// exclusions-v1 always carries the ignored and junk summaries; legacy-v1 never does.
+	demand(value.exclusions === undefined ? value.ignored === undefined && value.junk === undefined : value.ignored !== undefined && value.junk !== undefined, "RESULT_IGNORED", "Ignored-path summaries must match the artifact schema");
+	const withheldPaths = value.ignored === undefined ? [] : [...validateIgnored(value.ignored), ...validateIgnored(value.junk)].map(pathKey);
+	const exclusionKeys = exclusionEntries.map((entry) => ({ reason: entry.reason, key: pathKey(entry.path) }));
 	const seen = new Set<string>();
+	// A legacy-v1 manifest keeps the duplicate rule it was stored under (lower case only):
+	// names distinct on disk that only `pathKey` equates stay valid (review fx-397df5a5 F5).
+	const legacy = artifactSchema(value) === "legacy-v1";
 	for (const file of value.files) {
 		safeRelative(file.path);
+		// Every comparison under `pathKey`: an alias spelling of a withheld path is that path.
+		const key = pathKey(file.path);
+		const unique = legacy ? file.path.toLowerCase() : key;
 		demand(
-			!excluded(file.path) && !seen.has(file.path.toLowerCase()),
+			!excluded(file.path) && !seen.has(unique) &&
+				// Nothing at or below a repository boundary; never the bytes of an out-of-tree-ignored path.
+				!exclusionKeys.some((entry) =>
+					entry.reason === "unlisted"
+						? false
+						: entry.reason === "ignored_out_of_tree"
+							? file.deleted !== true && key === entry.key
+							: key === entry.key || key.startsWith(entry.key + "/"),
+				),
 			"RESULT_PATH",
 			"Excluded or duplicate result path",
 		);
-		seen.add(file.path.toLowerCase());
+		// Ignored bytes are never exported; only a tracked deletion may be listed there.
+		demand(file.deleted === true || !withheldPaths.some((path) => (path.endsWith("/") ? key.startsWith(path) : key === path)), "RESULT_PATH", "Ignored path exported");
+		seen.add(unique);
 		demand(
 			typeof file.contentBase64 === "string" &&
 				typeof file.deleted === "boolean" &&
@@ -213,16 +339,151 @@ function failureEvidence(
 	};
 }
 /** Validate retained proof without dispatching any operation. */
-function artifactDigest(manifest: ResultManifest): string {
-	const { tests, status, producer, ...artifact } = manifest;
-	return digest(artifact);
+/**
+ * Versioned artifact digest. A manifest's own digest always uses the schema it
+ * was created under; a fresh collection compared against a stored manifest is
+ * projected to the stored manifest's schema, so a schema-only difference is
+ * never reported as changed bytes. Legacy-v1 is exactly the pre-exclusion
+ * artifact object; exclusions-v1 additionally covers exclusions/completeness.
+ */
+function artifactDigest(manifest: ResultManifest, schema: ArtifactSchema = artifactSchema(manifest)): string {
+	const { tests, status, producer, exclusions, exportComplete, ignored, junk, ...artifact } = manifest;
+	return digest(schema === "legacy-v1" ? artifact : { ...artifact, exclusions, exportComplete, ignored, junk });
 }
+/**
+ * What a fresh collection must reproduce of a stored manifest. A legacy-v1 manifest may come
+ * from an earlier release whose collector derived `outputHead` (the workspace HEAD) and
+ * `patch` (`git diff` against the base, worker commits included) differently from this one
+ * (review fx-093cc54b F3): only what both collectors derive the same way is compared, the
+ * identity and the exported files (bytes, modes, deletions).
+ */
+function reproducedArtifact(manifest: ResultManifest, schema: ArtifactSchema): string {
+	if (schema !== "legacy-v1") return artifactDigest(manifest, schema);
+	return digest({ schemaVersion: manifest.schemaVersion, identity: manifest.identity, files: manifest.files } as unknown as Json);
+}
+/**
+ * Review fx-6f923f88 F2: an earlier release's collector exported an untracked bare repository,
+ * or a directory holding a `.git` entry that is not a repository, as ordinary files; this one
+ * withholds it as a repository boundary. When every file of the fresh collection is exactly the
+ * stored one and every stored file it lacks lies at or below one of its repository boundaries
+ * (`nested_repository`/`gitlink`, never the root marker) and is exactly what the node read there
+ * (`files`, the stored entry without its content; review fx-1091e277 F2), the boundaries holding
+ * them (sorted, as observed). Anything else, including malformed boundaries or file evidence, is
+ * an artifact change (`undefined`).
+ */
+function legacyWithheld(cached: ResultManifest, fresh: ResultManifest, boundaries: unknown, files: unknown): Exclusion[] | undefined {
+	if (boundaries === undefined || !Array.isArray(files)) return undefined;
+	const read = new Map<string, string>();
+	for (const entry of files) {
+		if (!entry || typeof entry !== "object" || typeof entry.path !== "string" || read.has(entry.path)) return undefined;
+		try {
+			read.set(entry.path, canonicalJson(entry as Json));
+		} catch {
+			return undefined;
+		}
+	}
+	let repositories: Exclusion[];
+	try {
+		repositories = validateExclusions(boundaries).filter((entry) => (entry.reason === "nested_repository" || entry.reason === "gitlink") && entry.path !== ROOT_EXCLUSION);
+	} catch {
+		return undefined;
+	}
+	const stored = new Map(cached.files.map((file) => [file.path, canonicalJson(file as unknown as Json)]));
+	if (fresh.files.some((file) => stored.get(file.path) !== canonicalJson(file as unknown as Json))) return undefined;
+	const present = new Set(fresh.files.map((file) => file.path));
+	const used = new Set<Exclusion>();
+	for (const file of cached.files) {
+		if (present.has(file.path)) continue;
+		const boundary = repositories.find((entry) => atOrAbove(pathKey(entry.path), pathKey(file.path)));
+		if (!boundary) return undefined;
+		const { contentBase64: _content, ...entry } = file;
+		if (read.get(file.path) !== canonicalJson(entry as unknown as Json)) return undefined;
+		used.add(boundary);
+	}
+	return used.size ? repositories.filter((entry) => used.has(entry)) : undefined;
+}
+export type ExportCompleteness =
+	| { completeness: "complete"; exclusions: [] }
+	| { completeness: "incomplete"; exclusions: Exclusion[] }
+	| { completeness: "unknown"; exclusions: null };
+/**
+ * Completeness of an (already validated) result. Exclusions-v1 manifests state it
+ * themselves. A legacy-v1 manifest is unknown unless a validated explicit
+ * verification receipt recorded what a fresh collection observed.
+ */
+function exportCompleteness(manifest: ResultManifest, operation?: OperationIntent): ExportCompleteness {
+	if (artifactSchema(manifest) === "exclusions-v1")
+		return manifest.exportComplete ? { completeness: "complete", exclusions: [] } : { completeness: "incomplete", exclusions: manifest.exclusions! };
+	const observed = (operation?.receipt as any)?.observedExclusions;
+	if (!Array.isArray(observed)) return { completeness: "unknown", exclusions: null };
+	return observed.length ? { completeness: "incomplete", exclusions: observed } : { completeness: "complete", exclusions: [] };
+}
+export { exportReviewDigest };
+/** What an operator reviews: the exact task attempt, effective result and exclusions. */
+/**
+ * Verification evidence in the exact shape every earlier release derives from the same
+ * effective result and compares on each `result` read (rollback keeps `result ID`).
+ */
+function verificationEvidence(result: ResultManifest): Json {
+	return { manifestDigest: digest(result), testCount: result.tests.length, trust: "trusted node command evidence, not remote attestation" };
+}
+function exportReviewSubject(task: TaskRecord, result: ResultManifest, state: ExportCompleteness) {
+	return {
+		taskId: task.id,
+		attemptId: task.attemptId!,
+		manifestDigest: digest(result),
+		artifactSchema: artifactSchema(result),
+		completeness: state.completeness,
+		exclusions: state.exclusions,
+	};
+}
+function validateOperator(operator: unknown): asserts operator is string {
+	demand(typeof operator === "string" && /^[A-Za-z0-9._@+-]{1,128}$/.test(operator), "INVALID_INPUT", "INVALID_INPUT: operator identity (1-128 of A-Z a-z 0-9 . _ @ + -) required");
+}
+/**
+ * The result-test claim with its receipt. Passing commands over an export that is not complete
+ * are never persisted in a shape an earlier release verifies on a read (review fx-093cc54b F1):
+ * the explicit verification's receipt waits as the claim's `held`, bound by
+ * `result.exportIncomplete.resultTestDigest` (the claim stays receipt-less, which every release
+ * treats as "outcome unavailable, never rerun") until an operator accepts the export.
+ */
+function effectiveOperation(task: TaskRecord, operation: OperationIntent | undefined): OperationIntent | undefined {
+	const held = heldResultTest(task, operation);
+	return held !== undefined ? { ...operation!, receipt: held } : operation;
+}
+/**
+ * The stored result with its retained verifier evidence. Like the receipt above, a fresh
+ * collection whose passing commands met an export that is not complete is stored `not_run`
+ * without tests, its verifier receipt retained as `task.testReceipt` (an earlier release never
+ * verifies that shape on a read); both are joined again here.
+ */
 function withResultTest(task: TaskRecord, cached: ResultManifest, operation?: OperationIntent): ResultManifest {
+	if (!operation?.receipt && cached.status === "not_run" && cached.tests.length === 0 && task.testReceipt !== undefined) {
+		const test = task.testReceipt as any;
+		validateTestEvidence(cached.identity, test);
+		const result: ResultManifest = { ...cached, tests: [test], status: test.exit === 0 ? "verified" : "tests_failed" };
+		validateResult(cached.identity, result);
+		return result;
+	}
 	if (!operation?.receipt) return cached;
 	const proof = operation.receipt as any;
 	const test = proof.test;
 	validateTestEvidence(cached.identity, test);
 	demand(operation.taskId === task.id && operation.attemptId === task.attemptId && operation.kind === "result-test" && operation.id === operation.key && operation.digest === digest(operation.payload) && canonicalJson(operation.payload) === canonicalJson(resultTestBinding(task, test.argv)) && proof.manifestDigest === digest(cached) && proof.beforeDigest === artifactDigest(cached) && proof.afterDigest === proof.beforeDigest && cached.status === "not_run" && cached.tests.length === 0, "VERIFICATION_CONFLICT", "Retained artifact verification receipt binding mismatch");
+	// Receipts recorded before observation fields existed carry neither field;
+	// completeness then comes from the manifest alone (unknown for legacy-v1). `null`: the fresh
+	// collection of a workspace without a collection snapshot observes no exclusions (unknown).
+	if (proof.artifactSchema !== undefined || proof.observedExclusions !== undefined) {
+		demand(proof.artifactSchema === artifactSchema(cached), "VERIFICATION_CONFLICT", "Receipt artifact schema must match the stored manifest");
+		if (proof.observedExclusions === null)
+			demand(proof.artifactSchema === "legacy-v1" && cached.identity.collectionSnapshot === undefined, "VERIFICATION_CONFLICT", "Only a workspace without a collection snapshot observes no exclusions");
+		else try {
+			validateExclusions(proof.observedExclusions);
+		} catch {
+			throw new FleetError("VERIFICATION_CONFLICT", "Receipt observed exclusions are malformed");
+		}
+		if (proof.observedExclusions !== null) demand(artifactSchema(cached) === "legacy-v1" || canonicalJson(proof.observedExclusions) === canonicalJson(cached.exclusions), "VERIFICATION_CONFLICT", "Receipt observed exclusions must match the manifest");
+	}
 	const result: ResultManifest = { ...cached, tests: [test], status: test.exit === 0 ? "verified" : "tests_failed" };
 	validateResult(cached.identity, result);
 	return result;
@@ -233,7 +494,7 @@ export function retainedResult(task: TaskRecord, testArgv: string[], resultTest?
 	const identity = task.workspace as unknown as WorkspaceIdentity;
 	demand(identity.taskId === task.id && identity.attemptId === task.attemptId && identity.nodeId === task.nodeId && identity.inputDigest === task.inputDigest && identity.baseCommit === task.input.baseCommit, "WORKSPACE_BINDING", "Original workspace required");
 	validateResult(identity, task.resultManifest);
-	const manifest = withResultTest(task, task.resultManifest as unknown as ResultManifest, resultTest);
+	const manifest = withResultTest(task, task.resultManifest as unknown as ResultManifest, effectiveOperation(task, resultTest));
 	demand(manifest.tests.some(test => canonicalJson(test.argv) === canonicalJson(testArgv)), "VERIFICATION_CONFLICT", "Cached result does not verify the newly requested command");
 	return manifest;
 }
@@ -1837,7 +2098,7 @@ export class Fleet {
 			validateResult(identity, task.resultManifest);
 			// Work-unit Step 1 (b): best effort for a role task collected earlier; never changes this reply.
 			if (isRoleTask(task)) recordCached(this.store, task, validateResult);
-			let cached = withResultTest(task, task.resultManifest as unknown as ResultManifest, this.store.getOperation(id, "result-test"));
+			let cached = withResultTest(task, task.resultManifest as unknown as ResultManifest, effectiveOperation(task, this.store.getOperation(id, "result-test")));
 			if (testArgv && cached.status === "not_run")
 				cached = await this.upgradeResult(task, cached, testArgv);
 			demand(
@@ -1848,7 +2109,7 @@ export class Fleet {
 				"VERIFICATION_CONFLICT",
 				"Cached result does not verify the newly requested command",
 			);
-			this.acceptResult(id, cached);
+			this.acceptResult(id, cached, effectiveOperation(this.task(id), this.store.getOperation(id, "result-test")));
 			return cached;
 		}
 		const tests: any[] = task.testReceipt ? [task.testReceipt] : [];
@@ -1906,13 +2167,19 @@ export class Fleet {
 			action: "collect",
 			identity,
 			tests,
+			exportCompleteness: EXPORT_COMPLETENESS,
 		});
 		validateResult(identity, result);
+		demand(artifactSchema(result) === freshSchema(identity), "RESULT_SCHEMA", "Collection requires a collector that reports export completeness");
+		// Passing commands over an export that is not complete: stored without its tests, the
+		// retained verifier receipt beside it (see withResultTest), until an operator accepts it.
+		const held = result.status === "verified" && exportCompleteness(result).completeness !== "complete";
+		if (held) demand(result.tests.length === 1 && canonicalJson(result.tests[0] as unknown as Json) === canonicalJson(this.task(id).testReceipt!), "VERIFICATION_CONFLICT", "Passing commands must be the retained verifier receipt");
 		// Work-unit review evidence: a separate read-only node query, kept outside the manifest and every digest.
 		// Asked only while the switch is on; switch off: no query and no row, exactly as without work units.
 		const proof = !isRoleTask(task) && workUnitState(this.store) === "on" ? await this.outputHeadProof(task, identity, result.outputHead) : undefined;
-		this.store.saveResult(id, result as any, proof);
-		this.acceptResult(id, result);
+		this.store.saveResult(id, (held ? { ...result, tests: [], status: "not_run" } : result) as any, proof);
+		this.acceptResult(id, result, undefined);
 		return result;
 	}
 	/**
@@ -1957,14 +2224,25 @@ export class Fleet {
 	}
 	private async leasedUpgrade(task: TaskRecord, cached: ResultManifest, argv: string[], lease: OperationLease): Promise<ResultManifest> {
 		const id = task.id;
+		const identity = cached.identity;
+		// Compare fresh collections under the stored manifest's own schema.
+		const schema = artifactSchema(cached);
+		const fresh = async (when: string) => {
+			// A legacy-v1 stored manifest also asks the node for the boundaries a legacy fresh collection withholds.
+			const reply: any = await this.node(task, { action: "collect", identity, tests: [], exportCompleteness: EXPORT_COMPLETENESS, ...(schema === "legacy-v1" ? { observeBoundaries: cached.files.map((file) => file.path) } : {}) });
+			const { withheldBoundaries, withheldFiles, ...value } = reply ?? {};
+			validateResult(identity, value);
+			demand(artifactSchema(value) === freshSchema(identity), "RESULT_SCHEMA", "Verification requires a collector that reports export completeness");
+			if (reproducedArtifact(value, schema) === reproducedArtifact(cached, schema)) return { value, withheld: null };
+			const withheld = schema === "legacy-v1" ? legacyWithheld(cached, value, value.exclusions ?? withheldBoundaries, withheldFiles) : undefined;
+			demand(withheld, "ARTIFACT_CHANGED", when === "before" ? "ARTIFACT_CHANGED: workspace no longer matches collected bytes" : "ARTIFACT_CHANGED: verifier changed collected artifact bytes");
+			return { value, withheld };
+		};
 		const operation = this.store.claimResultTest(id, argv, lease);
 		demand(operation, "TEST_UNKNOWN", "Result-test already claimed; never rerun unknown effects");
-		const identity = cached.identity;
-		let before: any;
+		let before: Awaited<ReturnType<typeof fresh>>;
 		try {
-			before = await this.node(task, { action: "collect", identity, tests: [] });
-			validateResult(identity, before);
-			demand(artifactDigest(before) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: workspace no longer matches collected bytes");
+			before = await fresh("before");
 		} catch (error) {
 			// Read-only collection failed or refused: the verifier was never sent.
 			this.releaseUnsentVerifier(id, "result-test", operation.id, error, true);
@@ -1979,10 +2257,22 @@ export class Fleet {
 		}
 		validateTestEvidence(identity, test);
 		demand(canonicalJson((test as any).argv) === canonicalJson(argv), "VERIFICATION_CONFLICT", "Verifier receipt must match explicit argv");
-		const after = await this.node(task, { action: "collect", identity, tests: [] });
-		validateResult(identity, after);
-		demand(artifactDigest(after) === artifactDigest(cached), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: verifier changed collected artifact bytes");
-		this.store.recordOperationReceipt(id, "result-test", operation.id, { manifestDigest: digest(cached), beforeDigest: artifactDigest(before), afterDigest: artifactDigest(after), test: test as Json });
+		const after = await fresh("after");
+		demand(canonicalJson(after.value.exclusions ?? null) === canonicalJson(before.value.exclusions ?? null) && canonicalJson(after.withheld as unknown as Json) === canonicalJson(before.withheld as unknown as Json), "ARTIFACT_CHANGED", "ARTIFACT_CHANGED: verifier changed repository boundaries");
+		// A workspace without a collection snapshot observes no exclusions: completeness stays unknown,
+		// unless stored files are withheld at boundaries (`legacyWithheld`): those boundaries are observed.
+		// Both collections reproduced the stored artifact (`reproducedArtifact`) outside them: the receipt binds its digest.
+		const receipt = { manifestDigest: digest(cached), beforeDigest: artifactDigest(cached), afterDigest: artifactDigest(cached), artifactSchema: schema, observedExclusions: (before.value.exclusions ?? before.withheld ?? null) as unknown as Json, test: test as Json };
+		const claimed = { ...this.store.getOperation(id, "result-test")!, receipt };
+		const effective = withResultTest(task, cached, claimed);
+		const state = exportCompleteness(effective, claimed);
+		if (effective.status === "verified" && state.completeness !== "complete" && this.task(id).phase === "completed_unverified") {
+			// Held with the export review, never as the claim's receipt (see effectiveOperation).
+			const subject = exportReviewSubject(task, effective, state);
+			this.store.requireExportReview(id, subject as unknown as Json, exportReviewDigest(subject as unknown as Json), receipt);
+			return effective;
+		}
+		this.store.recordOperationReceipt(id, "result-test", operation.id, receipt);
 		return withResultTest(task, cached, this.store.getOperation(id, "result-test"));
 	}
 	/**
@@ -2000,12 +2290,71 @@ export class Fleet {
 			this.store.noteTelemetryFailure();
 		}
 	}
-	private acceptResult(id: string, result: ResultManifest): void {
-		if (result.status === "verified")
-			this.store.verifyResult(id, {
-				manifestDigest: digest(result),
-				testCount: result.tests.length,
-				trust: "trusted node command evidence, not remote attestation",
-			});
+	/**
+	 * Passing commands plus a complete export verify the task. Passing commands with
+	 * an incomplete or unknown export record `result.exportIncomplete` on the
+	 * `completed_unverified` task, which only an explicit operator acceptance verifies.
+	 */
+	private acceptResult(id: string, result: ResultManifest, operation: OperationIntent | undefined): void {
+		if (result.status !== "verified") return;
+		const task = this.task(id);
+		// Verification evidence is immutable; earlier verification stands as recorded.
+		if (task.result?.verified) return;
+		const state = exportCompleteness(result, operation);
+		if (state.completeness === "complete") {
+			this.store.verifyResult(id, verificationEvidence(result), { exportComplete: true, artifactSchema: artifactSchema(result) });
+			return;
+		}
+		// Like verification, review only applies to a settled completed_unverified
+		// task; failed or cancelled executions keep their own terminal phase.
+		if (task.phase !== "completed_unverified" && task.result?.exportIncomplete === undefined) return;
+		const subject = exportReviewSubject(task, result, state);
+		this.store.requireExportReview(id, subject as unknown as Json, exportReviewDigest(subject as unknown as Json));
+	}
+	/** Read-only: what an operator must review before accepting an incomplete export. */
+	exportReview(id: string) {
+		const task = this.task(id);
+		demand(task.workspace && task.result?.executionTerminal && task.resultManifest, "RESULT_NOT_READY", "RESULT_NOT_READY: collected settled result required");
+		const identity = task.workspace as unknown as WorkspaceIdentity;
+		validateResult(identity, task.resultManifest);
+		const operation = effectiveOperation(task, this.store.getOperation(id, "result-test"));
+		const result = withResultTest(task, task.resultManifest as unknown as ResultManifest, operation);
+		const state = exportCompleteness(result, operation);
+		const subject = state.completeness === "complete" ? null : exportReviewSubject(task, result, state);
+		const stored = task.result?.exportIncomplete;
+		return {
+			taskId: task.id,
+			attemptId: task.attemptId!,
+			phase: task.phase,
+			status: result.status,
+			artifactSchema: artifactSchema(result),
+			completeness: state.completeness,
+			exclusions: state.exclusions,
+			manifestDigest: digest(result),
+			subject,
+			reviewDigest: subject ? exportReviewDigest(subject as unknown as Json) : null,
+			required: exportReviewPending(task.result),
+			accepted: stored?.acceptance ?? null,
+		};
+	}
+	/**
+	 * Explicit, audited operator acceptance of an incomplete export. The digest must
+	 * equal the review recomputed from retained evidence and the stored review;
+	 * otherwise the exclusion set changed since it was reviewed and acceptance is
+	 * refused. Never dispatches anything or reads the workspace.
+	 */
+	acceptIncompleteExport(id: string, acceptance: { operator: string; reviewDigest: string }): TaskRecord {
+		demand(acceptance && typeof acceptance === "object", "INVALID_INPUT", "INVALID_INPUT: acceptance {operator, reviewDigest} required");
+		const { operator, reviewDigest } = acceptance;
+		validateOperator(operator);
+		demand(typeof reviewDigest === "string" && /^[a-f0-9]{64}$/.test(reviewDigest), "INVALID_INPUT", "INVALID_INPUT: reviewDigest must be a SHA256 hex digest");
+		const task = this.task(id);
+		demand(task.result?.exportIncomplete, "EXPORT_REVIEW_NOT_REQUIRED", "EXPORT_REVIEW_NOT_REQUIRED: task has no incomplete export awaiting review");
+		if (!task.result?.verified) {
+			const current = this.exportReview(id);
+			demand(current.reviewDigest === reviewDigest, "EXPORT_REVIEW_CHANGED", "EXPORT_REVIEW_CHANGED: exclusion set differs from the reviewed digest");
+		}
+		const result = withResultTest(task, task.resultManifest as unknown as ResultManifest, effectiveOperation(task, this.store.getOperation(id, "result-test")));
+		return this.store.acceptIncompleteExport(id, operator, reviewDigest, verificationEvidence(result));
 	}
 }

@@ -14,6 +14,14 @@ export interface NodeConfig {
 	os: string;
 	arch: string;
 	roots: Record<string, string>;
+	/**
+	 * Operator-owned collection rules of source roots (repoId → the object
+	 * `gjc-fleet collection-rules REPO` prints): preparation takes the collection
+	 * configuration, `info/exclude` and repository excludes text from here, never from
+	 * the root's shared `.git`, which every worker on the root can write. A root without
+	 * them takes those facts from its `.git` at each preparation.
+	 */
+	collectionRules?: Record<string, { config: Record<string, string>; info_exclude: string; excludes_file: string }>;
 	workspaceRoot: string;
 	/** Legacy field from slot-based scheduling; accepted but no longer enforced. */
 	maxConcurrency?: number;
@@ -167,9 +175,34 @@ export interface TaskResult {
 	evidence: Json;
 	executionTerminal: boolean;
 	verified: boolean;
+	/**
+	 * Exactly `{manifestDigest, testCount, trust}`, byte-compatible with every earlier
+	 * release (which re-derives and compares it on each `result` read).
+	 */
 	verificationEvidence?: Json;
+	/** Export completeness evidence of the verification (`exportComplete`, schema; acceptance), which earlier releases ignore. */
+	exportEvidence?: Json;
 	settlement?: ReceiptlessSettlement;
 	lateReceipt?: LateReceipt;
+	/**
+	 * Passing commands over an incomplete (or legacy-unknown) export. The task stays
+	 * `completed_unverified` and can never be verified until an operator accepts this
+	 * exact review (the immutable subject: task, attempt, effective result digest,
+	 * artifact schema, completeness and exclusion set, bound by `reviewDigest`).
+	 * The store's `verifyResult` refuses to verify the task, and `requireExportReview`
+	 * to change the review, without that acceptance (no schema trigger: review fx-9abb2530 F3).
+	 */
+	exportIncomplete?: ExportIncomplete;
+}
+export interface ExportIncomplete {
+	subject: Json;
+	reviewDigest: string;
+	requiredAt: string;
+	acceptance?: { operator: string; reviewDigest: string; acceptedAt: string };
+	/** Digest of the passing result-test receipt of an explicit verification. The receipt itself is held
+	 * once, outside the task row, as its receipt-less claim's `held` (see `OperationIntent.held`), so no
+	 * earlier release verifies the task on a read (review fx-6f923f88 F3). */
+	resultTestDigest?: string;
 }
 export type TaskProgressVerdict = "progressing" | "stalled_model" | "stalled_tool" | "finished_unobserved" | "unknown";
 /** Kind of the last transcript entry: tool_running = assistant toolUse; awaiting_model = toolResult/user;
@@ -321,6 +354,9 @@ export interface OperationIntent {
 	receipt?: Json;
 	/** Mutable owner lease of an operator-run claim; never part of the payload digest or the receipt. */
 	lease?: OperationLease;
+	/** A result-test receipt held with a pending export review (bound by `ExportIncomplete.resultTestDigest`);
+	 * acceptance moves it to `receipt`. Never part of the payload digest. */
+	held?: Json;
 }
 /** A live process that currently owns an operator-run start. Expiry or a dead same-host pid frees it. */
 export interface OperationLease {

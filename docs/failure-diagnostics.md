@@ -181,6 +181,7 @@ state-converting store method and none writes `tasks.data`. The codes it throws 
   - N: `refreshProgress`: a refused `recordProgress` (already a `Store.transaction` refusal, telemetry noted) and the tolerant settle `inspect` of an `active` finished_unobserved task (never a blocked_unknown one) (its own failures are recorded by the `Fleet.inspect` rows).
   - G: a failed result refusal record (telemetry only).
   - G: a failed release of an unsent verifier claim (telemetry only; the claim then stays and the task reports TEST_UNKNOWN, never a rerun).
+  - R: `withResultTest` receipt `observedExclusions` validation (rethrow as `VERIFICATION_CONFLICT`).
   - G: `condition` (condition diagnostics never throw), and a failed verification-conflict record (telemetry only; the conflict is still thrown and recorded as `result_validation_rejected`).
   - N: `Fleet.outputHeadProof` (work-unit switch on, role-less task, first collection only): a failed or refused
     `provenance` query converts nothing (the result is saved and returned as without it). Its outcome is recorded

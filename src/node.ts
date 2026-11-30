@@ -9,10 +9,13 @@ import {
 	checkPreparation,
 	materializeWorkspace,
 	collectResult,
+	EXPORT_COMPLETENESS,
 	gitProgram,
+	legacyManifest,
 	outputHeadCreated,
 	testWorkspace,
 	readOwnedFile,
+	withheldFiles,
 	type WorkspaceIdentity,
 } from "./workspace";
 
@@ -143,6 +146,8 @@ function classify(
 		code === "NODE_PLATFORM_MISMATCH" ||
 		[
 			"workspace_identity_mismatch",
+			"collection_snapshot_mismatch",
+			"source_repository_missing",
 			"base_commit_mismatch",
 			"review_branch_mismatch",
 			"prepared_head_mismatch",
@@ -156,6 +161,10 @@ function classify(
 			"node_request_limit",
 			"artifact_count_limit",
 			"artifact_total_limit",
+			"workspace_scan_limit",
+			"exclusion_count_limit",
+			"tracked_entry_limit",
+			"command_line_limit",
 		].includes(message)
 	)
 		category = "output_limit";
@@ -170,6 +179,10 @@ function classify(
 			"input_digest_required",
 			"input_package_digest_required",
 			"unsupported_node_operation",
+			// Operator configuration the node cannot collect under (fix the node, then retry).
+			"ignore_rules_unresolved",
+			"ignore_rules_inside_workspace",
+			"collection_config_unsupported",
 		].includes(message)
 	)
 		category = "invalid_request";
@@ -177,7 +190,8 @@ function classify(
 		/^(unsafe_relative_path|unsafe_artifact|unsafe_artifact_path|unsafe_artifact_root|unsafe_artifact_parent|artifact_unavailable_or_unsafe|unsafe_windows_root|unsafe_windows_artifact|root_symlink|repository_symlink_forbidden|workspace_root_symlink_forbidden|reserved_identity_path|role_base_has_review_dir|case_collision)$/.test(
 			message,
 		) ||
-		/^(excluded_input|excluded_result|unsupported_tree_entry):/.test(message)
+		message === "workspace_scan_unreadable" ||
+		/^(excluded_input|excluded_result|unsupported_tree_entry|unsafe_result_entry):/.test(message)
 	)
 		category = "unsafe_path";
 	return {
@@ -312,11 +326,15 @@ async function operate(
 				);
 			}
 		}
+		// The operator's collection rules of the root (node configuration), never the hub's or a
+		// worker's. An imported input repository is the node's own and takes its own.
+		const rules = repo === node.roots[p.repoId] ? node.collectionRules?.[p.repoId] : undefined;
 		const preparation = {
 			...p,
 			repo,
 			...(pkg ? { inputPackageDigest: pkg.digest } : {}),
 			workspaceRoot: node.workspaceRoot,
+			...(rules !== undefined ? { collectionRules: rules } : {}),
 		} as any;
 		// Exactly the checks prepare makes before its first effect: request, repository
 		// configuration and the committed tree. The working tree of the source root is never read.
@@ -377,9 +395,29 @@ async function operate(
 			"INVALID_INPUT",
 			"Invalid tests",
 		);
+	if (request.action === "collect")
+		demand(
+			request.exportCompleteness === undefined || request.exportCompleteness === EXPORT_COMPLETENESS,
+			"INVALID_INPUT",
+			"Unsupported export completeness schema",
+		);
+	if (request.action === "collect")
+		demand(
+			request.observeBoundaries === undefined ||
+				(Array.isArray(request.observeBoundaries) && request.observeBoundaries.length <= 1024 && request.observeBoundaries.every((path: unknown) => typeof path === "string")),
+			"INVALID_INPUT",
+			"Invalid observeBoundaries",
+		);
 	if (request.action === "collect") {
 		started();
-		return await collectResult(identity, request.tests ?? []);
+		// A hub that does not declare it reads export completeness is a release before it.
+		const result = await collectResult(identity, request.tests ?? [], request.exportCompleteness === EXPORT_COMPLETENESS);
+		// A hub verifying a stored legacy-v1 manifest names its stored paths and asks which boundaries
+		// withheld content (review fx-6f923f88 F2) and what the workspace holds at the stored paths they
+		// withhold (review fx-1091e277 F2); both stay outside the manifest and every digest.
+		const observed = request.observeBoundaries === undefined ? undefined : await withheldFiles(identity.path, result, request.observeBoundaries);
+		if (identity.collectionSnapshot !== undefined) return observed ? { ...result, withheldFiles: observed } : result;
+		return observed ? { ...legacyManifest(result), withheldBoundaries: result.exclusions, withheldFiles: observed } : legacyManifest(result);
 	}
 	if (request.action === "test") {
 		started();

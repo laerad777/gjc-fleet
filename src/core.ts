@@ -341,6 +341,7 @@ export function validateNode(value: unknown): asserts value is NodeConfig {
 		"os",
 		"arch",
 		"roots",
+		"collectionRules",
 		"workspaceRoot",
 		"maxConcurrency",
 		"enabled",
@@ -374,6 +375,20 @@ export function validateNode(value: unknown): asserts value is NodeConfig {
 	for (const [repo, path] of Object.entries(value.roots)) {
 		text(repo);
 		absolute(path);
+	}
+	if (value.collectionRules !== undefined) {
+		object(value.collectionRules);
+		for (const [repo, rules] of Object.entries(value.collectionRules as Record<string, any>))
+			demand(
+				Object.hasOwn(value.roots, repo) &&
+					rules !== null && typeof rules === "object" && !Array.isArray(rules) &&
+					Object.keys(rules).sort().join(",") === "config,excludes_file,info_exclude" &&
+					rules.config !== null && typeof rules.config === "object" && !Array.isArray(rules.config) &&
+					Object.values(rules.config).every((entry) => typeof entry === "string") &&
+					typeof rules.info_exclude === "string" && typeof rules.excludes_file === "string",
+				"INVALID_INPUT",
+				"Collection rules of an allowlisted root are {config, info_exclude, excludes_file}",
+			);
 	}
 	if (value.maxConcurrency !== undefined) positiveCap(value.maxConcurrency);
 	for (const field of [
@@ -537,6 +552,13 @@ export function executionOutcome(task: { result?: TaskResult }): string | null {
  */
 export function receiptlessUnverifiable(result: TaskResult | undefined): boolean {
 	return Boolean(result?.settlement && !result.lateReceipt?.acceptance);
+}
+/**
+ * Passing commands over an incomplete export that no operator has accepted yet: the task
+ * is `completed_unverified` and is never verified or succeeded until that acceptance.
+ */
+export function exportReviewPending(result: TaskResult | undefined): boolean {
+	return Boolean(result?.exportIncomplete && !result.exportIncomplete.acceptance);
 }
 export function selectNode(
 	input: TaskInput,

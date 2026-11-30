@@ -736,7 +736,10 @@ describe("review repro: (3)(5) never verified, but output retrievable (F3)", () 
 		expect(b.store.task(b.id)).toMatchObject({ phase: "failed", result: { verified: false }, resultManifest: collected });
 		await expect(b.fleet.result(b.id, OK_ARGV)).rejects.toThrow("without a runtime receipt");
 		const names = Object.getOwnPropertyNames(Object.getPrototypeOf(b.fleet)).filter((n) => /verify|override|accept/i.test(n));
-		expect(names.sort()).toEqual(["acceptLateReceipt", "acceptResult"]);
+		expect(names.sort()).toEqual(["acceptIncompleteExport", "acceptLateReceipt", "acceptResult"]);
+		// The export-review acceptance is no verifier path for a receipt-less settlement either.
+		expect(() => b.fleet.acceptIncompleteExport(b.id, { operator: "ops", reviewDigest: "0".repeat(64) })).toThrow(expect.objectContaining({ code: "EXPORT_REVIEW_NOT_REQUIRED" }));
+		expect(b.store.task(b.id)).toMatchObject({ phase: "failed", result: { verified: false } });
 	});
 
 	test("node slot accounting after settlement: no held charge, dashboard node not holding", async () => {

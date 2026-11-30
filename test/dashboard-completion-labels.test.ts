@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
-import { renderDashboardHtml, type DashboardState, type DashboardTask } from "../src/dashboard";
+import { getDashboardState, renderDashboardHtml, type DashboardState, type DashboardTask } from "../src/dashboard";
+import { observationDigest } from "../src/core";
+import { FleetStore } from "../src/store";
+import { activeOn, node } from "./fixtures/daemon";
 
 const awaiting = "실행 종료 · 감독자 검증 대기";
 const verified = "검증 완료 · 배포 별도";
@@ -108,14 +115,15 @@ function state(tasks: DashboardTask[]): DashboardState {
 	const troubled = count("failed", "blocked_unknown", "cancel_unknown");
 	const holding = tasks.filter((t) => t.held);
 	const running = holding.filter((t) => ["preparing", "dispatching", "active"].includes(t.phase)).length;
+	const exportIncomplete = tasks.filter((t) => t.phase === "completed_unverified" && t.exportReview === "required").length;
 	return {
 		generatedAt: "2026-01-01T00:00:00Z", live: false,
 		summary: {
 			totalNodes: 1, healthyNodes: 1, activeTasks: count("active", "preparing", "dispatching"), unsettledTasks: 0,
-			queuedTasks: count("queued"), succeededTasks: succeeded, failedTasks: troubled,
+			queuedTasks: count("queued"), succeededTasks: succeeded, exportIncompleteTasks: exportIncomplete, failedTasks: troubled,
 			heldTasks: holding.length, openNodes: null, totalTasks: tasks.length,
 		},
-		pipeline: { stages: [], outcome: { succeeded, unverified: count("completed_unverified"), unsettled: 0, troubled, cancelled: count("cancelled"), approval: count("approval_required") } },
+		pipeline: { stages: [], outcome: { succeeded, unverified: count("completed_unverified") - exportIncomplete, unsettled: 0, exportIncomplete, troubled, cancelled: count("cancelled"), approval: count("approval_required") } },
 		gjcRuntime: { installed: false, lastCheckedAt: "2026-01-01T00:00:00Z" },
 		nodes: [{
 			id: "local", os: "linux", arch: "x64", enabled: true, draining: false, reachable: true,
@@ -282,7 +290,7 @@ test("archived wins over the settlement label; an accepted late receipt awaits t
 
 test("aggregate labels preserve server totals even when task history is truncated", async () => {
 	const snapshot = state([]);
-	snapshot.pipeline.outcome = { succeeded: 18, unverified: 4, troubled: 7, cancelled: 2, approval: 3 };
+	snapshot.pipeline.outcome = { succeeded: 18, unverified: 4, unsettled: 0, exportIncomplete: 5, troubled: 7, cancelled: 2, approval: 3 };
 	snapshot.nodes[0].succeeded = 12;
 	snapshot.nodes[0].troubled = 6;
 	const view = await page(snapshot);
@@ -290,6 +298,8 @@ test("aggregate labels preserve server totals even when task history is truncate
 	expect(outcomes).toContainEqual({ text: `${verified} 18`, className: "chip ok" });
 	expect(outcomes).toContainEqual({ text: `${awaiting} 4`, className: "chip warn" });
 	expect(outcomes).toContainEqual({ text: "실패 / 상태 불명 7", className: "chip warn" });
+	// Review 5cf4c1e0 LOW-5: tasks waiting for export acceptance stay visible in the totals.
+	expect(outcomes).toContainEqual({ text: "내보내기 불완전 · 운영자 수락 필요 5", className: "chip warn" });
 	expect((await select(view.element("nodes").innerHTML, ".stats div")).map((item) => item.text)).toEqual([
 		"0누적 배정", `12${verified}`, "6실패 / 상태 불명",
 	]);
@@ -298,6 +308,55 @@ test("aggregate labels preserve server totals even when task history is truncate
 	expect(empty.every((item) => item.className === "chip mute")).toBe(true);
 	expect(empty.map((item) => item.text)).toContain(`${verified} 0`);
 	expect(empty.map((item) => item.text)).toContain(`${awaiting} 0`);
+});
+
+test("review fx-093cc54b F6: the server counts unsettled, export-review and plain unverified completions apart", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-dash-f6-"));
+	const db = join(dir, "fleet.sqlite");
+	const store = new FleetStore(db);
+	try {
+		store.putNode(node("n", dir));
+		const settle = (id: string, terminal: boolean) => {
+			const body = { sessionId: `session-${id}`, turnId: `turn-${id}`, status: "completed_unverified" as const, terminal, evidence: terminal ? { native: "settled" } : {} };
+			store.observe(id, { eventId: `settle-${id}`, digest: observationDigest(body), ...body });
+		};
+		const provisional = activeOn(store, "n", "provisional");
+		settle(provisional, false);
+		const review = activeOn(store, "n", "review");
+		settle(review, true);
+		const plain = activeOn(store, "n", "plain");
+		settle(plain, true);
+		// A pending export review as Fleet records it on a settled completion (`result.exportIncomplete`).
+		const raw = new Database(db);
+		raw.query("UPDATE tasks SET data=json_set(data,'$.result.exportIncomplete',json(?)) WHERE id=?").run(JSON.stringify({ subject: {}, reviewDigest: "0".repeat(64), requiredAt: "2026-01-01T00:00:00Z" }), review);
+		raw.close();
+		const state = getDashboardState(store);
+		expect({ unsettled: state.summary.unsettledTasks, exportIncomplete: state.summary.exportIncompleteTasks }).toEqual({ unsettled: 1, exportIncomplete: 1 });
+		expect(state.pipeline.outcome).toMatchObject({ succeeded: 0, unverified: 1, unsettled: 1, exportIncomplete: 1 });
+		expect(state.tasks.find((t) => t.id === review)).toMatchObject({ exportReview: "required" });
+		// Every task is in exactly one outcome bucket.
+		const { succeeded, unverified, unsettled, exportIncomplete, troubled, cancelled, approval } = state.pipeline.outcome;
+		expect(succeeded + unverified + unsettled + exportIncomplete + troubled + cancelled + approval).toBe(state.summary.totalTasks);
+	} finally {
+		store.close();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("review fx-093cc54b F6: the page shows the unsettled and the export-review chips together, beside plain unverified", async () => {
+	const snapshot = state([
+		task("completed_unverified", { executionTerminal: false, resultStatus: "completed_unverified" }),
+		task("completed_unverified", { exportReview: "required" }),
+		task("completed_unverified"),
+	]);
+	snapshot.summary.unsettledTasks = 1;
+	snapshot.pipeline.outcome.unsettled = 1;
+	snapshot.pipeline.outcome.unverified = 1;
+	const view = await page(snapshot);
+	const outcomes = await select(view.element("outcome").innerHTML, ".chip");
+	expect(outcomes).toContainEqual({ text: `${awaiting} 1`, className: "chip warn" });
+	expect(outcomes).toContainEqual({ text: "정산 대기 1", className: "chip warn" });
+	expect(outcomes).toContainEqual({ text: "내보내기 불완전 · 운영자 수락 필요 1", className: "chip warn" });
 });
 
 test("unknown future phases remain escaped rather than acquiring completion semantics", async () => {
