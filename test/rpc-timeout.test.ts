@@ -321,19 +321,27 @@ test("CLI node add rejects an out-of-range timeout and stores nothing; node list
 		return path;
 	};
 	const node = (id: string, os: string, transport: Record<string, unknown>) => ({ ...(sampleNode(transport) as object), id, os });
-	const bad = await cli(db, "node", "add", await write("bad.json", node("bad", "win32", { timeoutMs: 4999 })));
+	// Each CLI invocation is a fresh process; the independent rounds run concurrently so the
+	// test stays well under the per-test limit on slow (Windows) runners. Every case and
+	// assertion is unchanged: two rejected adds (nothing stored), three accepted adds, two lists.
+	const [badFile, bigFile] = await Promise.all([
+		write("bad.json", node("bad", "win32", { timeoutMs: 4999 })),
+		write("big.json", node("big", "win32", { timeoutMs: 600_001 })),
+	]);
+	const [bad, big] = await Promise.all([cli(db, "node", "add", badFile), cli(db, "node", "add", bigFile)]);
 	expect(bad.exit).not.toBe(0);
 	expect(JSON.parse(bad.stderr)).toEqual({ ok: false, error: "INVALID_INPUT" });
-	expect((await cli(db, "node", "add", await write("big.json", node("big", "win32", { timeoutMs: 600_001 })))).exit).not.toBe(0);
-	for (const [file, value] of [
+	expect(big.exit).not.toBe(0);
+	const good: [string, unknown][] = [
 		["p.json", node("p", "linux", {})],
 		["w.json", node("w", "win32", {})],
 		["c.json", node("c", "win32", { timeoutMs: 5000 })],
-	] as const)
-		expect(await cli(db, "node", "add", await write(file, value))).toMatchObject({ exit: 0, stderr: "" });
+	];
+	// Prepare the files in parallel, but run the three DB-writing adds one at a time to avoid write-lock contention.
+	const goodFiles = await Promise.all(good.map(([file, value]) => write(file, value)));
+	for (const file of goodFiles) expect(await cli(db, "node", "add", file)).toMatchObject({ exit: 0, stderr: "" });
 	// The rejected nodes were not stored: only c, p and w are listed.
-	for (const prefix of [[], ["--read-only"]]) {
-		const listed = await cli(db, ...prefix, "node", "list");
+	for (const listed of await Promise.all([cli(db, "node", "list"), cli(db, "--read-only", "node", "list")])) {
 		expect(listed.exit).toBe(0);
 		const nodes = JSON.parse(listed.stdout) as any[];
 		expect(nodes.map((n) => [n.id, n.transport.timeoutMs ?? null, n.effectiveRpcTimeoutMs])).toEqual([
