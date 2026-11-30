@@ -111,7 +111,9 @@ afterAll(async () => {
 async function world(shape: Shape, defer: boolean) {
 	at(T0);
 	const repo = (sharedRepo ??= await repositoryFixture("fleet-held-return-"));
-	const dir = await mkdtemp(join(tmpdir(), "fleet-held-return-state-"));
+	// Normalize like repositoryFixture: realpath for a symlinked TMPDIR, and a
+	// short basename on win32 so worktree paths stay within Git's bounds.
+	const dir = realpathSync(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fh" : "fleet-held-return-state-")));
 	cleanups.push(() => rm(dir, { recursive: true, force: true }));
 	const coordinatorState = join(dir, "coordinator.json");
 	const sdkState = join(dir, "sdk.json");
