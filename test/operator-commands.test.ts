@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, beforeAll, afterEach, expect, test } from "bun:test";
 import { readFile, writeFile, rm, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,21 +14,34 @@ import { repositoryFixture } from "./fixtures/coordinator";
 // Real temporary SQLite, Git/workspaces and controlled public stdio Coordinator. No live service.
 const dirs: string[] = [];
 const stores: FleetStore[] = [];
+// One Git fixture for the whole file: each test gets its own state directory
+// (coordinator state, node config, database, workspaces), so the repository is
+// read-only across tests. Building it in beforeAll and removing it in afterAll
+// keeps the git child spawns and the slow Windows repo rm out of every test's
+// 5s budget (hook time is not attributed to tests).
+let sharedRepo: { dir: string; repo: string; baseCommit: string } | undefined;
+beforeAll(async () => {
+	sharedRepo ??= await repositoryFixture("fleet-operator-");
+});
+afterAll(async () => {
+	if (sharedRepo) await rm(sharedRepo.dir, { recursive: true, force: true });
+});
 afterEach(async () => {
 	for (const s of stores.splice(0)) s.close();
 	for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
 });
 async function fixture() {
-	const f = await repositoryFixture("fleet-operator-"); dirs.push(f.dir);
-	const state = join(f.dir, "coordinator.json");
+	const f = (sharedRepo ??= await repositoryFixture("fleet-operator-"));
+	const dir = await mkdtemp(join(tmpdir(), "fleet-operator-state-")); dirs.push(dir);
+	const state = join(dir, "coordinator.json");
 	await writeFile(state, JSON.stringify({ calls: [] }));
-	const config = join(f.dir, "node.json");
-	const node: NodeConfig = { id: "controlled", os: process.platform, arch: process.arch, roots: { fixture: f.repo }, workspaceRoot: f.workspaceRoot,
+	const config = join(dir, "node.json");
+	const node: NodeConfig = { id: "controlled", os: process.platform, arch: process.arch, roots: { fixture: f.repo }, workspaceRoot: join(dir, "workspaces"),
 		enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: [], operations: ["coordinator.create", "coordinator.prompt", "coordinator.read_turn", "coordinator.workflow_question"],
 		transport: { command: process.execPath, args: [fileURLToPath(new URL("./fixtures/coordinator.ts", import.meta.url)), state] },
 		workspaceTransport: { command: process.execPath, args: [fileURLToPath(new URL("../src/placement-preflight.ts", import.meta.url)), config] } };
 	await writeFile(config, JSON.stringify(node));
-	const db = join(f.dir, "fleet.sqlite");
+	const db = join(dir, "fleet.sqlite");
 	const store = new FleetStore(db); stores.push(store); store.putNode(node);
 	const fleet = new Fleet(store);
 	const input: TaskInput = { schemaVersion: 1, key: "operator-one", caller: "controlled-test", repoId: "fixture", baseCommit: f.baseCommit, prompt: "private prompt", required: {} };
