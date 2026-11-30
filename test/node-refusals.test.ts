@@ -1,5 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, writeFile, rm, symlink, readFile } from "node:fs/promises";
+import { afterAll, afterEach, expect, test } from "bun:test";
+import { cp, mkdir, mkdtemp, realpath, writeFile, rm, symlink, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { repositoryFixture } from "./fixtures/coordinator";
@@ -11,7 +11,7 @@ import {
 	nodeErrorLogTestHooks,
 	nodeErrorLogSupportsNoFollow,
 } from "../src/node";
-import { prepareWorkspace, sha256 } from "../src/workspace";
+import { prepareWorkspace, run, sha256 } from "../src/workspace";
 import { Fleet } from "../src/fleet";
 import { FleetStore } from "../src/store";
 import { headroom } from "./admission-fixture";
@@ -34,9 +34,35 @@ afterEach(async () => {
 	for (const dir of dirs.splice(0))
 		await removeDir(dir);
 });
-async function fixture() {
-	const f = await repositoryFixture("node-refusal-");
-	dirs.push(f.dir);
+// One real base repository is built once and then copied per test: the six git child processes of a
+// fresh init+commit dominate these fixtures on slow (Windows) runners. Each copy is a full,
+// independent tree (tests rewrite config, scan or rename it).
+let template: { dir: string; baseCommit: string } | undefined;
+afterAll(async () => {
+	if (template) await removeDir(template.dir);
+});
+async function freshRepository(prefix: string) {
+	if (!template) {
+		const t = await repositoryFixture("nr-tmpl-");
+		template = { dir: t.dir, baseCommit: t.baseCommit };
+	}
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? prefix.slice(0, 2) : prefix)));
+	// Register the directory for cleanup before copying, so a failed cp() cannot leak a partial copy.
+	dirs.push(dir);
+	const repo = join(dir, "repo");
+	await cp(template.dir + "/repo", repo, { recursive: true });
+	async function git(...args: string[]) {
+		const result = await run(
+			["git", "-c", "core.hooksPath=" + join(dir, "disabled-hooks"), "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false", "-C", repo, ...args],
+			repo,
+		);
+		if (result.exit !== 0) throw new Error(`fixture git ${args[0]}: ${result.stderr}`);
+		return result.stdout.trimEnd();
+	}
+	return { dir, repo, baseCommit: template.baseCommit, workspaceRoot: join(dir, "workspaces"), git };
+}
+async function baseFixture() {
+	const f = await freshRepository("node-refusal-");
 	const node = {
 		id: "node",
 		os: process.platform,
@@ -63,21 +89,24 @@ async function fixture() {
 		baseCommit: f.baseCommit,
 		repoId: "repo",
 	};
-	const identity = await prepareWorkspace({
-		...input,
-		repo: f.repo,
-		workspaceRoot: f.workspaceRoot,
-	});
 	const args = [resolve(import.meta.dir, "../src/node.ts"), config];
 	return {
 		...f,
 		config,
 		node,
 		input,
-		identity,
 		args,
 		call: (request: any) => oneShot(process.execPath, args, request),
 	};
+}
+async function fixture() {
+	const f = await baseFixture();
+	const identity = await prepareWorkspace({
+		...f.input,
+		repo: f.repo,
+		workspaceRoot: f.workspaceRoot,
+	});
+	return { ...f, identity };
 }
 async function refusal(
 	call: Promise<any>,
@@ -419,9 +448,11 @@ test("actual helper: preflight reads Git but changes nothing in the source root 
 	await expect(lstat(root)).rejects.toMatchObject({ code: "ENOENT" });
 });
 // Review e265ea63 LOW-A: collection and preparation refusals are typed, never `internal`.
-test("actual helper: operator configuration, snapshot, scan and moved-source refusals are typed", async () => {
-	const f = await fixture();
-	const input = { ...f.input, attemptId: "typed" };
+// The scenarios run as separate tests with their own fixtures so each stays well under the
+// per-test limit on slow (Windows) runners; together they cover exactly the original scenarios.
+test("actual helper: operator configuration refusals are typed (unresolvable excludes file)", async () => {
+	const f = await baseFixture();
+	const input = { ...f.input, attemptId: "typed-excludes" };
 	// An excludes file that is a directory cannot be resolved: an operator configuration problem.
 	await mkdir(join(f.dir, "rules-dir"));
 	await f.git("config", "core.excludesFile", join(f.dir, "rules-dir"));
@@ -430,10 +461,18 @@ test("actual helper: operator configuration, snapshot, scan and moved-source ref
 		expect(reply).not.toHaveProperty("correlationId");
 	}
 	await f.git("config", "--unset", "core.excludesFile");
+});
+test("actual helper: operator configuration refusals are typed (setting outside the replayable vocabulary)", async () => {
+	const f = await baseFixture();
+	const input = { ...f.input, attemptId: "typed-vocabulary" };
 	// A collection-relevant setting outside the replayable vocabulary.
 	await f.git("config", "core.ignorecase", "");
 	await refusal(f.call({ action: "preflight", input }), "invalid_request");
 	await f.git("config", "--unset", "core.ignorecase");
+});
+test("actual helper: snapshot and scan refusals are typed", async () => {
+	const f = await fixture();
+	const input = { ...f.input, attemptId: "typed" };
 	// A tampered node snapshot.
 	const snapshot = join(f.workspaceRoot, ".collection-snapshots", "task-attempt.json");
 	const original = await readFile(snapshot);
@@ -453,6 +492,9 @@ test("actual helper: operator configuration, snapshot, scan and moved-source ref
 		}
 		await rm(join(f.identity.path, "locked"), { recursive: true });
 	}
+});
+test("actual helper: moved-source refusal is typed (G12)", async () => {
+	const f = await fixture();
 	// The source repository (the trusted object store) was moved away (G12).
 	const { rename } = await import("node:fs/promises");
 	await rename(f.repo, f.repo + "-moved");
