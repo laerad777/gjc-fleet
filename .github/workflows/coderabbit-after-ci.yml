@@ -61,6 +61,15 @@ jobs:
               echo "CodeRabbit already reviewed $HEAD_SHA on #$pr; skipping."
               continue
             fi
+            # Require this PR's own successful CI run on this SHA against its current base: CI tests
+            # the merge with, and classifies changes against, each PR's base.
+            base=$(gh api "repos/$REPO/pulls/$pr" --jq '.base.ref')
+            own=$(gh api --paginate "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$HEAD_SHA&per_page=100" \
+              --jq ".workflow_runs[].pull_requests[] | select(.number == $pr and .base.ref == \"$base\") | .number")
+            if [[ -z "$own" ]]; then
+              echo "#$pr has no successful CI run of its own on $HEAD_SHA against $base; skipping."
+              continue
+            fi
             # Re-check the head right before posting so a newer push is never reviewed by this request.
             current=$(gh api "repos/$REPO/pulls/$pr" --jq '.head.sha')
             if [[ "$current" != "$HEAD_SHA" ]]; then
