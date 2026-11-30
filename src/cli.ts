@@ -961,7 +961,14 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				if (!first) throw new Error("task_id_required");
 				let interval = 2000;
 				for (let i = 0; i < args.length; i++) {
-					if (args[i] === "--interval" && args[i + 1]) interval = Number(args[++i]);
+					// Each --interval is validated as consumed: a missing, empty, malformed or
+					// out-of-bounds value is refused even when a later --interval would override it.
+					if (args[i] === "--interval") {
+						const value = Number(args[i + 1]);
+						if (i + 1 >= args.length || !Number.isSafeInteger(value) || value < 10 || value > 60000) throw new Error("invalid_watch_bounds");
+						interval = value;
+						i++;
+					}
 				}
 				let lastDigest = "";
 				let lastProgress = "";
