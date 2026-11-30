@@ -1,0 +1,58 @@
+name: CodeRabbit after CI
+
+# CI가 통과한 커밋에만 CodeRabbit 리뷰를 한 번 요청한다 (.coderabbit.yaml에서 자동 리뷰는 끔).
+# 보안: workflow_run은 기본 브랜치의 이 파일로 실행된다. PR 코드는 체크아웃·실행하지 않고,
+# 포크 PR은 건너뛴다(포크 PR은 사람이 직접 "@coderabbitai review"로 요청).
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: coderabbit-after-ci-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  request-review:
+    name: Request CodeRabbit review
+    if: >-
+      ${{ github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Comment once per passing head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          # Find the open same-repository PR whose current head is exactly this commit.
+          pr=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
+            --jq "[.[] | select(.state == \"open\" and .head.sha == \"$HEAD_SHA\" and .head.repo.full_name == \"$REPO\")][0].number // empty")
+          if [[ -z "$pr" ]]; then
+            echo "No open same-repository PR has $HEAD_SHA as its head; skipping."
+            exit 0
+          fi
+          marker="<!-- coderabbit-after-ci:$HEAD_SHA -->"
+          if gh api --paginate "repos/$REPO/issues/$pr/comments" --jq '.[].body' | grep -qF "$marker"; then
+            echo "Review already requested for $HEAD_SHA on #$pr; skipping."
+            exit 0
+          fi
+          reviewed=$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" \
+            --jq "[.[] | select(.user.login == \"coderabbitai[bot]\" and .commit_id == \"$HEAD_SHA\")] | length" \
+            | awk '{s+=$1} END {print s+0}')
+          if [[ "$reviewed" != "0" ]]; then
+            echo "CodeRabbit already reviewed $HEAD_SHA on #$pr; skipping."
+            exit 0
+          fi
+          body=$(printf '@coderabbitai review\n\nCI가 커밋 %s에서 모두 통과해 리뷰를 요청합니다.\n\n%s\n' "${HEAD_SHA:0:7}" "$marker")
+          gh api "repos/$REPO/issues/$pr/comments" -f body="$body" --jq '.html_url'
