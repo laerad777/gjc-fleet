@@ -433,6 +433,31 @@ test("darwin resource stream uses absolute sbin/bin paths", () => {
 	expect(script).not.toMatch(/(?<!\/usr\/sbin\/)iostat /);
 });
 
+test("darwin stream samples iostat's idle column, not system time", () => {
+	const script = streamCommand({
+		id: "mac",
+		os: "darwin" as const,
+		arch: "arm64" as const,
+		roots: {},
+		workspaceRoot: "/tmp",
+		enabled: true,
+		draining: false,
+		reachable: true,
+		sdkReady: true,
+		modelReady: true,
+		models: [],
+		transport: { command: "ssh", args: ["host", "gjc"] },
+		operations: [] as string[],
+	})?.script ?? "";
+	// macOS iostat prints its cpu row as `us ni sy in id` followed by load averages: idle is field 5.
+	const field = Number(/iostat[^|]*\|\s*awk 'END\{print \$(\d+)\}'/.exec(script)?.[1]);
+	const iostatRow = "12 0 8 0 80 1.23 1.34 1.45"; // us ni sy in id 1m 5m 15m
+	const sampled = Number(iostatRow.split(/\s+/)[field - 1]);
+	// Sampling field 3 (sy) instead reads 8% idle on an 80%-idle Mac, so cpuPct = 100 - sampled
+	// would report ~92% busy and the node would look cpu_busy at admission.
+	expect(sampled).toBe(80);
+});
+
 test("node remove drops an unused node and rejects unknown ids", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-node-rm-"));
 	const store = new FleetStore(join(dir, "fleet.sqlite"));

@@ -1268,7 +1268,7 @@ done
 const DARWIN_STREAM = `n=$(/usr/sbin/sysctl -n hw.logicalcpu); p=$(/usr/sbin/sysctl -n hw.physicalcpu); m=$(/usr/sbin/sysctl -n hw.memsize)
 while read -r -t ${TICK_TIMEOUT_SECONDS} _; do
 load=$(/usr/sbin/sysctl -n vm.loadavg | awk '{print $2}')
-idle=$(/usr/sbin/iostat -n 0 -c 2 -w 1 | awk 'END{print $3}')
+idle=$(/usr/sbin/iostat -n 0 -c 2 -w 1 | awk 'END{print $5}')
 avail=$(vm_stat | awk '/page size of/{p=$8}/^Pages (free|inactive|speculative)/{gsub(/[.]/,"",$NF); s+=$NF}END{printf "%.0f", s*p}')
 disk=$(df -kP | awk 'NR>1 && index($1,"/dev/")==1 {m=$6; for(i=7;i<=NF;i++) m=m" "$i; if(m=="/System/Volumes/Data") m="/"; else if(index(m,"/Volumes/")!=1) next; if($2<1048576 || seen[$2" "$4]++) next; printf "|%s %s %s", $2, $4, m}')
 echo "D $n $load $m $avail $p $idle$disk" || exit 0
