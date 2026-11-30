@@ -458,6 +458,10 @@ describe("review findings R6-R15, R20", () => {
 		await expect(nodeOperation(node, { action: "preflight", input: { ...prep, reviewDirAbsent: false } })).rejects.toThrow("node_refused:invalid_request");
 		expect(await nodeOperation(node, { action: "preflight", input: prep })).toEqual({ preflight: "passed" });
 		expect(() => statSync(f.workspaceRoot)).toThrow();
+	});
+	// Split out of the R7 test so each part stays well under the per-test limit on slow (Windows) runners.
+	test("R7: a real role workspace from a clean base collects the untracked report with an empty patch", async () => {
+		const req = { taskId: "task", attemptId: "attempt", nodeId: "node", inputDigest: sha256hex("input") };
 		// A real role workspace from a clean base: the report is untracked, the patch empty, the record collected.
 		const clean = await repositoryFixture("wu-r7b-");
 		dirs.push(clean.dir);
@@ -466,6 +470,8 @@ describe("review findings R6-R15, R20", () => {
 		writeFileSync(join(identity.path, ROLE_REPORT_PATH), "# real report\n");
 		const manifest = await collectResult(identity, []);
 		expect(classifyReport(manifest as any)).toEqual({ kind: "report_collected", reportPath: ROLE_REPORT_PATH, reportSha256: sha("# real report\n"), reportBytes: 14 });
+	});
+	test("R7: Fleet.start sends the review-dir key only for a role task", async () => {
 		// Fleet.start sends the key only for a role task (the claimed prepare payload).
 		const { store } = fresh();
 		enable(store);
