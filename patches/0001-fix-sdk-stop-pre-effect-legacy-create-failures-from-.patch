@@ -1,0 +1,511 @@
+From 28f4cbb4a936104b28d7bba75ceb035548f7c5e8 Mon Sep 17 00:00:00 2001
+From: Jerome <reflexion@naver.com>
+Date: Thu, 12 Nov 2026 19:18:37 +0900
+Subject: [PATCH 1/2] fix(sdk): stop pre-effect legacy create failures from
+ fencing every session
+
+Unkeyed lifecycle rows that ended terminal_error before any effect started
+(here session.create requests refused by a models.yml profile-registry
+outage) record no session and no effect marker. hasLegacyIdentity treated
+"no recorded session" as "may be related to any target", so one such row
+refused every close, close --force-retire-stale, retire, delete, and
+coordinator stop on that agent directory with legacy_lifecycle_ambiguous,
+while session.create stayed exempt and hosts accumulated without bound.
+
+A terminal_error row carrying no effect marker, session id, effect intent,
+durable effects, startup failure, or cleanup evidence, and whose retained
+history never reached effect_started/awaiting_ready, provably changed
+nothing, so it no longer fences session-targeted requests.
+
+Constraint: every effect_started transition records a marker, session id, effect intent, durable effects, or cleanup fence, and transitions merge fields forward
+Constraint: live, terminal_uncertain, same-session, terminal_ok-without-session, and effect-bearing legacy rows stay fenced
+Rejected: exempt any terminal_error without a marker | ignores session, cleanup, and retained effect_started history evidence
+Rejected: operator attestation command for pre-effect rows | larger surface; the ledger row itself is the proof
+Directive: a reused key whose only legacy row failed pre-effect is admitted; no earlier effect exists to repeat
+Confidence: high
+Scope-risk: narrow
+Reversibility: clean
+Tested: sdk-broker, sdk-legacy-admission-diagnostic, sdk-lifecycle-idempotency-restart, sdk-lifecycle-ledger-retention, sdk-spawn-authority, sdk-spawn-anchor-attestation-cli; coding-agent check
+Not-tested: rows written by releases before 2026-07-31, when cleanup_pending effect rows did not yet force a session fence
+---
+ docs/sdk-session-cli.md                       |   9 +-
+ .../legacy-preeffect-lifecycle-fence.md       |   3 +
+ .../src/sdk/broker/lifecycle-ledger.ts        |  45 ++-
+ packages/coding-agent/test/sdk-broker.test.ts | 257 ++++++++++++++++++
+ .../sdk-legacy-admission-diagnostic.test.ts   |  62 ++++-
+ 5 files changed, 369 insertions(+), 7 deletions(-)
+ create mode 100644 packages/coding-agent/changelog.d/legacy-preeffect-lifecycle-fence.md
+
+diff --git a/docs/sdk-session-cli.md b/docs/sdk-session-cli.md
+index b4854b0b4b..34bcad9c89 100644
+--- a/docs/sdk-session-cli.md
++++ b/docs/sdk-session-cli.md
+@@ -495,7 +495,14 @@ not settle earlier effects.
+   no automatic safe retirement for such a row. Preserve it unresolved.
+ - Proven final `terminal_ok`/`terminal_error` legacy rows recording only other
+   sessions may already pass admission with an unrelated key. Rows recording the
+-  target, lacking target evidence, or reusing its key remain fenced. Unresolved
++  target, lacking target evidence, or reusing its key remain fenced. The one
++  exception is a `terminal_error` row that proves it failed before any effect:
++  it records no session, effect marker, effect intent, durable effects, startup
++  failure, or cleanup evidence, and its retained history never reached
++  `effect_started` or `awaiting_ready` (for example a `session.create` refused
++  because its model profile could not be resolved). Such a row changed nothing,
++  so it does not fence session-targeted requests, even under a reused key,
++  because no earlier effect exists to repeat. Unresolved
+   `accepted`, `effect_started`, `awaiting_ready`, and `terminal_uncertain` legacy
+   history stays fenced even for an apparently unrelated empty session. Recovery
+   after restart marking a row `terminal_uncertain` is not proof of no effect.
+diff --git a/packages/coding-agent/changelog.d/legacy-preeffect-lifecycle-fence.md b/packages/coding-agent/changelog.d/legacy-preeffect-lifecycle-fence.md
+new file mode 100644
+index 0000000000..5ede565e10
+--- /dev/null
++++ b/packages/coding-agent/changelog.d/legacy-preeffect-lifecycle-fence.md
+@@ -0,0 +1,3 @@
++### Fixed
++
++- A legacy lifecycle ledger row that ended `terminal_error` before any effect started (no effect marker, no recorded session, no effect intent, durable effects, startup failure, or cleanup evidence, and no retained `effect_started`/`awaiting_ready` history) no longer fences SDK `session.close`, `session.resume`, `session.delete`, and `session.reconcile_uncertain` for unrelated sessions. Such rows, for example `session.create` requests refused by a `models.yml` profile-registry outage, made every targeted lifecycle request fail with `legacy_lifecycle_ambiguous` on that agent directory while creates kept succeeding, so sessions could never be closed. Live, uncertain, same-session, and effect-bearing legacy rows stay fenced.
+diff --git a/packages/coding-agent/src/sdk/broker/lifecycle-ledger.ts b/packages/coding-agent/src/sdk/broker/lifecycle-ledger.ts
+index 90758f9995..cd05a0057d 100644
+--- a/packages/coding-agent/src/sdk/broker/lifecycle-ledger.ts
++++ b/packages/coding-agent/src/sdk/broker/lifecycle-ledger.ts
+@@ -237,6 +237,13 @@ function retirementCreateIdentity(response: unknown): string | undefined {
+ 	return typeof createIdentity === "string" && createIdentity.length > 0 ? createIdentity : undefined;
+ }
+ 
++/** Any cleanup payload, canonical or not, is evidence that an effect may have started. */
++function hasCleanupEvidence(response: unknown): boolean {
++	if (!response || typeof response !== "object") return false;
++	const error = (response as { error?: unknown }).error;
++	return !!error && typeof error === "object" && (error as { cleanup?: unknown }).cleanup !== undefined;
++}
++
+ export function hasValidTerminalDigests(entry: LifecycleLedgerEntry): boolean {
+ 	const response = entry.response as { ok?: unknown; error?: { code?: unknown; cleanup?: unknown } } | undefined;
+ 	const cleanupPendingResponse =
+@@ -833,9 +840,12 @@ export class LifecycleLedger {
+ 	 *
+ 	 * A session-targeted request passes `sessionTarget` to ignore terminal legacy
+ 	 * rows that record only other sessions, unless the row is the caller's key
+-	 * reused across targets (`keyReuseIdentities`). Terminal rows recording the
+-	 * target or no session, uncertain rows, and live rows keep the fence because
+-	 * they cannot prove the requested target is unrelated.
++	 * reused across targets (`keyReuseIdentities`). It also ignores a
++	 * `terminal_error` row that provably failed before any effect started (see
++	 * #isPreEffectFailure): an operation that changed nothing cannot be related to
++	 * any target. Terminal rows recording the target, terminal rows with no
++	 * session and any effect evidence, uncertain rows, and live rows keep the
++	 * fence because they cannot prove the requested target is unrelated.
+ 	 */
+ 	hasLegacyIdentity(
+ 		excludedIdentities?: ReadonlySet<string>,
+@@ -847,6 +857,7 @@ export class LifecycleLedger {
+ 		const target = options.sessionTarget;
+ 		const unrelatedTerminal = (entry: LifecycleLedgerEntry): boolean => {
+ 			if (!target || !terminal(entry.state) || target.keyReuseIdentities.has(entry.identity)) return false;
++			if (this.#isPreEffectFailure(entry)) return true;
+ 			const sessionIds = recordedSessionIds(entry);
+ 			return sessionIds.length > 0 && !sessionIds.includes(target.sessionId);
+ 		};
+@@ -859,6 +870,34 @@ export class LifecycleLedger {
+ 				!excludedIdentities?.has(entry.identity),
+ 		);
+ 	}
++	/**
++	 * True only for a `terminal_error` row that records no evidence of any started
++	 * effect. Every `effect_started` transition records an effect marker, a session
++	 * id, an effect intent, durable effects, or a cleanup fence, and transitions
++	 * merge earlier fields forward, so a terminal row carrying none of them was
++	 * refused before its effect boundary (for example a session.create whose model
++	 * profile could not be resolved). Retained history is checked as well, so an
++	 * uncompacted row that ever reached `effect_started` or `awaiting_ready` never
++	 * qualifies even if its terminal row lost that evidence.
++	 */
++	#isPreEffectFailure(entry: LifecycleLedgerEntry): boolean {
++		return (
++			entry.state === "terminal_error" &&
++			entry.effectMarker === undefined &&
++			recordedSessionIds(entry).length === 0 &&
++			entry.effectIntent === undefined &&
++			entry.durableEffects === undefined &&
++			entry.startupFailure === undefined &&
++			entry.unresolvedCleanupResponse === undefined &&
++			entry.uncertainCleanupSessionId === undefined &&
++			(entry.uncertainCleanupSessionIds?.length ?? 0) === 0 &&
++			!hasCleanupEvidence(entry.response) &&
++			!this.#entries.some(
++				row =>
++					row.identity === entry.identity && (row.state === "effect_started" || row.state === "awaiting_ready"),
++			)
++		);
++	}
+ 	/** Sessions recorded by terminal legacy rows, for deriving key-reuse identities. */
+ 	terminalLegacySessionIds(): Set<string> {
+ 		const sessionIds = new Set<string>();
+diff --git a/packages/coding-agent/test/sdk-broker.test.ts b/packages/coding-agent/test/sdk-broker.test.ts
+index 2995b325c1..b607ce8106 100644
+--- a/packages/coding-agent/test/sdk-broker.test.ts
++++ b/packages/coding-agent/test/sdk-broker.test.ts
+@@ -3305,6 +3305,259 @@ describe("SDK broker identity and discovery", () => {
+ 				},
+ 			);
+ 		});
++		describe("legacy session.create rows that failed before any effect", () => {
++			// Shape of the rows a models.yml profile-registry outage left behind: an
++			// unkeyed session.create was accepted and then refused before its effect
++			// boundary, so it records no effect marker and no session.
++			const preEffectFailure = { ok: false, error: { code: "model_profile_registry_error", message: "no profile" } };
++			const seedPreEffectCreateFailures = async (ledger: LifecycleLedger): Promise<void> => {
++				for (const identity of ["legacy-create-codex-medium", "legacy-create-codex-pro"]) {
++					await ledger.begin(identity, `${identity}-request`);
++					await ledger.transition(identity, "terminal_error", { response: preEffectFailure });
++					const entry = ledger.get(identity);
++					expect(entry?.state).toBe("terminal_error");
++					expect(entry?.operationKey).toBeUndefined();
++					expect(entry?.effectMarker).toBeUndefined();
++					expect(entry?.intendedSessionId).toBeUndefined();
++					expect(entry?.resultSessionId).toBeUndefined();
++				}
++			};
++			const registerLiveHost = async (
++				broker: Broker,
++				root: string,
++				sessionId: string,
++				frames: Array<Record<string, unknown>>,
++			): Promise<{ stop: () => void }> => {
++				const stateRoot = path.join(root, ".gjc", "state");
++				const endpointPath = path.join(stateRoot, "sdk", `${sessionId}.json`);
++				const server = Bun.serve({
++					hostname: "127.0.0.1",
++					port: 0,
++					fetch(request, httpServer) {
++						if (httpServer.upgrade(request)) return;
++						return new Response("WebSocket required", { status: 426 });
++					},
++					websocket: {
++						open(ws) {
++							ws.send(JSON.stringify({ type: "hello" }));
++						},
++						message(ws, message) {
++							const frame = JSON.parse(String(message)) as Record<string, unknown>;
++							if (typeof frame.id !== "string") return;
++							frames.push(frame);
++							// A typed host refusal proves the close was admitted and dispatched to
++							// the live host without letting the fixture process exit.
++							ws.send(
++								JSON.stringify({
++									id: frame.id,
++									ok: false,
++									error: { code: "flush_failed", message: "session flush failed" },
++								}),
++							);
++						},
++					},
++				});
++				await fs.mkdir(path.dirname(endpointPath), { recursive: true });
++				await fs.writeFile(
++					endpointPath,
++					JSON.stringify({
++						sessionId,
++						pid: process.pid,
++						url: `ws://127.0.0.1:${server.port}`,
++						token: "live-token",
++					}),
++				);
++				const locator = { cwd: root, worktreeRoot: null, stateRoot };
++				await broker.index.append({
++					type: "host_registered",
++					sessionId,
++					locator,
++					endpointGeneration: 1,
++					pid: process.pid,
++					endpointMtimeMs: (await fs.stat(endpointPath)).mtimeMs,
++					lifecycleRequestId: `${sessionId}-capability`,
++				});
++				await broker.index.append({
++					type: "host_heartbeat",
++					sessionId,
++					locator,
++					endpointGeneration: 1,
++					pid: process.pid,
++				});
++				return { stop: () => server.stop(true) };
++			};
++
++			it("admits close of an unrelated live session", async () => {
++				await withLegacyLedger(seedPreEffectCreateFailures, async (broker, root) => {
++					const frames: Array<Record<string, unknown>> = [];
++					const host = await registerLiveHost(broker, root, "live-unrelated", frames);
++					try {
++						const ledgerBefore = broker.ledger.get("legacy-create-codex-medium");
++						await expect(
++							broker.handleRequest("session.close", { sessionId: "live-unrelated" }, "fresh-live-close"),
++						).resolves.toEqual({
++							ok: false,
++							error: { code: "flush_failed", message: "session flush failed" },
++						});
++						expect(frames.length).toBeGreaterThan(0);
++						// Admission recorded a keyed close; the legacy rows are left untouched.
++						expect(broker.ledger.findAnyByOperationKey("session.close\u0000fresh-live-close")).toBeDefined();
++						expect(broker.ledger.get("legacy-create-codex-medium")).toEqual(ledgerBefore);
++						// The idle-fenced close operators use for resource return is admitted too.
++						const dispatchedBefore = frames.length;
++						await expect(
++							broker.handleRequest(
++								"session.close",
++								{ sessionId: "live-unrelated", ifIdle: true },
++								"fresh-live-close-if-idle",
++							),
++						).resolves.not.toEqual(ambiguousTarget);
++						expect(frames.length).toBeGreaterThan(dispatchedBefore);
++					} finally {
++						host.stop();
++					}
++				});
++			});
++			it("admits close, resume, delete, and reconcile_uncertain for any other target", async () => {
++				await withLegacyLedger(seedPreEffectCreateFailures, async (broker, root) => {
++					for (const operation of nonCreateOperations)
++						await expect(
++							broker.handleRequest(operation, requestFor(operation, "session-b", root), `fresh-${operation}-b`),
++						).resolves.not.toEqual(ambiguousTarget);
++					await expect(
++						broker.handleRequest(
++							"session.reconcile_uncertain",
++							{ sessionId: "session-b", remoteCreateKey: "remote-create-b" },
++							"fresh-reconcile-b",
++						),
++					).resolves.toEqual({ ok: false, error: { code: "not_found", message: "session is not indexed" } });
++				});
++			});
++			it("admits a reused key whose only legacy row failed before any effect", async () => {
++				// Intentional: a key whose earlier legacy request failed before any effect
++				// cannot double an effect when reused, so it no longer fences a new target.
++				const reusedKey = "reused-pre-effect-delete-key";
++				const priorTarget = { sessionId: "session-a" };
++				await withLegacyLedger(
++					async (ledger, agentDir) => {
++						const identity = await deriveLegacyTargetIdentity(
++							agentDir,
++							"session.delete",
++							reusedKey,
++							createHash("sha256")
++								.update(JSON.stringify(lifecycleTargetForTest("session.delete", priorTarget)))
++								.digest("hex"),
++						);
++						await ledger.begin(identity, "legacy-pre-effect-delete-request");
++						await ledger.transition(identity, "terminal_error", { response: preEffectFailure });
++					},
++					async (broker, root) => {
++						await expect(
++							broker.handleRequest("session.delete", requestFor("session.delete", "session-b", root), reusedKey),
++						).resolves.not.toEqual(ambiguousTarget);
++					},
++				);
++			});
++			it("keeps a terminal_error row with an effect marker fenced", async () => {
++				await withLegacyLedger(
++					async ledger => {
++						await ledger.begin("legacy-marked", "legacy-marked-request");
++						await ledger.transition("legacy-marked", "terminal_error", {
++							effectMarker: "legacy-marker",
++							response: preEffectFailure,
++						});
++					},
++					async (broker, root) => {
++						expect(broker.ledger.get("legacy-marked")?.state).toBe("terminal_error");
++						for (const operation of nonCreateOperations)
++							await expect(
++								broker.handleRequest(operation, requestFor(operation, "session-b", root), `fresh-${operation}`),
++							).resolves.toEqual(ambiguousTarget);
++					},
++				);
++			});
++			it("keeps a terminal_error row whose retained history reached effect_started fenced", async () => {
++				await withLegacyLedger(
++					async ledger => {
++						await ledger.begin("legacy-started", "legacy-started-request");
++						await ledger.transition("legacy-started", "effect_started");
++						await ledger.transition("legacy-started", "terminal_error", { response: preEffectFailure });
++						expect(ledger.get("legacy-started")?.effectMarker).toBeUndefined();
++					},
++					async broker => {
++						expect(broker.ledger.get("legacy-started")?.state).toBe("terminal_error");
++						await expect(
++							broker.handleRequest("session.close", { sessionId: "session-b" }, "fresh-close-started"),
++						).resolves.toEqual(ambiguousTarget);
++					},
++				);
++			});
++			it("keeps a terminal_error row with effect or cleanup evidence fenced", async () => {
++				const evidence: Array<Record<string, unknown>> = [
++					{ effectIntent: { sessionId: "", stateRoot: "/legacy/state" } },
++					{ durableEffects: { transcript: { identityDigest: "a", contentDigest: "b" } } },
++					{
++						response: {
++							ok: false,
++							error: { code: "fixture_error", message: "legacy cleanup", cleanup: { worktree: true } },
++						},
++					},
++				];
++				for (const fields of evidence)
++					await withLegacyLedger(
++						async ledger => {
++							await ledger.begin("legacy-evidence", "legacy-evidence-request");
++							await ledger.transition("legacy-evidence", "terminal_error", {
++								response: preEffectFailure,
++								...fields,
++							});
++						},
++						async broker => {
++							expect(broker.ledger.get("legacy-evidence")?.state).toBe("terminal_error");
++							await expect(
++								broker.handleRequest("session.close", { sessionId: "session-b" }, "fresh-close-evidence"),
++							).resolves.toEqual(ambiguousTarget);
++						},
++					);
++			});
++			it("keeps a terminal_error row recording the requested session fenced", async () => {
++				for (const field of ["intendedSessionId", "resultSessionId"] as const)
++					await withLegacyLedger(
++						async ledger => {
++							await ledger.begin("legacy-same", "legacy-same-request");
++							await ledger.transition("legacy-same", "terminal_error", {
++								[field]: "session-b",
++								response: preEffectFailure,
++							});
++						},
++						async (broker, root) => {
++							expect(broker.ledger.get("legacy-same")?.state).toBe("terminal_error");
++							for (const operation of nonCreateOperations)
++								await expect(
++									broker.handleRequest(
++										operation,
++										requestFor(operation, "session-b", root),
++										`fresh-${operation}`,
++									),
++								).resolves.toEqual(ambiguousTarget);
++						},
++					);
++			});
++			it("keeps unsettled legacy rows without a session or marker fenced", async () => {
++				for (const state of ["accepted", "effect_started", "awaiting_ready", "terminal_uncertain"] as const)
++					await withLegacyLedger(
++						async ledger => {
++							await ledger.begin("legacy-unsettled", "legacy-unsettled-request");
++							if (state !== "accepted") await ledger.transition("legacy-unsettled", state);
++						},
++						async broker => {
++							await expect(
++								broker.handleRequest("session.close", { sessionId: "session-b" }, `fresh-close-${state}`),
++							).resolves.toEqual(ambiguousTarget);
++						},
++					);
++			});
++		});
+ 	});
+ 	it("replays exact-target terminal legacy creates and expires opaque cross-target key history", async () => {
+ 		const normalizedCreateInput = (input: Record<string, unknown>): Record<string, unknown> => {
+@@ -3399,6 +3652,9 @@ describe("SDK broker identity and discovery", () => {
+ 		}
+ 	});
+ 	it("keeps terminal target-inclusive legacy delete keys fenced across target reuse", async () => {
++		// A bare terminal_error row is not here: with no session, marker, or other
++		// effect evidence it proves a pre-effect failure, so reusing its key cannot
++		// repeat an effect (see "legacy session.create rows that failed before any effect").
+ 		for (const state of ["terminal_ok", "terminal_error"] as const) {
+ 			const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-broker-legacy-delete-key-"));
+ 			const agentDir = path.join(root, "agent");
+@@ -3416,6 +3672,7 @@ describe("SDK broker identity and discovery", () => {
+ 			const legacyLedger = await new LifecycleLedger(agentDir).open();
+ 			await legacyLedger.begin(legacyIdentity, `legacy-${state}-delete-request`);
+ 			await legacyLedger.transition(legacyIdentity, state, {
++				...(state === "terminal_error" ? { effectMarker: "legacy-delete-marker" } : {}),
+ 				response:
+ 					state === "terminal_ok"
+ 						? { ok: true, result: { sessionId: priorTarget.sessionId } }
+diff --git a/packages/coding-agent/test/sdk-legacy-admission-diagnostic.test.ts b/packages/coding-agent/test/sdk-legacy-admission-diagnostic.test.ts
+index 3d5341c72e..ad114803a9 100644
+--- a/packages/coding-agent/test/sdk-legacy-admission-diagnostic.test.ts
++++ b/packages/coding-agent/test/sdk-legacy-admission-diagnostic.test.ts
+@@ -177,11 +177,21 @@ test("generated broker codes keep legacy ambiguity uncertain and preserve unrela
+ });
+ 
+ test("final legacy rows with matching or missing target evidence remain fenced", async () => {
+-	for (const matching of [true, false]) {
++	// Missing target evidence fences unless the row also proves it failed before any effect.
++	const cases: Array<{ state: "terminal_ok" | "terminal_error"; matching: boolean; effectMarker?: string }> = [
++		{ state: "terminal_error", matching: true },
++		{ state: "terminal_ok", matching: false },
++		{ state: "terminal_error", matching: false, effectMarker: "legacy-marker" },
++	];
++	for (const { state, matching, effectMarker } of cases) {
+ 		const { broker, target } = await fixture();
+ 		await broker.ledger.begin("final-opaque", "old-hash", matching ? { intendedSessionId: target.sessionId } : {});
+-		await broker.ledger.transition("final-opaque", "terminal_error", {
+-			response: { ok: false, error: { code: "fixture_error", message: "final" } },
++		await broker.ledger.transition("final-opaque", state, {
++			...(effectMarker ? { effectMarker } : {}),
++			response:
++				state === "terminal_ok"
++					? { ok: true, result: {} }
++					: { ok: false, error: { code: "fixture_error", message: "final" } },
+ 		});
+ 		expect(await broker.handleRequest("session.delete", target, "fresh")).toMatchObject({
+ 			ok: false,
+@@ -191,6 +201,52 @@ test("final legacy rows with matching or missing target evidence remain fenced",
+ 	}
+ }, 20_000);
+ 
++test("a legacy terminal_error row with no session or effect evidence does not fence an actual delete", async () => {
++	const { broker, target } = await fixture();
++	await broker.ledger.begin("pre-effect-create", "old-hash");
++	await broker.ledger.transition("pre-effect-create", "terminal_error", {
++		response: { ok: false, error: { code: "model_profile_registry_error", message: "no profile" } },
++	});
++	expect(await broker.handleRequest("session.delete", target, "fresh")).toMatchObject({
++		ok: true,
++		result: { sessionId: target.sessionId },
++	});
++	expect(await Bun.file(target.sessionPath).exists()).toBe(false);
++}, 20_000);
++
++test("sdk session close failures name the legacy fence in JSON and text output", async () => {
++	const { broker, target, agentDir, service } = await fixture();
++	await broker.ledger.begin("opaque-live", "opaque-hash");
++	for (const ifIdle of [true, false]) {
++		const output: unknown[] = [];
++		const failure = await runSdkSessionCli(
++			{
++				action: "close",
++				sessionId: target.sessionId,
++				ifIdle,
++				jsonInput: JSON.stringify({ endpointGeneration: 1, endpointIncarnation: "a".repeat(64) }),
++				idempotencyKey: `fresh-close-${ifIdle}`,
++				agentDir,
++				json: true,
++			},
++			value => output.push(value),
++			() => {},
++			{ lifecycleService: service },
++		).catch((error: unknown) => error);
++		expect(failure).toBeInstanceOf(PublicCommandFailure);
++		expect(output).toEqual([]);
++		const command = ["sdk", "session", "close", target.sessionId];
++		const json = await renderPublicCommandFailure(failure, { command, json: true });
++		expect(json.exitCode).toBe(1);
++		expect(json.envelope).toMatchObject({
++			error: { code: "operation_failed" },
++			diagnostics: [{ code: "lifecycle_legacy_history_ambiguous" }],
++		});
++		const text = await renderPublicCommandFailure(failure, { command, json: false });
++		expect(text.stderr).toContain('"code":"lifecycle_legacy_history_ambiguous"');
++	}
++}, 20_000);
++
+ test("exact legacy identity is not authority to repeat an uncertain effect or change its input", async () => {
+ 	const { broker, target, agentDir } = await fixture();
+ 	const key = "original-delete-key";
+-- 
+2.50.1 (Apple Git-155)
+
