@@ -3,7 +3,7 @@
 // producer started with the switch on stops once the switch reads off. Every node transport is
 // wrapped in a call log, so each node call the ui process makes is counted. With FLEET_BASE_ROOT
 // pointing at a pristine main extract, main's ui runs on a byte copy of the same DB beside it.
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +13,9 @@ import { getDashboardState, startDashboardServer, HEALTH_OBSERVE_MS } from "../s
 import type { NodeConfig } from "../src/contracts";
 import { manualHealthTimer } from "./fixtures/manual-health-timer";
 import { approval, bad, cleanup, clocked, fleetFixture, makeStable, runCli, track } from "./fixtures/node-health";
+import { refuseHostGjc } from "./host-gjc-guard";
+// startDashboardServer probes the host GJC runtime: refuse every `gjc` spawn for this file.
+afterAll(refuseHostGjc());
 
 setDefaultTimeout(180_000);
 afterEach(cleanup, 60_000);
@@ -144,7 +147,8 @@ test("F2: a producer started with the switch on stops probing and recording once
 
 /** A real `ui --no-probe` of the tree at `root`: its /api/state once, then stopped. */
 async function uiState(root: string, db: string) {
-	const child = Bun.spawn([process.execPath, join(root, "src/cli.ts"), "--db", db, "ui", "--port", "0", "--no-probe"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" } });
+	const preload = fileURLToPath(new URL("./fixtures/health-ui-preload.ts", import.meta.url));
+	const child = Bun.spawn([process.execPath, "--preload", preload, join(root, "src/cli.ts"), "--db", db, "ui", "--port", "0", "--no-probe"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" } });
 	try {
 		const reader = child.stdout.getReader();
 		const first = new TextDecoder().decode((await reader.read()).value);

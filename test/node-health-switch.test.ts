@@ -1,7 +1,7 @@
 // Review caba7bbd fixes: H1 (switch off never perturbs scheduling, also with a slow Broker), M1 (the
 // moment of switching on), L1 (health errors never abort a decision), L2 (evidence stamped on
 // receipt), the operator `run` path and the read-only health view. Real child probes and SQLite.
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
@@ -18,6 +18,9 @@ import { DEFAULT_ADMISSION_POLICY, type ResourceSample } from "../src/admission"
 import { headroom } from "./admission-fixture";
 import { manualHealthTimer } from "./fixtures/manual-health-timer";
 import { access, approval, bad, cleanup, cliPath, clocked, fleetFixture, forbiddenAccess, good, makeStable, runCli, selectionAudit, track } from "./fixtures/node-health";
+import { refuseHostGjc } from "./host-gjc-guard";
+// startDashboardServer probes the host GJC runtime: refuse every `gjc` spawn for this file.
+afterAll(refuseHostGjc());
 
 afterEach(cleanup);
 

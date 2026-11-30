@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -17,6 +17,9 @@ import { headroom } from "./admission-fixture";
 import { repositoryFixture } from "./fixtures/coordinator";
 import { access, forbiddenAccess, runCli } from "./fixtures/node-health";
 import { manualHealthTimer } from "./fixtures/manual-health-timer";
+import { refuseHostGjc } from "./host-gjc-guard";
+// startDashboardServer probes the host GJC runtime: refuse every `gjc` spawn for this file.
+afterAll(refuseHostGjc());
 
 // The node-health operator switch on main cb1b744 (stored in the fleet DB, default off) and the
 // main-only features it meets (queue reconsider, operator run, resource-return node blocks, archive,
