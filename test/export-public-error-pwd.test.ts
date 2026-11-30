@@ -98,3 +98,12 @@ test("publicExportFailure keeps the length cap and truncation notice when maskin
 	expect(text).toContain("chars truncated]");
 	expect(text.length).toBeLessThanOrEqual(1024 + 32);
 });
+
+test("publicExportFailure masks two consecutive quoted pwd values with no delimiter between them", () => {
+	const text = failure('cfg pwd="first"pwd="second part-leak" end');
+	expect(text).not.toContain("leak");
+	expect(text).not.toContain("second");
+	expect(text).toContain(" end");
+	const single = failure("cfg pwd='a'pwd='b c-leak' end");
+	expect(single).not.toContain("leak");
+});

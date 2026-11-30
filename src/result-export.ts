@@ -264,7 +264,12 @@ function pwdValueEnd(text: string, from: number, topLevel = false): number {
 			else if (text[i] === c) {
 				let end = i + 1;
 				if (topLevel) {
-					while (end < text.length && !/[\s,;&}\]]/.test(text[end]!)) end++;
+					// Stop at the next pwd marker (as the bracket branch does) so redactPwd resumes and masks it.
+					while (end < text.length && !/[\s,;&}\]]/.test(text[end]!)) {
+						PWD_MARKER_HERE.lastIndex = end;
+						if (PWD_MARKER_HERE.test(text)) break;
+						end++;
+					}
 				}
 				return end;
 			}
