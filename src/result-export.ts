@@ -255,7 +255,9 @@ const USAGE = "usage_export_TASK_ID_DEST_[--include_GLOB]..._[--require_GLOB]...
 const PWD_START = /(?<![A-Za-z0-9_])(?:"pwd"[ \t\r\n]*:|pwd[ \t]*=)[ \t\r\n]*/gi;
 const PWD_MARKER_HERE = new RegExp(PWD_START.source, "iy");
 /** End index of the value at `from`: a whole string, a whole balanced []/{} (string-aware), or a bare token. Unterminated values run to the end. `topLevel` (only redactPwd's own call) also consumes an unquoted tail after a closing quote, e.g. pwd="prefix"secret; recursive calls keep the closing quote as the end so depth accounting inside []/{} is unchanged. */
-function pwdValueEnd(text: string, from: number, topLevel = false, stopQuote = ""): number {
+function pwdValueEnd(fullText: string, from: number, topLevel = false, limit = fullText.length): number {
+	// `limit` is the end of an enclosing quoted secret value (its closing quote): never scan past it, in any branch.
+	const text = limit < fullText.length ? fullText.slice(0, limit) : fullText;
 	const c = text[from];
 	if (c === undefined) return from;
 	if (c === '"' || c === "'") {
@@ -299,15 +301,13 @@ function pwdValueEnd(text: string, from: number, topLevel = false, stopQuote = "
 	let i = from;
 	// Stop at the next pwd marker (also right at `from`, for an empty value) so redactPwd resumes and masks it.
 	while (i < text.length && !/[\s,;&}\]]/.test(text[i]!)) {
-		// Keep the closing quote of an enclosing password=\"...\" value so boundedText still sees where it ended.
-		if (stopQuote && text[i] === stopQuote) break;
 		PWD_MARKER_HERE.lastIndex = i;
 		if (PWD_MARKER_HERE.test(text)) break;
 		i++;
 	}
 	return i;
 }
-/** Quoted values of the other secret assignments boundedText redacts (src/execution.ts SECRET_ASSIGNMENT): [open, close) ranges and their quote char. */
+/** Quoted values of the other secret assignments boundedText redacts (src/execution.ts SECRET_ASSIGNMENT): [from, to) ranges, `to` being the closing quote. */
 const OTHER_SECRET_QUOTED = /\b(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*(["'])/gi;
 function enclosingQuoteRanges(text: string): { from: number; to: number; quote: string }[] {
 	const ranges: { from: number; to: number; quote: string }[] = [];
@@ -335,8 +335,8 @@ function redactPwd(text: string): string {
 	PWD_START.lastIndex = 0;
 	for (let m = PWD_START.exec(text); m; m = PWD_START.exec(text)) {
 		const valueAt = m.index + m[0].length;
-		const stopQuote = enclosing.find((r) => m!.index >= r.from && m!.index < r.to)?.quote ?? "";
-		const end = pwdValueEnd(text, valueAt, true, stopQuote);
+		const limit = enclosing.find((r) => m!.index >= r.from && m!.index < r.to)?.to ?? text.length;
+		const end = pwdValueEnd(text, valueAt, true, limit);
 		const json = m[0].startsWith('"');
 		out += text.slice(last, m.index) + m[0] + (json ? '"[redacted]"' : "[redacted]");
 		last = end;

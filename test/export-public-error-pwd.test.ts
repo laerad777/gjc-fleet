@@ -124,3 +124,15 @@ test("publicExportFailure keeps the closing quote of an enclosing password= valu
 	expect(single).not.toContain("leak");
 	expect(single).toContain("after-text end");
 });
+
+test("publicExportFailure keeps text after an empty pwd= inside an enclosing quoted secret value", () => {
+	const text = failure('cfg password="alpha-leak pwd=" after-text end');
+	expect(text).not.toContain("leak");
+	expect(text).toContain("after-text end");
+	const single = failure("cfg passwd='one-leak pwd=' after-text end");
+	expect(single).not.toContain("leak");
+	expect(single).toContain("after-text end");
+	const bracket = failure('cfg password="x-leak pwd=[a, b" after-text end');
+	expect(bracket).not.toContain("leak");
+	expect(bracket).toContain("after-text end");
+});
