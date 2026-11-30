@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,7 +88,9 @@ afterAll(async () => {
 });
 async function world(shape: Shape, defer: boolean) {
 	const repo = (sharedRepo ??= await repositoryFixture("fleet-stack-"));
-	const dir = await mkdtemp(join(tmpdir(), "fleet-stack-state-"));
+	// Normalize like repositoryFixture: realpath for a symlinked TMPDIR, and a
+	// short basename on win32 so worktree paths stay within Git's bounds.
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fs" : "fleet-stack-state-")));
 	cleanups.push(() => rm(dir, { recursive: true, force: true }));
 	const coordinatorState = join(dir, "coordinator.json");
 	const sdkState = join(dir, "sdk.json");
@@ -537,7 +539,7 @@ describe("hand-resolved hunks keep both guards (STACK.md C1, C4)", () => {
 		test(`${mode}: Clawhip collect of an A-settled task is refused as receipt-less up front, also while the deferred slot is held`, async () => {
 			const THREAD = "1569213398762131521";
 			const repo = (sharedRepo ??= await repositoryFixture("fleet-stack-"));
-			const dir = await mkdtemp(join(tmpdir(), "fleet-stack-claw-"));
+			const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fc" : "fleet-stack-claw-")));
 			cleanups.push(() => rm(dir, { recursive: true, force: true }));
 			const fleetDb = join(dir, "fleet.sqlite");
 			const store = new FleetStore(fleetDb, 2, { deferTerminalRelease: defer }); cleanups.push(() => store.close());
