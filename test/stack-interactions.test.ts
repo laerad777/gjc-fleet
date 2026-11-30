@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { afterAll, beforeAll, afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderDashboardFixture } from "./dashboard-vm";
@@ -74,13 +75,27 @@ const lateOk = (base: Shape): Shape => {
 const KINDS = [["failed_without_receipt", failedMissing], ["ended_without_receipt", olderCompleted]] as const;
 const MODES = [["cli", false], ["deferred", true]] as const;
 
+// One Git fixture for the whole file: every world gets its own state directory
+// (coordinator/sdk state, database, workspaces), so the repository is read-only
+// across tests. Hosted Windows pays ~1s per repositoryFixture in git child spawns.
+let sharedRepo: { dir: string; repo: string; baseCommit: string } | undefined;
+// Build the fixture outside any test's 5s budget (hook time is not attributed to tests).
+beforeAll(async () => {
+	sharedRepo ??= await repositoryFixture("fleet-stack-");
+});
+afterAll(async () => {
+	if (sharedRepo) await rm(sharedRepo.dir, { recursive: true, force: true });
+});
 async function world(shape: Shape, defer: boolean) {
-	const repo = await repositoryFixture("fleet-stack-");
-	cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
-	const coordinatorState = join(repo.dir, "coordinator.json");
-	const sdkState = join(repo.dir, "sdk.json");
-	const sdkLog = join(repo.dir, "sdk.log");
-	const dbPath = join(repo.dir, "fleet.sqlite");
+	const repo = (sharedRepo ??= await repositoryFixture("fleet-stack-"));
+	// Normalize like repositoryFixture: realpath for a symlinked TMPDIR, and a
+	// short basename on win32 so worktree paths stay within Git's bounds.
+	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fs" : "fleet-stack-state-")));
+	cleanups.push(() => rm(dir, { recursive: true, force: true }));
+	const coordinatorState = join(dir, "coordinator.json");
+	const sdkState = join(dir, "sdk.json");
+	const sdkLog = join(dir, "sdk.log");
+	const dbPath = join(dir, "fleet.sqlite");
 	await writeFile(coordinatorState, JSON.stringify({ calls: [], readTurn: shape.turn }));
 	await writeFile(sdkLog, "");
 	const initial: StackSdkState = {
@@ -90,7 +105,7 @@ async function world(shape: Shape, defer: boolean) {
 	await writeFile(sdkState, JSON.stringify(initial));
 	const node: NodeConfig = {
 		id: "alpha", os: process.platform, arch: process.arch, roots: { repo: repo.repo },
-		workspaceRoot: repo.workspaceRoot, enabled: true, draining: false, reachable: true,
+		workspaceRoot: join(dir, "workspaces"), enabled: true, draining: false, reachable: true,
 		sdkReady: true, modelReady: true, models: [], operations: [],
 		transport: { command: process.execPath, args: [coordinatorPath, coordinatorState] },
 		sdkTransport: { command: process.execPath, args: [sdkPath, sdkState, sdkLog, coordinatorState] },
@@ -523,14 +538,15 @@ describe("hand-resolved hunks keep both guards (STACK.md C1, C4)", () => {
 	for (const [mode, defer] of MODES)
 		test(`${mode}: Clawhip collect of an A-settled task is refused as receipt-less up front, also while the deferred slot is held`, async () => {
 			const THREAD = "1569213398762131521";
-			const repo = await repositoryFixture("fleet-stack-claw-");
-			cleanups.push(() => rm(repo.dir, { recursive: true, force: true }));
-			const fleetDb = join(repo.dir, "fleet.sqlite");
+			const repo = (sharedRepo ??= await repositoryFixture("fleet-stack-"));
+			const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? "fc" : "fleet-stack-claw-")));
+			cleanups.push(() => rm(dir, { recursive: true, force: true }));
+			const fleetDb = join(dir, "fleet.sqlite");
 			const store = new FleetStore(fleetDb, 2, { deferTerminalRelease: defer }); cleanups.push(() => store.close());
-			store.putNode({ id: "node", os: process.platform, arch: process.arch, roots: { repo: repo.repo }, workspaceRoot: repo.workspaceRoot, enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: ["controlled"], transport: { command: "must-not-execute", args: [] }, operations: ["read", "write"] } as any);
+			store.putNode({ id: "node", os: process.platform, arch: process.arch, roots: { repo: repo.repo }, workspaceRoot: join(dir, "workspaces"), enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: ["controlled"], transport: { command: "must-not-execute", args: [] }, operations: ["read", "write"] } as any);
 			const fleet = new Fleet(store);
 			const task = fleet.submit({ schemaVersion: 1, key: "claw", caller: "t", repoId: "repo", baseCommit: repo.baseCommit, prompt: "p", required: {} });
-			const control = new ClawhipControl(join(repo.dir, "control.sqlite"), { thread: THREAD, fleetDb }, true); cleanups.push(() => control.close());
+			const control = new ClawhipControl(join(dir, "control.sqlite"), { thread: THREAD, fleetDb }, true); cleanups.push(() => control.close());
 			const start = { schema: 1, thread: THREAD, key: "start-1", action: "start", binding: controlBinding(task), testArgv: null } as any;
 			const executor = {
 				async start(id: string) {
