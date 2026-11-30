@@ -30,7 +30,12 @@ async function freshRepository(prefix: string) {
 	}
 	const dir = await realpath(await mkdtemp(join(tmpdir(), process.platform === "win32" ? prefix.slice(0, 2) : prefix)));
 	const repo = join(dir, "repo");
-	await cp(join(template.dir, "repo"), repo, { recursive: true });
+	try {
+		await cp(join(template.dir, "repo"), repo, { recursive: true });
+	} catch (error) {
+		await rm(dir, { recursive: true, force: true });
+		throw error;
+	}
 	async function git(...args: string[]) {
 		const result = await run(
 			["git", "-c", "core.hooksPath=" + join(dir, "disabled-hooks"), "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false", "-C", repo, ...args],
