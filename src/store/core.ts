@@ -4,7 +4,7 @@ import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdir
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Json, TaskProgress, TaskRecord, TaskState } from "../contracts";
-import { FleetError, canonicalJson, demand, digest, object, positiveCap, text } from "../core";
+import { FleetError, canonicalJson, demand, positiveCap, text } from "../core";
 import { FailureDiagnostic, failureDiagnostic, normalizeDiagnostic } from "../diagnostic";
 import { ExternalManifest, ResultStore, syncDirectory } from "../result-store";
 import { NODE_HEALTH_TABLE } from "../node-health";
