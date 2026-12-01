@@ -1,8 +1,10 @@
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
+import { types } from "node:util";
 import type { Json, NodeConfig, TaskState } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { digest, FleetError, selectNode } from "./core";
+import { DIAGNOSTIC_TEXT } from "./diagnostic";
 import { type Fleet, lateReceiptWatched } from "./fleet";
 import { preflightPlacement } from "./placement-preflight";
 import { inputOptions } from "./work-unit";
@@ -907,8 +909,17 @@ export class FleetDaemon {
 		return Date.parse(this.startedAt);
 	}
 }
+// Error codes are public in logs, status and recovery notes. A token can look exactly like a code.
+const publicErrorCodes = new Set([
+	"DAEMON_RUNNING", "DAEMON_LEASE_LOST", "NODE_BUSY", "SQLITE_BUSY", "SQLITE_LOCKED",
+	"ETIMEDOUT", "ECONNREFUSED", "EXECUTION_QUERY_FAILED",
+]);
+for (const code of DIAGNOSTIC_TEXT.keys()) {
+	if (code.startsWith("fleet:")) publicErrorCodes.add(code.slice(6).toUpperCase());
+	if (code.startsWith("transport:")) publicErrorCodes.add(code.slice(10));
+}
 function errorCode(error: unknown): string {
-	if (error instanceof FleetError) return error.code;
-	const code = (error as { code?: unknown })?.code;
-	return typeof code === "string" && /^[A-Za-z0-9_:.-]{1,64}$/.test(code) ? code : "error";
+	if (error === null || typeof error !== "object" || types.isProxy(error)) return "error";
+	const code = Object.getOwnPropertyDescriptor(error, "code")?.value;
+	return typeof code === "string" && publicErrorCodes.has(code) ? code : "error";
 }
