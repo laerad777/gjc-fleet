@@ -395,7 +395,7 @@ export abstract class StoreResults extends StoreTasks {
 					userVersion,
 					features,
 					/** True once the first externalised row moved the database to ladder v3. */
-					oneWayStepTaken: this.resultFenced(),
+					oneWayStepTaken: this.resultFenceCommitted || (userVersion === FEATURES_VERSION && features.includes(RESULT_STORE_FEATURE)),
 					inlineResults: counts.inline,
 					externalResults: counts.external,
 					...(enabled ? { enabledAt: enabled.enabledAt, enabledBy: enabled.enabledBy, reason: enabled.reason } : {}),

@@ -17,6 +17,7 @@ export abstract class StoreCore {
 	protected externalised = new WeakMap<object, ExternalManifest>();
 
 	protected readonly db: Database;
+	protected nodeRows?: { dataVersion: number; changes: number; rows: { data: string }[] };
 
 	protected readonly readOnly: boolean;
 
@@ -200,6 +201,7 @@ export abstract class StoreCore {
           CREATE TABLE IF NOT EXISTS receipts (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), data TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS audit (sequence INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS audit_global_kind ON audit(kind) WHERE task_id IS NULL;
+          CREATE INDEX IF NOT EXISTS audit_reserved_task_at ON audit(task_id, at) WHERE kind='reserved' AND task_id IS NOT NULL;
           CREATE TRIGGER IF NOT EXISTS archived_phase_fence BEFORE UPDATE OF data ON tasks
           WHEN json_extract(OLD.data,'$.phase')='archived' AND json_extract(NEW.data,'$.phase') IS NOT 'archived'
           BEGIN SELECT RAISE(ABORT,'Archived phase is immutable'); END;
@@ -397,6 +399,7 @@ export abstract class StoreCore {
 
 	close(): void {
 		this.closed = true;
+		this.nodeRows = undefined;
 		this.db.close();
 	}
 

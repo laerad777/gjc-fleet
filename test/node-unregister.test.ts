@@ -55,6 +55,16 @@ afterEach(() => {
 	for (const root of roots.splice(0))
 		rmSync(root, { recursive: true, force: true });
 });
+test("inventory reads return fresh nested values and observe local and external commits", () => {
+	const f = fixture();
+	f.store.nodes()[0]!.transport.args.push("caller-only");
+	expect(f.store.nodes()).toEqual([f.node]);
+	f.store.setNodeState(f.node.id, { enabled: false });
+	expect(f.store.nodes()[0]!.enabled).toBe(false);
+	f.sql.run("DELETE FROM nodes");
+	expect(f.store.nodes()).toEqual([]);
+});
+
 function input(key: string): TaskInput {
 	return {
 		schemaVersion: 1,

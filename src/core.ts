@@ -47,7 +47,7 @@ export function object(
 		"Expected a plain object",
 	);
 }
-function keys(value: Record<string, unknown>, allowed: string[]): void {
+function keys(value: Record<string, unknown>, allowed: readonly string[]): void {
 	demand(
 		Object.keys(value).every((key) => allowed.includes(key)),
 		"INVALID_INPUT",
@@ -374,6 +374,9 @@ export const NODE_OBSERVATION_TIMEOUT_FLOOR_MS = { posix: 30_000, win32: 180_000
 export function nodeObservationTimeoutMs(node: Pick<NodeConfig, "os" | "transport">): number {
 	return Math.max(nodeRpcTimeoutMs(node), node.os === "win32" ? NODE_OBSERVATION_TIMEOUT_FLOOR_MS.win32 : NODE_OBSERVATION_TIMEOUT_FLOOR_MS.posix);
 }
+const nodeTransportKeys = ["command", "args", "timeoutMs"] as const;
+const optionalTransportKeys = ["command", "args"] as const;
+
 export function validateNode(value: unknown): asserts value is NodeConfig {
 	canonicalJson(value);
 	object(value);
@@ -448,7 +451,7 @@ export function validateNode(value: unknown): asserts value is NodeConfig {
 	if (value.modelProfiles !== undefined) strings(value.modelProfiles);
 	strings(value.operations);
 	object(value.transport);
-	keys(value.transport, ["command", "args", "timeoutMs"]);
+	keys(value.transport, nodeTransportKeys);
 	text(value.transport.command);
 	demand(
 		Array.isArray(value.transport.args) &&
@@ -461,7 +464,7 @@ export function validateNode(value: unknown): asserts value is NodeConfig {
 		if (value[key] !== undefined) {
 			const transport = value[key];
 			object(transport);
-			keys(transport, ["command", "args"]);
+			keys(transport, optionalTransportKeys);
 			text(transport.command);
 			demand(
 				Array.isArray(transport.args) &&
@@ -625,7 +628,12 @@ export function selectNodeWithReason(
 	// Without an admission context (in-process callers and tests) only the hard filters apply.
 	const held = tasks.filter((task) => task.held);
 	const exclusions: Selection["exclusions"] = [];
-	const eligible: { node: NodeConfig; load: number; preference: number }[] = [];
+	type Rank = { id: string; load: number; preference: number };
+	let winner: Rank | undefined;
+	let next: Rank | undefined;
+	const precedes = (id: string, load: number, preference: number, rank: Rank) =>
+		preference < rank.preference || (preference === rank.preference &&
+			(load < rank.load || (load === rank.load && id < rank.id)));
 	for (const node of nodes) {
 		const reasons: string[] = [];
 		if (!node.enabled) reasons.push("disabled");
@@ -666,26 +674,21 @@ export function selectNodeWithReason(
 		if (reasons.length) exclusions.push({ nodeId: node.id, reasons });
 		else {
 			const index = input.preferences?.indexOf(node.id) ?? -1;
-			eligible.push({
-				node,
-				load,
-				preference: index === -1 ? Number.MAX_SAFE_INTEGER : index,
-			});
+			const preference = index === -1 ? Number.MAX_SAFE_INTEGER : index;
+			if (!winner || precedes(node.id, load, preference, winner)) {
+				next = winner;
+				winner = { id: node.id, load, preference };
+			} else if (!next || precedes(node.id, load, preference, next)) {
+				next = { id: node.id, load, preference };
+			}
 		}
 	}
-	eligible.sort(
-		(a, b) =>
-			a.preference - b.preference ||
-			a.load - b.load ||
-			(a.node.id < b.node.id ? -1 : a.node.id > b.node.id ? 1 : 0),
-	);
-	const [winner, next] = eligible;
 	if (!winner) return { exclusions };
 	const reason = !next ? "only_eligible_node"
 		: winner.preference < next.preference ? "higher_preference"
 			: winner.load < next.load ? "fewer_held_tasks"
 				: "node_id_tiebreak";
-	return { nodeId: winner.node.id, exclusions, reason };
+	return { nodeId: winner.id, exclusions, reason };
 }
 /**
  * THE classification of every node exclusion reason (selectNode, admission.ts resourceReasons, the

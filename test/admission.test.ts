@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { resourceReasons, type ResourceSample } from "../src/admission";
+import { DEFAULT_ADMISSION_POLICY, resourceReasons, type ResourceSample } from "../src/admission";
 
 const GiB = 1024 ** 3;
 const now = 50_000;
@@ -31,4 +31,16 @@ test("invalid resource samples do not admit work even when the remaining measure
 test("a disk entry with an empty mount path is not the workspace partition", () => {
 	const sample: ResourceSample = { ...valid, disks: [{ path: "", total: 100 * GiB, used: 10 * GiB }] };
 	expect(resourceReasons("/srv/workspaces", sample, 0, now)).toEqual(["workspace_disk_unknown"]);
+});
+
+test("admission allows exactly the memory floor after balloon and warming-task charges", () => {
+	const policy = { ...DEFAULT_ADMISSION_POLICY, balloonTrust: 0.25, taskMemReserveBytes: 50, minFreeMemBytes: 200 };
+	const sample = {
+		ok: true, at: 1000, cpuPct: 0,
+		memTotal: 1000, memUsed: 400, memReclaimed: 400,
+		disks: [{ path: "/", total: 1024 ** 4, used: 0 }],
+	};
+	// Of 600 free bytes, 300 are untrusted and two warming tasks reserve another 100.
+	expect(resourceReasons("/workspace", sample, 2, sample.at, policy)).toEqual([]);
+	expect(resourceReasons("/workspace", { ...sample, memUsed: 401 }, 2, sample.at, policy)).toEqual(["memory_low"]);
 });

@@ -91,10 +91,27 @@ test("remote config identity mismatch fails closed", async () => {
 	expect(report.nodes[0].checks.workspace.ok).toBe(false);
 });
 
+test("hard eligibility and model diagnostics keep their own reason order", async () => {
+	const input: TaskInput = { schemaVersion: 1, key: "order", caller: "test", repoId: "fixture", baseCommit: "a".repeat(40), prompt: "test", required: { model: "test", modelProfile: "test", operations: ["run"] } };
+	const node: NodeConfig = { id: "fixture", os: "linux", arch: "x64", roots: {}, workspaceRoot: "/unused", enabled: false, draining: true, reachable: true, sdkReady: true, modelReady: false, models: [], operations: [], transport: { command: "unused", args: [] } };
+	const report = await preflightPlacement(input, [node], [], { samples: new Map(), held: new Map(), now: 0 });
+	const { eligibility, model, coordinator, source } = report.nodes[0].checks;
+	expect(eligibility.code).toBe("disabled+draining+repo_unavailable+operation_unavailable:run");
+	expect(model.code).toBe("model_not_ready+model_unavailable+model_profile_unavailable");
+	expect(coordinator.code).toBe("hard_ineligible_probe_skipped");
+	expect(source.code).toBe("hard_ineligible_probe_skipped");
+});
+
 test("model mismatch skips live Coordinator and source probes", async () => {
 	const f = await fixture();
 	const n = await f.node("NODEG", { modelProfiles: [] });
-	const report = await preflightPlacement(f.input, [n.value], [], f.admission(["NODEG"]));
+	const disabled = await f.node("DISABLED", { enabled: false });
+	const report = await preflightPlacement(f.input, [n.value, disabled.value], [], f.admission(["NODEG", "DISABLED"]));
+	const skipped = ["source:hard_ineligible_probe_skipped", "workspace:hard_ineligible_probe_skipped", "coordinator:hard_ineligible_probe_skipped"];
+	expect(report.selection.exclusions).toEqual([
+		{ nodeId: "NODEG", reasons: [...skipped, "model:model_profile_unavailable"] },
+		{ nodeId: "DISABLED", reasons: ["eligibility:disabled", ...skipped] },
+	]);
 	expect(report.nodes[0].checks.model.code).toBe("model_profile_unavailable");
 	expect(report.nodes[0].checks.coordinator.code).toBe("hard_ineligible_probe_skipped");
 	expect(report.nodes[0].checks.source.code).toBe("hard_ineligible_probe_skipped");

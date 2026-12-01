@@ -470,9 +470,11 @@ test("admission charges only tasks a sample cannot contain and rejects non-finit
 	const held = [
 		{ reservedAt: now - 60_000, started: true },
 		{ reservedAt: now - 60_000, started: false },
+		{ reservedAt: now, started: true },
 		{ reservedAt: now + 500, started: true },
 	];
 	expect(unmeasuredTasks(held, now)).toBe(2);
+	expect(unmeasuredTasks(held, undefined)).toBe(4);
 	expect(unmeasuredTasks(undefined, now)).toBe(0);
 	const GiB = 1024 ** 3;
 	const base = { ok: true, at: now, cpuPct: 10, memTotal: 16 * GiB, memUsed: 8 * GiB, disks: [{ path: "/", total: 100 * GiB, used: 10 * GiB }] };

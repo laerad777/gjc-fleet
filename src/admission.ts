@@ -57,6 +57,7 @@ export function workspaceDisk(
 	const norm = (path: string) => (windows ? path.replace(/\//g, "\\").toLowerCase() : path);
 	const root = norm(workspaceRoot);
 	let best: (typeof disks)[number] | undefined;
+	let bestLength = -1;
 	for (const disk of disks) {
 		if (typeof disk.path !== "string" || disk.path.trim() === "") continue; // an empty mount path would prefix-match every root
 		const mount = norm(disk.path);
@@ -65,7 +66,10 @@ export function workspaceDisk(
 			root === mount ||
 			root.startsWith(mount.endsWith("/") || mount.endsWith("\\") ? mount : mount + (windows ? "\\" : "/")) ||
 			(windows && /^[a-z]:$/.test(mount) && root.startsWith(mount));
-		if (under && (!best || mount.length > norm(best.path).length)) best = disk;
+		if (under && mount.length > bestLength) {
+			best = disk;
+			bestLength = mount.length;
+		}
 	}
 	return best;
 }
@@ -122,7 +126,7 @@ export function resourceReasons(
 	const disk = workspaceDisk(workspaceRoot, sample.disks ?? []);
 	if (!disk || !nonNegFinite(disk.total) || !nonNegFinite(disk.used) || disk.used > disk.total) reasons.push("workspace_disk_unknown");
 	else if (disk.total - disk.used < policy.minFreeDiskBytes) reasons.push("disk_low");
-	return [...new Set(reasons)];
+	return reasons.length < 2 ? reasons : [...new Set(reasons)];
 }
 
 export interface AdmissionContext {
@@ -143,5 +147,8 @@ export interface HeldCharge {
  * the sample was taken. Started tasks reserved before the sample are already in its numbers.
  */
 export function unmeasuredTasks(held: ReadonlyArray<HeldCharge> | undefined, sampleAt: number | undefined): number {
-	return (held ?? []).filter((task) => !task.started || sampleAt === undefined || task.reservedAt > sampleAt).length;
+	if (!held) return 0;
+	return held.reduce((count, task) => {
+		return !task.started || sampleAt === undefined || task.reservedAt > sampleAt ? count + 1 : count;
+	}, 0);
 }

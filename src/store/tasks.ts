@@ -237,10 +237,23 @@ export abstract class StoreTasks extends StoreCore {
 	}
 
 	nodes(): NodeConfig[] {
-		return this.db
-			.query<DataRow, []>("SELECT data FROM nodes ORDER BY id")
-			.all()
-			.map((row) => JSON.parse(row.data));
+		// Don't publish or reuse rows across a transaction's snapshot or rollback.
+		const version = this.db.inTransaction ? null : this.db
+			.query<{ dataVersion: number; changes: number }, []>(
+				"SELECT data_version AS dataVersion, total_changes() AS changes FROM pragma_data_version",
+			)
+			.get();
+		const cached = this.nodeRows;
+		let rows: DataRow[];
+		if (version && cached && cached.dataVersion === version.dataVersion && cached.changes === version.changes) {
+			rows = cached.rows;
+		} else {
+			rows = this.db.query<DataRow, []>("SELECT data FROM nodes ORDER BY id").all();
+			// Bound retained inventory text; parse on every call so callers own even nested values.
+			if (version) this.nodeRows = rows.length <= 1024 && rows.reduce((n, row) => n + row.data.length, 0) <= 512 * 1024
+				? { ...version, rows } : undefined;
+		}
+		return rows.map((row) => JSON.parse(row.data));
 	}
 
 	submit(input: TaskInput): TaskRecord {
@@ -337,10 +350,13 @@ export abstract class StoreTasks extends StoreCore {
 	 * and no fixed memory figure is guaranteed.
 	 */
 	taskStates(): TaskState[] {
-		return this.db
+		const states: TaskState[] = [];
+		for (const row of this.db
 			.query<DataRow, []>(`SELECT ${STATE_COLUMN} AS data FROM tasks ORDER BY rowid`)
-			.all()
-			.map((row) => JSON.parse(row.data));
+			.iterate()) {
+			states.push(JSON.parse(row.data));
+		}
+		return states;
 	}
 
 	/** `show` fields of the subject linkage (src/subject.ts); {} for an unlinked task. */
@@ -378,10 +394,8 @@ export abstract class StoreTasks extends StoreCore {
 					)
 					.all())
 					if (typeof row.digest === "string") saved.set(row.task_id, row.digest);
-				const inlineManifest = this.db.query<{ manifest: string }, [string]>(
-					"SELECT data -> '$.resultManifest' AS manifest FROM tasks WHERE id=?",
-				);
-				return this.db
+				const missing: { id: string; result: { digest: string } }[] = [];
+				const listing = this.db
 					.query<
 						{ id: string; data: string; stored: "inline" | "external" | null; falsy: string | null; external_digest: unknown; status: string | null; files: number | null; tests: number | null },
 						[]
@@ -406,18 +420,29 @@ export abstract class StoreTasks extends StoreCore {
 						if (!row.stored) return { state };
 						if (row.falsy !== null) return { state, result: { stored: row.stored, value: JSON.parse(row.falsy) } };
 						const recorded = row.stored === "external" ? row.external_digest : saved.get(row.id);
-						const result: ResultListing = {
+						const result = {
 							stored: row.stored,
-							digest:
-								typeof recorded === "string"
-									? recorded
-									: digest(JSON.parse(inlineManifest.get(row.id)?.manifest ?? "null")),
+							digest: typeof recorded === "string" ? recorded : "",
 							...(row.status !== null ? { status: JSON.parse(row.status) } : {}),
 							...(row.files !== null ? { files: row.files } : {}),
 							...(row.tests !== null ? { tests: row.tests } : {}),
 						};
+						if (typeof recorded !== "string") missing.push({ id: row.id, result });
 						return { state, result };
 					});
+				// Stream only the legacy fallbacks, without one statement per task or
+				// holding all of their result bodies in memory at once.
+				const batchSize = 128;
+				for (let start = 0; start < missing.length; start += batchSize) {
+					const ids = missing.slice(start, start + batchSize).map(({ id }) => id);
+					for (const row of this.db.query<{ idx: number; manifest: string | null }, [string]>(
+						`SELECT ids.key AS idx, data -> '$.resultManifest' AS manifest
+						 FROM json_each(?) AS ids LEFT JOIN tasks ON tasks.id=ids.value`,
+					).iterate(JSON.stringify(ids))) {
+						missing[start + row.idx]!.result.digest = digest(JSON.parse(row.manifest ?? "null"));
+					}
+				}
+				return listing;
 			})
 			.deferred();
 	}

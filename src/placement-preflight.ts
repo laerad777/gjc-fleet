@@ -186,10 +186,10 @@ export async function coordinatorProbe(node: NodeConfig, timeoutMs: number): Pro
 
 const SUBJECT_NODE_ACTION = "The subject's node is excluded by subject.otherNode; register or enable another node.";
 /** No node configuration resolves `subject_node`, so it carries its own action (alone, or after the generic one). */
-function eligibilityAction(reasons: string[]): string {
+function eligibilityAction(code: string, subjectExcluded: boolean): string {
 	const generic = "Resolve node enablement, platform, repository allowlist and required operations.";
-	if (!reasons.includes("subject_node")) return generic;
-	return reasons.length === 1 ? SUBJECT_NODE_ACTION : `${generic} ${SUBJECT_NODE_ACTION}`;
+	if (!subjectExcluded) return generic;
+	return code === "subject_node" ? SUBJECT_NODE_ACTION : `${generic} ${SUBJECT_NODE_ACTION}`;
 }
 
 /**
@@ -217,10 +217,18 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 	// Bound active transports regardless of registry size; each host's independent checks overlap.
 	for (const node of nodes) {
 		const hard = selectNode(input, [node], tasks, undefined, subjectNode).exclusions[0]?.reasons ?? [];
-		const modelReasons = hard.filter(reason => reason.startsWith("model"));
-		const otherReasons = hard.filter(reason => !reason.startsWith("model"));
+		let modelCode = "";
+		let eligibilityCode = "";
+		let subjectExcluded = false;
+		for (const reason of hard) {
+			if (reason.startsWith("model")) modelCode += modelCode ? "+" + reason : reason;
+			else {
+				eligibilityCode += eligibilityCode ? "+" + reason : reason;
+				if (reason === "subject_node") subjectExcluded = true;
+			}
+		}
 		const resource = selectNode(input, [node], tasks, admission, subjectNode).exclusions[0]?.reasons.filter(reason => !hard.includes(reason)) ?? [];
-		const model = modelReasons.length ? fail(modelReasons.join("+"), "Configure an eligible model/profile on this node and verify provider access separately.") : pass("model_declared_only_execution_unverified");
+		const model = modelCode ? fail(modelCode, "Configure an eligible model/profile on this node and verify provider access separately.") : pass("model_declared_only_execution_unverified");
 		const skipped = fail("hard_ineligible_probe_skipped", "Resolve hard eligibility before probing this node.");
 		const probe = async () => {
 			let filesystem: { source: ReadinessCheck; workspace: ReadinessCheck };
@@ -253,7 +261,7 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 			}
 		}
 		const checks = {
-			eligibility: otherReasons.length ? fail(otherReasons.join("+"), eligibilityAction(otherReasons)) : pass("eligible"),
+			eligibility: eligibilityCode ? fail(eligibilityCode, eligibilityAction(eligibilityCode, subjectExcluded)) : pass("eligible"),
 			source: probed.source,
 			workspace: probed.workspace,
 			coordinator: probed.coordinator,
@@ -273,7 +281,16 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 	}
 	const readyIds = new Set(readiness.filter(node => node.ready).map(node => node.nodeId));
 	const selection = selectNode(input, nodes.filter(node => readyIds.has(node.id)), tasks, admission, subjectNode);
-	for (const node of readiness.filter(node => !node.ready)) selection.exclusions.push({ nodeId: node.nodeId, reasons: Object.entries(node.checks).filter(([, check]) => !check.ok).map(([stage, check]) => stage + ":" + check.code) });
+	for (const node of readiness) {
+		if (node.ready) continue;
+		const reasons: string[] = [];
+		for (const stage in node.checks) {
+			if (!Object.hasOwn(node.checks, stage)) continue;
+			const check = node.checks[stage as keyof NodeReadiness["checks"]];
+			if (!check.ok) reasons.push(stage + ":" + check.code);
+		}
+		selection.exclusions.push({ nodeId: node.nodeId, reasons });
+	}
 	return { inputDigest: digest(input), nodeDigests: Object.fromEntries(nodes.map(node => [node.id, digest(node)])), checkedAt, nodes: readiness, selection };
 }
 
