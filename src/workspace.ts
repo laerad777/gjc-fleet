@@ -194,7 +194,8 @@ export function validateSelectedOutputs(value: unknown): string[] {
 	if (!Array.isArray(value) || !value.length || value.length > 1024) throw new Error("invalid_selected_outputs");
 	const seen = new Set<string>();
 	for (const path of value) {
-		if (typeof path !== "string") throw new Error("invalid_selected_outputs");
+		// Ill-formed UTF-16 (unmatched surrogates) cannot round-trip through UTF-8 file APIs.
+		if (typeof path !== "string" || !path.isWellFormed()) throw new Error("invalid_selected_outputs");
 		safeRelative(path);
 		// Windows short-name aliases are not canonical selectors. Fail closed before reading.
 		const key = pathKey(path);
