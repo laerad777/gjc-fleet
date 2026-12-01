@@ -452,7 +452,7 @@ export function entryKind(reading: Extract<SessionReading, { status: "ok" }>): {
 	if (reading.type === "message") {
 		if (reading.role === "assistant") {
 			if (reading.stopReason === "toolUse") return { kind: "tool_running", stopReason: "toolUse" };
-			if (reading.stopReason === "-" || reading.stopReason === "*") return { kind: "other" };
+			if (!reading.complete || reading.stopReason === "-" || reading.stopReason === "*") return { kind: "other" };
 			return { kind: "assistant_final", stopReason: finalStop(reading.stopReason) };
 		}
 		// A parallel tool batch writes each result when it finishes: with a call of the batch still open, a tool runs.

@@ -512,6 +512,26 @@ describe("a finished turn followed only by non-message entries", () => {
 	});
 });
 
+test("m6-gj-16: incomplete assistant line with stopReason does not produce finished_unobserved or trigger settle", async () => {
+	const w = world();
+	const incomplete = w.active("incomplete-stop");
+	const complete = w.active("complete-stop");
+	const file = transcript(incomplete.sessionId, [user(), assistant("stop")], 1);
+	writeFileSync(file, readFileSync(file, "utf8").slice(0, -1));
+	utimesSync(file, NODE_NOW - 1, NODE_NOW - 1);
+	transcript(complete.sessionId, [user(), assistant("stop")], 1);
+
+	const results = await w.fleet.refreshProgress();
+	expect(results).toEqual([
+		expect.objectContaining({ taskId: incomplete.id }),
+		expect.objectContaining({ taskId: complete.id, settled: false }),
+	]);
+	expect(w.calls()).toEqual(["progress", "other"]);
+	expect(w.progress(incomplete.id)).toMatchObject({ verdict: "progressing", lastEntryKind: "other" });
+	expect(w.progress(incomplete.id)!.settle).toBeUndefined();
+	expect(w.progress(complete.id)).toMatchObject({ verdict: "finished_unobserved", lastEntryKind: "assistant_final", lastStopReason: "stop" });
+});
+
 describe("more than the read window after an open parallel batch", () => {
 	const filler = () => Array.from({ length: 70 }, () => custom());
 
