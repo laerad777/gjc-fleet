@@ -74,6 +74,32 @@ test("read-only dashboard JSON with node probes disabled never claims configured
 	}
 });
 
+test("/api/nodes serves the same node rows as /api/state without the task lists", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "fleet-dashboard-nodes-"));
+	const store = new FleetStore(join(dir, "fleet.db"));
+	try {
+		store.putNode(node);
+		const server = startDashboardServer(store, 0, "127.0.0.1", { probeNodes: false });
+		try {
+			const state = await (await fetch(new URL("/api/state", server.url))).json() as DashboardState;
+			const response = await fetch(new URL("/api/nodes", server.url));
+			expect(response.ok).toBe(true);
+			expect(response.headers.get("cache-control")).toBe("no-store");
+			const body = await response.json() as Record<string, unknown>;
+			expect(Object.keys(body).sort()).toEqual(["generatedAt", "live", "nodes", "openNodes"]);
+			const rows = body.nodes as DashboardState["nodes"];
+			expect(rows.map((n) => [n.id, n.enabled, n.draining, n.admission])).toEqual(
+				state.nodes.map((n) => [n.id, n.enabled, n.draining, n.admission]));
+			expect(body.live).toBe(state.live);
+			expect(body.openNodes).toEqual(state.summary.openNodes);
+			expect(JSON.stringify(body)).not.toContain("fixture-endpoint");
+		} finally { server.stop(true); }
+	} finally {
+		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("link tip opens for a node without SSH evidence instead of throwing", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "fleet-dashboard-link-"));
 	const store = new FleetStore(join(dir, "fleet.db"));

@@ -1799,6 +1799,15 @@ export function startDashboardServer(
 					headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
 				});
 			}
+			if (url.pathname === "/api/nodes") {
+				// Node inventory, live resource samples and admission only: the same values as /api/state's
+				// `nodes`, without the task and archive lists (an external router polls this per placement).
+				const state = snapshot();
+				const body = { generatedAt: state.generatedAt, live: state.live, openNodes: state.summary.openNodes, nodes: state.nodes };
+				return new Response(JSON.stringify(body), {
+					headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+				});
+			}
 			const taskMatch = url.pathname.match(/^\/api\/task\/([^/]+)$/);
 			if (taskMatch) {
 				let taskId: string;
