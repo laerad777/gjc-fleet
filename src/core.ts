@@ -135,7 +135,7 @@ export const ROLE_REPORT_PATH = "fleet-review/report.md";
 /** The first line a review report must start with; the prompt of a review task must name it. */
 export const REVIEW_VERDICT_PREFIX = "VERDICT:";
 /** A branch name as a plain `refs/heads/` component list (a subset of git check-ref-format). */
-export const REVIEW_BRANCH = /^(?![-.])(?!.*\.\.)(?!.*\/\/)(?!.*\/[-.])(?!.*\.lock(?:\/|$))[A-Za-z0-9._/-]{1,200}(?<![/.])$/;
+export const REVIEW_BRANCH = /^(?![-./])(?!.*\.\.)(?!.*\/\/)(?!.*\/[-.])(?!.*\.lock(?:\/|$))[A-Za-z0-9._/-]{1,200}(?<![/.])$/;
 /**
  * `options.workUnits` defaults to "off": exactly the validation of code without work units (the key
  * `workUnit` is an unexpected field). Only with "on" is `workUnit` accepted: `{role: "report"}`, or
