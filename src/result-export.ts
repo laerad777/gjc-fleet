@@ -251,111 +251,22 @@ export async function exportResult(fleet: Fleet, taskId: string, destination: st
 
 const USAGE = "usage_export_TASK_ID_DEST_[--include_GLOB]..._[--require_GLOB]...";
 
-/** Not in boundedText's key lists (src/execution.ts, owned elsewhere): mask `pwd=value` and JSON "pwd" values here. `pwd: /path`, cwd= and pwdfile are left alone. */
-const PWD_START = /(?<![A-Za-z0-9_])(?:"pwd"[ \t\r\n]*:|pwd[ \t]*=)[ \t\r\n]*/gi;
-const PWD_MARKER_HERE = new RegExp(PWD_START.source, "iy");
-/** End index of the value at `from`: a whole string, a whole balanced []/{} (string-aware), or a bare token. Unterminated values run to the end. `topLevel` (only redactPwd's own call) also consumes an unquoted tail after a closing quote, e.g. pwd="prefix"secret; recursive calls keep the closing quote as the end so depth accounting inside []/{} is unchanged. */
-function pwdValueEnd(fullText: string, from: number, topLevel = false, limit = fullText.length): number {
-	// `limit` is the end of an enclosing quoted secret value (its closing quote): never scan past it, in any branch.
-	const text = limit < fullText.length ? fullText.slice(0, limit) : fullText;
-	const c = text[from];
-	if (c === undefined) return from;
-	if (c === '"' || c === "'") {
-		for (let i = from + 1; i < text.length; i++) {
-			if (text[i] === "\\") i++;
-			else if (text[i] === c) {
-				let end = i + 1;
-				if (topLevel) {
-					// Stop at the next pwd marker (as the bracket branch does) so redactPwd resumes and masks it.
-					while (end < text.length && !/[\s,;&}\]]/.test(text[end]!)) {
-						PWD_MARKER_HERE.lastIndex = end;
-						if (PWD_MARKER_HERE.test(text)) break;
-						end++;
-					}
-				}
-				return end;
-			}
-		}
-		return text.length;
+/** boundedText (src/execution.ts, owned elsewhere) redacts password/passwd but has no `pwd` key. Rename `pwd=` assignments and JSON keys that decode to "pwd" (escapes included) to `password` first so its existing quote, flag, URL, Bearer and JSON handling masks them. `pwd: /path`, `cwd=`, `pwdfile` and `mypwd=` do not match. */
+/** True when the JSON key `raw` (still escaped, e.g. p\u0077d) decodes to `name`, ignoring case. */
+function jsonKeyIs(raw: string, name: string): boolean {
+	try {
+		return (JSON.parse('"' + raw + '"') as string).toLowerCase() === name;
+	} catch {
+		return false;
 	}
-	if (c === "[" || c === "{") {
-		let depth = 0;
-		for (let i = from; i < text.length; i++) {
-			const d = text[i]!;
-			if (d === '"' || d === "'") {
-				i = pwdValueEnd(text, i) - 1;
-			} else if (d === "[" || d === "{") depth++;
-			else if ((d === "]" || d === "}") && --depth === 0) {
-				let end = i + 1;
-				// No quote parsing here: stop at a delimiter or where another pwd marker starts, so redactPwd resumes and masks it.
-				while (end < text.length && !/[\s,;&}]/.test(text[end]!)) {
-					PWD_MARKER_HERE.lastIndex = end;
-					if (PWD_MARKER_HERE.test(text)) break;
-					end++;
-				}
-				return end;
-			}
-		}
-		return text.length;
-	}
-	let i = from;
-	// Stop at the next pwd marker (also right at `from`, for an empty value) so redactPwd resumes and masks it.
-	while (i < text.length && !/[\s,;&}\]]/.test(text[i]!)) {
-		PWD_MARKER_HERE.lastIndex = i;
-		if (PWD_MARKER_HERE.test(text)) break;
-		i++;
-	}
-	return i;
 }
-/** Quoted values boundedText redacts as a whole (src/execution.ts): `key=\"...\"` assignments (SECRET_ASSIGNMENT) and `--password \"...\"` style flags (SECRET_FLAG). */
-const OTHER_SECRET_QUOTED = /(?:\b(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*|(?:--(?:password|passwd|token|api-?key|secret)|-(?:p|t))[ \t]{1,64})(["'])/gi;
-/** URL userinfo (src/execution.ts URL_USERINFO): `https://user:pw@`. */
-const URL_USERINFO_SPAN = /https?:\/\/[^/\s]+@/gi;
-/** Spans a pwd value must not scan past: [from, to). For a quoted value `to` is the closing quote; for URL userinfo it is the `@`, so boundedText still sees the whole userinfo. */
-function enclosingQuoteRanges(text: string): { from: number; to: number }[] {
-	const ranges: { from: number; to: number }[] = [];
-	OTHER_SECRET_QUOTED.lastIndex = 0;
-	for (let m = OTHER_SECRET_QUOTED.exec(text); m; m = OTHER_SECRET_QUOTED.exec(text)) {
-		const q = m[1]!;
-		const from = m.index + m[0].length;
-		let to = text.length;
-		for (let i = from; i < text.length; i++) {
-			if (text[i] === "\\") i++;
-			else if (text[i] === q) {
-				to = i;
-				break;
-			}
-		}
-		ranges.push({ from, to });
-		OTHER_SECRET_QUOTED.lastIndex = Math.max(OTHER_SECRET_QUOTED.lastIndex, to + 1);
-	}
-	URL_USERINFO_SPAN.lastIndex = 0;
-	for (let m = URL_USERINFO_SPAN.exec(text); m; m = URL_USERINFO_SPAN.exec(text)) {
-		ranges.push({ from: m.index, to: m.index + m[0].length - 1 });
-	}
-	return ranges;
-}
-function redactPwd(text: string): string {
-	const enclosing = enclosingQuoteRanges(text);
-	let out = "";
-	let last = 0;
-	PWD_START.lastIndex = 0;
-	for (let m = PWD_START.exec(text); m; m = PWD_START.exec(text)) {
-		const valueAt = m.index + m[0].length;
-		const limit = enclosing.find((r) => m!.index >= r.from && m!.index < r.to)?.to ?? text.length;
-		const end = pwdValueEnd(text, valueAt, true, limit);
-		const json = m[0].startsWith('"');
-		out += text.slice(last, m.index) + m[0] + (json ? '"[redacted]"' : "[redacted]");
-		last = end;
-		PWD_START.lastIndex = end;
-		if (end >= text.length) break;
-	}
-	return out + text.slice(last);
+function aliasPwdKeys(text: string): string {
+	return text.replace(/(?<![A-Za-z0-9_])pwd(?=[ \t]*=)/gi, "password").replace(/"((?:\\.|[^"\\]){1,256})"(?=[ \t\r\n]*:)/g, (key, raw: string) => (jsonKeyIs(raw, "pwd") ? '"password"' : key));
 }
 
-/** Public export refusal line: structured code plus redacted, length-capped free text. Mask before capping so the cap still bounds the output and the truncation notice survives. */
+/** Public export refusal line: structured code plus redacted, length-capped free text (boundedText redacts first, then caps). */
 export function publicExportFailure(taskId: string, error: FleetError): string {
-	return JSON.stringify({ ok: false, taskId, code: error.code, error: boundedText(redactPwd(error.message)) });
+	return JSON.stringify({ ok: false, taskId, code: error.code, error: boundedText(aliasPwdKeys(error.message)) });
 }
 
 /** CLI: a Fleet refusal is one JSON line on stdout with its code and exit 1; transport and other errors propagate. */
