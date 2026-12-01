@@ -3,7 +3,6 @@ import { SDK_UI_APPROVAL_CONTRACT } from "./approval";
 import { validateSelectedOutputs } from "./workspace";
 import { posix, win32 } from "node:path";
 import type {
-	Json,
 	NodeConfig,
 	NodeExclusion,
 	Observation,

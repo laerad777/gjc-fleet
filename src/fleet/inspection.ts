@@ -1,11 +1,11 @@
 import { Json, TaskRecord, TaskState } from "../contracts";
 import { ApprovalDiscovery } from "../approval";
-import { FailureContext, FleetStore } from "../store";
+import { FailureContext } from "../store";
 import { DiagnosticStep, FailureDiagnostic, conditionDiagnostic } from "../diagnostic";
 import { FleetError, canonicalJson, demand, digest, observationDigest } from "../core";
 import { StdioRpc, TransportError } from "../rpc";
 import { EXECUTION_FAILURE_REPORTED, LATE_RECEIPT_WINDOW_MS, ReceiptlessCandidate, confirmReceiptlessEnd, failedExecutionReceipt, failureReported, lateReceiptObservation, readExecution, receiptlessTurnEnd, settledExecution } from "../execution";
-import { ProgressReading, ProgressRouteError, SessionReading, progressConfig, progressEligible, progressOrderToleranceMs, progressSessionLimit, readNodeProgress } from "../progress";
+import { ProgressReading, ProgressRouteError, SessionReading, progressEligible, progressOrderToleranceMs, progressSessionLimit, readNodeProgress } from "../progress";
 import { classifyReading, failureEvidence, lateReceiptBinding, lateReceiptWatched } from "./shared";
 import { FleetExecution } from "./execution";
 

@@ -1,6 +1,6 @@
 import { AuditEvent, Json, LateReceipt, Observation, TaskProgress, TaskRecord } from "../contracts";
 import { canonicalJson, demand, digest, nonemptyEvidence, object, receiptlessUnverifiable, text, validateObservation } from "../core";
-import { FailureDiagnostic, failureDiagnostic, normalizeDiagnostic } from "../diagnostic";
+import { FailureDiagnostic, normalizeDiagnostic } from "../diagnostic";
 import { EXECUTION_FAILURE_REPORTED } from "../execution";
 import { PROGRESS_EPISODE_COALESCE_SECONDS, PROGRESS_PHASES, ProgressRead, ProgressReading, progressHint, progressOrderToleranceMs, progressVerdict } from "../progress";
 import { DataRow, FailureContext, VERIFICATION_CONFLICT_REASON, VERIFICATION_OUTCOME_UNKNOWN_REASON, VERIFICATION_RECORDED_REQUESTS, VERIFICATION_RETAINED_DIGESTS, exportReviewDigest, heldResultTest, subjectDescribesStored, storedExport } from "./shared";
