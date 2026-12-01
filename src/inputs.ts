@@ -371,7 +371,7 @@ export function validateInputPackage(pkg: InputPackage): void {
 					? c.before !== null
 					: !c.before ||
 						c.before.mode !== e.mode ||
-						c.before.sha256 !== pkg.objects.find((o) => o.oid === e.oid)!.sha256
+						c.before.sha256 !== objectsById.get(e.oid)!.sha256
 			)
 				fail("before_base_mismatch");
 		}
@@ -571,7 +571,8 @@ export async function previewInput(input: {
 		objects,
 	};
 	const entries = closure(pkg),
-		byPath = new Map(entries.map((e) => [e.path, e]));
+		byPath = new Map(entries.map((e) => [e.path, e])),
+		objectsById = new Map(objects.map((o) => [o.oid, o]));
 	namesCheck([...new Set([...entries.map((e) => e.path), ...input.paths])]);
 	let total = input.includeObjects
 		? objects.reduce((n, o) => n + o.size, 0)
@@ -581,7 +582,7 @@ export async function previewInput(input: {
 		const entry = byPath.get(path),
 			before = entry
 				? {
-						sha256: objects.find((o) => o.oid === entry.oid)!.sha256,
+						sha256: objectsById.get(entry.oid)!.sha256,
 						mode: entry.mode,
 					}
 				: null;
@@ -944,7 +945,8 @@ export async function applyInput(
 		trees,
 	);
 	const entries = closure({ ...pkg, objects }),
-		byPath = new Map(entries.map((e) => [e.path, e]));
+		byPath = new Map(entries.map((e) => [e.path, e])),
+		objectsById = new Map(objects.map((o) => [o.oid, o]));
 	namesCheck([
 		...new Set([
 			...entries.map((e) => e.path),
@@ -958,7 +960,7 @@ export async function applyInput(
 				? c.before !== null
 				: !c.before ||
 					c.before.mode !== e.mode ||
-					c.before.sha256 !== objects.find((o) => o.oid === e.oid)!.sha256
+					c.before.sha256 !== objectsById.get(e.oid)!.sha256
 		)
 			fail("before_base_mismatch");
 		await verifyCurrent(identity.path, c);
@@ -1071,11 +1073,12 @@ export async function importRepository(
 	);
 	await git(path, ["read-tree", pkg.baseCommit], untrusted);
 	// Materialize only verified regular blobs: no checkout, filters, hooks, submodules or LFS.
+	const objectsById = new Map(pkg.objects.map((o) => [o.oid, o]));
 	if (process.platform === "win32") {
 		writeWindowsInput(
 			path,
 			entries.map((entry) => {
-				const object = pkg.objects!.find((o) => o.oid === entry.oid)!;
+				const object = objectsById.get(entry.oid)!;
 				return {
 					path: entry.path,
 					before: null,
@@ -1098,7 +1101,7 @@ export async function importRepository(
 	const root = anchoredRoot(path);
 	try {
 		for (const e of entries) {
-			const object = pkg.objects.find((o) => o.oid === e.oid)!;
+			const object = objectsById.get(e.oid)!;
 			writeAnchored(
 				root,
 				e.path,
