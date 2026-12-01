@@ -1096,12 +1096,24 @@ export function getDashboardState(
 
 	const conditions: ReturnType<typeof dashboardNodeCondition>[] = [];
 	const healthObservations: (number | undefined)[] = [];
+	// One pass over the tasks for all nodes (was a per-node filter plus a per-node exclusions scan).
+	const tasksByNode = new Map<string, DashboardTask[]>();
+	const exclusionsByNode = new Map<string, Record<string, number>>();
+	for (const task of projected) {
+		if (task.nodeId !== undefined) {
+			const list = tasksByNode.get(task.nodeId);
+			if (list) list.push(task);
+			else tasksByNode.set(task.nodeId, [task]);
+		}
+		for (const skipped of task.selection?.exclusions ?? []) {
+			let counts = exclusionsByNode.get(skipped.nodeId);
+			if (!counts) exclusionsByNode.set(skipped.nodeId, (counts = {}));
+			for (const reason of skipped.reasons) counts[reason] = (counts[reason] ?? 0) + 1;
+		}
+	}
 	const nodes: DashboardNode[] = allNodes.map((n) => {
-		const mine = projected.filter((t) => t.nodeId === n.id);
-		const exclusions: Record<string, number> = {};
-		for (const task of projected)
-			for (const skipped of task.selection?.exclusions ?? [])
-				if (skipped.nodeId === n.id) for (const reason of skipped.reasons) exclusions[reason] = (exclusions[reason] ?? 0) + 1;
+		const mine = tasksByNode.get(n.id) ?? [];
+		const exclusions = exclusionsByNode.get(n.id) ?? {};
 		const raw = probes.get(n.id);
 		const probe: NodeProbe | null = raw
 			? {
