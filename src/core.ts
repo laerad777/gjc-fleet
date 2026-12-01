@@ -895,17 +895,26 @@ export function placementView(task: Pick<TaskState, "phase" | "attemptId" | "pla
  * tasks never take the slots of waiting ones: waiting tasks fill up to limit-1 slots (all `limit` when no
  * task is unplaceable), and the rest re-checks unplaceable tasks least recently checked first, so each of
  * them still recovers on its own once the operator fixes its cause. `skipped` names the tasks the pass would
- * skip without a reservation attempt (their checkedAt never advances): they are never re-checked, so they
- * cannot hold the re-check slots. Limit 1 with both kinds: the waiting task, so LIMIT 1 never re-checks an
- * unplaceable task while any waiting task exists.
+ * skip without a reservation attempt (their checkedAt never advances). Skipped waiting tasks are reported
+ * only in spare slots; skipped unplaceable tasks are never re-checked. Limit 1 prefers actionable waiting work.
  */
 export function reconsiderCandidates<T extends TaskState>(states: readonly T[], limit: number, skipped: (task: T) => boolean = () => false): T[] {
 	const queued = states.filter((task) => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held);
 	const unplaceable = queued.filter((task) => shownPlacement(task)?.verdict === "unplaceable");
-	if (!unplaceable.length) return queued.slice(0, limit);
-	const waiting = queued.filter((task) => shownPlacement(task)?.verdict !== "unplaceable");
+	if (!unplaceable.length && queued.length <= limit) return queued;
 	const recheckable = unplaceable.filter((task) => !skipped(task));
-	const waitingSlots = Math.min(waiting.length, limit > 1 && recheckable.length ? limit - 1 : limit);
+	const waitingSlots = limit > 1 && recheckable.length ? limit - 1 : limit;
+	const chosen = new Set<T>();
+	const reported: T[] = [];
+	for (const task of queued) {
+		if (shownPlacement(task)?.verdict === "unplaceable") continue;
+		if (skipped(task)) {
+			if (reported.length < limit) reported.push(task);
+		} else {
+			chosen.add(task);
+			if (chosen.size === waitingSlots) break;
+		}
+	}
 	const checkedAt = (task: T) => {
 		const at = Date.parse(task.placement!.checkedAt);
 		return Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
@@ -913,9 +922,13 @@ export function reconsiderCandidates<T extends TaskState>(states: readonly T[], 
 	const recheck = recheckable
 		.map((task, index) => ({ task, index }))
 		.sort((a, b) => checkedAt(a.task) - checkedAt(b.task) || a.index - b.index)
-		.slice(0, limit - waitingSlots)
+		.slice(0, limit - chosen.size)
 		.map(({ task }) => task);
-	const chosen = new Set([...waiting.slice(0, waitingSlots), ...recheck]);
+	for (const task of recheck) chosen.add(task);
+	for (const task of reported) {
+		if (chosen.size >= limit) break;
+		chosen.add(task);
+	}
 	return queued.filter((task) => chosen.has(task));
 }
 /**
