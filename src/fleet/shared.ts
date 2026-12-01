@@ -208,7 +208,8 @@ export function validateResult(
 		"Patch digest mismatch",
 	);
 	demand(
-		/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.outputHead),
+		typeof value.outputHead === "string" &&
+			/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.outputHead),
 		"RESULT_HEAD",
 		"Exact output commit required",
 	);
