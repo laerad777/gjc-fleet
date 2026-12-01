@@ -307,10 +307,13 @@ function pwdValueEnd(fullText: string, from: number, topLevel = false, limit = f
 	}
 	return i;
 }
-/** Quoted values of the other secret assignments boundedText redacts (src/execution.ts SECRET_ASSIGNMENT): [from, to) ranges, `to` being the closing quote. */
-const OTHER_SECRET_QUOTED = /\b(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*(["'])/gi;
-function enclosingQuoteRanges(text: string): { from: number; to: number; quote: string }[] {
-	const ranges: { from: number; to: number; quote: string }[] = [];
+/** Quoted values boundedText redacts as a whole (src/execution.ts): `key=\"...\"` assignments (SECRET_ASSIGNMENT) and `--password \"...\"` style flags (SECRET_FLAG). */
+const OTHER_SECRET_QUOTED = /(?:\b(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*|(?:--(?:password|passwd|token|api-?key|secret)|-(?:p|t))[ \t]{1,64})(["'])/gi;
+/** URL userinfo (src/execution.ts URL_USERINFO): `https://user:pw@`. */
+const URL_USERINFO_SPAN = /https?:\/\/[^/\s]+@/gi;
+/** Spans a pwd value must not scan past: [from, to). For a quoted value `to` is the closing quote; for URL userinfo it is the `@`, so boundedText still sees the whole userinfo. */
+function enclosingQuoteRanges(text: string): { from: number; to: number }[] {
+	const ranges: { from: number; to: number }[] = [];
 	OTHER_SECRET_QUOTED.lastIndex = 0;
 	for (let m = OTHER_SECRET_QUOTED.exec(text); m; m = OTHER_SECRET_QUOTED.exec(text)) {
 		const q = m[1]!;
@@ -323,8 +326,12 @@ function enclosingQuoteRanges(text: string): { from: number; to: number; quote: 
 				break;
 			}
 		}
-		ranges.push({ from, to, quote: q });
+		ranges.push({ from, to });
 		OTHER_SECRET_QUOTED.lastIndex = Math.max(OTHER_SECRET_QUOTED.lastIndex, to + 1);
+	}
+	URL_USERINFO_SPAN.lastIndex = 0;
+	for (let m = URL_USERINFO_SPAN.exec(text); m; m = URL_USERINFO_SPAN.exec(text)) {
+		ranges.push({ from: m.index, to: m.index + m[0].length - 1 });
 	}
 	return ranges;
 }

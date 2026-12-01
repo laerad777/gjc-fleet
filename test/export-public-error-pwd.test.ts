@@ -136,3 +136,21 @@ test("publicExportFailure keeps text after an empty pwd= inside an enclosing quo
 	expect(bracket).not.toContain("leak");
 	expect(bracket).toContain("after-text end");
 });
+
+test("publicExportFailure masks a pwd= entry inside a quoted --password flag value without losing later text", () => {
+	const text = failure('run --password "one-A7 two-B8 pwd=three-C9" end');
+	expect(text).not.toContain("A7");
+	expect(text).not.toContain("B8");
+	expect(text).not.toContain("C9");
+	expect(text).toContain("end");
+	expect(failure("run -p 'x-leak y-leak pwd=' end")).not.toContain("leak");
+});
+
+test("publicExportFailure does not let a pwd= value eat the @ of URL userinfo", () => {
+	const text = failure("db https://alice:alpha9-pwd=beta9@db.invalid/path end");
+	expect(text).not.toContain("alice");
+	expect(text).not.toContain("alpha9");
+	expect(text).not.toContain("beta9");
+	expect(text).toContain("db.invalid/path end");
+	expect(failure("a pwd=hunter2-secret end")).toContain("pwd=[redacted] end");
+});
