@@ -293,7 +293,7 @@ export abstract class FleetResults extends FleetInspection {
 		try { content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
 		catch { throw new FleetError("REVIEW_SUBJECT_UNDELIVERABLE", "Review subject is not UTF-8 text"); }
 		// Longer than every backtick run in the subject AND the rendered template, so neither can contain the fence.
-		const rendered = policy.promptTemplate.replaceAll("{path}", subject.path);
+		const rendered = policy.promptTemplate.replaceAll("{path}", () => subject.path);
 		const fence = "`".repeat(Math.max(3, ...[...(content + "\n" + rendered).matchAll(/`+/g)].map(m => m[0].length + 1)));
 		const key = `review-${digest({ parent: task.id, attempt: task.attemptId ?? null, policy, subject }).slice(0, 48)}`;
 		const child: TaskInput = {

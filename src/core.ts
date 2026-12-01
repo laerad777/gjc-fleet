@@ -247,7 +247,8 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		demand((value.reviewDispatch.promptTemplate as string).includes("{path}"), "INVALID_INPUT", "reviewDispatch.promptTemplate must include {path}");
 		// The child prompt is this rendered template plus the inline subject (at most 192 KiB) under the 256 KiB
 		// prompt limit, so the rendered template is bounded here, at submission, not discovered after custody.
-		demand(Buffer.byteLength((value.reviewDispatch.promptTemplate as string).replaceAll("{path}", value.reviewDispatch.path as string)) <= REVIEW_TEMPLATE_MAX_BYTES, "INVALID_INPUT", `reviewDispatch.promptTemplate rendered with its path must be at most ${REVIEW_TEMPLATE_MAX_BYTES} bytes`);
+		const reviewPath = value.reviewDispatch.path as string;
+		demand(Buffer.byteLength((value.reviewDispatch.promptTemplate as string).replaceAll("{path}", () => reviewPath)) <= REVIEW_TEMPLATE_MAX_BYTES, "INVALID_INPUT", `reviewDispatch.promptTemplate rendered with its path must be at most ${REVIEW_TEMPLATE_MAX_BYTES} bytes`);
 		const custody = (value as any).autoCustody?.paths;
 		demand(Array.isArray(custody) && custody.includes(value.reviewDispatch.path), "INVALID_INPUT", "reviewDispatch.path must be one of autoCustody.paths");
 		demand(!("workUnit" in value) && !("subject" in value), "INVALID_INPUT", "reviewDispatch cannot be combined with workUnit or subject");

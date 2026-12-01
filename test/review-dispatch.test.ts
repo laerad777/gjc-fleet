@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { FleetStore } from "../src/store";
 import { Fleet } from "../src/fleet";
 import { FleetDaemon } from "../src/daemon";
-import { digest } from "../src/core";
+import { REVIEW_TEMPLATE_MAX_BYTES, digest, validateTaskInput } from "../src/core";
 import { prepareWorkspace } from "../src/workspace";
 import { repositoryFixture } from "./fixtures/coordinator";
 import { fakeBroker } from "./fixtures/daemon";
@@ -308,3 +308,29 @@ test("childCustody end to end: daemon collects the review child's REVIEW.md on a
  expect(f.store.tasks().filter((x:any)=>x.input.subject?.taskId===kid.id)).toEqual([]);
  expect(f.store.tasks().length).toBe(2);
 },30000);
+
+test("m6-gj-11: reviewDispatch preserves literal dollar signs in rendered prompt and size check",()=>{
+ const path="price$$.txt";
+ const content="x";
+ const digestHex=sha(content);
+ const submitted:any[]=[];
+ const mock={
+  task:()=>({
+   id:"p",
+   input:{caller:"c",repoId:"r",baseCommit:"a".repeat(40),reviewDispatch:{path,required:{},promptTemplate:"Read {path} and re-read {path}."}},
+   resultManifest:{files:[{path,sha256:digestHex,contentBase64:Buffer.from(content).toString("base64")}]},
+  }),
+  store:{getOperation:()=>({receipt:true}),submit:(c:any)=>{submitted.push(c);return {id:"c"};}},
+ };
+ expect(Fleet.prototype.ensureReviewDispatch.call(mock as any,"p")).toBe("c");
+ expect(Fleet.prototype.ensureReviewDispatch.call(mock as any,"p")).toBe("c");
+ expect(submitted[0].prompt.startsWith(`Read ${path} and re-read ${path}.\n`)).toBe(true);
+ expect(submitted[0].subject.path).toBe(path);
+ expect(submitted[1]).toEqual(submitted[0]);
+ // Literal size check: "price$$.txt" is 11 bytes, not 10 bytes from "$$" -> "$".
+ const base={schemaVersion:1,key:"k",caller:"c",repoId:"r",baseCommit:"a".repeat(40),prompt:"p",required:{},autoCustody:{paths:[path]}};
+ const fit={...base,reviewDispatch:{path,required:{},promptTemplate:"{path}"+"t".repeat(REVIEW_TEMPLATE_MAX_BYTES-Buffer.byteLength(path))}};
+ expect(()=>validateTaskInput(fit)).not.toThrow();
+ const over={...base,reviewDispatch:{path,required:{},promptTemplate:"{path}"+"t".repeat(REVIEW_TEMPLATE_MAX_BYTES-Buffer.byteLength(path)+1)}};
+ expect(()=>validateTaskInput(over)).toThrow("at most");
+});
