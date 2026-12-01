@@ -623,7 +623,12 @@ export function selectNodeWithReason(
 ): Selection & { reason?: SelectedNodeReason } {
 	// No slot limits: a node's new work is bounded only by measured resource headroom.
 	// Without an admission context (in-process callers and tests) only the hard filters apply.
-	const held = tasks.filter((task) => task.held);
+	const heldCounts = new Map<string, number>();
+	for (const task of tasks) {
+		if (task.held && task.nodeId !== undefined) {
+			heldCounts.set(task.nodeId, (heldCounts.get(task.nodeId) ?? 0) + 1);
+		}
+	}
 	const exclusions: Selection["exclusions"] = [];
 	const eligible: { node: NodeConfig; load: number; preference: number }[] = [];
 	for (const node of nodes) {
@@ -652,7 +657,7 @@ export function selectNodeWithReason(
 		for (const operation of input.required.operations ?? [])
 			if (!node.operations.includes(operation))
 				reasons.push(`operation_unavailable:${operation}`);
-		const load = held.filter((task) => task.nodeId === node.id).length;
+		const load = heldCounts.get(node.id) ?? 0;
 		if (admission)
 			reasons.push(
 				...resourceReasons(
