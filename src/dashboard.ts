@@ -525,8 +525,12 @@ function commandError(stdout: string): string {
 function parseSessions(stdout: string): RawSession[] | undefined {
 	try {
 		const json = JSON.parse(stdout);
-		const sessions = json?.ok ? json.result?.sessions : undefined;
-		return Array.isArray(sessions) ? sessions : undefined;
+		const sessions = json?.ok === true ? json.result?.sessions : undefined;
+		if (!Array.isArray(sessions) || !sessions.every((s) =>
+			typeof s?.sessionId === "string" && s.sessionId.length > 0 && typeof s.live === "boolean" &&
+			(s.deleted === undefined || typeof s.deleted === "boolean"),
+		)) return undefined;
+		return sessions;
 	} catch {
 		return undefined;
 	}
@@ -1041,7 +1045,7 @@ export function getDashboardTask(store: FleetStore, taskId: string): DashboardTa
 export function effectiveReachable(node: { reachable: boolean }, latest: { at: number; reachable: boolean } | null | undefined, now: number, staleMs = HEALTH_OBSERVE_MS * 3): boolean {
 	if (!node.reachable) return false;
 	if (!latest) return true;
-	return latest.reachable && Number.isFinite(latest.at) && now - latest.at <= staleMs;
+	return latest.reachable && Number.isFinite(latest.at) && latest.at <= now && now - latest.at <= staleMs;
 }
 
 export function getDashboardState(
@@ -1300,11 +1304,14 @@ const WINDOWS_STREAM =
  * (-1/NaN when the kernel does not report it). Only the reported balloon is split out; memory merely
  * unaccounted for by other categories is not guessed to be a balloon.
  */
-export function linuxMemory(totalKiB: number, availableKiB: number, balloonKiB: number) {
-	const reclaimedKiB = Number.isFinite(balloonKiB) && balloonKiB > 0 && balloonKiB < totalKiB ? balloonKiB : 0;
+export function linuxMemory(totalKiB: number, availableKiB: number, balloonKiB: number): Pick<NodeResources, "memTotal" | "memUsed" | "memReclaimed"> {
+	const reclaimedKiB = Number.isNaN(balloonKiB) || balloonKiB === -1 ? 0 : balloonKiB;
+	// Do not turn inconsistent counters into an idle host. Other resource dimensions remain usable.
+	if (!Number.isFinite(totalKiB) || totalKiB <= 0 || !Number.isFinite(availableKiB) || availableKiB < 0 ||
+		!Number.isFinite(reclaimedKiB) || reclaimedKiB < 0 || reclaimedKiB > totalKiB - availableKiB) return {};
 	return {
 		memTotal: totalKiB * 1024,
-		memUsed: Math.max(0, totalKiB - availableKiB - reclaimedKiB) * 1024,
+		memUsed: (totalKiB - availableKiB - reclaimedKiB) * 1024,
 		...(reclaimedKiB ? { memReclaimed: reclaimedKiB * 1024 } : {}),
 	};
 }

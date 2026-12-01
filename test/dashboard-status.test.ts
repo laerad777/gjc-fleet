@@ -1,8 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { effectiveReachable, HEALTH_OBSERVE_MS, getDashboardState, startDashboardServer, type DashboardState, type NodeProbe } from "../src/dashboard";
+import { effectiveReachable, HEALTH_OBSERVE_MS, getDashboardState, probeBrokerSessionList, probeNode, startDashboardServer, type DashboardState, type NodeProbe } from "../src/dashboard";
 import { NodeHealthHistory } from "../src/node-health";
 import { FleetStore } from "../src/store";
 import { activeOn, node, reserveOn } from "./fixtures/daemon";
@@ -211,4 +211,61 @@ test("effectiveReachable: the registered flag can only lower reachability", () =
 	expect(effectiveReachable({ reachable: true }, { at: now - edge, reachable: true }, now)).toBe(true);
 	expect(effectiveReachable({ reachable: true }, { at: now - edge - 1, reachable: true }, now)).toBe(false);
 	expect(effectiveReachable({ reachable: true }, { at: now, reachable: false }, now)).toBe(false);
+});
+
+test("/api/state does not count a node as reachable after the clock rolls behind its last success", async () => {
+	const f = fixture();
+	const now = 1_800_000_000_000;
+	const history = new NodeHealthHistory(f.path, {}, { clock: () => now + 60_000 });
+	const clock = spyOn(Date, "now").mockReturnValue(now);
+	const restoreGjc = refuseHostGjc();
+	const server = startDashboardServer(f.store, 0, "127.0.0.1", { probeNodes: false, healthHistory: history });
+	try {
+		f.store.putNode(f.node("ahead"));
+		history.setSelectionGating(true, { operator: "test", reason: "clock rollback fixture" });
+		history.record("ahead", { reachable: true, brokerSessionListOk: true, resourceSampleOk: true, latencyMs: 1 });
+		const response = await server.fetch(new Request("http://localhost/api/state"));
+		expect(response.status).toBe(200);
+		const state = await response.json() as DashboardState;
+		expect(state.nodes[0]).toMatchObject({ id: "ahead", reachable: false, status: { level: "unknown" } });
+		expect(state.summary.healthyNodes).toBe(0);
+	} finally { server.stop(true); restoreGjc(); clock.mockRestore(); history.close(); f.close(); }
+});
+
+test("overlapping node probes keep version success, malformed lists and unreachable nodes separate", async () => {
+	const list = Promise.withResolvers<void>();
+	const started = Promise.withResolvers<void>();
+	const reply = (stdout: string, code: number, exited = Promise.resolve(code)) => ({
+		stdout: new Response(stdout).body, stderr: new Response("").body, exitCode: code, exited,
+	});
+	const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
+		if (cmd[1] === "gone") return reply("", 1);
+		if (cmd.includes("--version")) return reply("fixture-version", 0);
+		started.resolve();
+		return reply(JSON.stringify({ ok: true, result: { sessions: [null] } }), 0, list.promise.then(() => 0));
+	}) as typeof Bun.spawn);
+	const target = (id: string) => ({ ...node(id, "fixture"), sdkTransport: { command: process.execPath, args: [id] } });
+	try {
+		const partial = probeNode(target("partial"));
+		await started.promise;
+		const gone = await probeNode(target("gone"));
+		expect(gone).toMatchObject({ nodeId: "gone", ok: false, error: "command_failed" });
+		expect(gone.sessionsOk).toBeUndefined();
+		list.resolve();
+		expect(await partial).toMatchObject({ nodeId: "partial", version: "fixture-version", ok: true, sessionsOk: false, sessionsError: "failed to parse response" });
+	} finally { list.resolve(); spawn.mockRestore(); }
+});
+
+test.each([
+	{ ok: "false", result: { sessions: [] } },
+	{ ok: true, result: { sessions: [{}] } },
+	{ ok: true, result: { sessions: [{ sessionId: "fixture", live: "false" }] } },
+])("malformed broker replies cannot provide positive session-list health evidence: %j", async (payload) => {
+	const spawn = spyOn(Bun, "spawn").mockImplementation((() => ({
+		stdout: new Response(JSON.stringify(payload)).body, stderr: new Response("").body,
+		exited: Promise.resolve(0), exitCode: 0,
+	})) as unknown as typeof Bun.spawn);
+	try {
+		expect(await probeBrokerSessionList(node("fixture", "fixture"))).toBe(false);
+	} finally { spawn.mockRestore(); }
 });

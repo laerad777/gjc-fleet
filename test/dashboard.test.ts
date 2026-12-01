@@ -532,6 +532,7 @@ test("balloon-reclaimed Linux memory is reported apart from real use and half-tr
 	const GiB = 1024 ** 3;
 	// A host with a large balloon: 7.75 GiB total, 0.3 GiB MemAvailable, kernel reports Balloon: 6443824 kB.
 	const ballooned = linuxMemory(8_124_900, 318_276, 6_443_824);
+	if (ballooned.memTotal === undefined) throw new Error("valid memory sample lost its total");
 	expect(ballooned.memReclaimed! / GiB).toBeGreaterThan(6);
 	expect(ballooned.memUsed! / GiB).toBeLessThan(2);
 	// A host without reclaimable memory reports Balloon: 0 kB; an old kernel without the line reports -1. Neither is split.
