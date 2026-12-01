@@ -611,8 +611,10 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(SECRET_ASSIGNMENT, (_m, key: string, sep: string) => key + sep + "[redacted]")
 		.replace(SECRET, "[redacted]");
 	if (text.length > limit) {
-		const omitted = text.length - limit;
-		text = text.slice(0, limit) + "…[" + omitted + " chars truncated]";
+		let cut = limit;
+		// Do not split an astral character: drop a high surrogate whose low half is cut off.
+		if (cut > 0 && /[\ud800-\udbff]/.test(text[cut - 1]!) && /[\udc00-\udfff]/.test(text[cut]!)) cut--;
+		text = text.slice(0, cut) + "…[" + (text.length - cut) + " chars truncated]";
 	}
 	return text;
 }
