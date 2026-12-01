@@ -1,7 +1,7 @@
 import type { FleetStore } from "./fleet-store";
 import { consumeArchiveObservation } from "../fleet";
-import { DispositionRequest, Json, Observation, OperationIntent, SessionAuthority, TaskDisposition, TaskRecord, TaskState, TaskWithdrawal } from "../contracts";
-import { canonicalJson, demand, digest, object, text } from "../core";
+import { DispositionRequest, Json, OperationIntent, SessionAuthority, TaskDisposition, TaskRecord, TaskState, TaskWithdrawal } from "../contracts";
+import { canonicalJson, demand, digest, text } from "../core";
 import { FailureDiagnostic } from "../diagnostic";
 import { DISPOSITION_LIMITS, DISPOSITION_STATEMENT, DataRow, FailureContext, OPERATOR_RELEASE_STATEMENT, OperatorReleaseListing, ResourceReturnStatus, WITHDRAWAL_LIMITS, boundedText, normaliseDisposition } from "./shared";
 import { StoreOperations } from "./operations";
