@@ -103,6 +103,7 @@ function namesCheck(paths: string[]): void {
 	}
 	const names = new Map<string, string>();
 	const leaves = new Set<string>();
+	const dirs = new Set<string>();
 	for (const path of paths) {
 		if (leaves.has(path)) fail("duplicate_path");
 		leaves.add(path);
@@ -113,13 +114,14 @@ function namesCheck(paths: string[]): void {
 			if (names.has(key) && names.get(key) !== prefix)
 				fail("case_normalization_collision");
 			names.set(key, prefix);
-			if (i < parts.length && leaves.has(prefix))
-				fail("file_directory_collision");
+			if (i < parts.length) {
+				if (leaves.has(prefix)) fail("file_directory_collision");
+				dirs.add(prefix);
+			}
 		}
 	}
 	for (const path of paths)
-		for (const other of paths)
-			if (other.startsWith(path + "/")) fail("file_directory_collision");
+		if (dirs.has(path)) fail("file_directory_collision");
 }
 
 /** Inclusive path budgets for tests: 4096B / 256 components / 256 KiB set. */
