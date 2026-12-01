@@ -106,9 +106,9 @@ export function resourceReasons(
 	if (!Number.isFinite(sample.at) || sample.at > now + 1_000) return ["resources_unknown"];
 	if (now - sample.at > policy.maxSampleAgeMs) return ["resources_stale"];
 	const reasons: string[] = [];
-	if (typeof sample.cpuPct !== "number" || !Number.isFinite(sample.cpuPct)) reasons.push("resources_unknown");
+	if (!nonNegFinite(sample.cpuPct) || sample.cpuPct > 100) reasons.push("resources_unknown");
 	else if (sample.cpuPct >= policy.maxCpuPct) reasons.push("cpu_busy");
-	if (!nonNegFinite(sample.memTotal) || !nonNegFinite(sample.memUsed) || sample.memUsed > sample.memTotal) reasons.push("resources_unknown");
+	if (!nonNegFinite(sample.memTotal) || sample.memTotal === 0 || !nonNegFinite(sample.memUsed) || sample.memUsed > sample.memTotal) reasons.push("resources_unknown");
 	else if (sample.memReclaimed !== undefined && !nonNegFinite(sample.memReclaimed)) reasons.push("resources_unknown");
 	else {
 		const freeMem =
@@ -120,7 +120,7 @@ export function resourceReasons(
 		else if (freeMem < policy.minFreeMemBytes) reasons.push("memory_low");
 	}
 	const disk = workspaceDisk(workspaceRoot, sample.disks ?? []);
-	if (!disk || !nonNegFinite(disk.total) || !nonNegFinite(disk.used) || disk.used > disk.total) reasons.push("workspace_disk_unknown");
+	if (!disk || !nonNegFinite(disk.total) || disk.total === 0 || !nonNegFinite(disk.used) || disk.used > disk.total) reasons.push("workspace_disk_unknown");
 	else if (disk.total - disk.used < policy.minFreeDiskBytes) reasons.push("disk_low");
 	return [...new Set(reasons)];
 }
