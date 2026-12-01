@@ -357,6 +357,16 @@ export abstract class StoreTasks extends StoreCore {
 		return row ? JSON.parse(row.data) : undefined;
 	}
 
+	/** Task id for (caller, key), or undefined if none. */
+	taskIdByCallerKey(caller: string, key: string): string | undefined {
+		const row = this.db
+			.query<{ id: string }, [string, string]>(
+				"SELECT id FROM tasks WHERE caller=? AND request_key=?",
+			)
+			.get(caller, key);
+		return row?.id;
+	}
+
 	/**
 	 * Listing rows: each task without its result plus the listing summary of
 	 * its result (the CLI `tasks` contract: digest, status, files, tests), all
