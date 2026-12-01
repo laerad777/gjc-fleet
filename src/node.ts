@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { resolve, join } from "node:path";
 import { constants as fsConstants } from "node:fs";
 import { mkdir, realpath, lstat, open as openFile } from "node:fs/promises";
@@ -588,6 +589,10 @@ function killTree(child: ReturnType<typeof Bun.spawn>, rootAliveAtDeadline?: boo
 	} catch {}
 	child.kill("SIGKILL");
 }
+function parseWireJson(bytes: Buffer): unknown {
+	if (!isUtf8(bytes)) throw new SyntaxError("invalid_utf8");
+	return JSON.parse(bytes.toString());
+}
 export async function oneShot(
 	command: string,
 	args: string[],
@@ -633,7 +638,7 @@ export async function oneShot(
 				throw new TransportError("node_output_limit", "unknown");
 			parts.push(value);
 		}
-		return Buffer.concat(parts).toString();
+		return Buffer.concat(parts);
 	}
 	try {
 		const [stdout, , exit] = await Promise.race([
@@ -650,7 +655,7 @@ export async function oneShot(
 		]);
 		let result: any;
 		try {
-			result = JSON.parse(stdout);
+			result = parseWireJson(stdout);
 		} catch {
 			throw new TransportError("node_transport_failed", "unknown");
 		}
@@ -712,7 +717,7 @@ if (import.meta.main && (typeof __GJC_FLEET_SKIP_EMBEDDED_NODE_ENTRY__ === "unde
 			if (size > 32 * 1024 * 1024) throw new Error("node_request_limit");
 			chunks.push(part);
 		}
-		const request = JSON.parse(Buffer.concat(chunks).toString());
+		const request = parseWireJson(Buffer.concat(chunks));
 		const value = await nodeOperation(node, request, progress);
 		// Encoding stays inside the certainty boundary: after execution it can only be unknown.
 		return canonicalJson({ ok: true, value });

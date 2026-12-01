@@ -150,6 +150,7 @@ export class StdioRpc {
 	private async readOutput() {
 		const decoder = new TextDecoder("utf-8", { fatal: true });
 		let buffer = "";
+		let frameBytes = 0;
 		try {
 			const reader = (
 				this.child.stdout as ReadableStream<Uint8Array>
@@ -161,13 +162,20 @@ export class StdioRpc {
 					if (buffer.trim()) throw new Error("incomplete_frame");
 					break;
 				}
-				buffer += decoder.decode(value, { stream: true });
-				if (Buffer.byteLength(buffer) > 4 * 1024 * 1024)
-					throw new Error("frame_limit");
-				let nl: number;
-				while ((nl = buffer.indexOf("\n")) >= 0) {
-					const line = buffer.slice(0, nl);
-					buffer = buffer.slice(nl + 1);
+				// A pipe read can end one frame and begin the next. Count wire bytes, including LF,
+				// against each frame separately, regardless of where the pipe splits a code point.
+				let start = 0;
+				while (start < value.length) {
+					const nl = value.indexOf(10, start);
+					const end = nl < 0 ? value.length : nl + 1;
+					frameBytes += end - start;
+					if (frameBytes > 4 * 1024 * 1024) throw new Error("frame_limit");
+					buffer += decoder.decode(value.subarray(start, end), { stream: true });
+					if (nl < 0) break;
+					const line = buffer;
+					buffer = "";
+					start = end;
+					frameBytes = 0;
 					if (!line.trim()) continue;
 					const message = JSON.parse(line);
 					if (message.jsonrpc !== "2.0") throw new Error("invalid_rpc");
