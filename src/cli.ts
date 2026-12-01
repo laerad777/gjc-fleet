@@ -808,7 +808,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 						if (flags[flag] !== undefined || !(flag === "--dry-run" || Object.hasOwn(valued, flag))) throw new Error("invalid_dispose_option");
 						if (flag === "--dry-run") { flags[flag] = true; continue; }
 						const v = args[++i];
-						if (v === undefined || v === "") throw new Error("dispose_option_value_required");
+						// Never consume another disposition switch as data: losing --dry-run would apply the request.
+						if (!v || v === "--dry-run" || Object.hasOwn(valued, v)) throw new Error("dispose_option_value_required");
 						flags[flag] = v;
 					}
 					const actor = (flags["--actor"] as string | undefined) ?? "operator";
