@@ -147,10 +147,10 @@ test("publicExportFailure masks a pwd= entry inside a quoted --password flag val
 });
 
 test("publicExportFailure does not let a pwd= value eat the @ of URL userinfo", () => {
-	const text = failure("db https://alice:alpha9-pwd=beta9@db.invalid/path end");
+	const text = failure("db https://alice:alpha9-pwd=beta9@db.example.invalid/path end");
 	expect(text).not.toContain("alice");
 	expect(text).not.toContain("alpha9");
 	expect(text).not.toContain("beta9");
-	expect(text).toContain("db.invalid/path end");
+	expect(text).toContain("db.example.invalid/path end");
 	expect(failure("a pwd=hunter2-secret end")).toContain("pwd=[redacted] end");
 });
