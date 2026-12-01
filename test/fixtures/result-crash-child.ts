@@ -7,6 +7,7 @@
 // RESULT_POINT: write-half | before-fsync | before-rename | after-rename |
 //   after-readback | before-commit | after-commit | none
 // RESULT_AT: 1-based occurrence of that point.
+// At write-full the selected blob write throws ENOSPC after writing half its bytes instead of exiting.
 // RESULT_STEP: once the store is open, every node:fs call, Database.exec and
 //   Statement.run counts two steps (before and after it); the process dies at
 //   step RESULT_STEP. 0 runs to completion and prints "STEPS <n>".
@@ -54,8 +55,9 @@ mock.module("node:fs", () => ({
 	rmdirSync: counted("rmdirSync", real.rmdirSync),
 	linkSync: counted("linkSync", real.linkSync),
 	writeFileSync: counted("writeFileSync", (file: any, data: any, ...rest: any[]) => {
-		if (typeof file === "number" && Buffer.isBuffer(data) && hit("write-half")) {
+		if (typeof file === "number" && Buffer.isBuffer(data) && (hit("write-half") || hit("write-full"))) {
 			real.writeSync(file, data, 0, data.length >> 1);
+			if (point === "write-full") throw Object.assign(new Error("synthetic disk full"), { code: "ENOSPC" });
 			die();
 		}
 		return real.writeFileSync(file, data, ...rest);
