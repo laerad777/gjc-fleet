@@ -1531,10 +1531,15 @@ test("ladder: a legacy v1 database is upgraded to v2 by a writable open, read as
 		ALTER TABLE fleet_meta RENAME TO fleet_meta_v2;
 		CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=1), global_cap INTEGER NOT NULL CHECK(global_cap>0));
 		INSERT INTO fleet_meta SELECT id,1,global_cap FROM fleet_meta_v2; DROP TABLE fleet_meta_v2; PRAGMA user_version=1;`);
+	// An older row may omit optional fields; newer writers may leave extensions.
+	raw.query("UPDATE tasks SET data=json_set(json_remove(data,'$.progress'),'$.extension',json(?)) WHERE id=?")
+		.run('{"revision":4}', id);
 	raw.close();
 	const ro = new FleetStore(path, 2, { readOnly: true });
 	try {
 		expect(ro.task(id)!.phase).toBe("preparing");
+		expect(ro.task(id)).toMatchObject({ extension: { revision: 4 } });
+		expect(ro.task(id)?.progress).toBeUndefined();
 		expect(code(() => ro.enableResultStore({ actor: "a", reason: "r" }))).toBe("READ_ONLY");
 	} finally {
 		ro.close();
@@ -1549,8 +1554,39 @@ test("ladder: a legacy v1 database is upgraded to v2 by a writable open, read as
 		expect(fenceOf(path)).toEqual(armed);
 		expect(rw.migrateResults(true)).toMatchObject({ migrated: 1, failed: [] });
 		expect(fenceOf(path)).toEqual(fencedWith(1));
+		const persisted = JSON.parse(rowOf(path, id));
+		expect(persisted.extension).toEqual({ revision: 4 });
+		expect(persisted).not.toHaveProperty("progress");
 	} finally {
 		rw.close();
+	}
+});
+
+for (const [label, damage] of [
+	["lost audit table", "DROP TABLE audit"],
+	["cleared version on an initialized file", "PRAGMA user_version=0"],
+] as const) {
+	test(`schema migration refuses ${label} without changing the damaged file`, () => {
+		const path = join(fixture(), "fleet.sqlite");
+		const store = new FleetStore(path);
+		try { running(store); } finally { store.close(); }
+		const raw = new Database(path);
+		try { raw.exec(`PRAGMA journal_mode=DELETE; ${damage}`); } finally { raw.close(); }
+		const before = imageOf(path);
+		for (const readOnly of [false, true]) {
+			expect(refusal(() => new FleetStore(path, 2, { readOnly }).close())).toMatchObject({ code: "SCHEMA_VERSION" });
+			expect(imageOf(path)).toBe(before);
+		}
+	});
+}
+
+test("schema migration refuses non-SQLite bytes without replacing the file", () => {
+	const path = join(fixture(), "fleet.sqlite");
+	writeFileSync(path, "not a SQLite header".repeat(64));
+	const before = imageOf(path);
+	for (const readOnly of [false, true]) {
+		expect(refusal(() => new FleetStore(path, 2, { readOnly }).close())).toMatchObject({ code: "SQLITE_NOTADB" });
+		expect(imageOf(path)).toBe(before);
 	}
 });
 

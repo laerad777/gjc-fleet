@@ -325,11 +325,9 @@ export abstract class StoreCore {
 			.get()!.application_id;
 		// A fresh file, or one that only holds the node-health sidecar (opened first on a shared path).
 		demand(
-			applicationId === 0x47464c54 ||
-				(!this.readOnly &&
-					applicationId === 0 &&
-					version === 0 &&
-					tables.every((table) => NODE_HEALTH_TABLE.test(table.name))),
+			version === 0
+				? !this.readOnly && applicationId === 0 && tables.every((table) => NODE_HEALTH_TABLE.test(table.name))
+				: applicationId === 0x47464c54,
 			"SCHEMA_VERSION",
 			"Refusing an unrelated database",
 		);
@@ -339,7 +337,12 @@ export abstract class StoreCore {
 				"SCHEMA_VERSION",
 				"Unsupported database schemaVersion: the result-store format requires its row-form triggers",
 			);
-		if (version !== 0) this.validateMetadata(version);
+		if (version !== 0) {
+			this.validateMetadata(version);
+			// These tables exist from v1. Recreating one empty would hide lost state.
+			for (const required of ["nodes", "tasks", "operations", "receipts", "audit"])
+				demand(tables.some((table) => table.name === required), "SCHEMA_VERSION", `Database is missing required table: ${required}`);
+		}
 		return version;
 	}
 
