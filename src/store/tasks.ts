@@ -549,7 +549,7 @@ export abstract class StoreTasks extends StoreCore {
 					resources
 						? {
 								samples: resources.samples,
-								held: this.heldCharges(),
+								held: this.heldCharges(states),
 								now,
 								policy,
 							}
