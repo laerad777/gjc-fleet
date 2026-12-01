@@ -13,7 +13,8 @@ import { demand, digest } from "./core";
 export const SUBJECT_REVIEWS_SHOWN = 100;
 
 /** The manifest root of a task row: the inline manifest, or the skeleton of an externalised one. */
-const ROOT = "CASE WHEN json_type(data,'$.resultExternal') IS NOT NULL THEN '$.resultExternal.skeleton' WHEN json_type(data,'$.resultManifest') IS NOT NULL THEN '$.resultManifest' END";
+const ROOT =
+	"CASE WHEN json_type(data,'$.resultExternal') IS NOT NULL AND json_type(data,'$.resultExternal') <> 'null' THEN '$.resultExternal.skeleton' WHEN json_type(data,'$.resultManifest') IS NOT NULL AND json_type(data,'$.resultManifest') <> 'null' THEN '$.resultManifest' END";
 
 /**
  * FleetStore.submit, inside its transaction, for a NEW task with a subject (a repeat of the same
@@ -26,10 +27,12 @@ export function assertSubject(db: Database, input: TaskInput): void {
 	const subject = input.subject;
 	if (!subject) return;
 	const row = db
-		.query<{ node: unknown; root: string | null }, [string]>(`SELECT json_extract(data,'$.nodeId') AS node, ${ROOT} AS root FROM tasks WHERE id=?`)
+		.query<{ node: unknown; root: string | null; rootType: string | null }, [string]>(
+			`SELECT node, root, CASE WHEN root IS NOT NULL THEN json_type(full, root) END AS rootType FROM (SELECT data AS full, json_extract(data,'$.nodeId') AS node, ${ROOT} AS root FROM tasks WHERE id=?)`,
+		)
 		.get(subject.taskId);
 	demand(row, "SUBJECT_NOT_FOUND", `Subject task ${subject.taskId} does not exist in this store`);
-	demand(row.root !== null, "SUBJECT_NOT_COLLECTED", `Subject task ${subject.taskId} has no stored result; collect it first (result or export)`);
+	demand(row.root !== null && row.rootType !== null && row.rootType !== "null", "SUBJECT_NOT_COLLECTED", `Subject task ${subject.taskId} has no stored result; collect it first (result or export)`);
 	const entries = db
 		.query<{ sha256: unknown; deleted: unknown; type: unknown }, [string, string, string]>(
 			`SELECT json_extract(f.value,'$.sha256') AS sha256, json_extract(f.value,'$.deleted') AS deleted, json_extract(f.value,'$.type') AS type
