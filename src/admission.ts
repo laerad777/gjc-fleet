@@ -60,10 +60,11 @@ export function workspaceDisk(
 	for (const disk of disks) {
 		if (typeof disk.path !== "string" || disk.path.trim() === "") continue; // an empty mount path would prefix-match every root
 		const mount = norm(disk.path);
+		const sep = windows ? "\\" : "/";
 		const under =
 			mount === "/" ||
 			root === mount ||
-			root.startsWith(mount.endsWith("/") || mount.endsWith("\\") ? mount : mount + (windows ? "\\" : "/")) ||
+			root.startsWith(mount.endsWith(sep) ? mount : mount + sep) ||
 			(windows && /^[a-z]:$/.test(mount) && root.startsWith(mount));
 		if (under && (!best || mount.length > norm(best.path).length)) best = disk;
 	}
