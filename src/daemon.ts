@@ -552,10 +552,13 @@ export class FleetDaemon {
 		try {
 			// A node in failure backoff gets no new poll sequence until a reachability check that writes nothing
 			// succeeds: an unreachable node does not add an abandoned_poll row (and a task row rewrite) per retry.
-			if (lane.failures > 0)
+			if (lane.failures > 0) {
 				await this.fleet.observationReachable(row.id).catch(() => {
 					throw new FleetError("OBSERVATION_UNAVAILABLE", "Node unreachable; no poll issued");
 				});
+				// A slow preflight can outlive our lease or stop request. Inspect would start a new connection.
+				if (!this.mayCall()) return;
+			}
 			polled = true;
 			// An unchanged observation writes no receipt and no audit row (bounded growth for long-lived tasks).
 			const out = await this.fleet.inspect(row.id, { tolerateReadFailure: true, recordUnchanged: false });
