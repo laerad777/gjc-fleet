@@ -21,7 +21,7 @@ const PUBLIC_ONBOARDING_CODES = new Set([
 	"usage_onboarding",
 ]);
 export function publicOnboardingFailure(error: unknown): string {
-	if (!(error instanceof Error)) return "onboarding_failed";
+	if (!(error instanceof Error) || typeof error.message !== "string") return "onboarding_failed";
 	const code = error.message.trim();
 	if (code.startsWith("Usage:")) return "usage_onboarding";
 	if (PUBLIC_ONBOARDING_CODES.has(code)) return code;
