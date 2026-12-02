@@ -1,10 +1,14 @@
 import { test, expect, spyOn } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	abortOwnedSession,
 	buildSshPublicSdkRemote,
 	closeOwnedSession,
 	isSafeSdkArgvToken,
 	isSshTransportCommand,
+	listSession,
 	posixShellSingleQuote,
 	readExecution,
 	readSessionAuthority,
@@ -649,3 +653,25 @@ test("public SDK spawn failure (missing transport command) is a before-send Tran
 	expect(error.code).toBe("execution_spawn_failed");
 	expect(error.certainty).toBe("before_send");
 });
+test.skipIf(process.platform === "win32")("m7-gj-06 public SDK deadline ends transport descendants, not only the direct child", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "m7gj06-"));
+	const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+	const probe = async (edge: boolean) => {
+		const file = join(dir, edge ? "edge" : "control");
+		const transport = { command: "/bin/sh", args: ["-c", `sleep ${edge ? 30 : 1} & echo $! > "${file}"; exec sleep 60`, "sh"] };
+		const error = await listSession({ os: process.platform, sdkTransport: transport } as unknown as NodeConfig, "s1")
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(TransportError);
+		expect((error as TransportError).code).toBe("execution_query_timeout");
+		// Real OS processes: the leak criterion is liveness 1.5 s after the call settled,
+		// so the delay is part of the measured contract and cannot be faked.
+		await Bun.sleep(1500);
+		const pid = Number(readFileSync(file, "utf8"));
+		const leaked = alive(pid);
+		if (leaked) process.kill(pid, "SIGKILL");
+		return leaked;
+	};
+	try {
+		expect(await Promise.all([probe(true), probe(false)])).toEqual([false, false]);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+}, 20_000);

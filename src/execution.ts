@@ -273,6 +273,8 @@ async function publicSdk(
 				stdout: "pipe",
 				stderr: "pipe",
 				env,
+				// Own process group on POSIX so cleanup also ends transport descendants.
+				detached: process.platform !== "win32",
 			});
 		} catch {
 			// A missing or non-executable transport command: nothing was sent.
@@ -366,17 +368,31 @@ async function publicSdk(
 		for (const reader of readers) {
 			try { void reader.cancel().catch(() => {}); } catch {}
 		}
+		// POSIX: also signal the transport's own process group (see oneShot/killTree)
+		// so descendants do not outlive the call; ESRCH is ignored. The group can
+		// outlive the transport root, so this runs even when the root already exited.
+		const killGroup = (sig: "SIGTERM" | "SIGKILL") => {
+			if (process.platform === "win32") return;
+			try { process.kill(-child.pid, sig); } catch {}
+		};
 		if (!didExit) {
 			// Windows: a launcher root killed alone leaves its real program running, so
 			// the tree is ended first (taskkill /F also ends the root; SIGTERM is then a no-op).
 			const tree = endWindowsTree(child);
 			if (tree) await tree;
+			killGroup("SIGTERM");
 			try { child.kill("SIGTERM"); } catch {}
-			if (!(await waitForExit(250))) {
+			const exited = await waitForExit(250);
+			// Descendants are force-ended even when the root obeyed SIGTERM.
+			killGroup("SIGKILL");
+			if (!exited) {
 				try { child.kill("SIGKILL"); } catch {}
 				if (!(await waitForExit(750)))
 					throw new TransportError("execution_query_cleanup_timeout", "unknown");
 			}
+		} else {
+			// The root is gone but descendants may still hold the pipes.
+			killGroup("SIGKILL");
 		}
 	}
 }

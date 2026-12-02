@@ -1673,3 +1673,14 @@ describe("round-5 review regressions: robust ignore classification", () => {
 		}
 	});
 });
+
+test("m7-gj-01 run() deadline is final when a descendant holds the pipes", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "m7gj01-"));
+	const started = performance.now();
+	const result = await run(["sh", "-c", "echo out; sleep 2 & exec sleep 30"], cwd, 4096, undefined, 200);
+	expect(performance.now() - started).toBeLessThan(1000);
+	expect(result.exit).not.toBe(0);
+	expect(result.stdout).toBe("out\n");
+	const quick = await run(["sh", "-c", "echo ok"], cwd, 4096, undefined, 5000);
+	expect(quick).toMatchObject({ exit: 0, stdout: "ok\n", stderr: "" });
+});
