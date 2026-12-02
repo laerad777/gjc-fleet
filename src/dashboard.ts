@@ -1791,74 +1791,84 @@ export function startDashboardServer(
 	};
 	const pushClock: DashboardPushTimer = options.pushTimer ?? { setInterval, clearInterval };
 	const pushTimer = pushClock.setInterval(pushTick, 2_000);
-	server = Bun.serve({
-		port,
-		hostname,
-		fetch(req: Request, srv: any) {
-			const url = new URL(req.url);
-			if (url.pathname === "/ws") {
-				if (!dashboardWsOriginAllowed(req, hostname)) return new Response("Forbidden", { status: 403 });
-				if (srv.upgrade(req)) return undefined;
-				return new Response("WebSocket upgrade required", { status: 426 });
-			}
-			if (url.pathname === "/" || url.pathname === "/index.html") {
-				return new Response(renderDashboardHtml(), {
-					headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-				});
-			}
-			if (url.pathname === "/api/state") {
-				return new Response(JSON.stringify(snapshot()), {
-					headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-				});
-			}
-			const taskMatch = url.pathname.match(/^\/api\/task\/([^/]+)$/);
-			if (taskMatch) {
-				let taskId: string;
-				try {
-					taskId = decodeURIComponent(taskMatch[1]!);
-				} catch {
-					return new Response(JSON.stringify({ error: "invalid_task_id" }), {
-						status: 400,
-						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-					});
-				}
-				if (!taskId || taskId.includes("/") || taskId.includes("\0")) {
-					return new Response(JSON.stringify({ error: "invalid_task_id" }), {
-						status: 400,
-						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-					});
-				}
-				const task = getDashboardTask(store, taskId);
-				if (!task) return new Response("Not Found", { status: 404 });
-				return new Response(JSON.stringify(task), {
-					headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-				});
-			}
-			return new Response("Not Found", { status: 404 });
-		},
-		websocket: {
-			open(ws: any) {
-				// Only the first subscriber seeds the broadcast dedupe key. A later joiner gets its own
-				// initial state, but that must not mark the state as already broadcast to existing clients.
-				const firstSubscriber = server.subscriberCount(TOPIC) === 0;
-				ws.subscribe(TOPIC);
-				const state = snapshot();
-				if (firstSubscriber) lastPushKey = dashboardPushKey(state);
-				ws.send(JSON.stringify({ type: "state", state }));
-			},
-			// View-only channel: inbound messages are ignored.
-			message() {},
-			close(ws: any) {
-				ws.unsubscribe(TOPIC);
-			},
-		},
-	});
-	const stopServer = server.stop.bind(server);
-	server.stop = (...args: unknown[]) => {
+	// Bun.serve throws on a port in use or an invalid address: stop what was already started, or its
+	// timers and resource streams keep the process alive after the error.
+	const stopBackground = () => {
 		pushClock.clearInterval(pushTimer);
 		healthStopped = true;
-		if (healthTimer) clearTimeout(healthTimer);
+		clearTimeout(healthTimer);
 		streams?.stop();
+	};
+	try {
+		server = Bun.serve({
+			port,
+			hostname,
+			fetch(req: Request, srv: any) {
+				const url = new URL(req.url);
+				if (url.pathname === "/ws") {
+					if (!dashboardWsOriginAllowed(req, hostname)) return new Response("Forbidden", { status: 403 });
+					if (srv.upgrade(req)) return undefined;
+					return new Response("WebSocket upgrade required", { status: 426 });
+				}
+				if (url.pathname === "/" || url.pathname === "/index.html") {
+					return new Response(renderDashboardHtml(), {
+						headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+					});
+				}
+				if (url.pathname === "/api/state") {
+					return new Response(JSON.stringify(snapshot()), {
+						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+					});
+				}
+				const taskMatch = url.pathname.match(/^\/api\/task\/([^/]+)$/);
+				if (taskMatch) {
+					let taskId: string;
+					try {
+						taskId = decodeURIComponent(taskMatch[1]!);
+					} catch {
+						return new Response(JSON.stringify({ error: "invalid_task_id" }), {
+							status: 400,
+							headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+						});
+					}
+					if (!taskId || taskId.includes("/") || taskId.includes("\0")) {
+						return new Response(JSON.stringify({ error: "invalid_task_id" }), {
+							status: 400,
+							headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+						});
+					}
+					const task = getDashboardTask(store, taskId);
+					if (!task) return new Response("Not Found", { status: 404 });
+					return new Response(JSON.stringify(task), {
+						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+					});
+				}
+				return new Response("Not Found", { status: 404 });
+			},
+			websocket: {
+				open(ws: any) {
+					// Only the first subscriber seeds the broadcast dedupe key. A later joiner gets its own
+					// initial state, but that must not mark the state as already broadcast to existing clients.
+					const firstSubscriber = server.subscriberCount(TOPIC) === 0;
+					ws.subscribe(TOPIC);
+					const state = snapshot();
+					if (firstSubscriber) lastPushKey = dashboardPushKey(state);
+					ws.send(JSON.stringify({ type: "state", state }));
+				},
+				// View-only channel: inbound messages are ignored.
+				message() {},
+				close(ws: any) {
+					ws.unsubscribe(TOPIC);
+				},
+			},
+		});
+	} catch (error) {
+		stopBackground();
+		throw error;
+	}
+	const stopServer = server.stop.bind(server);
+	server.stop = (...args: unknown[]) => {
+		stopBackground();
 		return stopServer(...args);
 	};
 	return server;
