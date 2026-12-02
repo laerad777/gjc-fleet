@@ -1460,6 +1460,7 @@ export function startResourceStreams(
 			return;
 		}
 		entry.proc = proc;
+		const launchedAt = Date.now();
 		// One tick per answered sample, so a slow node is never sent a backlog it would keep working through.
 		let lastTick = 0;
 		let awaiting = false;
@@ -1572,7 +1573,10 @@ export function startResourceStreams(
 			if (stopped || entries.get(nodeId) !== entry || entry.proc !== proc) return;
 			if (!stalled && proc.exitCode === 0 && sampled) {
 				// Planned end (lifetime cap): reconnect at once; the stale check covers the gap.
-				launch(nodeId);
+				// A stream that lived less than one sample period is a loop, not a lifetime: space it out.
+				const wait = SAMPLE_MS - (Date.now() - launchedAt);
+				if (wait > 0) entry.timer = setTimeout(() => launch(nodeId), wait);
+				else launch(nodeId);
 				return;
 			}
 			publish(nodeId, entry, { ok: false, error: "resource_stream_disconnected" });
