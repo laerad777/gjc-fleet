@@ -296,6 +296,7 @@ export async function run(
 				kill: (signal) => child.kill(signal),
 			},
 			maxBytes,
+			timeoutMs,
 		)),
 	};
 }
@@ -330,8 +331,23 @@ async function collect(
 		kill(signal?: "SIGKILL" | NodeJS.Signals | number): void;
 	},
 	maxBytes: number,
+	deadlineMs?: number,
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
 	const readers = [child.stdout.getReader(), child.stderr.getReader()];
+	// The deadline is final for the call: the spawn timeout ends only the direct child, and a
+	// descendant holding the pipes would otherwise keep both readers waiting for EOF. Once the
+	// child is gone after the deadline, drain briefly, then cancel the readers (cancel yields EOF).
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	if (deadlineMs) {
+		deadline = setTimeout(() => {
+			child.kill("SIGKILL");
+			void child.exited.then(() => {
+				setTimeout(() => {
+					for (const reader of readers) reader.cancel().catch(() => {});
+				}, 50);
+			});
+		}, deadlineMs);
+	}
 	const read = async (
 		reader: ReadableStreamDefaultReader<Uint8Array> | { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> },
 	) => {
@@ -359,6 +375,8 @@ async function collect(
 		// POSIX, so the calling process would never exit. Release both pipe ends explicitly.
 		for (const reader of readers) reader.cancel().catch(() => {});
 		throw error;
+	} finally {
+		if (deadline) clearTimeout(deadline);
 	}
 }
 /**
