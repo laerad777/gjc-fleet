@@ -220,6 +220,9 @@ export class FleetDaemon {
 	/** The scheduling projection in rowid order, refreshed from the store's change feed every cycle. */
 	private rows = new Map<string, SchedulingRow>();
 	private index: SchedulingRow[] = [];
+	/** `index` grouped by node in index order, regrouped once per replacement of `index` (next() runs per lane). */
+	private byNode = new Map<string, SchedulingRow[]>();
+	private byNodeOf: SchedulingRow[] | undefined;
 	private cursor: { audit: number; rowid: number } | undefined;
 	private lastRebuildAt = 0;
 	private queue = { running: false, cursor: 0, lastPassAt: undefined as number | undefined, admissibleFound: 0, lastError: undefined as string | undefined };
@@ -453,9 +456,19 @@ export class FleetDaemon {
 	}
 	/** Least recently visited due work of this node (never visited first, then index order). */
 	private next(nodeId: string, now: number): Work | undefined {
+		if (this.byNodeOf !== this.index) {
+			this.byNode = new Map();
+			for (const row of this.index) {
+				if (row.nodeId === undefined) continue;
+				const rows = this.byNode.get(row.nodeId);
+				if (rows) rows.push(row);
+				else this.byNode.set(row.nodeId, [row]);
+			}
+			this.byNodeOf = this.index;
+		}
 		let best: Work | undefined;
-		for (const row of this.index) {
-			if (row.nodeId !== nodeId || this.inFlight.has(row.id)) continue;
+		for (const row of this.byNode.get(nodeId) ?? []) {
+			if (this.inFlight.has(row.id)) continue;
 			let work: Work | undefined;
 			const observation = observationKind(row, now);
 			if (observation) {
