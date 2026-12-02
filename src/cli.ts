@@ -148,7 +148,7 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 a task still held is refused (DISPOSE_RESOURCE_UNPROVEN); run return ID
                                 (or return-override) first. NOT verification and NOT
                                 success: deployed records the operator's statement that the work landed in
-                                SHA (7-40 hex), which Fleet cannot see or verify. The result is never read,
+                                SHA (7-40 or 64 hex), which Fleet cannot see or verify. The result is never read,
                                 re-collected, rewritten, externalised or deleted. A same-actor repeat of the
                                 same disposition is a no-op; a different one is refused. --dry-run writes
                                 nothing. --batch: a JSON list of {taskId,as,reason,commit|by|subject+verdict,

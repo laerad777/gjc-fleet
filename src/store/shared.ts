@@ -568,7 +568,7 @@ export function normaliseDisposition(value: unknown): DispositionRequest {
 	if (Object.hasOwn(request, "nodeRetired"))
 		demand(boundedText(request.nodeRetired, DISPOSITION_LIMITS.reason), "DISPOSE_INPUT", "A nonempty node-retired reason of at most 2000 characters is required");
 	if (kind === "deployed")
-		demand(typeof request.commit === "string" && /^[0-9a-fA-F]{7,40}$/.test(request.commit), "DISPOSE_INPUT", "--commit must be 7-40 hexadecimal characters");
+		demand(typeof request.commit === "string" && /^(?:[0-9a-fA-F]{7,40}|[0-9a-fA-F]{64})$/.test(request.commit), "DISPOSE_INPUT", "--commit must be 7-40 or 64 hexadecimal characters");
 	if (kind === "superseded") demand(boundedText(request.supersededBy, DISPOSITION_LIMITS.taskId), "DISPOSE_INPUT", "--by must name a task");
 	if (kind === "review-recorded") {
 		demand(boundedText(request.subject, DISPOSITION_LIMITS.subject), "DISPOSE_INPUT", "A nonempty subject of at most 500 characters is required");
