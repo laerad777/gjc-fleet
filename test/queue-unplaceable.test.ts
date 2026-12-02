@@ -669,3 +669,22 @@ test.skipIf(!baseTree)("an older tree reads a database carrying the placement an
 		expect(JSON.parse((db.query("SELECT data FROM tasks WHERE id=?").get(stuck.id) as any).data).placement.verdict).toBe("unplaceable");
 	} finally { db.close(); }
 }, 60_000);
+
+test("reconsider selection reads the work-unit switch once for any number of unplaceable role tasks", async () => {
+	const f = fixture();
+	const at = new Date(Date.UTC(2026, 0, 1)).toISOString();
+	const states = Array.from({ length: 8 }, (_, i) => ({
+		id: `role-${i}`, phase: "queued", held: false,
+		placement: { verdict: "unplaceable", since: at, checkedAt: at, rejections: 1, exclusionsDigest: "d", nodes: 1, blocking: [{ nodeId: "A", reasons: ["repo_unavailable"] }] },
+		input: { schemaVersion: 1, key: `role-${i}`, caller: "c", repoId: REPO, baseCommit: BASE, prompt: "p", required: {}, workUnit: { role: "report" } },
+	})) as any[];
+	f.store.taskStates = () => states;
+	f.store.task = ((id: string) => states.find((state) => state.id === id)) as any;
+	const access = f.store.workUnitAccess.bind(f.store);
+	let reads = 0;
+	f.store.workUnitAccess = () => { reads++; return access(); };
+	const results = await reconsiderQueue(f.fleet, async () => new Map(), { limit: 10 });
+	// Skipped role tasks (switch off) are never selected; the switch is read once, not once per task.
+	expect(results).toEqual([]);
+	expect(reads).toBe(1);
+});

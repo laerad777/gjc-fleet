@@ -55,7 +55,9 @@ export async function reconsiderQueue(
 	// Metadata only (M2): a damaged or large result of another task never stops or slows admission.
 	// Unplaceable tasks never take the slots of waiting ones but are still re-checked (core.reconsiderCandidates);
 	// the ones this pass skips below are never re-checked, so they cannot hold the re-check slots.
-	const candidates = reconsiderCandidates(store.taskStates(), limit, (task) => isRoleTask(task) && workUnitState(store) !== "on");
+	// The switch is read at most once per selection (the callback is synchronous, so it cannot change within it).
+	let selectionSwitch: ReturnType<typeof workUnitState> | undefined;
+	const candidates = reconsiderCandidates(store.taskStates(), limit, (task) => isRoleTask(task) && (selectionSwitch ??= workUnitState(store)) !== "on");
 	const results = [];
 	for (const candidate of candidates) {
 		// A role task while the work-unit switch is not on stays queued and is reported; it never blocks the pass.
