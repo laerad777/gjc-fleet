@@ -192,11 +192,18 @@ export class StdioRpc {
 					if (!request) continue;
 					this.pending.delete(message.id);
 					clearTimeout(request.timer);
-					if (message.error)
-						request.reject(new TransportError("rpc_error", "unknown"));
-					else if ("result" in message) request.resolve(message.result);
-					else
+					const hasError = Object.hasOwn(message, "error");
+					const hasResult = Object.hasOwn(message, "result");
+					if (Object.hasOwn(message, "method") || hasError === hasResult) {
 						request.reject(new TransportError("invalid_rpc_result", "unknown"));
+					} else if (hasError) {
+						const error = message.error;
+						const valid = error !== null && typeof error === "object" &&
+							Number.isInteger(error.code) && typeof error.message === "string";
+						request.reject(new TransportError(valid ? "rpc_error" : "invalid_rpc_result", "unknown"));
+					} else {
+						request.resolve(message.result);
+					}
 				}
 			}
 		} catch {
