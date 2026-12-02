@@ -256,6 +256,13 @@ jobs:
           bun-version: "1.4.4"
       - run: git --version
       - run: bun install --frozen-lockfile
+      # `shell: bash` below resolves through PATH. A Windows runner whose PATH has only Git for Windows' `cmd`
+      # directory resolves it to System32\bash.exe, the WSL launcher, which fails when WSL is not installed.
+      - name: Put Git for Windows bash ahead of the WSL launcher
+        shell: pwsh
+        run: |
+          $gitRoot = Split-Path (Split-Path (Get-Command git).Source)
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $gitRoot 'bin')
       - name: Run selected tests and require an actual pass
         shell: bash
         env:
