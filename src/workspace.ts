@@ -153,7 +153,7 @@ export function safeRelative(path: string): string {
 					p === "." ||
 					!p ||
 					/[. ]$/.test(p) ||
-					/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p),
+					/^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\.|$)/i.test(p),
 			)
 	)
 		throw new Error("unsafe_relative_path");

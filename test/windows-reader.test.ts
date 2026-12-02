@@ -97,7 +97,7 @@ test("controlled Windows metadata changes, truncation and reserved paths cannot 
 	expect(() =>
 		readWindowsAnchoredFile("C:\\tasks\\owned", ["result.txt"], 4096, f.api),
 	).toThrow("windows_artifact_changed");
-	for (const part of ["..", "CON.txt", "name:stream", "trailing.", "a\\b"]) {
+	for (const part of ["..", "CON.txt", "name:stream", "trailing.", "a\\b", "COM\u00b9", "CONIN$", "NUL .txt"]) {
 		const p = fixture();
 		expect(() =>
 			readWindowsAnchoredFile("C:\\tasks\\owned", [part], 4096, p.api),

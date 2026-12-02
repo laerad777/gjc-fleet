@@ -42,7 +42,7 @@ export function readWindowsAnchoredFile(
 				p === ".." ||
 				/[\\/\x00-\x1f\x7f:<>"|?*]/.test(p) ||
 				/[. ]$/.test(p) ||
-				/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p),
+				/^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\.|$)/i.test(p),
 		)
 	)
 		throw new Error("unsafe_artifact_path");

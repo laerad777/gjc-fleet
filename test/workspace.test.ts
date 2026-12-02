@@ -566,6 +566,15 @@ describe("real task-owned Git workspaces (not live GJC proof)", () => {
 			"COM1.log",
 			"lPt9",
 			"dir/COM9.txt",
+			// Device names Windows still resolves: superscript digits, console aliases and a
+			// stem padded with spaces before its extension. Files carrying them are unreadable
+			// and undeletable through ordinary Win32 paths, and Git for Windows refuses them.
+			"COM\u00b9",
+			"lpt\u00b3.log",
+			"CONIN$",
+			"dir/conout$.txt",
+			"NUL .txt",
+			"dir/aux  .md",
 			"end.",
 			"end ",
 			"a/./b",
