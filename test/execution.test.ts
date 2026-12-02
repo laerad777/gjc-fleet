@@ -658,7 +658,7 @@ test.skipIf(process.platform === "win32")("m7-gj-06 public SDK deadline ends tra
 	const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 	const probe = async (edge: boolean) => {
 		const file = join(dir, edge ? "edge" : "control");
-		const transport = { command: "/bin/sh", args: ["-c", `sleep ${edge ? 30 : 1} & echo $! > ${file}; exec sleep 60`, "sh"] };
+		const transport = { command: "/bin/sh", args: ["-c", `sleep ${edge ? 30 : 1} & echo $! > "${file}"; exec sleep 60`, "sh"] };
 		const error = await listSession({ os: process.platform, sdkTransport: transport } as unknown as NodeConfig, "s1")
 			.catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(TransportError);

@@ -181,11 +181,13 @@ async function observe(
 	child.stdin.end();
 	const readers: { cancel(): Promise<void> }[] = [];
 	const killTree = () => {
-		if (process.platform !== "win32") {
-			try {
-				process.kill(-child.pid, "SIGKILL");
-			} catch {}
-		}
+		// POSIX only: end the process group, then the root. On Windows the shared
+		// forceKillTree owns tree-first termination; taskkill needs live parent links,
+		// so killing the root here would race it and strand descendants.
+		if (process.platform === "win32") return;
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {}
 		child.kill("SIGKILL");
 	};
 	let timer: ReturnType<typeof setTimeout>;

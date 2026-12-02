@@ -338,9 +338,14 @@ async function collect(
 	// descendant holding the pipes would otherwise keep both readers waiting for EOF. Once the
 	// child is gone after the deadline, drain briefly, then cancel the readers (cancel yields EOF).
 	let deadline: ReturnType<typeof setTimeout> | undefined;
+	let deadlineFired = false;
 	if (deadlineMs) {
 		deadline = setTimeout(() => {
-			child.kill("SIGKILL");
+			deadlineFired = true;
+			// On Windows the armed deadline (forceKillTree) owns tree-first termination;
+			// killing the root directly here would race taskkill's enumeration and strand
+			// descendants. The exited hook below still releases the readers once the tree is gone.
+			if (process.platform !== "win32") child.kill("SIGKILL");
 			void child.exited.then(() => {
 				setTimeout(() => {
 					for (const reader of readers) reader.cancel().catch(() => {});
@@ -368,7 +373,9 @@ async function collect(
 			read(readers[1]!),
 			child.exited,
 		]);
-		return { exit, stdout, stderr };
+		// A deadline that cancelled the readers means truncated output: never report a
+		// successful exit for it, even when the root itself had already exited zero.
+		return { exit: deadlineFired && exit === 0 ? 124 : exit, stdout, stderr };
 	} catch (error) {
 		child.kill("SIGKILL");
 		// A locked reader over a pipe that still holds unread bytes keeps Bun's event loop alive on

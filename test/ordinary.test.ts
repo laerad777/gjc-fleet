@@ -272,27 +272,32 @@ describe("controlled public CLI ordinary discovery (not live GJC)", () => {
 test.skipIf(process.platform === "win32")(
 	"m7-gj-05 deadline ends the whole observation process tree",
 	async () => {
-		const { mkdtempSync, readFileSync } = await import("node:fs");
+		const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
 		const { tmpdir } = await import("node:os");
-		const file = `${mkdtempSync(`${tmpdir()}/m7gj05-`)}/pid`;
-		const result = await discoverOrdinary(
-			{
-				command: "/bin/sh",
-				args: ["-c", `sleep 20 & echo $! > ${file}; exec sleep 60`, "sh"],
-			},
-			binding,
-		);
-		expect(result.reason).toBe("observation_timeout");
-		await Bun.sleep(300);
-		const pid = Number(readFileSync(file, "utf8"));
-		let alive = true;
+		const dir = mkdtempSync(`${tmpdir()}/m7gj05-`);
 		try {
-			process.kill(pid, 0);
-		} catch {
-			alive = false;
+			const file = `${dir}/pid`;
+			const result = await discoverOrdinary(
+				{
+					command: "/bin/sh",
+					args: ["-c", `sleep 20 & echo $! > "${file}"; exec sleep 60`, "sh"],
+				},
+				binding,
+			);
+			expect(result.reason).toBe("observation_timeout");
+			await Bun.sleep(300);
+			const pid = Number(readFileSync(file, "utf8"));
+			let alive = true;
+			try {
+				process.kill(pid, 0);
+			} catch {
+				alive = false;
+			}
+			if (alive) process.kill(pid, "SIGKILL");
+			expect(alive).toBe(false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 		}
-		if (alive) process.kill(pid, "SIGKILL");
-		expect(alive).toBe(false);
 	},
 	15000,
 );
