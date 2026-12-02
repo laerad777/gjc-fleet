@@ -218,6 +218,7 @@ describe("controlled discovery argv contracts, no commands executed", () => {
 			["controlled-alias"],
 			["--ssh-shell", "auto", "controlled-alias"],
 			["--ssh-shell", "posix", "-unsafe"],
+			["--ssh-shell", "posix", "host-a", "host-a"],
 			["--unknown"],
 		])
 			expect(() => parseLiveCheckArgs(args)).toThrow();
