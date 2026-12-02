@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -118,7 +118,7 @@ test("controlled Windows metadata changes, truncation and reserved paths cannot 
 test.skipIf(process.platform !== "win32")(
 	"kernelApi reuses scratch buffers across info, path and read calls",
 	() => {
-		const dir = mkdtempSync(join(tmpdir(), "wr-scratch-"));
+		const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "wr-scratch-")));
 		const payload = "controlled Windows contract bytes";
 		writeFileSync(join(dir, "a.txt"), payload);
 		const api = kernelApi();

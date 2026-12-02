@@ -1,5 +1,5 @@
 import { afterAll, afterEach, expect, test as bunTest } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { FleetStore } from "../src/store";
@@ -24,7 +24,7 @@ function scenario(name: string, check: () => void | Promise<void>, timeout = 300
 afterAll(() => { if (completed === registered) expect(distinct.filter(e => !covered.has(e))).toEqual([]); });
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-function fixture(dir = mkdtempSync(join(tmpdir(), "fe-"))) {
+function fixture(dir = realpathSync(mkdtempSync(join(tmpdir(), "fe-")))) {
 	dirs.push(dir);
 	mkdirSync(join(dir, ".local"));
 	const db = join(dir, ".local", "fleet.sqlite");
