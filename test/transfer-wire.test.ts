@@ -34,4 +34,21 @@ test("only the four JSON whitespace characters separate tokens", () => {
 	for (const separator of ["\u000b", "\u000c", "\u00a0", "\u2028", "\u0000"]) {
 		expect(() => parseWire("[1" + separator + ",2]")).toThrow("invalid_wire_data");
 	}
+test("wire frames roundtrip nested data on both string and byte paths", () => {
+	const value = { payload: ["", "é😀\n", { enabled: true, size: 0 }], receipt: null };
+	const frame = serializeWire(value);
+	expect(parseWire(frame)).toEqual(value);
+	// Only the input view is the frame, not the bytes before or after it.
+	const padded = Buffer.from(`!${frame}!`);
+	expect(parseWire(padded.subarray(1, -1))).toEqual(value);
+});
+
+test("wire decoder accepts exactly WIRE_LIMIT bytes, rejects one byte more", () => {
+	const bytes = Buffer.alloc(WIRE_LIMIT + 1, 0x78);
+	bytes[0] = bytes[WIRE_LIMIT - 1] = 0x22;
+	const decoded: string = parseWire(bytes.subarray(0, WIRE_LIMIT));
+	expect(decoded.length).toBe(WIRE_LIMIT - 2);
+	expect(decoded.indexOf("x")).toBe(0);
+	expect(decoded.lastIndexOf("x")).toBe(WIRE_LIMIT - 3);
+	expect(() => parseWire(bytes)).toThrow(/^delivery_limit$/);
 });

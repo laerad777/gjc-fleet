@@ -49,6 +49,14 @@ function check(value: SourceDelivery) {
  validateInputPackage(pkg);
  if (pkg.authorization?.digest !== pkg.digest) throw new Error("authorized_objects_required");
 }
+
+/** Decode the single response frame emitted by the local source helper. */
+export function decodeSourceReply(response: Buffer): unknown {
+ const reply = parseWire(response);
+ if (!reply || reply.ok !== true || !Object.hasOwn(reply, "value")) throw new Error("source_child_refused");
+ return reply.value;
+}
+
 /** Local POSIX process group; absolute deadline includes retained descendant pipes.
  * Always kill the group, destroy pipes and await the direct child. */
 export async function boundedLocal(command: string, args: string[], request: Wire, timeoutMs = DEADLINE, tempRoot?: string): Promise<any> {
@@ -63,11 +71,11 @@ export async function boundedLocal(command: string, args: string[], request: Wir
  };
  let timer: ReturnType<typeof setTimeout> | undefined;
  const exited = new Promise<number | null>((res, rej) => { child.once("error", rej); child.once("exit", res); });
- const output = new Promise<string>((res, rej) => {
+ const output = new Promise<Buffer>((res, rej) => {
   let size = 0; const chunks: Buffer[] = [];
   child.stdout.on("data", (b: Buffer) => { size += b.length; if (size > WIRE_LIMIT) rej(new Error("response_limit")); else chunks.push(b); });
   child.stderr.on("data", (b: Buffer) => { size += b.length; if (size > WIRE_LIMIT) rej(new Error("response_limit")); });
-  child.stdout.once("end", () => res(Buffer.concat(chunks).toString("utf8")));
+  child.stdout.once("end", () => res(Buffer.concat(chunks)));
   child.stdout.once("error", rej); child.stderr.once("error", rej); child.stdin.once("error", rej);
  });
  const done = Promise.all([exited, output]);
@@ -76,9 +84,7 @@ export async function boundedLocal(command: string, args: string[], request: Wir
   child.stdin.end(text);
   const [code, response] = await Promise.race([done, deadline]);
   if (code !== 0) throw new Error("source_child_failed");
-  const reply = parseWire(response);
-  if (reply.ok !== true) throw new Error("source_child_refused");
-  return reply.value;
+  return decodeSourceReply(response);
  } finally {
   if (timer) clearTimeout(timer);
   kill();
