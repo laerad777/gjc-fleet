@@ -293,3 +293,11 @@ describe("thread-scoped Clawhip control — SQLite and injected executor, NOT li
 		expect(f.control.snapshot(f.start.key)?.state).toBe("staged");
 	});
 });
+
+test("m7-gk-07 binding accepts any valid task key but still rejects malformed ones", () => {
+	const make = (key: string) => ({ schema: 1, thread: THREAD, key: "start-1", action: "start", binding: controlBinding({ id: "task-1", input: { key }, inputDigest: "a".repeat(64), attemptId: "attempt-1", nodeSnapshot: {} } as any), testArgv: null });
+	for (const key of ["리뷰 작업 1", "a".repeat(256), "가".repeat(85)]) expect(() => validateControlCommand(make(key), THREAD)).not.toThrow();
+	for (const key of ["", "   ", "a\0b", "a".repeat(257), "가".repeat(86), "\ud800"]) expect(() => validateControlCommand(make(key), THREAD)).toThrow("Invalid binding");
+	expect(() => validateControlCommand({ ...make("ok"), key: "key\n" }, THREAD)).toThrow("Invalid command key");
+	expect(() => validateControlCommand({ ...make("ok"), binding: { ...make("ok").binding, taskId: "한글" } }, THREAD)).toThrow("Invalid binding");
+});
