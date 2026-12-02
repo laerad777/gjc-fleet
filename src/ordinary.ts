@@ -174,13 +174,25 @@ async function observe(
 			stdout: "pipe",
 			stderr: "pipe",
 			env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" },
+			// Own process group on POSIX so the deadline/limit can end descendants holding our pipes.
+			detached: process.platform !== "win32",
 		},
 	);
 	child.stdin.end();
+	const readers: { cancel(): Promise<void> }[] = [];
+	const killTree = () => {
+		if (process.platform !== "win32") {
+			try {
+				process.kill(-child.pid, "SIGKILL");
+			} catch {}
+		}
+		child.kill("SIGKILL");
+	};
 	let timer: ReturnType<typeof setTimeout>;
 	const deadline = new Promise<never>((_, reject) => {
 		timer = setTimeout(() => {
 			forceKillTree(child);
+			killTree();
 			reject(new Error("observation_timeout"));
 		}, 5000);
 	});
@@ -189,6 +201,7 @@ async function observe(
 		limit: number,
 	): Promise<string> {
 		const reader = stream.getReader();
+		readers.push(reader);
 		const chunks: Uint8Array[] = [];
 		let size = 0;
 		for (;;) {
@@ -197,6 +210,7 @@ async function observe(
 			size += value.length;
 			if (size > limit) {
 				forceKillTree(child);
+				killTree();
 				throw new Error("output_limit");
 			}
 			chunks.push(value);
@@ -227,6 +241,8 @@ async function observe(
 	} finally {
 		clearTimeout(timer!);
 		forceKillTree(child);
+		killTree();
+		for (const reader of readers) reader.cancel().catch(() => {});
 	}
 }
 
