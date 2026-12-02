@@ -273,6 +273,8 @@ async function publicSdk(
 				stdout: "pipe",
 				stderr: "pipe",
 				env,
+				// Own process group on POSIX so cleanup also ends transport descendants.
+				detached: process.platform !== "win32",
 			});
 		} catch {
 			// A missing or non-executable transport command: nothing was sent.
@@ -371,8 +373,18 @@ async function publicSdk(
 			// the tree is ended first (taskkill /F also ends the root; SIGTERM is then a no-op).
 			const tree = endWindowsTree(child);
 			if (tree) await tree;
+			// POSIX: also signal the transport's own process group (see oneShot/killTree)
+			// so descendants do not outlive the call; ESRCH is ignored.
+			const killGroup = (sig: "SIGTERM" | "SIGKILL") => {
+				if (process.platform === "win32") return;
+				try { process.kill(-child.pid, sig); } catch {}
+			};
+			killGroup("SIGTERM");
 			try { child.kill("SIGTERM"); } catch {}
-			if (!(await waitForExit(250))) {
+			const exited = await waitForExit(250);
+			// Descendants are force-ended even when the root obeyed SIGTERM.
+			killGroup("SIGKILL");
+			if (!exited) {
 				try { child.kill("SIGKILL"); } catch {}
 				if (!(await waitForExit(750)))
 					throw new TransportError("execution_query_cleanup_timeout", "unknown");
