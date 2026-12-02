@@ -128,7 +128,11 @@ export function kernelApi(): WindowsFileApi {
 	const countBuffer = Buffer.alloc(4);
 	implementation = {
 		open(path, directory, access) {
-			const utf16 = Buffer.from(path + "\0", "utf16le");
+			// CreateFileW otherwise relies on the host's long-path opt-in for local drives.
+			const nativePath = path.length >= 260 && /^[A-Za-z]:\\/.test(path)
+				? win32.toNamespacedPath(path)
+				: path;
+			const utf16 = Buffer.from(nativePath + "\0", "utf16le");
 			// No write/delete sharing: existing or new writers/renamers conflict.
 			// OPEN_REPARSE_POINT refuses to follow a leaf reparse point; final
 			// handle paths below also detect any intermediate junction redirect.

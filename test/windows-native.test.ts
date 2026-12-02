@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import {
+	chmodSync,
 	existsSync,
 	linkSync,
 	lstatSync,
@@ -17,6 +18,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { win32 } from "node:path";
+import { readAnchoredFile } from "../src/safe-reader";
 import { kernelApi, readWindowsAnchoredFile } from "../src/windows-reader";
 import {
 	nativeWindowsWriteApi,
@@ -340,6 +342,110 @@ suite(suiteName, () => {
 			]);
 			expect(existsSync(win32.join(root, "leaf"))).toBe(false);
 			expect(readdirSync(root)).toEqual([]);
+		}));
+
+	test("existing bytes remain visible until rename and a delete-sharing lock preserves them", () =>
+		owned((root) => {
+			const file = win32.join(root, "leaf"),
+				old = Buffer.from("original"),
+				next = Buffer.alloc(128 * 1024, 0xa5),
+				changes = [{ path: "leaf", before: before(old), after: after(next) }],
+				api = nativeWindowsWriteApi(),
+				reader = kernelApi();
+			writeFileSync(file, old, { flag: "wx" });
+			let observed = false;
+			expect(() => writeWindowsInput(root, changes, {
+				...api,
+				publish(temp, parent, name, replace) {
+					// The writer has closed its before handle; take a real lock at rename time.
+					const lock = reader.open(file, false);
+					try {
+						expect(reader.read(lock, old.length + 1)).toEqual(old);
+						observed = true;
+						api.publish(temp, parent, name, replace);
+					} finally {
+						reader.close(lock);
+					}
+				},
+			})).toThrow("windows_nt_refused:");
+			expect(observed).toBe(true);
+			expect(readdirSync(root)).toEqual(["leaf"]);
+			expect(readAnchoredFile(root, ["leaf"], next.length).bytes).toEqual(old);
+			writeWindowsInput(root, changes);
+			expect(readAnchoredFile(root, ["leaf"], next.length).bytes).toEqual(next);
+			expect(readdirSync(root)).toEqual(["leaf"]);
+		}));
+
+	test("read-only replacement keeps the original data and attribute and removes its staging file", () =>
+		owned((root) => {
+			const file = win32.join(root, "leaf"), bytes = Buffer.from("read-only");
+			writeFileSync(file, bytes, { flag: "wx" });
+			chmodSync(file, 0o444);
+			try {
+				expect(readAnchoredFile(root, ["leaf"], 64)).toEqual({ bytes, mode: 0o444 });
+				expect(() => writeWindowsInput(root, [
+					{ path: "leaf", before: before(bytes), after: after(Buffer.from("replacement")) },
+				])).toThrow("windows_nt_refused:");
+				expect(readAnchoredFile(root, ["leaf"], 64)).toEqual({ bytes, mode: 0o444 });
+				expect(readdirSync(root)).toEqual(["leaf"]);
+			} finally {
+				chmodSync(file, 0o644);
+			}
+		}));
+
+	test("overlapping native creates publish one whole file without clobbering the winner", () =>
+		owned((root) => {
+			const api = nativeWindowsWriteApi(),
+				winner = Buffer.from([0, 255, 127]),
+				loser = Buffer.alloc(8192, 0xcc);
+			const create = (bytes: Buffer) => [{ path: "leaf", before: null, after: after(bytes) }];
+			expect(() => writeWindowsInput(root, create(loser), {
+				...api,
+				publish(temp, parent, name, replace) {
+					// Both writers passed absence validation; force the inner rename to win.
+					writeWindowsInput(root, create(winner));
+					api.publish(temp, parent, name, replace);
+				},
+			})).toThrow("windows_nt_refused:");
+			expect(readAnchoredFile(root, ["leaf"], 64).bytes).toEqual(winner);
+			expect(readdirSync(root)).toEqual(["leaf"]);
+		}));
+
+	test("process exit after flush leaves only unpublished staging data and a later replace succeeds", () =>
+		owned((root) => {
+			const bytes = Buffer.from("original"), staged = Buffer.from([0, 255, 128]),
+				changes = [{ path: "leaf", before: before(bytes), after: after(staged) }];
+			writeFileSync(win32.join(root, "leaf"), bytes, { flag: "wx" });
+			const child = Bun.spawnSync([process.execPath, "-e", `
+				import { nativeWindowsWriteApi, writeWindowsInput } from ${JSON.stringify(new URL("../src/windows-writer.ts", import.meta.url).href)};
+				const api = nativeWindowsWriteApi();
+				writeWindowsInput(${JSON.stringify(root)}, ${JSON.stringify(changes)}, {
+					...api,
+					publish() { process.exit(73); },
+				});
+			`], { timeout: 10000, stderr: "pipe" });
+			expect(child.exitCode, child.stderr.toString()).toBe(73);
+			const leftovers = readdirSync(root).filter((name) => name !== "leaf");
+			expect(leftovers).toHaveLength(1);
+			expect(leftovers[0]).toMatch(/^\.fleet-input-[0-9a-f]{48}$/);
+			const residue = win32.join(root, leftovers[0]!);
+			expect(readFileSync(residue)).toEqual(staged);
+			expect(readAnchoredFile(root, ["leaf"], 64).bytes).toEqual(bytes);
+			writeWindowsInput(root, changes);
+			expect(readAnchoredFile(root, ["leaf"], 64).bytes).toEqual(staged);
+			expect(readdirSync(root).sort()).toEqual([...leftovers, "leaf"]);
+			expect(readFileSync(residue)).toEqual(staged);
+		}));
+
+	test("native replacement and safe reader round-trip a path beyond MAX_PATH", () =>
+		owned((root) => {
+			const parts = ["a".repeat(120), "b".repeat(120), "leaf"],
+				path = parts.join("/"), initial = Buffer.from("old"), next = Buffer.from([0, 255]);
+			expect(win32.join(root, ...parts).length).toBeGreaterThan(260);
+			writeWindowsInput(root, [{ path, before: null, after: after(initial) }]);
+			expect(readAnchoredFile(root, parts, 64).bytes).toEqual(initial);
+			writeWindowsInput(root, [{ path, before: before(initial), after: after(next) }]);
+			expect(readAnchoredFile(root, parts, 64).bytes).toEqual(next);
 		}));
 
 	test("native relative parent creation and UTF-16 non-ASCII components round-trip bytes", () =>
