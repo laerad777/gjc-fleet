@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { join } from "node:path";
 import { ArchiveEvidence, DispositionRequest, Json, OperationIntent, OperationLease, TaskInput, TaskRecord, TaskState } from "../contracts";
 import { exportReviewDigest, normaliseDisposition } from "../store";
 import { FleetError, canonicalJson, demand, digest, exportReviewPending, receiptlessUnverifiable } from "../core";
@@ -8,32 +7,20 @@ import { TransportError } from "../rpc";
 import { NodeReplyError } from "../node";
 import { OutputHeadProof, isRoleTask, recordCached, workUnitState } from "../work-unit";
 import { spawnTrusted } from "../spawn";
+import { terminateWindowsTree } from "../windows-process-tree";
 import { EXPORT_COMPLETENESS, ResultManifest, WorkspaceIdentity, sha256, validateSelectedOutputs } from "../workspace";
 import { ARCHIVE_TIMEOUT, DisposeBatchItem, DisposeResult, REVIEW_SUBJECT_MAX_BYTES, VERIFIER_OWNER_BOUND_MS, archiveDigest, archiveObservations, artifactDigest, artifactSchema, disposeBatchRequests, effectiveOperation, exportCompleteness, exportReviewSubject, freshSchema, legacyWithheld, liveVerifierOwners, reproducedArtifact, validateOperator, validateResult, validateTestEvidence, verificationEvidence, withResultTest } from "./shared";
 import { FleetInspection } from "./inspection";
 
 
-/** Match node.ts killTree: win32 taskkill /T /F, POSIX process-group SIGKILL. */
+/** Match node.ts killTree: win32 snapshot tree walk, POSIX process-group SIGKILL. */
 function killArchiveQuery(child: ReturnType<typeof Bun.spawn>): void {
 	if (process.platform === "win32") {
 		if (child.exitCode !== null || child.signalCode !== null) return;
 		try {
-			const killer = spawnTrusted(
-				[
-					join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-					"/PID",
-					String(child.pid),
-					"/T",
-					"/F",
-				],
-				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
-			);
-			killer.exited.finally(() => {
-				try { child.kill("SIGKILL"); } catch { /* already gone */ }
-			}).catch(() => {});
-		} catch {
-			try { child.kill("SIGKILL"); } catch { /* already gone */ }
-		}
+			terminateWindowsTree(child.pid);
+		} catch { /* the root SIGKILL below still ends the helper */ }
+		try { child.kill("SIGKILL"); } catch { /* already gone */ }
 		return;
 	}
 	try {

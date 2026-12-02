@@ -1,7 +1,7 @@
-import { join } from "node:path";
 import type { NodeConfig, Phase, TaskProgress, TaskProgressEntryKind, TaskProgressVerdict, TaskState } from "./contracts";
 import { TransportError } from "./rpc";
 import { spawnTrusted } from "./spawn";
+import { terminateWindowsTree } from "./windows-process-tree";
 
 /**
  * Lane progress, read on the node from the GJC session transcript `<agentDir>/sessions/<dir>/<ts>_<sessionId>.jsonl`.
@@ -303,26 +303,15 @@ export function progressSessionLimit(node: NodeConfig, config: ProgressConfig): 
 
 // ---- bounded one-shot run ------------------------------------------------------------------------------
 function killTree(child: ReturnType<typeof Bun.spawn>): void {
-	// Match node.ts killTree: Windows needs taskkill /T /F for descendants; POSIX kills the process group.
+	// Match node.ts killTree: Windows ends the snapshot tree in place; POSIX kills the process group.
 	if (process.platform === "win32") {
 		if (child.exitCode !== null || child.signalCode !== null) return;
 		try {
-			const killer = spawnTrusted(
-				[
-					join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-					"/PID",
-					String(child.pid),
-					"/T",
-					"/F",
-				],
-				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
-			);
-			// taskkill /F already force-ends the tree; still SIGKILL the Bun handle so a
-			// trapped/stale root cannot outlive the deadline (matches POSIX killTree).
-			killer.exited.finally(() => child.kill("SIGKILL")).catch(() => {});
-		} catch {
-			child.kill("SIGKILL");
-		}
+			terminateWindowsTree(child.pid);
+		} catch {}
+		// The tree walk already ended the root; still SIGKILL the Bun handle so a
+		// root the walk could not open cannot outlive the deadline (matches POSIX killTree).
+		child.kill("SIGKILL");
 		return;
 	}
 	try {
