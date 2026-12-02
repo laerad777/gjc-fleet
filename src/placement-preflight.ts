@@ -208,7 +208,7 @@ export async function preflightPlacement(input: TaskInput, nodes: NodeConfig[], 
 	input = structuredClone(input);
 	const metadata = readinessInput(input);
 	nodes = structuredClone(nodes);
-	tasks = structuredClone(tasks);
+	tasks = tasks.map(({ id, held, nodeId }) => ({ id, held, nodeId }) as TaskState);
 	admission = structuredClone(admission);
 	// subject.otherNode: the subject's node is hard-ineligible (`subject_node`) and never probed.
 	const subjectNode = subjectNodeId(input, tasks);

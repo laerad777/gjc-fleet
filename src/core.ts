@@ -135,7 +135,7 @@ export const ROLE_REPORT_PATH = "fleet-review/report.md";
 /** The first line a review report must start with; the prompt of a review task must name it. */
 export const REVIEW_VERDICT_PREFIX = "VERDICT:";
 /** A branch name as a plain `refs/heads/` component list (a subset of git check-ref-format). */
-export const REVIEW_BRANCH = /^(?![-.])(?!.*\.\.)(?!.*\/\/)(?!.*\/[-.])(?!.*\.lock(?:\/|$))[A-Za-z0-9._/-]{1,200}(?<![/.])$/;
+export const REVIEW_BRANCH = /^(?![-./])(?!.*\.\.)(?!.*\/\/)(?!.*\/[-.])(?!.*\.lock(?:\/|$))[A-Za-z0-9._/-]{1,200}(?<![/.])$/;
 /**
  * `options.workUnits` defaults to "off": exactly the validation of code without work units (the key
  * `workUnit` is an unexpected field). Only with "on" is `workUnit` accepted: `{role: "report"}`, or
@@ -247,7 +247,8 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		demand((value.reviewDispatch.promptTemplate as string).includes("{path}"), "INVALID_INPUT", "reviewDispatch.promptTemplate must include {path}");
 		// The child prompt is this rendered template plus the inline subject (at most 192 KiB) under the 256 KiB
 		// prompt limit, so the rendered template is bounded here, at submission, not discovered after custody.
-		demand(Buffer.byteLength((value.reviewDispatch.promptTemplate as string).replaceAll("{path}", value.reviewDispatch.path as string)) <= REVIEW_TEMPLATE_MAX_BYTES, "INVALID_INPUT", `reviewDispatch.promptTemplate rendered with its path must be at most ${REVIEW_TEMPLATE_MAX_BYTES} bytes`);
+		const reviewPath = value.reviewDispatch.path as string;
+		demand(Buffer.byteLength((value.reviewDispatch.promptTemplate as string).replaceAll("{path}", () => reviewPath)) <= REVIEW_TEMPLATE_MAX_BYTES, "INVALID_INPUT", `reviewDispatch.promptTemplate rendered with its path must be at most ${REVIEW_TEMPLATE_MAX_BYTES} bytes`);
 		const custody = (value as any).autoCustody?.paths;
 		demand(Array.isArray(custody) && custody.includes(value.reviewDispatch.path), "INVALID_INPUT", "reviewDispatch.path must be one of autoCustody.paths");
 		demand(!("workUnit" in value) && !("subject" in value), "INVALID_INPUT", "reviewDispatch cannot be combined with workUnit or subject");
@@ -623,7 +624,12 @@ export function selectNodeWithReason(
 ): Selection & { reason?: SelectedNodeReason } {
 	// No slot limits: a node's new work is bounded only by measured resource headroom.
 	// Without an admission context (in-process callers and tests) only the hard filters apply.
-	const held = tasks.filter((task) => task.held);
+	const heldCounts = new Map<string, number>();
+	for (const task of tasks) {
+		if (task.held && task.nodeId !== undefined) {
+			heldCounts.set(task.nodeId, (heldCounts.get(task.nodeId) ?? 0) + 1);
+		}
+	}
 	const exclusions: Selection["exclusions"] = [];
 	const eligible: { node: NodeConfig; load: number; preference: number }[] = [];
 	for (const node of nodes) {
@@ -652,7 +658,7 @@ export function selectNodeWithReason(
 		for (const operation of input.required.operations ?? [])
 			if (!node.operations.includes(operation))
 				reasons.push(`operation_unavailable:${operation}`);
-		const load = held.filter((task) => task.nodeId === node.id).length;
+		const load = heldCounts.get(node.id) ?? 0;
 		if (admission)
 			reasons.push(
 				...resourceReasons(

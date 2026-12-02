@@ -7,6 +7,7 @@ import { applyInput, importRepository, validateInputPackage } from "./inputs";
 import { validateNode, canonicalJson, demand, object, REVIEW_BRANCH } from "./core";
 import type { NodeConfig } from "./contracts";
 import { spawnTrusted } from "./spawn";
+import { terminateWindowsTree } from "./windows-process-tree";
 import {
 	checkPreparation,
 	materializeWorkspace,
@@ -553,7 +554,7 @@ function legacyAnswer(result: any): boolean {
 }
 /**
  * Best-effort termination of the helper and every descendant. POSIX helpers run in their own
- * process group (see oneShot); Windows uses taskkill's tree walk before the root is killed.
+ * process group (see oneShot); Windows walks the tree from one process snapshot and ends it in place.
  * Never awaited: a deadline must not depend on how long cleanup takes.
  */
 function killTree(child: ReturnType<typeof Bun.spawn>, rootAliveAtDeadline?: boolean): void {
@@ -565,22 +566,11 @@ function killTree(child: ReturnType<typeof Bun.spawn>, rootAliveAtDeadline?: boo
 		const alive = rootAliveAtDeadline ?? (child.exitCode === null && child.signalCode === null);
 		if (!alive) return;
 		try {
-			const killer = spawnTrusted(
-				[
-					join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-					"/PID",
-					String(child.pid),
-					"/T",
-					"/F",
-				],
-				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
-			);
-			// taskkill /F already force-ends the tree; still SIGKILL the Bun handle so a
-			// trapped/stale root cannot outlive the deadline (matches POSIX killTree).
-			killer.exited.finally(() => child.kill("SIGKILL")).catch(() => {});
-		} catch {
-			child.kill("SIGKILL");
-		}
+			terminateWindowsTree(child.pid);
+		} catch {}
+		// The tree walk already ended the root; still SIGKILL the Bun handle so a
+		// root the walk could not open cannot outlive the deadline (matches POSIX killTree).
+		child.kill("SIGKILL");
 		return;
 	}
 	try {
@@ -678,13 +668,12 @@ export async function oneShot(
 		if (!completed) {
 			if (process.platform === "win32") {
 				// Windows cleanup runs after the outcome reaches the caller. killTree is
-				// never awaited, but spawning taskkill is a synchronous CreateProcess
-				// that can take hundreds of ms on a loaded runner, delaying an on-time
-				// deadline past its slack (CI Windows shard: 715 ms against a 700 ms
-				// bound). Deferring to a zero-delay timer keeps the tree kill
-				// guaranteed (it fires before natural process exit) without blocking
-				// the deadline result. Judge root liveness now, synchronously; the
-				// deferred cleanup acts on it. POSIX needs no deferral: two kill()
+				// never awaited, but the tree walk is synchronous (a process snapshot and
+				// a handle per descendant) and must not delay an on-time deadline past
+				// its slack on a loaded runner. Deferring to a zero-delay timer keeps the
+				// tree kill guaranteed (it fires before natural process exit) without
+				// blocking the deadline result. Judge root liveness now, synchronously;
+				// the deferred cleanup acts on it. POSIX needs no deferral: two kill()
 				// syscalls cost microseconds, so the tree dies before the caller
 				// regains control — no survival window even across a synchronous
 				// event-loop block.

@@ -52,7 +52,8 @@ const posixAgent = posixPath(agent);
  * The POSIX node command needs `sh`. On Windows: Git for Windows' usr\bin\sh.exe itself (its bin\sh.exe launcher
  * puts /usr/bin first on PATH, which would hide the controlled `date`).
  */
-const gitSh = WIN ? Bun.which("sh") : null;
+// Bun.which ignores later process.env.PATH changes (the windows-sh-path preload appends Git's usr\bin), so pass the live PATH.
+const gitSh = WIN ? Bun.which("sh", { PATH: process.env.PATH ?? "" }) : null;
 const SH = gitSh ? [join(dirname(gitSh), "..", "usr", "bin", "sh.exe"), gitSh].find((p) => existsSync(p)) : undefined;
 const sessions = join(agent, "sessions", "--work-repo--");
 const log = join(root, "ssh.log");
@@ -512,6 +513,26 @@ describe("a finished turn followed only by non-message entries", () => {
 	});
 });
 
+test("m6-gj-16: incomplete assistant line with stopReason does not produce finished_unobserved or trigger settle", async () => {
+	const w = world();
+	const incomplete = w.active("incomplete-stop");
+	const complete = w.active("complete-stop");
+	const file = transcript(incomplete.sessionId, [user(), assistant("stop")], 1);
+	writeFileSync(file, readFileSync(file, "utf8").slice(0, -1));
+	utimesSync(file, NODE_NOW - 1, NODE_NOW - 1);
+	transcript(complete.sessionId, [user(), assistant("stop")], 1);
+
+	const results = await w.fleet.refreshProgress();
+	expect(results).toEqual([
+		expect.objectContaining({ taskId: incomplete.id }),
+		expect.objectContaining({ taskId: complete.id, settled: false }),
+	]);
+	expect(w.calls()).toEqual(["progress", "other"]);
+	expect(w.progress(incomplete.id)).toMatchObject({ verdict: "progressing", lastEntryKind: "other" });
+	expect(w.progress(incomplete.id)!.settle).toBeUndefined();
+	expect(w.progress(complete.id)).toMatchObject({ verdict: "finished_unobserved", lastEntryKind: "assistant_final", lastStopReason: "stop" });
+});
+
 describe("more than the read window after an open parallel batch", () => {
 	const filler = () => Array.from({ length: 70 }, () => custom());
 
@@ -717,7 +738,9 @@ describe("transcript and node failures (verdict unknown with a deny-by-default d
 
 describe("one bounded command per node", () => {
 	test("30 sessions on one node are read in one call; a second node gets its own call", async () => {
-		const w = world({ nodes: [node("n1")] });
+		// The Windows hub runs the POSIX command through Git for Windows sh, where one `grep` start alone
+		// takes ~0.4 s on a loaded host: 30 sessions need more than the 20 s POSIX node deadline.
+		const w = world({ nodes: [node("n1")], progress: WIN ? { posixTimeoutMs: 50_000 } : undefined });
 		const tasks = Array.from({ length: 30 }, (_, i) => w.active(`many-${i}`));
 		tasks.forEach((t, i) => transcript(t.sessionId, [user(), assistant("toolUse", 1)], i * 100));
 		const out = await w.fleet.refreshProgress();

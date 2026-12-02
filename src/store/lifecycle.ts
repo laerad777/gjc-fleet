@@ -267,14 +267,8 @@ export abstract class StoreLifecycle extends StoreOperations {
 				"SESSION_CONFLICT",
 				"Session identity is immutable",
 			);
-			const owner = this.taskStates().find(
-				(other) =>
-					other.id !== taskId &&
-					other.sessionId === sessionId &&
-					other.nodeId === task.nodeId,
-			);
 			demand(
-				!owner,
+				!this.sessionOnOtherTask(taskId, sessionId, task.nodeId),
 				"SESSION_CONFLICT",
 				"Session already belongs to another attempt on this node",
 			);
@@ -355,12 +349,7 @@ export abstract class StoreLifecycle extends StoreOperations {
 				value.createOperationId === create.id &&
 				canonicalJson(value.workspace) === canonicalJson(task.workspace) &&
 				(create.payload as any).cwd === (task.workspace as any)?.path &&
-				!this.taskStates().some(
-					(other) =>
-						other.id !== task.id &&
-						other.nodeId === task.nodeId &&
-						other.sessionId === task.sessionId,
-				),
+				!this.sessionOnOtherTask(task.id, task.sessionId!, task.nodeId),
 			"CANCEL_UNSUPPORTED",
 			"Fresh exclusive ephemeral ownership and SDK transport required",
 		);
@@ -544,6 +533,17 @@ export abstract class StoreLifecycle extends StoreOperations {
 				endpointIncarnation: original.endpointIncarnation,
 			});
 		});
+	}
+
+	/** Whether another task holds this session on this node; reads only the two JSON fields, no row is decoded. */
+	private sessionOnOtherTask(taskId: string, sessionId: string, nodeId: string | undefined): boolean {
+		return (
+			this.db
+				.query<unknown, [string, string, string | null]>(
+					"SELECT 1 FROM tasks WHERE id<>? AND json_extract(data,'$.sessionId')=? AND json_extract(data,'$.nodeId')=? LIMIT 1",
+				)
+				.get(taskId, sessionId, nodeId ?? null) !== null
+		);
 	}
 
 	/** True when task.result is the native terminal of this exact session and turn, backed by its receipt. */

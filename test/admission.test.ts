@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { resourceReasons, type ResourceSample } from "../src/admission";
+import { resourceReasons, workspaceDisk, type ResourceSample } from "../src/admission";
 
 const GiB = 1024 ** 3;
 const now = 50_000;
@@ -31,4 +31,19 @@ test("invalid resource samples do not admit work even when the remaining measure
 test("a disk entry with an empty mount path is not the workspace partition", () => {
 	const sample: ResourceSample = { ...valid, disks: [{ path: "", total: 100 * GiB, used: 10 * GiB }] };
 	expect(resourceReasons("/srv/workspaces", sample, 0, now)).toEqual(["workspace_disk_unknown"]);
+});
+
+test("m6-gj-22: a POSIX mount ending in a literal backslash is a sibling, not an ancestor, of a same-prefix directory", () => {
+	const mount = "/vol" + String.fromCharCode(92);
+	const disks = [
+		{ path: "/", total: 100 * GiB, used: 1 * GiB },
+		{ path: mount, total: 99 * GiB, used: 98 * GiB },
+	];
+	expect(workspaceDisk(mount + "sibling", disks)?.path).toBe("/");
+	expect(workspaceDisk(mount + "/child", disks)?.path).toBe(mount);
+	expect(workspaceDisk(mount, disks)?.path).toBe(mount);
+	// Windows keeps treating either slash direction as a separator.
+	expect(workspaceDisk("C:\\vol\\child", [{ path: "C:\\vol/", total: 10 * GiB, used: 0 }])?.path).toBe("C:\\vol/");
+	expect(workspaceDisk("C:\\vol\\child", [{ path: "C:\\vol\\", total: 10 * GiB, used: 0 }])?.path).toBe("C:\\vol\\");
+	expect(workspaceDisk("C:\\vol2\\child", [{ path: "C:\\vol\\", total: 10 * GiB, used: 0 }])).toBeUndefined();
 });

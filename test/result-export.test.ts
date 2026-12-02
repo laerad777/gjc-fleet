@@ -7,7 +7,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { digest, observationDigest } from "../src/core";
 import { Fleet } from "../src/fleet";
-import { publishStaging } from "../src/result-export";
+import { exportResult, publishStaging, type ExportOptions } from "../src/result-export";
 import { FleetStore } from "../src/store";
 import { run } from "../src/workspace";
 import { repositoryFixture } from "./fixtures/coordinator";
@@ -314,6 +314,23 @@ test("negated patterns are refused before collection; a deleted path never satis
 	// The deleted path is in the stored manifest, as a deletion.
 	expect((f.stored().resultManifest as any).files.find((file: any) => file.path === "deleted.txt")?.deleted).toBe(true);
 }, 120_000);
+
+test("m6-gj-21: a scalar --include/--require is INVALID_INPUT before the task is read; a one-element array stays one pattern", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "fleet-export-scalar-"));
+	cleanups.push(() => rm(dir, { recursive: true, force: true }));
+	let reads = 0;
+	// Only store.task is reached before the TASK_NOT_FOUND refusal.
+	const fleet = { store: { task: () => { reads++; return undefined; } } } as unknown as Fleet;
+	for (const key of ["include", "require"]) {
+		// A decoded JSON body can carry a string where the type says string[].
+		const scalar = { [key]: "ab" } as unknown as ExportOptions;
+		await expect(exportResult(fleet, "p", join(dir, "new"), scalar)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+	}
+	expect(reads).toBe(0);
+	await expect(exportResult(fleet, "p", join(dir, "new"), { include: ["ab"] })).rejects.toMatchObject({ code: "TASK_NOT_FOUND" });
+	await expect(exportResult(fleet, "p", join(dir, "new"))).rejects.toMatchObject({ code: "TASK_NOT_FOUND" });
+	expect(reads).toBe(2);
+});
 
 test("CLI export refusal keeps code and redacts credential-shaped --require text on one JSON stdout line", async () => {
 	const f = await fixture();

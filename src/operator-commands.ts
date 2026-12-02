@@ -214,7 +214,7 @@ export async function runTask(fleet: Fleet, input: TaskInput, options: RunOption
 	const leaseMs = options.leaseMs ?? defaultLeaseMs;
 	if (!Number.isSafeInteger(leaseMs) || leaseMs < 100) throw new Error("invalid_lease_ms");
 	// Metadata only (M2): locating the caller/key never reads another task's result.
-	const existingId = store.taskStates().find(t => t.input.caller === input.caller && t.input.key === input.key)?.id;
+	const existingId = store.taskIdByCallerKey(input.caller, input.key);
 	const existing = existingId === undefined ? undefined : store.task(existingId);
 	if (existing && existing.inputDigest !== digest(input)) throw new Error("run_input_conflict");
 	const reused = existing !== undefined;

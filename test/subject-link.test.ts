@@ -13,7 +13,7 @@ import type { NodeConfig, TaskInput } from "../src/contracts";
 import { digest, FleetError, observationDigest, selectNode, SUBJECT_PATH_MAX_BYTES } from "../src/core";
 import { Fleet } from "../src/fleet";
 import { FleetStore } from "../src/store";
-import { SUBJECT_REVIEWS_SHOWN } from "../src/subject";
+import { assertSubject, SUBJECT_REVIEWS_SHOWN } from "../src/subject";
 import { enableWorkUnits } from "../src/work-unit";
 import { preflightPlacement, reservePlacement } from "../src/placement-preflight";
 import { headroom } from "./admission-fixture";
@@ -602,3 +602,34 @@ test("node-health gate on: the subject's node is never decision-probed or record
 	expect(placed.task.nodeId).toBe("rev");
 	expect(selectionAudit(f.store, review.id).exclusions.find((row: any) => row.nodeId === "subj").reasons).toContain("eligibility:subject_node");
 }, 60_000);
+
+test("m6-gj-14: JSON null stored result roots are treated as SUBJECT_NOT_COLLECTED, while real manifests keep file checks", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec("create table tasks(id text primary key, data text)");
+		const input = {
+			schemaVersion: 1,
+			key: "review",
+			caller: "controlled",
+			repoId: "repo",
+			baseCommit: "a".repeat(40),
+			prompt: "Review",
+			required: {},
+			subject: { taskId: "p", path: "a", sha256: "a".repeat(64) },
+		} as TaskInput;
+		for (const data of [{}, { resultManifest: null }, { resultExternal: null }, { resultExternal: { skeleton: null } }]) {
+			db.query("insert or replace into tasks values (?,?)").run("p", JSON.stringify(data));
+			expect(refusal(() => assertSubject(db, input)).code).toBe("SUBJECT_NOT_COLLECTED");
+		}
+		// Control: real manifests still enforce file matching.
+		db.query("insert or replace into tasks values (?,?)").run("p", JSON.stringify({ resultManifest: { files: [] } }));
+		expect(refusal(() => assertSubject(db, input)).code).toBe("SUBJECT_FILE_MISMATCH");
+		db.query("insert or replace into tasks values (?,?)").run(
+			"p",
+			JSON.stringify({ resultManifest: { files: [{ path: "a", sha256: "a".repeat(64), deleted: false, type: "regular" }] } }),
+		);
+		expect(() => assertSubject(db, input)).not.toThrow();
+	} finally {
+		db.close();
+	}
+});

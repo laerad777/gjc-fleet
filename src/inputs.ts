@@ -103,6 +103,7 @@ function namesCheck(paths: string[]): void {
 	}
 	const names = new Map<string, string>();
 	const leaves = new Set<string>();
+	const dirs = new Set<string>();
 	for (const path of paths) {
 		if (leaves.has(path)) fail("duplicate_path");
 		leaves.add(path);
@@ -113,13 +114,14 @@ function namesCheck(paths: string[]): void {
 			if (names.has(key) && names.get(key) !== prefix)
 				fail("case_normalization_collision");
 			names.set(key, prefix);
-			if (i < parts.length && leaves.has(prefix))
-				fail("file_directory_collision");
+			if (i < parts.length) {
+				if (leaves.has(prefix)) fail("file_directory_collision");
+				dirs.add(prefix);
+			}
 		}
 	}
 	for (const path of paths)
-		for (const other of paths)
-			if (other.startsWith(path + "/")) fail("file_directory_collision");
+		if (dirs.has(path)) fail("file_directory_collision");
 }
 
 /** Inclusive path budgets for tests: 4096B / 256 components / 256 KiB set. */
@@ -369,7 +371,7 @@ export function validateInputPackage(pkg: InputPackage): void {
 					? c.before !== null
 					: !c.before ||
 						c.before.mode !== e.mode ||
-						c.before.sha256 !== pkg.objects.find((o) => o.oid === e.oid)!.sha256
+						c.before.sha256 !== objectsById.get(e.oid)!.sha256
 			)
 				fail("before_base_mismatch");
 		}
@@ -569,7 +571,8 @@ export async function previewInput(input: {
 		objects,
 	};
 	const entries = closure(pkg),
-		byPath = new Map(entries.map((e) => [e.path, e]));
+		byPath = new Map(entries.map((e) => [e.path, e])),
+		objectsById = new Map(objects.map((o) => [o.oid, o]));
 	namesCheck([...new Set([...entries.map((e) => e.path), ...input.paths])]);
 	let total = input.includeObjects
 		? objects.reduce((n, o) => n + o.size, 0)
@@ -579,7 +582,7 @@ export async function previewInput(input: {
 		const entry = byPath.get(path),
 			before = entry
 				? {
-						sha256: objects.find((o) => o.oid === entry.oid)!.sha256,
+						sha256: objectsById.get(entry.oid)!.sha256,
 						mode: entry.mode,
 					}
 				: null;
@@ -942,7 +945,8 @@ export async function applyInput(
 		trees,
 	);
 	const entries = closure({ ...pkg, objects }),
-		byPath = new Map(entries.map((e) => [e.path, e]));
+		byPath = new Map(entries.map((e) => [e.path, e])),
+		objectsById = new Map(objects.map((o) => [o.oid, o]));
 	namesCheck([
 		...new Set([
 			...entries.map((e) => e.path),
@@ -956,7 +960,7 @@ export async function applyInput(
 				? c.before !== null
 				: !c.before ||
 					c.before.mode !== e.mode ||
-					c.before.sha256 !== objects.find((o) => o.oid === e.oid)!.sha256
+					c.before.sha256 !== objectsById.get(e.oid)!.sha256
 		)
 			fail("before_base_mismatch");
 		await verifyCurrent(identity.path, c);
@@ -1069,11 +1073,12 @@ export async function importRepository(
 	);
 	await git(path, ["read-tree", pkg.baseCommit], untrusted);
 	// Materialize only verified regular blobs: no checkout, filters, hooks, submodules or LFS.
+	const objectsById = new Map(pkg.objects.map((o) => [o.oid, o]));
 	if (process.platform === "win32") {
 		writeWindowsInput(
 			path,
 			entries.map((entry) => {
-				const object = pkg.objects!.find((o) => o.oid === entry.oid)!;
+				const object = objectsById.get(entry.oid)!;
 				return {
 					path: entry.path,
 					before: null,
@@ -1096,7 +1101,7 @@ export async function importRepository(
 	const root = anchoredRoot(path);
 	try {
 		for (const e of entries) {
-			const object = pkg.objects.find((o) => o.oid === e.oid)!;
+			const object = objectsById.get(e.oid)!;
 			writeAnchored(
 				root,
 				e.path,
