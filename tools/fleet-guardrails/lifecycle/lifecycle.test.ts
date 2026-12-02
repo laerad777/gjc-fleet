@@ -197,6 +197,18 @@ test("the usage-log lock serializes writers, survives failures and reclaims stal
 	expect(() => mkdirSync(`${log}.lock`)).not.toThrow();
 });
 
+test("a file with no valid usage history is never truncated by repair", () => {
+	const root = setupSkills(["observed"]);
+	const log = join(fixture, "foreign.jsonl");
+	writeFileSync(log, "this is not a usage log and it has no trailing newline");
+	expect(() => recordUsage(log, "observed", "synthetic-501")).toThrow("unterminated record");
+	expect(readFileSync(log, "utf8")).toBe("this is not a usage log and it has no trailing newline");
+	// An unterminated file whose complete rows are not usage records is not modified either.
+	writeFileSync(log, "plain text line\ntrailing partial");
+	expect(() => recordUsage(log, "observed", "synthetic-502")).toThrow("invalid usage record at line 1");
+	expect(readFileSync(log, "utf8")).toBe("plain text line\ntrailing partial");
+});
+
 test("usage logs still reject genuinely future timestamps and malformed complete records", () => {
 	const root = setupSkills(["observed"]);
 	const log = join(fixture, "future.jsonl");

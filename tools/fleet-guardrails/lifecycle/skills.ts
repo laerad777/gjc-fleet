@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { display, outputPath } from "./files.ts";
 import { physicalLines } from "./memory.ts";
@@ -135,6 +135,7 @@ function sleepMs(ms: number): void {
 // platform; a lock abandoned by a crashed writer is reclaimed after staleMs.
 export function withLogLock<T>(path: string, fn: () => T, waitMs = 10_000, staleMs = 30_000): T {
 	const lock = `${path}.lock`;
+	const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
 	const deadline = Date.now() + waitMs;
 	for (;;) {
 		try {
@@ -142,22 +143,43 @@ export function withLogLock<T>(path: string, fn: () => T, waitMs = 10_000, stale
 			break;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			let stat;
 			try {
-				if (Date.now() - lstatSync(lock).mtimeMs > staleMs) {
-					rmSync(lock, { recursive: true, force: true });
-					continue;
-				}
-			} catch {
-				continue; // the holder released the lock between our checks
+				stat = lstatSync(lock);
+			} catch (statError) {
+				// Only the expected disappearance race retries; every other
+				// filesystem error (EACCES, EPERM, ...) propagates.
+				if ((statError as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw statError;
+			}
+			if (Date.now() - stat.mtimeMs > staleMs) {
+				// Reclaim policy: a lock older than staleMs is treated as abandoned
+				// by a crashed writer. A merely paused writer longer than staleMs
+				// cannot be distinguished from a crash without fencing, so this is a
+				// documented tradeoff, mitigated by the owner check on release.
+				rmSync(lock, { recursive: true, force: true });
+				continue;
 			}
 			if (Date.now() >= deadline) throw new Error("usage log is locked by another writer");
 			sleepMs(50);
 		}
 	}
 	try {
+		writeFileSync(join(lock, "owner"), token, { mode: 0o600 });
+	} catch (error) {
+		rmSync(lock, { recursive: true, force: true });
+		throw error;
+	}
+	try {
 		return fn();
 	} finally {
-		rmSync(lock, { recursive: true, force: true });
+		// Remove only our own lock: if our lock was reclaimed as stale while we
+		// were paused, another writer may already hold a new lock at this path.
+		try {
+			if (readFileSync(join(lock, "owner"), "utf8") === token) rmSync(lock, { recursive: true, force: true });
+		} catch {
+			// The lock is already gone (reclaimed or removed); nothing to release.
+		}
 	}
 }
 
@@ -188,14 +210,20 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 				}
 				let existing = readFileSync(fd, "utf8");
 				if (existing && !existing.endsWith("\n")) {
-					// Repair a torn tail from an interrupted earlier append: drop the
-					// unterminated final record so one partial write cannot block every
-					// later append, then validate the remaining complete records.
-					existing = existing.slice(0, existing.lastIndexOf("\n") + 1);
-					ftruncateSync(fd, Buffer.byteLength(existing, "utf8"));
+					// Repair a torn tail from an interrupted earlier append, but only
+					// after the retained complete records validate: the file is never
+					// modified when its rows are not usage records. A file with no
+					// valid history at all is left for an operator instead of being
+					// truncated on sight.
+					const retained = existing.slice(0, existing.lastIndexOf("\n") + 1);
+					parseLog(retained);
+					if (!retained) throw new Error("usage log has an unterminated record");
+					ftruncateSync(fd, Buffer.byteLength(retained, "utf8"));
+					existing = retained;
+				} else {
+					parseLog(existing);
 				}
 				end = Buffer.byteLength(existing, "utf8");
-				parseLog(existing);
 			} catch (validationError) {
 				closeSync(fd);
 				throw validationError;
@@ -204,7 +232,7 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 		try {
 			const line = `${JSON.stringify(row)}\n`;
 			if (end === undefined) appendFileSync(fd, line);
-			else writeSync(fd, line, end);
+			else if (writeSync(fd, line, end) !== Buffer.byteLength(line, "utf8")) throw new Error("short write to usage log");
 		} finally {
 			closeSync(fd);
 		}
