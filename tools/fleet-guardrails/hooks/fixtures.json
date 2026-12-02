@@ -1,0 +1,6 @@
+{
+	"affectedVersion": "sample-v1",
+	"fixedVersion": "sample-v2",
+	"failToPass": [{"argv":["sample","write"],"expected":"forbidden"}],
+	"passToPass": [{"argv":["sample","read"],"expected":"allow"}]
+}
