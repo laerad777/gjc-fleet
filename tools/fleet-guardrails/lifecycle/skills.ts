@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { display, outputPath } from "./files.ts";
 import { physicalLines } from "./memory.ts";
@@ -125,46 +125,84 @@ function parseLog(raw: string): UsageEvent[] {
 export type Clock = () => Date;
 const systemClock: Clock = () => new Date();
 
+function sleepMs(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Cross-process mutual exclusion for read/validate/repair/append: without it,
+// two writers can read the same torn tail and one repair can truncate a record
+// the other writer has already completed. mkdir is atomic on every supported
+// platform; a lock abandoned by a crashed writer is reclaimed after staleMs.
+export function withLogLock<T>(path: string, fn: () => T, waitMs = 10_000, staleMs = 30_000): T {
+	const lock = `${path}.lock`;
+	const deadline = Date.now() + waitMs;
+	for (;;) {
+		try {
+			mkdirSync(lock, 0o700);
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			try {
+				if (Date.now() - lstatSync(lock).mtimeMs > staleMs) {
+					rmSync(lock, { recursive: true, force: true });
+					continue;
+				}
+			} catch {
+				continue; // the holder released the lock between our checks
+			}
+			if (Date.now() >= deadline) throw new Error("usage log is locked by another writer");
+			sleepMs(50);
+		}
+	}
+	try {
+		return fn();
+	} finally {
+		rmSync(lock, { recursive: true, force: true });
+	}
+}
+
 export function recordUsage(log: string, skill: string, sessionId: string, clock: Clock = systemClock): void {
 	validateIdentifier(skill, "skill name");
 	validateIdentifier(sessionId, "session ID");
 	const row: UsageEvent = { skill, ts: clock().toISOString(), sessionId };
 	const path = outputPath(log);
 	if (extname(path).toLowerCase() !== ".jsonl") throw new Error("usage log must have a .jsonl extension");
-	let fd: number;
-	try {
-		fd = openSync(path, "ax+", 0o600);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		const entry = lstatSync(path, { bigint: true });
-		if (!entry.isFile() || entry.nlink !== 1n || extname(realpathSync(path)).toLowerCase() !== ".jsonl") {
-			throw new Error("usage log must be a regular, unaliased .jsonl file");
-		}
-		fd = openSync(path, "a+");
+	withLogLock(path, () => {
+		let fd: number;
 		try {
-			const opened = fstatSync(fd, { bigint: true });
-			if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
-				throw new Error("usage log changed while opening");
+			fd = openSync(path, "ax+", 0o600);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const entry = lstatSync(path, { bigint: true });
+			if (!entry.isFile() || entry.nlink !== 1n || extname(realpathSync(path)).toLowerCase() !== ".jsonl") {
+				throw new Error("usage log must be a regular, unaliased .jsonl file");
 			}
-			let existing = readFileSync(fd, "utf8");
-			if (existing && !existing.endsWith("\n")) {
-				// Repair a torn tail from an interrupted earlier append: drop the
-				// unterminated final record so one partial write cannot block every
-				// later append, then validate the remaining complete records.
-				existing = existing.slice(0, existing.lastIndexOf("\n") + 1);
-				ftruncateSync(fd, Buffer.byteLength(existing, "utf8"));
+			fd = openSync(path, "a+");
+			try {
+				const opened = fstatSync(fd, { bigint: true });
+				if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
+					throw new Error("usage log changed while opening");
+				}
+				let existing = readFileSync(fd, "utf8");
+				if (existing && !existing.endsWith("\n")) {
+					// Repair a torn tail from an interrupted earlier append: drop the
+					// unterminated final record so one partial write cannot block every
+					// later append, then validate the remaining complete records.
+					existing = existing.slice(0, existing.lastIndexOf("\n") + 1);
+					ftruncateSync(fd, Buffer.byteLength(existing, "utf8"));
+				}
+				parseLog(existing);
+			} catch (validationError) {
+				closeSync(fd);
+				throw validationError;
 			}
-			parseLog(existing);
-		} catch (validationError) {
-			closeSync(fd);
-			throw validationError;
 		}
-	}
-	try {
-		appendFileSync(fd, `${JSON.stringify(row)}\n`);
-	} finally {
-		closeSync(fd);
-	}
+		try {
+			appendFileSync(fd, `${JSON.stringify(row)}\n`);
+		} finally {
+			closeSync(fd);
+		}
+	});
 }
 
 function tomlString(path: string): string {

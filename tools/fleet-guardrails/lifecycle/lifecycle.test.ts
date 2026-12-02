@@ -3,7 +3,7 @@ import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import dgram from "node:dgram";
 import dns from "node:dns";
-import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -13,7 +13,7 @@ import tls from "node:tls";
 import { runLifecycle } from "./cli.ts";
 import { consolidationReport } from "./consolidate.ts";
 import { memoryUsage, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrapUntrustedContent } from "./memory.ts";
-import { lintSkill, recordUsage, usageReport } from "./skills.ts";
+import { lintSkill, recordUsage, usageReport, withLogLock } from "./skills.ts";
 
 const credential = /^(?:(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE|AZURE_OPENAI|CODEX|OCX|OPENROUTER|MISTRAL|XAI|COHERE|AWS|DEEPSEEK|GROQ)(?:_.*)?_(?:API_KEY|KEY|TOKEN|SECRET|CREDENTIALS|ACCESS_KEY_ID|SESSION_TOKEN)|GOOGLE_APPLICATION_CREDENTIALS|GITHUB_TOKEN|GH_TOKEN)$/iu;
 const offline = () => { throw new Error("network or external process forbidden during lifecycle tests"); };
@@ -179,6 +179,22 @@ test("a torn final record drops out of reports and is repaired by the next appen
 	expect(repaired.endsWith("\n")).toBe(true);
 	expect(repaired).not.toContain("synthetic-202");
 	expect(JSON.parse(repaired.trim().split("\n").pop()!)).toEqual({ skill: "observed", sessionId: "synthetic-203", ts: daysAgo(0)().toISOString() });
+});
+
+test("the usage-log lock serializes writers, survives failures and reclaims stale locks", () => {
+	const log = join(fixture, "locked.jsonl");
+	// A failure inside the critical section still releases the lock.
+	expect(() => withLogLock(log, () => { throw new Error("boom"); })).toThrow("boom");
+	expect(withLogLock(log, () => "again")).toBe("again");
+	// A lock held by a live writer blocks others instead of racing them.
+	mkdirSync(`${log}.lock`);
+	expect(() => withLogLock(log, () => "never", 100)).toThrow("locked by another writer");
+	// A lock abandoned by a crashed writer is reclaimed once stale.
+	utimesSync(`${log}.lock`, new Date(0), new Date(0));
+	expect(withLogLock(log, () => "reclaimed", 1_000, 500)).toBe("reclaimed");
+	// End to end: recording still works and leaves no lock behind.
+	recordUsage(log, "observed", "synthetic-401", daysAgo(0));
+	expect(() => mkdirSync(`${log}.lock`)).not.toThrow();
 });
 
 test("usage logs still reject genuinely future timestamps and malformed complete records", () => {
