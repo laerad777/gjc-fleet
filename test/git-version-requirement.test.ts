@@ -161,3 +161,15 @@ describe("verify Git probe failure classification (same failed manifest)", () =>
 		expect(buildFailedVerificationManifest(prerequisite).passed).toBe(false);
 	}, 10_000);
 });
+
+describe("probeVerificationGit overflow evidence", () => {
+	test("single oversized chunk still yields a truncated detectedText prefix", async () => {
+		const prerequisite = await probeVerificationGit({
+			argv: [process.execPath, "-e", "process.stdout.write('git version '.padEnd(5000, 'x'))"],
+			timeoutMs: 5_000,
+			maxBytes: 64,
+		});
+		expect(prerequisite.probeError).toBe("output_limit");
+		expect(prerequisite.detectedText).toBe("git version ".padEnd(64, "x"));
+	}, 10_000);
+});

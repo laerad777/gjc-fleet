@@ -1073,6 +1073,102 @@ describe("limits, capacity and legacy state", () => {
 		expect(f.store.reserve(next.id, resources)).toMatchObject({ held: true });
 	});
 
+	for (const seed of [821, 2027, 9323]) {
+		test(`held charges survive node loss and release once on proof (seed ${seed})`, async () => {
+			let state = seed;
+			const draw = (bound: number) => {
+				state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+				return (state >>> 16) % bound;
+			};
+			const capacity = 1 + draw(3);
+			const f = storeFixture();
+			const resources = headroom([f.node.id], capacity);
+			const held = new Map<string, TaskRecord>();
+			const released = new Set<string>();
+			let offline = false;
+			const b = broker(f.store, { onList: () => { if (offline) throw new Error("synthetic node unavailable"); } });
+			const snapshots: NodeConfig[] = [];
+			const attemptReturn = (id: string) => returnResources(f.store, [id], {
+				paceMs: 0,
+				connect: (node) => { snapshots.push(node); return b.connect(); },
+			});
+			const admit = () => {
+				const task = f.add({ custody: "valid" }, resources);
+				held.set(task.id, task);
+				b.sessions.set(task.sessionId!, { live: true, terminal: false });
+			};
+			const checkLedger = () => {
+				const actualHeld = f.store.taskStates().filter((t) => t.held).map((t) => t.id).sort();
+				expect(actualHeld).toEqual([...held.keys()].sort());
+				const charges = f.store.heldCharges().get(f.node.id)?.length ?? 0;
+				expect(charges).toBe(held.size);
+				expect(charges).toBeLessThanOrEqual(capacity);
+				for (const id of [...held.keys(), ...released]) {
+					expect(f.store.events(id).filter((e) => e.kind === "released")).toHaveLength(released.has(id) ? 1 : 0);
+				}
+			};
+			for (let i = 0; i < capacity; i++) {
+				admit();
+				checkLedger();
+			}
+			const probe = f.store.submit({ schemaVersion: 1, key: "seeded-capacity-probe", caller: "fixture", repoId: "repo", baseCommit: "a".repeat(40), prompt: "fixture", required: {} });
+			const expectFull = () => {
+				const refused = f.store.reserve(probe.id, resources);
+				expect(refused.reason).toBe("no_eligible_node");
+				expect(refused.attemptId).toBeUndefined();
+			};
+			const retry = async (id: string) => {
+				const reads = b.listed.length;
+				expect(await attemptReturn(id)).toEqual([{ taskId: id, state: "returned" }]);
+				expect(b.listed).toHaveLength(reads);
+				checkLedger();
+			};
+			for (let round = 0; round < 8; round++) {
+				try {
+					const task = [...held.values()][draw(held.size)]!;
+					const session = task.sessionId!;
+					expectFull();
+					offline = true;
+					for (let attempts = 1 + draw(3); attempts > 0; attempts--) {
+						expect(await attemptReturn(task.id)).toMatchObject([{ taskId: task.id, state: "return_unknown" }]);
+						checkLedger();
+						expectFull();
+					}
+					f.store.setNodeState(f.node.id, { enabled: false });
+					f.store.unregisterNode(f.node.id);
+					expect(f.store.nodes()).toEqual([]);
+					checkLedger();
+					expect(await attemptReturn(task.id)).toMatchObject([{ taskId: task.id, state: "return_unknown" }]);
+					checkLedger();
+
+					// The old transport can answer again through the recorded snapshot, despite lost registration.
+					const reads = b.listed.length;
+					const connections = snapshots.length;
+					offline = false;
+					if (draw(2) === 0) b.sessions.delete(session);
+					else b.sessions.set(session, { live: false, terminal: true });
+					expect(await attemptReturn(task.id)).toEqual([{ taskId: task.id, state: "returned" }]);
+					expect(snapshots.slice(connections)).toEqual([task.nodeSnapshot!]);
+					expect(b.listed.length - reads).toBe(2);
+					held.delete(task.id);
+					released.add(task.id);
+					checkLedger();
+
+					f.store.putNode(f.node);
+					admit();
+					checkLedger();
+					// Replay an old return after the released capacity has been issued again.
+					const prior = [...released];
+					await retry(prior[draw(prior.length)]!);
+					expectFull();
+					expect(b.closes).toHaveLength(0);
+				} catch (cause) {
+					throw new Error(`seed ${seed}, capacity ${capacity}, round ${round}`, { cause });
+				}
+			}
+		}, 25_000);
+	}
+
 	test("legacy state: a ladder-v1 database with production-shaped rows loads, returns, migrates results and admits new work", async () => {
 		const f = storeFixture();
 		const failed = f.add({ receipt: "failed" });

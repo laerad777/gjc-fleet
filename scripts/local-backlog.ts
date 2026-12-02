@@ -6,7 +6,8 @@ import { spawnTrusted } from "../src/spawn";
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const excluded = new Set([".git", ".gjc", ".local", "node_modules"]);
 export async function inventory(root: string): Promise<Record<string, string>> {
- const files: Record<string, string> = {};
+ // Null prototype: a root file named `__proto__` must be an own key, not a prototype write.
+ const files: Record<string, string> = Object.create(null);
  async function walk(dir: string) {
   for (const name of (await readdir(dir)).sort()) {
    if (excluded.has(name) || /identity/i.test(name)) continue;

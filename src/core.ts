@@ -3,7 +3,6 @@ import { SDK_UI_APPROVAL_CONTRACT } from "./approval";
 import { validateSelectedOutputs } from "./workspace";
 import { posix, win32 } from "node:path";
 import type {
-	Json,
 	NodeConfig,
 	NodeExclusion,
 	Observation,
@@ -135,7 +134,7 @@ export const ROLE_REPORT_PATH = "fleet-review/report.md";
 /** The first line a review report must start with; the prompt of a review task must name it. */
 export const REVIEW_VERDICT_PREFIX = "VERDICT:";
 /** A branch name as a plain `refs/heads/` component list (a subset of git check-ref-format). */
-export const REVIEW_BRANCH = /^(?![-.])(?!.*\.\.)(?!.*\/\/)(?!.*\/[-.])(?!.*\.lock(?:\/|$))[A-Za-z0-9._/-]{1,200}(?<![/.])$/;
+export const REVIEW_BRANCH = /^(?![-./])(?!.*\.\.)(?!.*\/\/)(?!.*\/[-.])(?!.*\.lock(?:\/|$))[A-Za-z0-9._/-]{1,200}(?<![/.])$/;
 /**
  * `options.workUnits` defaults to "off": exactly the validation of code without work units (the key
  * `workUnit` is an unexpected field). Only with "on" is `workUnit` accepted: `{role: "report"}`, or
@@ -206,6 +205,13 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		"INVALID_INPUT",
 		"Task identity or prompt exceeds its byte limit",
 	);
+	// caller and key are the UNIQUE(caller, request_key) index columns, bound to SQLite as UTF-8: a lone
+	// surrogate cannot be encoded and would be stored as U+FFFD, aliasing distinct keys to one entry.
+	demand(
+		(value.key as string).isWellFormed() && (value.caller as string).isWellFormed(),
+		"INVALID_INPUT",
+		"Task key and caller must be well-formed Unicode",
+	);
 	demand(
 		/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.baseCommit as string),
 		"INVALID_INPUT",
@@ -247,7 +253,8 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		demand((value.reviewDispatch.promptTemplate as string).includes("{path}"), "INVALID_INPUT", "reviewDispatch.promptTemplate must include {path}");
 		// The child prompt is this rendered template plus the inline subject (at most 192 KiB) under the 256 KiB
 		// prompt limit, so the rendered template is bounded here, at submission, not discovered after custody.
-		demand(Buffer.byteLength((value.reviewDispatch.promptTemplate as string).replaceAll("{path}", value.reviewDispatch.path as string)) <= REVIEW_TEMPLATE_MAX_BYTES, "INVALID_INPUT", `reviewDispatch.promptTemplate rendered with its path must be at most ${REVIEW_TEMPLATE_MAX_BYTES} bytes`);
+		const reviewPath = value.reviewDispatch.path as string;
+		demand(Buffer.byteLength((value.reviewDispatch.promptTemplate as string).replaceAll("{path}", () => reviewPath)) <= REVIEW_TEMPLATE_MAX_BYTES, "INVALID_INPUT", `reviewDispatch.promptTemplate rendered with its path must be at most ${REVIEW_TEMPLATE_MAX_BYTES} bytes`);
 		const custody = (value as any).autoCustody?.paths;
 		demand(Array.isArray(custody) && custody.includes(value.reviewDispatch.path), "INVALID_INPUT", "reviewDispatch.path must be one of autoCustody.paths");
 		demand(!("workUnit" in value) && !("subject" in value), "INVALID_INPUT", "reviewDispatch cannot be combined with workUnit or subject");
@@ -623,7 +630,12 @@ export function selectNodeWithReason(
 ): Selection & { reason?: SelectedNodeReason } {
 	// No slot limits: a node's new work is bounded only by measured resource headroom.
 	// Without an admission context (in-process callers and tests) only the hard filters apply.
-	const held = tasks.filter((task) => task.held);
+	const heldCounts = new Map<string, number>();
+	for (const task of tasks) {
+		if (task.held && task.nodeId !== undefined) {
+			heldCounts.set(task.nodeId, (heldCounts.get(task.nodeId) ?? 0) + 1);
+		}
+	}
 	const exclusions: Selection["exclusions"] = [];
 	const eligible: { node: NodeConfig; load: number; preference: number }[] = [];
 	for (const node of nodes) {
@@ -652,7 +664,7 @@ export function selectNodeWithReason(
 		for (const operation of input.required.operations ?? [])
 			if (!node.operations.includes(operation))
 				reasons.push(`operation_unavailable:${operation}`);
-		const load = held.filter((task) => task.nodeId === node.id).length;
+		const load = heldCounts.get(node.id) ?? 0;
 		if (admission)
 			reasons.push(
 				...resourceReasons(
@@ -882,17 +894,26 @@ export function placementView(task: Pick<TaskState, "phase" | "attemptId" | "pla
  * tasks never take the slots of waiting ones: waiting tasks fill up to limit-1 slots (all `limit` when no
  * task is unplaceable), and the rest re-checks unplaceable tasks least recently checked first, so each of
  * them still recovers on its own once the operator fixes its cause. `skipped` names the tasks the pass would
- * skip without a reservation attempt (their checkedAt never advances): they are never re-checked, so they
- * cannot hold the re-check slots. Limit 1 with both kinds: the waiting task, so LIMIT 1 never re-checks an
- * unplaceable task while any waiting task exists.
+ * skip without a reservation attempt (their checkedAt never advances). Skipped waiting tasks are reported
+ * only in spare slots; skipped unplaceable tasks are never re-checked. Limit 1 prefers actionable waiting work.
  */
 export function reconsiderCandidates<T extends TaskState>(states: readonly T[], limit: number, skipped: (task: T) => boolean = () => false): T[] {
 	const queued = states.filter((task) => task.phase === "queued" && !task.attemptId && !task.sessionId && !task.held);
 	const unplaceable = queued.filter((task) => shownPlacement(task)?.verdict === "unplaceable");
-	if (!unplaceable.length) return queued.slice(0, limit);
-	const waiting = queued.filter((task) => shownPlacement(task)?.verdict !== "unplaceable");
+	if (!unplaceable.length && queued.length <= limit) return queued;
 	const recheckable = unplaceable.filter((task) => !skipped(task));
-	const waitingSlots = Math.min(waiting.length, limit > 1 && recheckable.length ? limit - 1 : limit);
+	const waitingSlots = limit > 1 && recheckable.length ? limit - 1 : limit;
+	const chosen = new Set<T>();
+	const reported: T[] = [];
+	for (const task of queued) {
+		if (shownPlacement(task)?.verdict === "unplaceable") continue;
+		if (skipped(task)) {
+			if (reported.length < limit) reported.push(task);
+		} else {
+			chosen.add(task);
+			if (chosen.size === waitingSlots) break;
+		}
+	}
 	const checkedAt = (task: T) => {
 		const at = Date.parse(task.placement!.checkedAt);
 		return Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
@@ -900,9 +921,13 @@ export function reconsiderCandidates<T extends TaskState>(states: readonly T[], 
 	const recheck = recheckable
 		.map((task, index) => ({ task, index }))
 		.sort((a, b) => checkedAt(a.task) - checkedAt(b.task) || a.index - b.index)
-		.slice(0, limit - waitingSlots)
+		.slice(0, limit - chosen.size)
 		.map(({ task }) => task);
-	const chosen = new Set([...waiting.slice(0, waitingSlots), ...recheck]);
+	for (const task of recheck) chosen.add(task);
+	for (const task of reported) {
+		if (chosen.size >= limit) break;
+		chosen.add(task);
+	}
 	return queued.filter((task) => chosen.has(task));
 }
 /**

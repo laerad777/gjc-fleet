@@ -66,7 +66,7 @@ export abstract class FleetBase {
 	 * it is never applied.
 	 */
 	protected validApprovalDiscovery(task: TaskRecord, channel: TaskApprovalChannel, discovery: ApprovalDiscovery, allowIncomplete: boolean): ApprovalDiscovery {
-		demand(discovery.contract === task.input.approvalContract && discovery.sessionId === task.sessionId, "APPROVAL_DISCOVERY", "Complete original UI discovery required");
+		demand(discovery?.contract === task.input.approvalContract && discovery?.sessionId === task.sessionId, "APPROVAL_DISCOVERY", "Complete original UI discovery required");
 		if (allowIncomplete && discovery.complete !== true) return discovery;
 		demand(discovery.complete === true && Array.isArray(discovery.questions) && Array.isArray(discovery.consumed), "APPROVAL_DISCOVERY", "Complete original UI discovery required");
 		const seen = new Set<string>();
@@ -75,13 +75,13 @@ export abstract class FleetBase {
 			demand(authority?.kind === "sdk_ui_waiter" && [authority.requestId, authority.connectionId, authority.leaseId, authority.attachmentAuthorityId].every(value => typeof value === "string" && value.trim().length > 0) && authority.endpointGeneration === channel.context.sessionAuthority.endpointGeneration, "APPROVAL_AUTHORITY", "Original native request authority required");
 		};
 		for (const question of discovery.questions) {
-			validAuthority(question.authority);
+			validAuthority(question?.authority);
 			nonemptyEvidence(question.workflow?.evidence);
 			demand(typeof question.questionId === "string" && question.questionId.length > 0 && !seen.has(question.questionId) && question.workflow?.stage === "ralplan" && question.workflow.kind === "approval" && question.workflow.questionId === question.questionId && typeof question.workflow.toolCallId === "string" && question.workflow.toolCallId.length > 0 && ["pending", "sent_unconfirmed"].includes(question.status) && question.answerBinding === digest({ context: channel.context, authority: question.authority, form: question.form, workflow: question.workflow, questionId: question.questionId }), "APPROVAL_BINDING", "Exact local UI CAS binding required");
 			seen.add(question.questionId);
 		}
 		for (const consumed of discovery.consumed) {
-			validAuthority(consumed.authority);
+			validAuthority(consumed?.authority);
 			nonemptyEvidence(consumed.evidence);
 			demand(typeof consumed.questionId === "string" && consumed.questionId.length > 0 && typeof consumed.toolCallId === "string" && consumed.toolCallId.length > 0, "APPROVAL_CONSUMPTION", "Native tool completion evidence required");
 		}

@@ -18,7 +18,13 @@ export function wireText(wire: Wire): string {
 export function parseWire(wire: Wire): any {
  const text = wireText(wire); let i = 0, nodes = 0;
  const fail = (): never => { throw new Error("invalid_wire_data"); };
- function ws() { while (i < text.length && /[ \t\r\n]/.test(text[i]!)) i++; }
+ function ws() {
+  while (i < text.length) {
+   const c = text.charCodeAt(i);
+   if (c !== 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) return;
+   i++;
+  }
+ }
  function string(): string {
   const start = i++;
   while (i < text.length) {

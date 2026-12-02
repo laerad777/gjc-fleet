@@ -318,6 +318,23 @@ test("N1 R12 ported: released exactly once in every order; a forged confirmation
 	expect(payload.closes[0].receipt).toBeNull();
 });
 
+test.each([
+	{ endpointGeneration: 1 },
+	{ endpointGeneration: "1", endpointIncarnation: INC },
+	{ endpointGeneration: 1, endpointIncarnation: "invalid" },
+])("a malformed listing identity proves neither reuse nor grounds to release: %j", async identity => {
+	const f = fixture();
+	const id = f.ids[0]!;
+	const b = broker(f.store);
+	const connect = async () => ({ ...await b.connect(), list: async (sessionId: string) => ({
+		type: "broker_response", ok: true, result: { indexSeq: 1, sessions: [{ sessionId, ...identity, live: true, activity: { state: "active" } }] },
+	}) });
+	expect((await returnResources(f.store, [id], { connect, paceMs: 0 }))[0]?.state).toBe("return_unknown");
+	await expect(operatorReleaseResource(f.store, id, ops, { connect })).rejects.toMatchObject({ code: "RETURN_LIST_INVALID" });
+	expect(f.store.task(id)?.held).toBe(true);
+	expect(b.closes).toHaveLength(0);
+});
+
 // ---------------- N2: endpoint_stale is re-listed before not_ours ----------------
 test("N2 (R13) transient endpoint_stale with the exact incarnation still listed is return_unknown, then a bounded new claim returns it", async () => {
 	const f = fixture();
@@ -372,6 +389,19 @@ test("N3 (R9) operation_failed with unknown certainty and no diagnostics blocks 
 	f.store.clearResourceReturnNodeBlock("node", { operator: "ops", reason: "ledger checked" });
 	expect((await returnResources(f.store, f.ids, { connect: b.connect, paceMs: 0 })).map(x => x.state)).toEqual(["returned", "returned", "returned"]);
 });
+
+test.each([{ error: { code: "busy" } }, { ok: "false", error: { code: "endpoint_stale" } }])(
+	"a malformed close reply cannot authorize another close: %j", async reply => {
+		const f = fixture();
+		const b = broker(f.store, { refuse: () => reply });
+		const pass = () => returnResources(f.store, f.ids, { connect: b.connect, paceMs: 0 });
+		await pass();
+		const next = await pass();
+		expect(b.closes).toHaveLength(1);
+		expect(next[0]?.reason).toBe("close_outcome_unknown_no_replay");
+		expect(f.store.task(f.ids[0]!)?.held).toBe(true);
+	},
+);
 
 test("N3 any other unclassified refusal stops the node's pass without a persistent block", async () => {
 	const f = fixture(3);

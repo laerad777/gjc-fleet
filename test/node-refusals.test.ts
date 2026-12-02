@@ -18,7 +18,7 @@ import { headroom } from "./admission-fixture";
 
 const dirs: string[] = [];
 // Windows cannot remove a directory a process still uses (cwd, open handle): a timed-out helper's
-// tree is terminated by taskkill /T asynchronously, after oneShot already rejected. Bun ignores
+// tree is terminated asynchronously, after oneShot already rejected. Bun ignores
 // rm's maxRetries, so the bounded wait for that termination is explicit.
 async function removeDir(dir: string) {
 	for (let attempt = 0; ; attempt++) {

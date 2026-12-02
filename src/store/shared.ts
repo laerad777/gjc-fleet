@@ -1,15 +1,9 @@
-import { Database } from "bun:sqlite";
-import { consumeArchiveObservation } from "../fleet";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
-	chmodSync,
 	closeSync,
 	constants,
 	existsSync,
-	fsyncSync,
-	linkSync,
 	lstatSync,
-	mkdirSync,
 	openSync,
 	readdirSync,
 	readFileSync,
@@ -17,55 +11,26 @@ import {
 	rmdirSync,
 	rmSync,
 	unlinkSync,
-	writeFileSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type {
-	AuditEvent,
 	DispositionKind,
 	DispositionRequest,
 	Json,
-	LateReceipt,
-	NodeConfig,
-	Observation,
 	OperationIntent,
-	OperationLease,
 	Phase,
-	SessionAuthority,
-	TaskInput,
-	TaskDisposition,
-	TaskProgress,
 	TaskRecord,
-	TaskState,
-	TaskWithdrawal,
 } from "../contracts";
 import {
 	canonicalJson,
 	demand,
 	digest,
 	FleetError,
-	nonemptyEvidence,
-	object,
-	positiveCap,
-	receiptlessUnverifiable,
-	selectNode,
-	sendRefusals,
-	subjectNodeId,
-	text,
-	validateNode,
-	validateObservation,
-	validateTaskInput,
-	placementRecord,
 } from "../core";
-import { type AdmissionPolicy, DEFAULT_ADMISSION_POLICY, type HeldCharge, type ResourceSample } from "../admission";
-import { type FailureDiagnostic, failureDiagnostic, normalizeDiagnostic, prototypeChain } from "../diagnostic";
-import { EXECUTION_FAILURE_REPORTED } from "../execution";
-import { PROGRESS_EPISODE_COALESCE_SECONDS, PROGRESS_PHASES, type ProgressRead, type ProgressReading, progressHint, progressOrderToleranceMs, progressSettled, progressVerdict } from "../progress";
-import { type ExternalManifest, type ResultInventory, ResultStore, SHA as BLOB_NAME, syncDirectory, TEMP as BLOB_TEMP } from "../result-store";
-import { assertFleetCommit, fleetCommitSubject, inputOptions, isRoleTask, OUTPUT_HEAD_CREATED, OUTPUT_HEAD_UNPROVEN, type OutputHeadProof, recordInSave, type WorkUnitAccess } from "../work-unit";
-import { NODE_HEALTH_TABLE } from "../node-health";
-import { assertSubject, subjectLinks } from "../subject";
+import { type AdmissionPolicy, type ResourceSample } from "../admission";
+import { prototypeChain } from "../diagnostic";
+import { SHA as BLOB_NAME, TEMP as BLOB_TEMP } from "../result-store";
 
 export interface ReserveResources {
 	samples: ReadonlyMap<string, ResourceSample>;
@@ -603,7 +568,7 @@ export function normaliseDisposition(value: unknown): DispositionRequest {
 	if (Object.hasOwn(request, "nodeRetired"))
 		demand(boundedText(request.nodeRetired, DISPOSITION_LIMITS.reason), "DISPOSE_INPUT", "A nonempty node-retired reason of at most 2000 characters is required");
 	if (kind === "deployed")
-		demand(typeof request.commit === "string" && /^[0-9a-fA-F]{7,40}$/.test(request.commit), "DISPOSE_INPUT", "--commit must be 7-40 hexadecimal characters");
+		demand(typeof request.commit === "string" && /^(?:[0-9a-fA-F]{7,40}|[0-9a-fA-F]{64})$/.test(request.commit), "DISPOSE_INPUT", "--commit must be 7-40 or 64 hexadecimal characters");
 	if (kind === "superseded") demand(boundedText(request.supersededBy, DISPOSITION_LIMITS.taskId), "DISPOSE_INPUT", "--by must name a task");
 	if (kind === "review-recorded") {
 		demand(boundedText(request.subject, DISPOSITION_LIMITS.subject), "DISPOSE_INPUT", "A nonempty subject of at most 500 characters is required");

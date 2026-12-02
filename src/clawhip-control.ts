@@ -45,6 +45,10 @@ function check(value: unknown, message: string): asserts value {
 function matches(value: unknown, pattern: RegExp): value is string {
 	return typeof value === "string" && pattern.test(value) && !value.includes("\n");
 }
+// Same rule as a task input key (core.ts): nonempty, well-formed, at most 256 UTF-8 bytes; NUL is never allowed.
+function taskKey(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0 && value.isWellFormed() && !value.includes("\0") && Buffer.byteLength(value) <= 256;
+}
 function exact(value: unknown, fields: string[]): asserts value is Record<string, unknown> {
 	check(value !== null && typeof value === "object" && !Array.isArray(value), "Expected object");
 	check(Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null, "Expected plain object");
@@ -58,7 +62,8 @@ export function validateControlCommand(value: unknown, thread: string): asserts 
 	check(matches(value.key, ID), "Invalid command key");
 	check(["start", "inspect", "collect"].includes(value.action as string), "Invalid action");
 	exact(value.binding, ["taskId", "taskKey", "inputDigest", "attemptId", "sessionId", "turnId"]);
-	for (const field of ["taskId", "taskKey", "attemptId"]) check(matches(value.binding[field], ID), "Invalid binding");
+	for (const field of ["taskId", "attemptId"]) check(matches(value.binding[field], ID), "Invalid binding");
+	check(taskKey(value.binding.taskKey), "Invalid binding");
 	check(matches(value.binding.inputDigest, HEX), "Invalid input digest");
 	for (const field of ["sessionId", "turnId"]) check(value.binding[field] === null || matches(value.binding[field], ID), "Invalid execution identifier");
 	check(value.binding.turnId === null || value.binding.sessionId !== null, "Turn without session");

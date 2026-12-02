@@ -1,3 +1,4 @@
 [test]
-# Suite-wide planted-program guard: see test/support/spawn-guard.ts.
-preload = ["./test/support/spawn-guard.ts"]
+# Suite-wide preloads: Windows `sh` fallback (test/support/windows-sh-path.ts) and the planted-program guard
+# (test/support/spawn-guard.ts).
+preload = ["./test/support/windows-sh-path.ts", "./test/support/spawn-guard.ts"]
