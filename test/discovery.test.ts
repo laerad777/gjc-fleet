@@ -293,6 +293,20 @@ describe("controlled local-node generator argv contracts", () => {
 		expect(node.transport.args.includes("broker")).toBe(false);
 	});
 
+	test("Windows generation cwd uses POSIX state-root separators", () => {
+		const node = buildLocalNode(
+			parseLocalNodeArgs(positional),
+			"/controlled/repo",
+			"/controlled/workspaces",
+			"C:\\controlled\\fleet",
+			"linux",
+			"arm64",
+		);
+		expect(node.transport.args).toContain(
+			"GJC_COORDINATOR_MCP_STATE_ROOT=C:/controlled/fleet/.local/coordinator/controlled-node",
+		);
+	});
+
 	test("malformed flags and unsupported platforms reject", () => {
 		for (const flags of [
 			["--agent-dir"],
