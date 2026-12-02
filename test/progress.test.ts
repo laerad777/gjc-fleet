@@ -52,7 +52,8 @@ const posixAgent = posixPath(agent);
  * The POSIX node command needs `sh`. On Windows: Git for Windows' usr\bin\sh.exe itself (its bin\sh.exe launcher
  * puts /usr/bin first on PATH, which would hide the controlled `date`).
  */
-const gitSh = WIN ? Bun.which("sh") : null;
+// Bun.which ignores later process.env.PATH changes (the windows-sh-path preload appends Git's usr\bin), so pass the live PATH.
+const gitSh = WIN ? Bun.which("sh", { PATH: process.env.PATH ?? "" }) : null;
 const SH = gitSh ? [join(dirname(gitSh), "..", "usr", "bin", "sh.exe"), gitSh].find((p) => existsSync(p)) : undefined;
 const sessions = join(agent, "sessions", "--work-repo--");
 const log = join(root, "ssh.log");
