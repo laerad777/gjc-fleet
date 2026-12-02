@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { display, outputPath } from "./files.ts";
 import { physicalLines } from "./memory.ts";
@@ -169,6 +169,9 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 	if (extname(path).toLowerCase() !== ".jsonl") throw new Error("usage log must have a .jsonl extension");
 	withLogLock(path, () => {
 		let fd: number;
+		// Set when the existing file was opened r+ (Windows rejects ftruncate on
+		// an append-only handle); the row is then written at this explicit offset.
+		let end: number | undefined;
 		try {
 			fd = openSync(path, "ax+", 0o600);
 		} catch (error) {
@@ -177,7 +180,7 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 			if (!entry.isFile() || entry.nlink !== 1n || extname(realpathSync(path)).toLowerCase() !== ".jsonl") {
 				throw new Error("usage log must be a regular, unaliased .jsonl file");
 			}
-			fd = openSync(path, "a+");
+			fd = openSync(path, "r+");
 			try {
 				const opened = fstatSync(fd, { bigint: true });
 				if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
@@ -191,6 +194,7 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 					existing = existing.slice(0, existing.lastIndexOf("\n") + 1);
 					ftruncateSync(fd, Buffer.byteLength(existing, "utf8"));
 				}
+				end = Buffer.byteLength(existing, "utf8");
 				parseLog(existing);
 			} catch (validationError) {
 				closeSync(fd);
@@ -198,7 +202,9 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 			}
 		}
 		try {
-			appendFileSync(fd, `${JSON.stringify(row)}\n`);
+			const line = `${JSON.stringify(row)}\n`;
+			if (end === undefined) appendFileSync(fd, line);
+			else writeSync(fd, line, end);
 		} finally {
 			closeSync(fd);
 		}
