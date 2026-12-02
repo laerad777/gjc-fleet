@@ -1,0 +1,9 @@
+{
+	"sample-v1": {"prefix_rule":[
+		{"pattern":["sample"],"decision":"allow","match":[["sample","read"]],"not_match":[["other"]]}
+	]},
+	"sample-v2": {"prefix_rule":[
+		{"pattern":["sample"],"decision":"allow","match":[["sample","read"]],"not_match":[["other"]]},
+		{"pattern":["sample",["write","replace"]],"decision":"forbidden","match":[["sample","write"],["sample","replace","item"]],"not_match":[["sample","read"],["sample"]]}
+	]}
+}
