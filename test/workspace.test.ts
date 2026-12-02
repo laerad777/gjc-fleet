@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import {
 	access,
 	chmod,
 	link,
+	lstat,
 	mkdir,
+	mkdtemp,
+	readdir,
+	realpath,
 	readFile,
 	rm,
 	stat,
@@ -11,10 +16,12 @@ import {
 	unlink,
 	writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	checkPreparation,
+	COLLECTION_SNAPSHOT_DIRECTORY,
 	collectResult,
 	gitFailedMessage,
 	prepareWorkspace,
@@ -83,6 +90,105 @@ afterEach(async () => {
 	for (const dir of directories.splice(0))
 		await rm(dir, { recursive: true, force: true });
 }, 120_000);
+
+describe("workspace boundaries", () => {
+	async function temporaryDirectory() {
+		const dir = await realpath(await mkdtemp(join(tmpdir(), "wb-")));
+		directories.push(dir);
+		return dir;
+	}
+
+	test("artifact reads reject non-relative and ambiguous spellings before filesystem lookup", async () => {
+		const dir = await temporaryDirectory();
+		const root = join(dir, "ws");
+		const outside = join(dir, "ws-sibling");
+		await mkdir(join(root, "nested"), { recursive: true });
+		await mkdir(outside);
+		const sentinel = join(outside, "marker.txt");
+		await writeFile(sentinel, "outside bytes");
+		await writeFile(join(root, "nested", "marker.txt"), "inside bytes");
+		expect((await readOwnedFile(root, "nested/marker.txt")).toString()).toBe("inside bytes");
+		const otherDrive = /^z:/i.test(parse(root).root) ? "Y:" : "Z:";
+		for (const file of [
+			"../ws-sibling/marker.txt",
+			"nested/../../ws-sibling/marker.txt",
+			"nested/../nested/marker.txt",
+			sentinel,
+			`${otherDrive}/marker.txt`,
+			`${otherDrive}marker.txt`,
+			String.raw`\\synthetic.invalid\share\marker.txt`,
+			"//synthetic.invalid/share/marker.txt",
+			String.raw`\\?\Z:\marker.txt`,
+			String.raw`nested\..\..\ws-sibling\marker.txt`,
+			"nested//marker.txt",
+			"nested/marker.txt/",
+			"nested/marker.txt.",
+			"nested/marker.txt ",
+		]) {
+			await expect(readOwnedFile(root, file)).rejects.toThrow("unsafe_relative_path");
+		}
+		await expect(readOwnedFile(root, ".GiT/marker.txt")).rejects.toThrow("excluded_artifact");
+		expect(await readdir(outside)).toEqual(["marker.txt"]);
+		expect(await readFile(sentinel, "utf8")).toBe("outside bytes");
+	});
+
+	test.skipIf(process.platform !== "win32")("Windows artifact reads refuse a case-only alias of an existing file", async () => {
+		const root = await temporaryDirectory();
+		await writeFile(join(root, "Exact.txt"), "inside bytes");
+		expect((await readOwnedFile(root, "Exact.txt")).toString()).toBe("inside bytes");
+		// A case-sensitive directory refuses at lstat instead of reaching the native reader.
+		const alias = await lstat(join(root, "exact.txt"), { throwIfNoEntry: false });
+		await expect(readOwnedFile(root, "exact.txt")).rejects.toThrow(alias ? "unsafe_windows_artifact" : "ENOENT");
+	});
+
+	const linkType = process.platform === "win32" ? "junction" : "dir";
+	const unavailable = (() => {
+		const dir = mkdtempSync(join(tmpdir(), "wl-"));
+		try {
+			const target = join(dir, "target");
+			mkdirSync(target);
+			symlinkSync(target, join(dir, "alias"), linkType);
+			return "";
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (!["EACCES", "EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"].includes(code ?? "")) throw error;
+			return ` (skip: ${linkType} unavailable, ${code})`;
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	})();
+
+	test.skipIf(!!unavailable)(`artifact reads refuse a ${linkType} to a same-prefix sibling${unavailable}`, async () => {
+		const dir = await temporaryDirectory();
+		const root = join(dir, "ws");
+		const outside = join(dir, "ws-sibling");
+		await mkdir(root);
+		await mkdir(outside);
+		const sentinel = join(outside, "marker.txt");
+		await writeFile(sentinel, "outside bytes");
+		await symlink(outside, join(root, "alias"), linkType);
+		await expect(readOwnedFile(root, "alias/marker.txt")).rejects.toThrow(
+			process.platform === "win32" ? "unsafe_windows_artifact" : "unsafe_artifact_parent",
+		);
+		expect(await readFile(sentinel, "utf8")).toBe("outside bytes");
+	});
+
+	test.skipIf(!!unavailable)(`snapshot preparation refuses a ${linkType} before orphan eviction or writes${unavailable}`, async () => {
+		const f = await fixture();
+		const outside = f.workspaceRoot + "-sibling";
+		await mkdir(f.workspaceRoot);
+		await mkdir(outside);
+		const snapshots = join(f.workspaceRoot, COLLECTION_SNAPSHOT_DIRECTORY);
+		const orphan = join(outside, "old-attempt.json");
+		await writeFile(orphan, "outside snapshot sentinel");
+		await symlink(outside, snapshots, linkType);
+		await expect(withEnv({ HOME: f.dir, XDG_CONFIG_HOME: f.dir }, () => prepareWorkspace(f.input)))
+			.rejects.toThrow("workspace_root_symlink_forbidden");
+		expect(await readdir(f.workspaceRoot)).toEqual([COLLECTION_SNAPSHOT_DIRECTORY]);
+		expect(await readdir(outside)).toEqual(["old-attempt.json"]);
+		expect(await readFile(orphan, "utf8")).toBe("outside snapshot sentinel");
+	}, 30_000);
+});
 
 describe("real task-owned Git workspaces (not live GJC proof)", () => {
 	test.skipIf(process.platform === "win32")("gitRecords SIGKILLs a SIGTERM-trapping git on stderr overflow", async () => {
