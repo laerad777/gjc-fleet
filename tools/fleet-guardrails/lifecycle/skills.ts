@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { display, outputPath } from "./files.ts";
 import { physicalLines } from "./memory.ts";
@@ -146,7 +146,15 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 			if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
 				throw new Error("usage log changed while opening");
 			}
-			parseLog(readFileSync(fd, "utf8"));
+			let existing = readFileSync(fd, "utf8");
+			if (existing && !existing.endsWith("\n")) {
+				// Repair a torn tail from an interrupted earlier append: drop the
+				// unterminated final record so one partial write cannot block every
+				// later append, then validate the remaining complete records.
+				existing = existing.slice(0, existing.lastIndexOf("\n") + 1);
+				ftruncateSync(fd, Buffer.byteLength(existing, "utf8"));
+			}
+			parseLog(existing);
 		} catch (validationError) {
 			closeSync(fd);
 			throw validationError;
@@ -168,8 +176,6 @@ function tomlString(path: string): string {
 }
 
 export function usageReport(root: string, log: string, clock: Clock = systemClock): string {
-	const now = clock().getTime();
-	if (!Number.isFinite(now)) throw new Error("invalid report clock");
 	const latest = new Map<string, number>();
 	let start = Infinity;
 	let raw: string;
@@ -179,6 +185,14 @@ export function usageReport(root: string, log: string, clock: Clock = systemCloc
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		raw = "";
 	}
+	// Sample the clock after reading the log: an event appended concurrently
+	// must not look like it comes from the future. Genuinely future
+	// timestamps are still rejected below.
+	const now = clock().getTime();
+	if (!Number.isFinite(now)) throw new Error("invalid report clock");
+	// A torn tail from an interrupted append drops out of the report instead
+	// of rejecting the valid history ahead of it.
+	if (raw && !raw.endsWith("\n")) raw = raw.slice(0, raw.lastIndexOf("\n") + 1);
 	for (const event of parseLog(raw)) {
 		const at = Date.parse(event.ts);
 		if (at > now) throw new Error("usage log contains a future timestamp");

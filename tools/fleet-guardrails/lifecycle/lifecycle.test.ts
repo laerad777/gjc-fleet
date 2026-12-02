@@ -3,7 +3,7 @@ import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import dgram from "node:dgram";
 import dns from "node:dns";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -162,6 +162,33 @@ test("young or missing usage logs never propose disabling unobserved skills", ()
 	const report = usageReport(root, log, daysAgo(0));
 	expect(report).not.toContain("enabled = false");
 	expect(report).toContain("log start: 2026-12-01)\n\n- not-observed");
+});
+
+test("a torn final record drops out of reports and is repaired by the next append", () => {
+	const root = setupSkills(["observed"]);
+	const log = join(fixture, "torn.jsonl");
+	recordUsage(log, "observed", "synthetic-201", daysAgo(1));
+	const good = readFileSync(log, "utf8");
+	appendFileSync(log, '{"skill":"observed","sessionId":"synthetic-202","ts":"20');
+	// The torn tail does not reject the valid history ahead of it.
+	expect(usageReport(root, log, daysAgo(0))).toContain("log start: 2026-12-01");
+	// The next append repairs the tear instead of staying blocked.
+	recordUsage(log, "observed", "synthetic-203", daysAgo(0));
+	const repaired = readFileSync(log, "utf8");
+	expect(repaired.startsWith(good)).toBe(true);
+	expect(repaired.endsWith("\n")).toBe(true);
+	expect(repaired).not.toContain("synthetic-202");
+	expect(JSON.parse(repaired.trim().split("\n").pop()!)).toEqual({ skill: "observed", sessionId: "synthetic-203", ts: daysAgo(0)().toISOString() });
+});
+
+test("usage logs still reject genuinely future timestamps and malformed complete records", () => {
+	const root = setupSkills(["observed"]);
+	const log = join(fixture, "future.jsonl");
+	appendFileSync(log, JSON.stringify({ skill: "observed", sessionId: "synthetic-301", ts: daysAgo(-1)().toISOString() }) + "\n");
+	expect(() => usageReport(root, log, daysAgo(0))).toThrow("future timestamp");
+	writeFileSync(log, JSON.stringify({ skill: "observed", sessionId: "synthetic-302", ts: "not-a-date" }) + "\n");
+	expect(() => usageReport(root, log, daysAgo(0))).toThrow("invalid usage record at line 1");
+	expect(() => recordUsage(log, "observed", "synthetic-303")).toThrow("invalid usage record at line 1");
 });
 
 test("consolidation cites exact, near, Korean/English contradictory and over-limit candidates", () => {
