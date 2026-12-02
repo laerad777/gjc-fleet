@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classify, isReportPath } from "../scripts/local-backlog";
+import { classify, inventory, isReportPath } from "../scripts/local-backlog";
 
 test("backlog classification never promotes report prose or missing receipts", () => {
  expect(classify("report", "CLEAN tests passed")).toBe("unknown_missing_receipt");
@@ -27,6 +27,20 @@ test("isReportPath matches with the host basename; inventory keys keep their sep
   expect(isReportPath("weird\\name-not-a-report.md")).toBe(false);
   expect(isReportPath("weird\\report-kept.md")).toBe(false);
   expect(isReportPath("report-kept.md")).toBe(true);
+ }
+});
+
+test("inventory tracks a root file named __proto__ so mutating it breaks stability", async () => {
+ const root = await mkdtemp(join(tmpdir(), "backlog-proto-"));
+ try {
+  await writeFile(join(root, "__proto__"), "a");
+  await writeFile(join(root, "b.txt"), "b");
+  const before = await inventory(root);
+  expect(Object.keys(before)).toEqual(["__proto__", "b.txt"]);
+  await writeFile(join(root, "__proto__"), "mutated");
+  expect(JSON.stringify(await inventory(root))).not.toBe(JSON.stringify(before));
+ } finally {
+  await rm(root, { recursive: true, force: true });
  }
 });
 
