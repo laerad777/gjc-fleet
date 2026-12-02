@@ -1,51 +1,22 @@
-import { randomUUID } from "node:crypto";
-import { hostname } from "node:os";
-import type { ArchiveEvidence, DispositionRequest, NodeConfig, TaskDisposition, TaskInput, TaskRecord, TaskState, OperationIntent, OperationLease, Json } from "../contracts";
-import type { ApprovalDiscovery, ApprovalSessionContext, FleetOptions, NativeWorkflowQuestion, TaskApprovalBackend, TaskApprovalChannel } from "../approval";
+import type { DispositionRequest, TaskDisposition, TaskRecord, TaskState, OperationIntent, Json } from "../contracts";
 import { DISPOSITION_LIMITS, FleetStore, exportReviewDigest, heldResultTest, normaliseDisposition, resultTestBinding, type FailureContext } from "../store";
-import { conditionDiagnostic, type DiagnosticCondition, type DiagnosticStep, type FailureDiagnostic, failureDiagnostic } from "../diagnostic";
+import { conditionDiagnostic, type DiagnosticStep, type FailureDiagnostic } from "../diagnostic";
 import {
 	canonicalJson,
 	demand,
 	digest,
 	FleetError,
-	observationDigest,
-	nonemptyEvidence,
 	receiptlessUnverifiable,
-	validateTaskInput,
 } from "../core";
-import { classifyCreateRefusal, nodeRpc, type StdioRpc, TransportError } from "../rpc";
-import { nodeOperation, oneShot, NodeReplyError, PREFLIGHT_PASSED } from "../node";
-import { discoverOrdinary } from "../ordinary";
+import { TransportError } from "../rpc";
+import { NodeReplyError } from "../node";
 import {
-	abortOwnedSession,
-	closeOwnedSession,
-	confirmReceiptlessEnd,
-	EXECUTION_FAILURE_REPORTED,
-	failedExecutionReceipt,
-	failureReported,
-	LATE_RECEIPT_WINDOW_MS,
-	lateReceiptObservation,
 	type LateReceiptBinding,
-	readSessionAuthority,
-	readExecution,
-	receiptlessTurnEnd,
-	settledExecution,
-	type ReceiptlessCandidate,
 } from "../execution";
-import { validateInputPackage } from "../inputs";
-import { inputOptions, isRoleTask, type OutputHeadProof, recordCached, workUnitState } from "../work-unit";
 import {
 	entryKind,
 	PROGRESS_CLOCK_TOLERANCE_SECONDS,
-	progressSessionLimit,
-	type ProgressConfig,
-	progressConfig,
-	progressEligible,
-	progressOrderToleranceMs,
-	ProgressRouteError,
 	type ProgressReading,
-	readNodeProgress,
 	type SessionReading,
 } from "../progress";
 import {
@@ -208,7 +179,8 @@ export function validateResult(
 		"Patch digest mismatch",
 	);
 	demand(
-		/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.outputHead),
+		typeof value.outputHead === "string" &&
+			/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.outputHead),
 		"RESULT_HEAD",
 		"Exact output commit required",
 	);

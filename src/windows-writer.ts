@@ -36,7 +36,7 @@ function component(name: string): void {
 		name === ".." ||
 		/[\\/\x00-\x1f\x7f:<>"|?*]/.test(name) ||
 		/[. ]$/.test(name) ||
-		/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name) ||
+		/^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\.|$)/i.test(name) ||
 		name.length > 255 ||
 		Buffer.from(name, "utf16le").toString("utf16le") !== name ||
 		/[\uD800-\uDBFF](?:$|[^\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(

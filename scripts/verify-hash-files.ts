@@ -32,17 +32,23 @@ export async function hashTopLevelFiles(root: string, options: HashTopLevelOptio
 	const order = ["package.json", "LICENSE", "NOTICE.md", "README.md", "UPSTREAM.md", "ACCEPTANCE.md", "license-inventory.json", "provenance.json", ".gitignore"];
 	const files: Record<string, string> = {};
 	const skipped: string[] = [];
-	for (const name of order) {
-		const optional = (OPTIONAL_HASH_FILES as readonly string[]).includes(name);
+	// Start every read and hash at once; settle them in manifest order so the result and the first error stay the same.
+	const pending = order.map(async (name) => {
 		const file = await read(`${root}/${name}`);
-		if (!file.exists) {
+		return file.exists ? sha256(await file.bytes()) : undefined;
+	});
+	for (const p of pending) p.catch(() => {});
+	for (const [i, name] of order.entries()) {
+		const optional = (OPTIONAL_HASH_FILES as readonly string[]).includes(name);
+		const digest = await pending[i];
+		if (digest === undefined) {
 			if (optional && publicTree) {
 				skipped.push(name);
 				continue;
 			}
 			throw new Error(`verify: required top-level file is missing: ${name}`);
 		}
-		files[name] = sha256(await file.bytes());
+		files[name] = digest;
 	}
 	return { files, skipped };
 }

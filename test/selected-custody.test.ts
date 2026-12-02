@@ -51,6 +51,17 @@ test("selected custody rejects ambiguous portable names", () => {
 	expect(() => validateSelectedOutputs(["documents/caf\u00e9.txt", "documents/cafe\u0301.txt"])).toThrow("invalid_selected_outputs");
 });
 
+test("selected custody m6-gj-19 rejects ill-formed Unicode but keeps well-formed spellings exact", () => {
+	expect(() => validateSelectedOutputs(["note-\ud83d.txt"])).toThrow("invalid_selected_outputs");
+	expect(() => validateSelectedOutputs(["note-\ude00.txt"])).toThrow("invalid_selected_outputs");
+	const emoji = "note-\u{1f600}.txt";
+	expect(validateSelectedOutputs([emoji])).toEqual([emoji]);
+	expect(Buffer.from(validateSelectedOutputs([emoji])[0]!, "utf8").toString()).toBe(emoji);
+	const decomposed = "documents/café.txt";
+	expect(validateSelectedOutputs([decomposed])).toEqual([decomposed]);
+	expect(validateSelectedOutputs(["z.txt", "docs/answer.txt"])).toEqual(["docs/answer.txt", "z.txt"]);
+});
+
 test("selected custody refuses a path inside a nested repository (full custody would withhold it)", async () => {
 	const f = await repositoryFixture("fleet-selected-nested-");
 	directories.push(f.dir);

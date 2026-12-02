@@ -39,6 +39,8 @@ export function parseLiveCheckArgs(args: string[]): Options {
 		} else {
 			if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/.test(arg))
 				throw new Error("Only existing SSH host aliases are accepted");
+			if (options.aliases.includes(arg))
+				throw new Error("Duplicate SSH host alias: " + arg);
 			options.aliases.push(arg);
 		}
 	}

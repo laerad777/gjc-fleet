@@ -148,7 +148,7 @@ Usage: bun src/cli.ts [--db PATH] [--cap INTEGER] [--resources SAMPLES.json] [--
                                 a task still held is refused (DISPOSE_RESOURCE_UNPROVEN); run return ID
                                 (or return-override) first. NOT verification and NOT
                                 success: deployed records the operator's statement that the work landed in
-                                SHA (7-40 hex), which Fleet cannot see or verify. The result is never read,
+                                SHA (7-40 or 64 hex), which Fleet cannot see or verify. The result is never read,
                                 re-collected, rewritten, externalised or deleted. A same-actor repeat of the
                                 same disposition is a no-op; a different one is refused. --dry-run writes
                                 nothing. --batch: a JSON list of {taskId,as,reason,commit|by|subject+verdict,
@@ -249,11 +249,20 @@ WITHDRAW_ATTEMPTED WITHDRAW_INPUT
 backup_destination_exists duplicate_tasks_filter invalid_since_iso invalid_task_disposition invalid_task_phase
 invalid_watch_bounds node_has_tasks selection_gating_approval_required
 tasks_filter_value_required unknown_tasks_filter
-usage_deliverable_TASK_ID
+usage_deliverable_TASK_ID usage_ui queue_limit_1_to_100 usage_workunits_status_enable_disable_--reason_TEXT
+deliverable_role_review_or_report_required deliverable_sha256_hex_required
+deliverable_actor_1_to_200_printable_characters deliverable_reason_1_to_1000_printable_characters
 usage_deliverable_TASK_ID_--legacy-report_PATH_--sha256_HEX_--role_review|report_--actor_NAME_--reason_TEXT
 usage_export_TASK_ID_DEST_[--include_GLOB]..._[--require_GLOB]...
 `.trim().split(/\s+/));
 for (let exit = 1; exit <= 255; exit++) publicCliErrors.add(`git_failed:exit=${exit}`);
+// Every command dispatched after the store opens; anything else is refused first, so a mistyped command
+// never creates, migrates or opens a database.
+const storeCommands = new Set(`
+daemon return-override return-unblock return rollback node-health tasks show events observability node backup
+workunits deliverable migrate results export run watch queue task submit start poll answer ordinary result
+cancel stop ui
+`.trim().split(/\s+/));
 const publicNodeTransport = new Set(["node_transport_failed", "node_timeout", "node_output_limit"]);
 export function publicCliError(error: unknown): string {
 	const code = error instanceof FleetError ? error.code : error instanceof Error ? error.message : "";
@@ -468,6 +477,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 		console.log(JSON.stringify(value, null, 2));
 		return 0;
 	}
+	if (!storeCommands.has(command!)) throw new Error("unknown_command_use_help");
 	if (args[0] === "backup") {
 		if (args.length !== 2 || !args[1])
 			throw new Error("usage_backup_NEW_DESTINATION");
@@ -798,7 +808,8 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 						if (flags[flag] !== undefined || !(flag === "--dry-run" || Object.hasOwn(valued, flag))) throw new Error("invalid_dispose_option");
 						if (flag === "--dry-run") { flags[flag] = true; continue; }
 						const v = args[++i];
-						if (v === undefined || v === "") throw new Error("dispose_option_value_required");
+						// Never consume another disposition switch as data: losing --dry-run would apply the request.
+						if (!v || v === "--dry-run" || Object.hasOwn(valued, v)) throw new Error("dispose_option_value_required");
 						flags[flag] = v;
 					}
 					const actor = (flags["--actor"] as string | undefined) ?? "operator";
@@ -939,10 +950,17 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				let port = 8080;
 				let host = "127.0.0.1";
 				let probeNodes = true;
-				for (let i = 0; i < args.length; i++) {
-					if (args[i] === "--port" && args[i + 1]) port = Number(args[++i]);
-					else if (args[i] === "--host" && args[i + 1]) host = String(args[++i]);
-					else if (args[i] === "--no-probe") probeNodes = false;
+				// Strict: a mistyped, repeated or valueless option is refused, never ignored for a default.
+				const seen = new Set<string>();
+				for (let i = 1; i < args.length; i++) {
+					const option = args[i]!;
+					const value = args[i + 1];
+					if (seen.has(option)) throw new Error("usage_ui");
+					seen.add(option);
+					if (option === "--no-probe") probeNodes = false;
+					else if (option === "--port" && value && /^\d{1,5}$/.test(value) && Number(value) <= 65535) port = Number(args[++i]);
+					else if (option === "--host" && value && !value.startsWith("--")) host = args[++i]!;
+					else throw new Error("usage_ui");
 				}
 				// The long-lived hub producer records health only while the stored switch is on. Switch off,
 				// read-only or --no-probe: a read-only view that only displays (no table, row or probe).

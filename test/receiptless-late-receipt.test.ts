@@ -7,7 +7,7 @@ import { ClawhipControl, controlBinding } from "../src/clawhip-control";
 import type { NodeConfig, TaskInput, TaskRecord } from "../src/contracts";
 import { digest, observationDigest } from "../src/core";
 import { getDashboardState, getDashboardTask } from "../src/dashboard";
-import { CAUSE_TEXT_LIMIT, LATE_RECEIPT_WINDOW_MS } from "../src/execution";
+import { boundedText, CAUSE_TEXT_LIMIT, LATE_RECEIPT_WINDOW_MS } from "../src/execution";
 import { Fleet } from "../src/fleet";
 import { FleetStore } from "../src/store";
 import { repositoryFixture, type ControlledState } from "./fixtures/coordinator";
@@ -839,3 +839,10 @@ function allMethodNames(obj: object): string[] {
 		for (const n of Object.getOwnPropertyNames(p)) if (n !== "constructor") names.add(n);
 	return [...names];
 }
+
+test("m6-gj-15 truncation keeps astral characters whole", () => {
+	expect(boundedText("ab\u{1F600}cd", 3)).toBe("ab…[4 chars truncated]");
+	expect(boundedText("ab\u{1F600}cd", 4)).toBe("ab\u{1F600}…[2 chars truncated]");
+	expect(boundedText("abXcd", 3)).toBe("abX…[2 chars truncated]");
+	expect(boundedText("abc", 3)).toBe("abc");
+});

@@ -1,7 +1,7 @@
 import { Json, OperationIntent, TaskRecord } from "../contracts";
 import { FailureContext } from "../store";
 import { DiagnosticStep, FailureDiagnostic, conditionDiagnostic } from "../diagnostic";
-import { FleetError, canonicalJson, demand, digest, observationDigest, validateTaskInput } from "../core";
+import { FleetError, canonicalJson, demand, observationDigest, validateTaskInput } from "../core";
 import { TransportError, classifyCreateRefusal } from "../rpc";
 import { NodeReplyError, PREFLIGHT_PASSED } from "../node";
 import { discoverOrdinary } from "../ordinary";

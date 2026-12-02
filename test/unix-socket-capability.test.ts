@@ -23,7 +23,9 @@ test.skipIf(Boolean(reason))("socket fixture", denied);
 `);
 		const run = (ci: string, githubActions = "") => {
 			const child = Bun.spawnSync([process.execPath, "test", fixture], {
-				cwd: dir, env: { ...process.env, PROBE_CI: ci, PROBE_GITHUB_ACTIONS: githubActions }, timeout: 3000,
+				// CLAUDECODE, AGENT or REPL_ID switch Bun's test reporter to AI-agent quiet mode,
+				// which prints failures only: the `(skip)` line asserted below would never appear.
+				cwd: dir, env: { ...process.env, CLAUDECODE: undefined, AGENT: undefined, REPL_ID: undefined, PROBE_CI: ci, PROBE_GITHUB_ACTIONS: githubActions }, timeout: 3000,
 			});
 			return { status: child.exitCode, output: child.stdout.toString() + child.stderr.toString() };
 		};

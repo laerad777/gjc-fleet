@@ -36,6 +36,15 @@ test("publicOnboardingFailure allows only the fixed code list", () => {
 	).toBe("onboarding_failed");
 });
 
+test("m6-gj-17: Error with a non-string message maps to onboarding_failed", () => {
+	for (const message of [null, undefined, 42, { toString: () => "request_limit" }]) {
+		const error = new Error("request_limit");
+		Object.assign(error, { message });
+		expect(publicOnboardingFailure(error)).toBe("onboarding_failed");
+	}
+	expect(publicOnboardingFailure(new Error("request_limit"))).toBe("request_limit");
+});
+
 test("onboarding CLI stderr is a fixed code with no path or secret leaf", async () => {
 	const root = join(import.meta.dir, "..");
 	const base = await mkdtemp(join(tmpdir(), "onboard-cred-"));

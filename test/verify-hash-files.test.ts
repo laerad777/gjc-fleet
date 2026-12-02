@@ -51,4 +51,18 @@ describe("verify manifest top-level files", () => {
 			expect(skipped).toEqual([missing]);
 		}
 	});
+	test("reads start together instead of one after another, and the first missing file in order still wins", async () => {
+		let inFlight = 0;
+		let peak = 0;
+		const read = async (path: string) => {
+			inFlight++;
+			peak = Math.max(peak, inFlight);
+			await Promise.resolve();
+			inFlight--;
+			const missing = path.endsWith("/NOTICE.md") || path.endsWith("/license-inventory.json");
+			return { exists: !missing, bytes: async () => new TextEncoder().encode(path) };
+		};
+		await expect(hashTopLevelFiles("/r", { read, isRepository: () => true })).rejects.toThrow("NOTICE.md");
+		expect(peak).toBe(9);
+	});
 });

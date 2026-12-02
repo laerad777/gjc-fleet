@@ -7,7 +7,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { spawnTrusted } from "./spawn";
+import { endWindowsTree, spawnTrusted } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -367,6 +367,10 @@ async function publicSdk(
 			try { void reader.cancel().catch(() => {}); } catch {}
 		}
 		if (!didExit) {
+			// Windows: a launcher root killed alone leaves its real program running, so
+			// the tree is ended first (taskkill /F also ends the root; SIGTERM is then a no-op).
+			const tree = endWindowsTree(child);
+			if (tree) await tree;
 			try { child.kill("SIGTERM"); } catch {}
 			if (!(await waitForExit(250))) {
 				try { child.kill("SIGKILL"); } catch {}
@@ -611,8 +615,10 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(SECRET_ASSIGNMENT, (_m, key: string, sep: string) => key + sep + "[redacted]")
 		.replace(SECRET, "[redacted]");
 	if (text.length > limit) {
-		const omitted = text.length - limit;
-		text = text.slice(0, limit) + "…[" + omitted + " chars truncated]";
+		let cut = limit;
+		// Do not split an astral character: drop a high surrogate whose low half is cut off.
+		if (cut > 0 && /[\ud800-\udbff]/.test(text[cut - 1]!) && /[\udc00-\udfff]/.test(text[cut]!)) cut--;
+		text = text.slice(0, cut) + "…[" + (text.length - cut) + " chars truncated]";
 	}
 	return text;
 }

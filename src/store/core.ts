@@ -1,10 +1,10 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Json, TaskProgress, TaskRecord, TaskState } from "../contracts";
-import { FleetError, canonicalJson, demand, digest, object, positiveCap, text } from "../core";
+import { FleetError, canonicalJson, demand, positiveCap, text } from "../core";
 import { FailureDiagnostic, failureDiagnostic, normalizeDiagnostic } from "../diagnostic";
 import { ExternalManifest, ResultStore, syncDirectory } from "../result-store";
 import { NODE_HEALTH_TABLE } from "../node-health";
@@ -179,9 +179,20 @@ export abstract class StoreCore {
 			this.db.transaction(() => this.inspectFormat()).deferred();
 			if (this.readOnly) return;
 			chmodSync(dbPath, 0o600);
-			this.db.exec(
-				"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",
-			);
+			// Switching a rollback-journal file (a new or a legacy database) to WAL needs an exclusive lock.
+			// When another process opens the same file at the same time, SQLite returns SQLITE_BUSY at once
+			// instead of invoking the busy handler (it would deadlock), so retry within the same busy timeout:
+			// once the other open has converted the file, the pragma is a no-op.
+			for (const deadline = Date.now() + 10_000; ;) {
+				try {
+					this.db.exec("PRAGMA journal_mode=WAL;");
+					break;
+				} catch (error) {
+					if (!(error instanceof SQLiteError && error.code?.startsWith("SQLITE_BUSY")) || Date.now() >= deadline) throw error;
+					Bun.sleepSync(10);
+				}
+			}
+			this.db.exec("PRAGMA synchronous=FULL; BEGIN IMMEDIATE;");
 			try {
 				// Re-read under the write lock: another process may have upgraded or
 				// fenced the database since the snapshot above.
@@ -314,11 +325,9 @@ export abstract class StoreCore {
 			.get()!.application_id;
 		// A fresh file, or one that only holds the node-health sidecar (opened first on a shared path).
 		demand(
-			applicationId === 0x47464c54 ||
-				(!this.readOnly &&
-					applicationId === 0 &&
-					version === 0 &&
-					tables.every((table) => NODE_HEALTH_TABLE.test(table.name))),
+			version === 0
+				? !this.readOnly && applicationId === 0 && tables.every((table) => NODE_HEALTH_TABLE.test(table.name))
+				: applicationId === 0x47464c54,
 			"SCHEMA_VERSION",
 			"Refusing an unrelated database",
 		);
@@ -328,7 +337,12 @@ export abstract class StoreCore {
 				"SCHEMA_VERSION",
 				"Unsupported database schemaVersion: the result-store format requires its row-form triggers",
 			);
-		if (version !== 0) this.validateMetadata(version);
+		if (version !== 0) {
+			this.validateMetadata(version);
+			// These tables exist from v1. Recreating one empty would hide lost state.
+			for (const required of ["nodes", "tasks", "operations", "receipts", "audit"])
+				demand(tables.some((table) => table.name === required), "SCHEMA_VERSION", `Database is missing required table: ${required}`);
+		}
 		return version;
 	}
 

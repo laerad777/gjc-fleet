@@ -358,7 +358,7 @@ test("overlapping callers: identical requests both succeed with one record; conf
 	expect(a.store.events(other).filter((e) => e.kind === "archived")).toHaveLength(1);
 });
 
-test("--by names an existing different task and never closes a cycle; --commit is 7-40 hex and recorded, not verified", async () => {
+test("--by names an existing different task and never closes a cycle; --commit is 7-40 or 64 hex (m7-gk-04) and recorded, not verified", async () => {
 	const f = seed();
 	const { fleet } = hub(f);
 	const [a, b, c] = [f.ids["completed-0"]!, f.ids["completed-1"]!, f.ids["completed-2"]!];
@@ -370,7 +370,7 @@ test("--by names an existing different task and never closes a cycle; --commit i
 	// The superseding task may be in any phase (here: succeeded).
 	await fleet.dispose(c, { kind: "superseded", supersededBy: f.ids.succeeded!, reason: "x" });
 	expect(calls(f)).toBe(3);
-	for (const [commit, ok] of [["abcdef", false], ["abcdef0", true], ["abcdef01", true], ["a".repeat(39), true], ["a".repeat(40), true], ["a".repeat(41), false], ["abcdefg", false], [" abcdef0", false]] as const) {
+	for (const [commit, ok] of [["abcdef", false], ["abcdef0", true], ["abcdef01", true], ["a".repeat(39), true], ["a".repeat(40), true], ["a".repeat(41), false], ["a".repeat(63), false], ["A".repeat(64), true], ["a".repeat(65), false], ["abcdefg", false], [" abcdef0", false]] as const) {
 		const g = seed(root, 1);
 		const h = hub(g);
 		const outcome = await h.fleet.dispose(g.ids["completed-0"]!, { kind: "deployed", commit, reason: "x" }, "operator", { dryRun: true }).then((r) => r.outcome, (e) => e.code);

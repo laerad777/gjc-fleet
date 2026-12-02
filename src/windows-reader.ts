@@ -42,7 +42,7 @@ export function readWindowsAnchoredFile(
 				p === ".." ||
 				/[\\/\x00-\x1f\x7f:<>"|?*]/.test(p) ||
 				/[. ]$/.test(p) ||
-				/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p),
+				/^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\.|$)/i.test(p),
 		)
 	)
 		throw new Error("unsafe_artifact_path");
@@ -121,9 +121,18 @@ export function kernelApi(): WindowsFileApi {
 		},
 		CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
 	});
+	// Scratch buffers are safe to reuse across synchronous FFI calls because
+	// every method copies out its result before returning.
+	const infoBuffer = Buffer.alloc(52);
+	const pathBuffer = Buffer.alloc(32768 * 2);
+	const countBuffer = Buffer.alloc(4);
 	implementation = {
 		open(path, directory, access) {
-			const utf16 = Buffer.from(path + "\0", "utf16le");
+			// CreateFileW otherwise relies on the host's long-path opt-in for local drives.
+			const nativePath = path.length >= 260 && /^[A-Za-z]:\\/.test(path)
+				? win32.toNamespacedPath(path)
+				: path;
+			const utf16 = Buffer.from(nativePath + "\0", "utf16le");
 			// No write/delete sharing: existing or new writers/renamers conflict.
 			// OPEN_REPARSE_POINT refuses to follow a leaf reparse point; final
 			// handle paths below also detect any intermediate junction redirect.
@@ -143,50 +152,47 @@ export function kernelApi(): WindowsFileApi {
 			return handle;
 		},
 		info(handle) {
-			const info = Buffer.alloc(52);
 			if (
 				symbols.GetFileType(handle) !== 1 ||
-				!symbols.GetFileInformationByHandle(handle, info)
+				!symbols.GetFileInformationByHandle(handle, infoBuffer)
 			)
 				throw new Error("windows_file_info_refused");
 			return {
-				attributes: info.readUInt32LE(0),
-				volume: info.readUInt32LE(28),
-				fileId: info.subarray(44, 52).toString("hex"),
-				size: info.readUInt32LE(32) * 2 ** 32 + info.readUInt32LE(36),
-				links: info.readUInt32LE(40),
-				writeTime: info.subarray(20, 28).toString("hex"),
-				mode: info.readUInt32LE(0) & 1 ? 0o444 : 0o644,
+				attributes: infoBuffer.readUInt32LE(0),
+				volume: infoBuffer.readUInt32LE(28),
+				fileId: infoBuffer.subarray(44, 52).toString("hex"),
+				size: infoBuffer.readUInt32LE(32) * 2 ** 32 + infoBuffer.readUInt32LE(36),
+				links: infoBuffer.readUInt32LE(40),
+				writeTime: infoBuffer.subarray(20, 28).toString("hex"),
+				mode: infoBuffer.readUInt32LE(0) & 1 ? 0o444 : 0o644,
 			};
 		},
 		path(handle) {
-			const output = Buffer.alloc(32768 * 2);
 			const count = symbols.GetFinalPathNameByHandleW(
 				handle,
-				output,
+				pathBuffer,
 				32768,
 				0,
 			) as number;
 			if (!count || count >= 32768)
 				throw new Error("windows_final_path_refused");
-			return output.subarray(0, count * 2).toString("utf16le");
+			return pathBuffer.subarray(0, count * 2).toString("utf16le");
 		},
 		read(handle, limit) {
 			const buffer = Buffer.alloc(limit);
 			let total = 0;
 			while (total < limit) {
-				const count = Buffer.alloc(4);
 				if (
 					!symbols.ReadFile(
 						handle,
 						buffer.subarray(total),
 						limit - total,
-						count,
+						countBuffer,
 						null,
 					)
 				)
 					throw new Error("windows_read_refused");
-				const n = count.readUInt32LE(0);
+				const n = countBuffer.readUInt32LE(0);
 				if (!n) break;
 				total += n;
 			}

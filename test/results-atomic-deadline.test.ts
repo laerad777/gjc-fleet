@@ -98,7 +98,7 @@ test("archive deadline rejects even when the query helper ignores SIGTERM", asyn
 	}
 }, 20_000);
 
-test("archive deadline SIGKILL ends a grandchild (POSIX group / win32 taskkill tree)", async () => {
+test("archive deadline SIGKILL ends a grandchild (POSIX group / win32 process tree)", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "fleet-archive-grandchild-"));
 	const parentPidFile = join(dir, "parent.pid");
 	const childPidFile = join(dir, "child.pid");

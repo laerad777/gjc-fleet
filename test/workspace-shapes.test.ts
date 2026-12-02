@@ -12,6 +12,7 @@ import { headroom } from "./admission-fixture";
 import { oneShot, PREFLIGHT_PASSED } from "../src/node";
 import { sha256, type WorkspaceIdentity } from "../src/workspace";
 import { Fleet } from "../src/fleet";
+import { validateResult } from "../src/fleet/shared";
 import { FleetStore } from "../src/store";
 
 const dirs: string[] = [];
@@ -198,3 +199,27 @@ test("caller: a source checkout with installed dependencies and vendored checkou
 		store.close();
 	}
 }, 60000);
+test("m6-gj-18: validateResult requires a scalar string for outputHead", () => {
+	const identity = {} as WorkspaceIdentity;
+	const patchDigest = sha256("");
+	const base = {
+		schemaVersion: 1,
+		identity,
+		patch: "",
+		patchDigest,
+		producer: { platform: "linux", arch: "x64", bun: "1" },
+		files: [],
+		tests: [],
+		status: "not_run",
+	};
+	const head40 = "a".repeat(40);
+	const head64 = "b".repeat(64);
+	expect(() => validateResult(identity, { ...base, outputHead: head40 })).not.toThrow();
+	expect(() => validateResult(identity, { ...base, outputHead: head64 })).not.toThrow();
+	expect(() => validateResult(identity, { ...base, outputHead: [head40] })).toThrow(
+		expect.objectContaining({ code: "RESULT_HEAD" }),
+	);
+	expect(() => validateResult(identity, { ...base, outputHead: [head64] })).toThrow(
+		expect.objectContaining({ code: "RESULT_HEAD" }),
+	);
+});

@@ -6,7 +6,7 @@ import { DEFAULT_ADMISSION_POLICY, HeldCharge } from "../admission";
 import { progressSettled } from "../progress";
 import { ExternalManifest } from "../result-store";
 import { assertFleetCommit, fleetCommitSubject, inputOptions } from "../work-unit";
-import { assertSubject, subjectLinks } from "../subject";
+import { assertSubject, EXTERNAL_RESULT_SQL, subjectLinks } from "../subject";
 import { DataRow, FEATURES_VERSION, RESULT_STORE_FEATURE, RESULT_STORE_OFF_MESSAGE, ReserveResources, ResultListing, STATE_COLUMN } from "./shared";
 import { StoreCore } from "./core";
 
@@ -357,6 +357,16 @@ export abstract class StoreTasks extends StoreCore {
 		return row ? JSON.parse(row.data) : undefined;
 	}
 
+	/** Task id for (caller, key), or undefined if none. */
+	taskIdByCallerKey(caller: string, key: string): string | undefined {
+		const row = this.db
+			.query<{ id: string }, [string, string]>(
+				"SELECT id FROM tasks WHERE caller=? AND request_key=?",
+			)
+			.get(caller, key);
+		return row?.id;
+	}
+
 	/**
 	 * Listing rows: each task without its result plus the listing summary of
 	 * its result (the CLI `tasks` contract: digest, status, files, tests), all
@@ -367,6 +377,11 @@ export abstract class StoreTasks extends StoreCore {
 	 * (results are immutable once saved); only a row without that event (written
 	 * by hand or by a pre-audit build) is hashed here, one row at a time.
 	 * show TASK_ID (task()) reads and verifies the result itself.
+	 * The external/inline classification is subject.ts's EXTERNAL_RESULT_SQL, so
+	 * a JSON-null `resultExternal` is no external result here exactly as in the
+	 * subject linkage; the inline branch keeps counting a stored JSON-null
+	 * `resultManifest` as a stored falsy legacy value (the listing contract
+	 * above), which the subject linkage refuses for lack of a usable manifest.
 	 */
 	taskListing(): { state: TaskState; result?: ResultListing }[] {
 		return this.db
@@ -395,8 +410,8 @@ export abstract class StoreTasks extends StoreCore {
 							CASE json_type(full, root || '.files') WHEN 'array' THEN json_array_length(full, root || '.files') END AS files,
 							CASE json_type(full, root || '.tests') WHEN 'array' THEN json_array_length(full, root || '.tests') END AS tests
 						FROM (SELECT rowid AS position, id, ${STATE_COLUMN} AS state, data AS full,
-							CASE WHEN json_type(data,'$.resultExternal') IS NOT NULL THEN 'external' WHEN json_type(data,'$.resultManifest') IS NOT NULL THEN 'inline' END AS stored,
-							CASE WHEN json_type(data,'$.resultExternal') IS NOT NULL THEN '$.resultExternal.skeleton' WHEN json_type(data,'$.resultManifest') IS NOT NULL THEN '$.resultManifest' END AS root,
+							CASE WHEN ${EXTERNAL_RESULT_SQL} THEN 'external' WHEN json_type(data,'$.resultManifest') IS NOT NULL THEN 'inline' END AS stored,
+							CASE WHEN ${EXTERNAL_RESULT_SQL} THEN '$.resultExternal.skeleton' WHEN json_type(data,'$.resultManifest') IS NOT NULL THEN '$.resultManifest' END AS root,
 							json_extract(data,'$.resultExternal.digest') AS external_digest
 						FROM tasks) ORDER BY position`,
 					)
@@ -539,7 +554,7 @@ export abstract class StoreTasks extends StoreCore {
 					resources
 						? {
 								samples: resources.samples,
-								held: this.heldCharges(),
+								held: this.heldCharges(states),
 								now,
 								policy,
 							}
