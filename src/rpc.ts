@@ -1,6 +1,6 @@
 import type { NodeConfig } from "./contracts";
 import { nodeObservationTimeoutMs, nodeRpcTimeoutMs } from "./core";
-import { spawnTrusted } from "./spawn";
+import { forceKillTree, spawnTrusted } from "./spawn";
 import { sha256 } from "./workspace";
 
 export class TransportError extends Error {
@@ -102,7 +102,7 @@ export class StdioRpc {
 			this.fail(new TransportError("transport_exited", "unknown")),
 		);
 	}
-	private fail(error: Error) {
+	private fail(error: Error, closing = false) {
 		if (this.stopped) return;
 		this.stopped = true;
 		for (const p of this.pending.values()) {
@@ -112,11 +112,18 @@ export class StdioRpc {
 		this.pending.clear();
 		// Tear-down is final: SIGKILL immediately so a SIGTERM trap (or a stuck SSH child) cannot
 		// outlive close()/timeout the way a grace-only kill would. Matches dashboard stream stop.
-		try {
-			this.child.kill("SIGKILL");
-		} catch {
-			/* already gone */
+		if (closing) {
+			// An ordinary close: a stdio server behind a launcher root (a `.cmd` shim) sees its
+			// stdin end with the root and exits, so no taskkill (a process start per close, ~0.5 s).
+			try {
+				this.child.kill("SIGKILL");
+			} catch {
+				/* already gone */
+			}
+			return;
 		}
+		// A failed or hung server may ignore EOF: on Windows its descendants are ended first.
+		forceKillTree(this.child);
 	}
 	private async drainStderr() {
 		try {
@@ -150,6 +157,7 @@ export class StdioRpc {
 	private async readOutput() {
 		const decoder = new TextDecoder("utf-8", { fatal: true });
 		let buffer = "";
+		let frameBytes = 0;
 		try {
 			const reader = (
 				this.child.stdout as ReadableStream<Uint8Array>
@@ -161,13 +169,20 @@ export class StdioRpc {
 					if (buffer.trim()) throw new Error("incomplete_frame");
 					break;
 				}
-				buffer += decoder.decode(value, { stream: true });
-				if (Buffer.byteLength(buffer) > 4 * 1024 * 1024)
-					throw new Error("frame_limit");
-				let nl: number;
-				while ((nl = buffer.indexOf("\n")) >= 0) {
-					const line = buffer.slice(0, nl);
-					buffer = buffer.slice(nl + 1);
+				// A pipe read can end one frame and begin the next. Count wire bytes, including LF,
+				// against each frame separately, regardless of where the pipe splits a code point.
+				let start = 0;
+				while (start < value.length) {
+					const nl = value.indexOf(10, start);
+					const end = nl < 0 ? value.length : nl + 1;
+					frameBytes += end - start;
+					if (frameBytes > 4 * 1024 * 1024) throw new Error("frame_limit");
+					buffer += decoder.decode(value.subarray(start, end), { stream: true });
+					if (nl < 0) break;
+					const line = buffer;
+					buffer = "";
+					start = end;
+					frameBytes = 0;
 					if (!line.trim()) continue;
 					const message = JSON.parse(line);
 					if (message.jsonrpc !== "2.0") throw new Error("invalid_rpc");
@@ -177,11 +192,18 @@ export class StdioRpc {
 					if (!request) continue;
 					this.pending.delete(message.id);
 					clearTimeout(request.timer);
-					if (message.error)
-						request.reject(new TransportError("rpc_error", "unknown"));
-					else if ("result" in message) request.resolve(message.result);
-					else
+					const hasError = Object.hasOwn(message, "error");
+					const hasResult = Object.hasOwn(message, "result");
+					if (Object.hasOwn(message, "method") || hasError === hasResult) {
 						request.reject(new TransportError("invalid_rpc_result", "unknown"));
+					} else if (hasError) {
+						const error = message.error;
+						const valid = error !== null && typeof error === "object" &&
+							Number.isInteger(error.code) && typeof error.message === "string";
+						request.reject(new TransportError(valid ? "rpc_error" : "invalid_rpc_result", "unknown"));
+					} else {
+						request.resolve(message.result);
+					}
 				}
 			}
 		} catch {
@@ -260,6 +282,6 @@ export class StdioRpc {
 		return value;
 	}
 	close() {
-		this.fail(new TransportError("transport_closed", "unknown"));
+		this.fail(new TransportError("transport_closed", "unknown"), true);
 	}
 }

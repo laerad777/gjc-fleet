@@ -216,12 +216,14 @@ async function probeForDecision(store: Pick<PlacementStore, "nodes" | "taskState
 	let stage: HealthFailureStage = "history_open";
 	// Exactly the nodes the preflight probes: hard-eligible for this input (a pin probes only its node).
 	const states = store.taskStates();
-	const nodes = store.nodes().filter(node => !(selectNode(input, [node], states, undefined, subjectNodeId(input, states)).exclusions[0]?.reasons.length));
+	const allNodes = store.nodes();
+	const excluded = new Set(selectNode(input, allNodes, states, undefined, subjectNodeId(input, states)).exclusions.map(row => row.nodeId));
+	const nodes = allNodes.filter(node => !excluded.has(node.id));
 	let reach: Awaited<ReturnType<typeof probeReach>>[] = [];
 	try {
 		history = access.history();
 		stage = "history_retain";
-		history.retainNodes(store.nodes().map(node => node.id));
+		history.retainNodes(allNodes.map(node => node.id));
 		stage = "decision_probe";
 		reach = await Promise.all(nodes.map(node => probeReach(node, timeoutMs)));
 	} catch (caught) { error = failure("node_health_unavailable", stage, caught); }

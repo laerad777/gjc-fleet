@@ -61,8 +61,11 @@ posixOnly("authorized narrow tree roundtrip, explicit snapshot, refusal preserve
   const corrupt = Buffer.from("not a bundle");
   await expect(receiveSource(node,{...delivery,bundleBase64:corrupt.toString("base64"),bundleDigest:sha256(corrupt)} as any)).rejects.toThrow("history_or_pack_transfer_refused");
   const corruptedObject = structuredClone(delivery);
-  corruptedObject.inputPackage.objects![0]!.contentBase64 = Buffer.from("corrupt").toString("base64");
-  await expect(receiveSource(node,corruptedObject)).rejects.toThrow();
+  const object = corruptedObject.inputPackage.objects.find((o: { size: number }) => o.size > 0)!;
+  const changedBytes = Buffer.from(object.contentBase64, "base64");
+  changedBytes[0] = changedBytes[0]! ^ 1;
+  object.contentBase64 = changedBytes.toString("base64");
+  await expect(receiveSource(node,corruptedObject)).rejects.toThrow(/^content_digest_mismatch$/);
   const other = structuredClone(delivery);
   other.inputPackage.baseCommit = "0".repeat(40);
   await expect(receiveSource(node,other)).rejects.toThrow();

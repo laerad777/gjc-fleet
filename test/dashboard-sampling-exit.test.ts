@@ -132,3 +132,19 @@ ${mode === "stall" ? "await Bun.sleep(14_000);" : ""}
 		expect(holderAcknowledged).toBe(true);
 	}, 13_000);
 }
+
+test.skipIf(!Bun.which("sh"))("m7-gj-04 clean stream exit reconnect pacing", async () => {
+	const { startResourceStreams } = await import("../src/dashboard.ts");
+	let launches = 0;
+	const node = { id: "n1", os: "win32" } as any;
+	const streams = startResourceStreams(
+		() => [node],
+		(_id: string, r: any) => {
+			if (r.ok) launches++;
+		},
+		{ command: () => ({ argv: ["sh", "-c", "echo 'W 4 10 1000 500 2'; exit 0"] }) },
+	);
+	await Bun.sleep(300);
+	streams.stop();
+	expect(launches).toBeLessThanOrEqual(2);
+}, 10000);

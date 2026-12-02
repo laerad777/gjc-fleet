@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+	kernelApi,
 	readWindowsAnchoredFile,
 	type WindowsFileApi,
 	type WindowsFileInfo,
@@ -97,8 +101,9 @@ test("controlled Windows metadata changes, truncation and reserved paths cannot 
 	expect(() =>
 		readWindowsAnchoredFile("C:\\tasks\\owned", ["result.txt"], 4096, f.api),
 	).toThrow("windows_artifact_changed");
-	for (const part of ["..", "CON.txt", "name:stream", "trailing.", "a\\b"]) {
+	for (const part of ["..", "CON.txt", "name:stream", "trailing.", "trailing ", "a\\b", "COM\u00b9", "CONIN$", "NUL .txt"]) {
 		const p = fixture();
+		p.api.open = () => { throw new Error("unexpected_native_open"); };
 		expect(() =>
 			readWindowsAnchoredFile("C:\\tasks\\owned", [part], 4096, p.api),
 		).toThrow("unsafe_artifact_path");
@@ -110,3 +115,38 @@ test("controlled Windows metadata changes, truncation and reserved paths cannot 
 		readWindowsAnchoredFile("C:\\tasks\\owned", ["result.txt"], 4096, p.api),
 	).toThrow("windows_artifact_changed");
 });
+test.skipIf(process.platform !== "win32")(
+	"kernelApi reuses scratch buffers across info, path and read calls",
+	() => {
+		const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "wr-scratch-")));
+		const payload = "controlled Windows contract bytes";
+		writeFileSync(join(dir, "a.txt"), payload);
+		const api = kernelApi();
+		let allocCalls = 0;
+		let allocBytes = 0;
+		const origAlloc = Buffer.alloc;
+		(Buffer as unknown as { alloc: typeof Buffer.alloc }).alloc = ((
+			size: number,
+			fill?: unknown,
+			encoding?: BufferEncoding,
+		) => {
+			allocCalls++;
+			allocBytes += size;
+			return origAlloc(
+				size,
+				fill as string | number | Uint8Array | undefined,
+				encoding,
+			);
+		}) as typeof Buffer.alloc;
+		try {
+			const result = readWindowsAnchoredFile(dir, ["a.txt"], 4096, api);
+			expect(result.bytes.toString("utf8")).toBe(payload);
+			expect(result.mode).toBe(0o644);
+			expect(allocCalls).toBe(1);
+			expect(allocBytes).toBe(payload.length + 1);
+		} finally {
+			(Buffer as unknown as { alloc: typeof Buffer.alloc }).alloc = origAlloc;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);

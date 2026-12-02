@@ -254,7 +254,7 @@ function deferHeavyTimeline(task: DashboardTask): DashboardTask {
 	if (next.archivedFrom && next.archivedFrom.result !== undefined) {
 		next = { ...next, archivedFrom: slimArchivedFrom(next.archivedFrom) };
 	}
-	const title = next.title.length > LIVE_TITLE_MAX ? `${next.title.slice(0, LIVE_TITLE_MAX - 1)}…` : next.title;
+	const title = clip(next.title, LIVE_TITLE_MAX);
 	const stages = PIPELINE_STAGES.map(() => null);
 	const selection = next.selection
 		? {
@@ -699,10 +699,25 @@ function powershell(script: string): string {
 	return `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`;
 }
 
-/** First non-empty line, whitespace collapsed, capped. */
+/**
+ * Terminal and display controls a title must never carry: ANSI CSI/OSC/other ESC sequences (7- and
+ * 8-bit), remaining C0/DEL/C1 controls except the whitespace ones the headline collapses, and bidi
+ * embedding/override/isolate controls that would reorder the text rendered next to the title.
+ */
+const TITLE_CONTROLS =
+	/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]|(?:\u001b\]|\u009d)[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c)?|\u001b[ -/]*[0-~]?|[\u0000-\u0008\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+
+/** Cap at `max` UTF-16 units including the ellipsis, never ending on the high half of a surrogate pair. */
+function clip(text: string, max: number): string {
+	if (text.length <= max) return text;
+	const high = text.charCodeAt(max - 2);
+	return `${text.slice(0, high >= 0xd800 && high <= 0xdbff ? max - 2 : max - 1)}…`;
+}
+
+/** First non-empty line, controls stripped, whitespace collapsed, capped. */
 function headline(text: string | undefined, max = 110): string {
-	const line = (text ?? "").split("\n").map((part) => part.replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
-	return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+	const line = (text ?? "").split("\n").map((part) => part.replace(TITLE_CONTROLS, "").replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
+	return clip(line, max);
 }
 
 /** Pull the first user text out of a (possibly truncated) transcript line. */
@@ -1096,12 +1111,24 @@ export function getDashboardState(
 
 	const conditions: ReturnType<typeof dashboardNodeCondition>[] = [];
 	const healthObservations: (number | undefined)[] = [];
+	// One pass over the tasks for all nodes (was a per-node filter plus a per-node exclusions scan).
+	const tasksByNode = new Map<string, DashboardTask[]>();
+	const exclusionsByNode = new Map<string, Record<string, number>>();
+	for (const task of projected) {
+		if (task.nodeId !== undefined) {
+			const list = tasksByNode.get(task.nodeId);
+			if (list) list.push(task);
+			else tasksByNode.set(task.nodeId, [task]);
+		}
+		for (const skipped of task.selection?.exclusions ?? []) {
+			let counts = exclusionsByNode.get(skipped.nodeId);
+			if (!counts) exclusionsByNode.set(skipped.nodeId, (counts = {}));
+			for (const reason of skipped.reasons) counts[reason] = (counts[reason] ?? 0) + 1;
+		}
+	}
 	const nodes: DashboardNode[] = allNodes.map((n) => {
-		const mine = projected.filter((t) => t.nodeId === n.id);
-		const exclusions: Record<string, number> = {};
-		for (const task of projected)
-			for (const skipped of task.selection?.exclusions ?? [])
-				if (skipped.nodeId === n.id) for (const reason of skipped.reasons) exclusions[reason] = (exclusions[reason] ?? 0) + 1;
+		const mine = tasksByNode.get(n.id) ?? [];
+		const exclusions = exclusionsByNode.get(n.id) ?? {};
 		const raw = probes.get(n.id);
 		const probe: NodeProbe | null = raw
 			? {
@@ -1433,6 +1460,7 @@ export function startResourceStreams(
 			return;
 		}
 		entry.proc = proc;
+		const launchedAt = Date.now();
 		// One tick per answered sample, so a slow node is never sent a backlog it would keep working through.
 		let lastTick = 0;
 		let awaiting = false;
@@ -1545,7 +1573,10 @@ export function startResourceStreams(
 			if (stopped || entries.get(nodeId) !== entry || entry.proc !== proc) return;
 			if (!stalled && proc.exitCode === 0 && sampled) {
 				// Planned end (lifetime cap): reconnect at once; the stale check covers the gap.
-				launch(nodeId);
+				// A stream that lived less than one sample period is a loop, not a lifetime: space it out.
+				const wait = SAMPLE_MS - (Date.now() - launchedAt);
+				if (wait > 0) entry.timer = setTimeout(() => launch(nodeId), wait);
+				else launch(nodeId);
 				return;
 			}
 			publish(nodeId, entry, { ok: false, error: "resource_stream_disconnected" });
@@ -1779,74 +1810,84 @@ export function startDashboardServer(
 	};
 	const pushClock: DashboardPushTimer = options.pushTimer ?? { setInterval, clearInterval };
 	const pushTimer = pushClock.setInterval(pushTick, 2_000);
-	server = Bun.serve({
-		port,
-		hostname,
-		fetch(req: Request, srv: any) {
-			const url = new URL(req.url);
-			if (url.pathname === "/ws") {
-				if (!dashboardWsOriginAllowed(req, hostname)) return new Response("Forbidden", { status: 403 });
-				if (srv.upgrade(req)) return undefined;
-				return new Response("WebSocket upgrade required", { status: 426 });
-			}
-			if (url.pathname === "/" || url.pathname === "/index.html") {
-				return new Response(renderDashboardHtml(), {
-					headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-				});
-			}
-			if (url.pathname === "/api/state") {
-				return new Response(JSON.stringify(snapshot()), {
-					headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-				});
-			}
-			const taskMatch = url.pathname.match(/^\/api\/task\/([^/]+)$/);
-			if (taskMatch) {
-				let taskId: string;
-				try {
-					taskId = decodeURIComponent(taskMatch[1]!);
-				} catch {
-					return new Response(JSON.stringify({ error: "invalid_task_id" }), {
-						status: 400,
-						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-					});
-				}
-				if (!taskId || taskId.includes("/") || taskId.includes("\0")) {
-					return new Response(JSON.stringify({ error: "invalid_task_id" }), {
-						status: 400,
-						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-					});
-				}
-				const task = getDashboardTask(store, taskId);
-				if (!task) return new Response("Not Found", { status: 404 });
-				return new Response(JSON.stringify(task), {
-					headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-				});
-			}
-			return new Response("Not Found", { status: 404 });
-		},
-		websocket: {
-			open(ws: any) {
-				// Only the first subscriber seeds the broadcast dedupe key. A later joiner gets its own
-				// initial state, but that must not mark the state as already broadcast to existing clients.
-				const firstSubscriber = server.subscriberCount(TOPIC) === 0;
-				ws.subscribe(TOPIC);
-				const state = snapshot();
-				if (firstSubscriber) lastPushKey = dashboardPushKey(state);
-				ws.send(JSON.stringify({ type: "state", state }));
-			},
-			// View-only channel: inbound messages are ignored.
-			message() {},
-			close(ws: any) {
-				ws.unsubscribe(TOPIC);
-			},
-		},
-	});
-	const stopServer = server.stop.bind(server);
-	server.stop = (...args: unknown[]) => {
+	// Bun.serve throws on a port in use or an invalid address: stop what was already started, or its
+	// timers and resource streams keep the process alive after the error.
+	const stopBackground = () => {
 		pushClock.clearInterval(pushTimer);
 		healthStopped = true;
-		if (healthTimer) clearTimeout(healthTimer);
+		clearTimeout(healthTimer);
 		streams?.stop();
+	};
+	try {
+		server = Bun.serve({
+			port,
+			hostname,
+			fetch(req: Request, srv: any) {
+				const url = new URL(req.url);
+				if (url.pathname === "/ws") {
+					if (!dashboardWsOriginAllowed(req, hostname)) return new Response("Forbidden", { status: 403 });
+					if (srv.upgrade(req)) return undefined;
+					return new Response("WebSocket upgrade required", { status: 426 });
+				}
+				if (url.pathname === "/" || url.pathname === "/index.html") {
+					return new Response(renderDashboardHtml(), {
+						headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+					});
+				}
+				if (url.pathname === "/api/state") {
+					return new Response(JSON.stringify(snapshot()), {
+						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+					});
+				}
+				const taskMatch = url.pathname.match(/^\/api\/task\/([^/]+)$/);
+				if (taskMatch) {
+					let taskId: string;
+					try {
+						taskId = decodeURIComponent(taskMatch[1]!);
+					} catch {
+						return new Response(JSON.stringify({ error: "invalid_task_id" }), {
+							status: 400,
+							headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+						});
+					}
+					if (!taskId || taskId.includes("/") || taskId.includes("\0")) {
+						return new Response(JSON.stringify({ error: "invalid_task_id" }), {
+							status: 400,
+							headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+						});
+					}
+					const task = getDashboardTask(store, taskId);
+					if (!task) return new Response("Not Found", { status: 404 });
+					return new Response(JSON.stringify(task), {
+						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+					});
+				}
+				return new Response("Not Found", { status: 404 });
+			},
+			websocket: {
+				open(ws: any) {
+					// Only the first subscriber seeds the broadcast dedupe key. A later joiner gets its own
+					// initial state, but that must not mark the state as already broadcast to existing clients.
+					const firstSubscriber = server.subscriberCount(TOPIC) === 0;
+					ws.subscribe(TOPIC);
+					const state = snapshot();
+					if (firstSubscriber) lastPushKey = dashboardPushKey(state);
+					ws.send(JSON.stringify({ type: "state", state }));
+				},
+				// View-only channel: inbound messages are ignored.
+				message() {},
+				close(ws: any) {
+					ws.unsubscribe(TOPIC);
+				},
+			},
+		});
+	} catch (error) {
+		stopBackground();
+		throw error;
+	}
+	const stopServer = server.stop.bind(server);
+	server.stop = (...args: unknown[]) => {
+		stopBackground();
 		return stopServer(...args);
 	};
 	return server;

@@ -1493,3 +1493,9 @@ async function renderPage(state: any): Promise<string> {
 	const elements = await renderDashboardFixture(state);
 	return [...elements.values()].map((e) => e.innerHTML + e.textContent).join("\n");
 }
+
+test("m6-gj-13 review branch must be a complete relative ref", () => {
+	const input = (branch: string) => ({ schemaVersion: 1, key: "k", caller: "c", repoId: "r", baseCommit: "a".repeat(40), prompt: "Write fleet-review/report.md VERDICT: CLEAN", required: {}, workUnit: { role: "review", subject: { taskId: "p", branch } } });
+	for (const bad of ["/topic", "/", "/feature/topic"]) expect(() => validateTaskInput(input(bad), { workUnits: "on" })).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+	for (const ok of ["feature/topic", "topic", "a/b/c.d_e-f"]) expect(() => validateTaskInput(input(ok), { workUnits: "on" })).not.toThrow();
+});

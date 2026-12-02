@@ -13,7 +13,7 @@ import type { NodeConfig, TaskInput } from "../src/contracts";
 import { digest, FleetError, observationDigest, selectNode, SUBJECT_PATH_MAX_BYTES } from "../src/core";
 import { Fleet } from "../src/fleet";
 import { FleetStore } from "../src/store";
-import { SUBJECT_REVIEWS_SHOWN } from "../src/subject";
+import { assertSubject, SUBJECT_REVIEWS_SHOWN } from "../src/subject";
 import { enableWorkUnits } from "../src/work-unit";
 import { preflightPlacement, reservePlacement } from "../src/placement-preflight";
 import { headroom } from "./admission-fixture";
@@ -483,6 +483,38 @@ function storedSubject(manifest: Record<string, unknown>, options: { externalise
 	return { db, base, impl, row };
 }
 
+test.each([false, true])("subject lookups are exact and reject duplicate paths (externalised=%s)", (externalise) => {
+	const names = ["Report.md", "report.md", "caf\u00e9.md", "cafe\u0301.md"];
+	// Seed synthetic manifest paths, not on-disk names: Windows filesystems need not support coexistence.
+	const file = (path: string) => ({ path, sha256: sha256("same bytes"), deleted: false, type: "regular" });
+	const duplicate = file("duplicate.md");
+	const f = storedSubject({ status: "not_run", patch: "x".repeat(4096),
+		files: [...names.map(file), duplicate, duplicate], tests: [] }, { externalise });
+	expect(f.row(f.impl)).toEqual(externalise ? { external: "object", inline: null } : { external: null, inline: "object" });
+	withStore(f.db, (s) => {
+		const subject = { taskId: f.impl, path: names[0]!, sha256: duplicate.sha256 };
+		const submit = (key: string, overrides: Partial<typeof subject> = {}) =>
+			s.submit({ ...f.base, key, subject: { ...subject, ...overrides } });
+		for (const taskId of [` ${f.impl}`, `${f.impl}\n`, `\uff41${f.impl}`, `e\u0301-${f.impl}`])
+			expect(refusal(() => submit("rejected", { taskId })).code).toBe("INVALID_INPUT");
+		const changedCase = f.impl.replace(/[a-f]/, c => c.toUpperCase());
+		// UUIDs need not contain hex letters; an ASCII-case alias is only meaningful when one does.
+		if (changedCase !== f.impl)
+			expect(refusal(() => submit("rejected", { taskId: changedCase })).code).toBe("SUBJECT_NOT_FOUND");
+		expect(refusal(() => submit("rejected", { path: "REPORT.md" })).code).toBe("SUBJECT_FILE_MISMATCH");
+		expect(refusal(() => submit("rejected", { path: duplicate.path }))).toMatchObject({
+			code: "SUBJECT_FILE_MISMATCH", message: expect.stringContaining("listed more than once"),
+		});
+		expect(s.taskStates().map(t => t.id)).toEqual([f.impl]);
+
+		const reviews = names.map((path, index) => submit(`review-${index}`, { path }));
+		expect(reviews.map(task => task.input.subject)).toEqual(names.map(path => ({ ...subject, path })));
+		expect(new Set(reviews.map(task => task.inputDigest)).size).toBe(names.length);
+		expect(refusal(() => submit("review-0", { path: names[1]! })).code).toBe("KEY_CONFLICT");
+		expect(refusal(() => submit("review-2", { path: names[3]! })).code).toBe("KEY_CONFLICT");
+	});
+});
+
 test("capacity: plain show never scans other tasks' 8 MB inline results; show --reviews is the opt-in scan", async () => {
 	const file = { path: "R.md", sha256: sha256("r"), deleted: false, type: "regular" };
 	const f = storedSubject({ status: "not_run", patch: "", files: [file], tests: [] }, { externalise: false });
@@ -602,3 +634,34 @@ test("node-health gate on: the subject's node is never decision-probed or record
 	expect(placed.task.nodeId).toBe("rev");
 	expect(selectionAudit(f.store, review.id).exclusions.find((row: any) => row.nodeId === "subj").reasons).toContain("eligibility:subject_node");
 }, 60_000);
+
+test("m6-gj-14: JSON null stored result roots are treated as SUBJECT_NOT_COLLECTED, while real manifests keep file checks", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec("create table tasks(id text primary key, data text)");
+		const input = {
+			schemaVersion: 1,
+			key: "review",
+			caller: "controlled",
+			repoId: "repo",
+			baseCommit: "a".repeat(40),
+			prompt: "Review",
+			required: {},
+			subject: { taskId: "p", path: "a", sha256: "a".repeat(64) },
+		} as TaskInput;
+		for (const data of [{}, { resultManifest: null }, { resultExternal: null }, { resultExternal: { skeleton: null } }]) {
+			db.query("insert or replace into tasks values (?,?)").run("p", JSON.stringify(data));
+			expect(refusal(() => assertSubject(db, input)).code).toBe("SUBJECT_NOT_COLLECTED");
+		}
+		// Control: real manifests still enforce file matching.
+		db.query("insert or replace into tasks values (?,?)").run("p", JSON.stringify({ resultManifest: { files: [] } }));
+		expect(refusal(() => assertSubject(db, input)).code).toBe("SUBJECT_FILE_MISMATCH");
+		db.query("insert or replace into tasks values (?,?)").run(
+			"p",
+			JSON.stringify({ resultManifest: { files: [{ path: "a", sha256: "a".repeat(64), deleted: false, type: "regular" }] } }),
+		);
+		expect(() => assertSubject(db, input)).not.toThrow();
+	} finally {
+		db.close();
+	}
+});

@@ -1,7 +1,7 @@
-import { join } from "node:path";
 import type { NodeConfig, Phase, TaskProgress, TaskProgressEntryKind, TaskProgressVerdict, TaskState } from "./contracts";
 import { TransportError } from "./rpc";
 import { spawnTrusted } from "./spawn";
+import { terminateWindowsTree } from "./windows-process-tree";
 
 /**
  * Lane progress, read on the node from the GJC session transcript `<agentDir>/sessions/<dir>/<ts>_<sessionId>.jsonl`.
@@ -303,26 +303,15 @@ export function progressSessionLimit(node: NodeConfig, config: ProgressConfig): 
 
 // ---- bounded one-shot run ------------------------------------------------------------------------------
 function killTree(child: ReturnType<typeof Bun.spawn>): void {
-	// Match node.ts killTree: Windows needs taskkill /T /F for descendants; POSIX kills the process group.
+	// Match node.ts killTree: Windows ends the snapshot tree in place; POSIX kills the process group.
 	if (process.platform === "win32") {
 		if (child.exitCode !== null || child.signalCode !== null) return;
 		try {
-			const killer = spawnTrusted(
-				[
-					join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-					"/PID",
-					String(child.pid),
-					"/T",
-					"/F",
-				],
-				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
-			);
-			// taskkill /F already force-ends the tree; still SIGKILL the Bun handle so a
-			// trapped/stale root cannot outlive the deadline (matches POSIX killTree).
-			killer.exited.finally(() => child.kill("SIGKILL")).catch(() => {});
-		} catch {
-			child.kill("SIGKILL");
-		}
+			terminateWindowsTree(child.pid);
+		} catch {}
+		// The tree walk already ended the root; still SIGKILL the Bun handle so a
+		// root the walk could not open cannot outlive the deadline (matches POSIX killTree).
+		child.kill("SIGKILL");
 		return;
 	}
 	try {
@@ -452,7 +441,7 @@ export function entryKind(reading: Extract<SessionReading, { status: "ok" }>): {
 	if (reading.type === "message") {
 		if (reading.role === "assistant") {
 			if (reading.stopReason === "toolUse") return { kind: "tool_running", stopReason: "toolUse" };
-			if (reading.stopReason === "-" || reading.stopReason === "*") return { kind: "other" };
+			if (!reading.complete || reading.stopReason === "-" || reading.stopReason === "*") return { kind: "other" };
 			return { kind: "assistant_final", stopReason: finalStop(reading.stopReason) };
 		}
 		// A parallel tool batch writes each result when it finishes: with a call of the batch still open, a tool runs.
@@ -505,6 +494,6 @@ export function progressMarker(task: TaskState, now: number): string {
 	if (!progressFlagged(progress) || !progressShown(task)) return "";
 	if (progress!.verdict === "finished_unobserved") return "FINISHED_UNOBSERVED";
 	const at = Date.parse(progress!.lastProgressAt ?? "");
-	const idle = Number.isFinite(at) ? `${Math.max(0, Math.floor((now - at) / 1000))}s` : "?";
+	const idle = Number.isFinite(at) && Number.isFinite(now) ? `${Math.max(0, Math.floor((now - at) / 1000))}s` : "?";
 	return `${progress!.verdict === "stalled_tool" ? "STALLED_TOOL" : "STALLED_MODEL"}:${idle}`;
 }

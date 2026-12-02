@@ -103,6 +103,8 @@ export function exportRecordReview(result: { exportIncomplete?: { acceptance?: u
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 
 function patterns(values: string[] | undefined, flag: string): string[] {
+	// A JSON string has a length and iterates per character: refuse it rather than split one glob into characters.
+	demand(values === undefined || Array.isArray(values), "INVALID_INPUT", `${flag} patterns must be an array of strings`);
 	const list = values ?? [];
 	demand(list.length <= PATTERN_LIMIT, "INVALID_INPUT", `At most ${PATTERN_LIMIT} ${flag} patterns`);
 	for (const value of list)
