@@ -34,6 +34,8 @@ test("only the four JSON whitespace characters separate tokens", () => {
 	for (const separator of ["\u000b", "\u000c", "\u00a0", "\u2028", "\u0000"]) {
 		expect(() => parseWire("[1" + separator + ",2]")).toThrow("invalid_wire_data");
 	}
+});
+
 test("wire frames roundtrip nested data on both string and byte paths", () => {
 	const value = { payload: ["", "é😀\n", { enabled: true, size: 0 }], receipt: null };
 	const frame = serializeWire(value);

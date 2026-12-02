@@ -101,8 +101,7 @@ test("controlled Windows metadata changes, truncation and reserved paths cannot 
 	expect(() =>
 		readWindowsAnchoredFile("C:\\tasks\\owned", ["result.txt"], 4096, f.api),
 	).toThrow("windows_artifact_changed");
-	for (const part of ["..", "CON.txt", "name:stream", "trailing.", "a\\b", "COM\u00b9", "CONIN$", "NUL .txt"]) {
-	for (const part of ["..", "CON.txt", "name:stream", "trailing.", "trailing ", "a\\b"]) {
+	for (const part of ["..", "CON.txt", "name:stream", "trailing.", "trailing ", "a\\b", "COM\u00b9", "CONIN$", "NUL .txt"]) {
 		const p = fixture();
 		p.api.open = () => { throw new Error("unexpected_native_open"); };
 		expect(() =>
