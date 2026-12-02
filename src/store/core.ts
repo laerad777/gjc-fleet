@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -179,9 +179,20 @@ export abstract class StoreCore {
 			this.db.transaction(() => this.inspectFormat()).deferred();
 			if (this.readOnly) return;
 			chmodSync(dbPath, 0o600);
-			this.db.exec(
-				"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",
-			);
+			// Switching a rollback-journal file (a new or a legacy database) to WAL needs an exclusive lock.
+			// When another process opens the same file at the same time, SQLite returns SQLITE_BUSY at once
+			// instead of invoking the busy handler (it would deadlock), so retry within the same busy timeout:
+			// once the other open has converted the file, the pragma is a no-op.
+			for (const deadline = Date.now() + 10_000; ;) {
+				try {
+					this.db.exec("PRAGMA journal_mode=WAL;");
+					break;
+				} catch (error) {
+					if (!(error instanceof SQLiteError && error.code?.startsWith("SQLITE_BUSY")) || Date.now() >= deadline) throw error;
+					Bun.sleepSync(10);
+				}
+			}
+			this.db.exec("PRAGMA synchronous=FULL; BEGIN IMMEDIATE;");
 			try {
 				// Re-read under the write lock: another process may have upgraded or
 				// fenced the database since the snapshot above.
