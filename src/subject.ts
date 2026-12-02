@@ -12,9 +12,19 @@ import { demand, digest } from "./core";
 /** At most this many reviews are shown on `show SUBJECT`: the most recently submitted, newest first. */
 export const SUBJECT_REVIEWS_SHOWN = 100;
 
+/**
+ * SQL classification of a task row's externalised result, shared by every classification path (the subject
+ * linkage below and FleetStore.taskListing in store/tasks.ts) so one record can never read as an external
+ * result in one path and as inline or absent in another: external only when `resultExternal` exists and is
+ * not JSON null. The key may exist with a null value (a row written by hand or an older build); that is no
+ * external result and falls through to the inline manifest.
+ */
+export const EXTERNAL_RESULT_SQL =
+	"json_type(data,'$.resultExternal') IS NOT NULL AND json_type(data,'$.resultExternal') <> 'null'";
+
 /** The manifest root of a task row: the inline manifest, or the skeleton of an externalised one. */
 const ROOT =
-	"CASE WHEN json_type(data,'$.resultExternal') IS NOT NULL AND json_type(data,'$.resultExternal') <> 'null' THEN '$.resultExternal.skeleton' WHEN json_type(data,'$.resultManifest') IS NOT NULL AND json_type(data,'$.resultManifest') <> 'null' THEN '$.resultManifest' END";
+	`CASE WHEN ${EXTERNAL_RESULT_SQL} THEN '$.resultExternal.skeleton' WHEN json_type(data,'$.resultManifest') IS NOT NULL AND json_type(data,'$.resultManifest') <> 'null' THEN '$.resultManifest' END`;
 
 /**
  * FleetStore.submit, inside its transaction, for a NEW task with a subject (a repeat of the same
