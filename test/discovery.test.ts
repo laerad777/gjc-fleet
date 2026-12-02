@@ -218,6 +218,7 @@ describe("controlled discovery argv contracts, no commands executed", () => {
 			["controlled-alias"],
 			["--ssh-shell", "auto", "controlled-alias"],
 			["--ssh-shell", "posix", "-unsafe"],
+			["--ssh-shell", "posix", "host-a", "host-a"],
 			["--unknown"],
 		])
 			expect(() => parseLiveCheckArgs(args)).toThrow();
@@ -290,6 +291,20 @@ describe("controlled local-node generator argv contracts", () => {
 			"GJC_COORDINATOR_MCP_STATE_ROOT=/controlled/fleet/.local/coordinator/controlled-node",
 		);
 		expect(node.transport.args.includes("broker")).toBe(false);
+	});
+
+	test("Windows generation cwd uses POSIX state-root separators", () => {
+		const node = buildLocalNode(
+			parseLocalNodeArgs(positional),
+			"/controlled/repo",
+			"/controlled/workspaces",
+			"C:\\controlled\\fleet",
+			"linux",
+			"arm64",
+		);
+		expect(node.transport.args).toContain(
+			"GJC_COORDINATOR_MCP_STATE_ROOT=C:/controlled/fleet/.local/coordinator/controlled-node",
+		);
 	});
 
 	test("malformed flags and unsupported platforms reject", () => {

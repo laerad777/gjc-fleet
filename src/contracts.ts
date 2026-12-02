@@ -118,7 +118,7 @@ export type DispositionKind = "deployed" | "superseded" | "review-recorded" | "d
 export interface DispositionRequest {
 	kind: DispositionKind;
 	reason: string;
-	/** deployed only: the commit the operator states the work landed in (7-40 hex). Recorded, not verified. */
+	/** deployed only: the commit the operator states the work landed in (7-40 or 64 hex). Recorded, not verified. */
 	commit?: string;
 	/** superseded only: an existing different task. */
 	supersededBy?: string;

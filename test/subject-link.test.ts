@@ -483,6 +483,38 @@ function storedSubject(manifest: Record<string, unknown>, options: { externalise
 	return { db, base, impl, row };
 }
 
+test.each([false, true])("subject lookups are exact and reject duplicate paths (externalised=%s)", (externalise) => {
+	const names = ["Report.md", "report.md", "caf\u00e9.md", "cafe\u0301.md"];
+	// Seed synthetic manifest paths, not on-disk names: Windows filesystems need not support coexistence.
+	const file = (path: string) => ({ path, sha256: sha256("same bytes"), deleted: false, type: "regular" });
+	const duplicate = file("duplicate.md");
+	const f = storedSubject({ status: "not_run", patch: "x".repeat(4096),
+		files: [...names.map(file), duplicate, duplicate], tests: [] }, { externalise });
+	expect(f.row(f.impl)).toEqual(externalise ? { external: "object", inline: null } : { external: null, inline: "object" });
+	withStore(f.db, (s) => {
+		const subject = { taskId: f.impl, path: names[0]!, sha256: duplicate.sha256 };
+		const submit = (key: string, overrides: Partial<typeof subject> = {}) =>
+			s.submit({ ...f.base, key, subject: { ...subject, ...overrides } });
+		for (const taskId of [` ${f.impl}`, `${f.impl}\n`, `\uff41${f.impl}`, `e\u0301-${f.impl}`])
+			expect(refusal(() => submit("rejected", { taskId })).code).toBe("INVALID_INPUT");
+		const changedCase = f.impl.replace(/[a-f]/, c => c.toUpperCase());
+		// UUIDs need not contain hex letters; an ASCII-case alias is only meaningful when one does.
+		if (changedCase !== f.impl)
+			expect(refusal(() => submit("rejected", { taskId: changedCase })).code).toBe("SUBJECT_NOT_FOUND");
+		expect(refusal(() => submit("rejected", { path: "REPORT.md" })).code).toBe("SUBJECT_FILE_MISMATCH");
+		expect(refusal(() => submit("rejected", { path: duplicate.path }))).toMatchObject({
+			code: "SUBJECT_FILE_MISMATCH", message: expect.stringContaining("listed more than once"),
+		});
+		expect(s.taskStates().map(t => t.id)).toEqual([f.impl]);
+
+		const reviews = names.map((path, index) => submit(`review-${index}`, { path }));
+		expect(reviews.map(task => task.input.subject)).toEqual(names.map(path => ({ ...subject, path })));
+		expect(new Set(reviews.map(task => task.inputDigest)).size).toBe(names.length);
+		expect(refusal(() => submit("review-0", { path: names[1]! })).code).toBe("KEY_CONFLICT");
+		expect(refusal(() => submit("review-2", { path: names[3]! })).code).toBe("KEY_CONFLICT");
+	});
+});
+
 test("capacity: plain show never scans other tasks' 8 MB inline results; show --reviews is the opt-in scan", async () => {
 	const file = { path: "R.md", sha256: sha256("r"), deleted: false, type: "regular" };
 	const f = storedSubject({ status: "not_run", patch: "", files: [file], tests: [] }, { externalise: false });

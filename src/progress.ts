@@ -494,6 +494,6 @@ export function progressMarker(task: TaskState, now: number): string {
 	if (!progressFlagged(progress) || !progressShown(task)) return "";
 	if (progress!.verdict === "finished_unobserved") return "FINISHED_UNOBSERVED";
 	const at = Date.parse(progress!.lastProgressAt ?? "");
-	const idle = Number.isFinite(at) ? `${Math.max(0, Math.floor((now - at) / 1000))}s` : "?";
+	const idle = Number.isFinite(at) && Number.isFinite(now) ? `${Math.max(0, Math.floor((now - at) / 1000))}s` : "?";
 	return `${progress!.verdict === "stalled_tool" ? "STALLED_TOOL" : "STALLED_MODEL"}:${idle}`;
 }

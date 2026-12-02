@@ -100,28 +100,37 @@ function exactAuthority(store: FleetStore, task: TaskRecord): SessionAuthority {
 }
 
 type Seen = { kind: "absent" | "terminal" | "live" | "unproven" | "foreign"; indexSeq: number };
+function record(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 /** A complete, unpaginated exact-session listing: its sequence and the session's row, if any. */
-function fresh(value: any, sessionId: string): { indexSeq: number; row?: any } {
-	const result = value?.result;
-	demand(value?.type === "broker_response" && value.ok === true && Number.isSafeInteger(result?.indexSeq) && result.indexSeq >= 0 && Array.isArray(result.sessions) && result.sessions.length <= 1 && value.continuationCursor === undefined && result.continuationCursor === undefined, "RETURN_LIST_INVALID", "Complete exact-session listing required");
+function fresh(value: unknown, sessionId: string): { indexSeq: number; row?: Record<string, unknown> } {
+	demand(record(value) && value.type === "broker_response" && value.ok === true && value.continuationCursor === undefined, "RETURN_LIST_INVALID", "Complete exact-session listing required");
+	const result = value.result;
+	demand(record(result) && typeof result.indexSeq === "number" && Number.isSafeInteger(result.indexSeq) && result.indexSeq >= 0 && Array.isArray(result.sessions) && result.sessions.length <= 1 && result.continuationCursor === undefined, "RETURN_LIST_INVALID", "Complete exact-session listing required");
 	if (result.sessions.length === 0) return { indexSeq: result.indexSeq };
-	const row = result.sessions[0];
-	demand(row?.sessionId === sessionId, "RETURN_LIST_INVALID", "Listing answered for another session");
+	const row: unknown = result.sessions[0];
+	demand(record(row) && row.sessionId === sessionId, "RETURN_LIST_INVALID", "Listing answered for another session");
 	return { indexSeq: result.indexSeq, row };
+}
+function sameEndpoint(row: Record<string, unknown>, authority: SessionAuthority): boolean {
+	const { endpointGeneration, endpointIncarnation } = row;
+	demand(typeof endpointGeneration === "number" && Number.isSafeInteger(endpointGeneration) && endpointGeneration > 0 && typeof endpointIncarnation === "string" && /^[a-f0-9]{64}$/.test(endpointIncarnation), "RETURN_LIST_INVALID", "Valid endpoint generation and incarnation required");
+	return endpointGeneration === authority.endpointGeneration && endpointIncarnation === authority.endpointIncarnation;
 }
 /** absent, or the exact original incarnation with the authoritative terminal signal,
  * are the only proofs of return. live:false without terminal:true proves nothing. */
-function observe(value: any, authority: SessionAuthority): Seen {
+function observe(value: unknown, authority: SessionAuthority): Seen {
 	const { indexSeq, row } = fresh(value, authority.sessionId);
 	if (!row) return { kind: "absent", indexSeq };
-	if (row.endpointGeneration !== authority.endpointGeneration || row.endpointIncarnation !== authority.endpointIncarnation) return { kind: "foreign", indexSeq };
-	demand(row.locator?.cwd === authority.cwd && row.ambiguous === false && row.terminalUncertain === false && typeof row.live === "boolean" && typeof row.terminal === "boolean", "RETURN_AUTHORITY_CHANGED", "Exact unambiguous original session authority required");
+	if (!sameEndpoint(row, authority)) return { kind: "foreign", indexSeq };
+	demand(record(row.locator) && row.locator.cwd === authority.cwd && row.ambiguous === false && row.terminalUncertain === false && typeof row.live === "boolean" && typeof row.terminal === "boolean", "RETURN_AUTHORITY_CHANGED", "Exact unambiguous original session authority required");
 	if (row.terminal === true && row.live === false) return { kind: "terminal", indexSeq };
 	if (row.live === true && row.terminal === false) return { kind: "live", indexSeq };
 	return { kind: "unproven", indexSeq };
 }
 const gone = (seen: Seen) => seen.kind === "absent" || seen.kind === "terminal";
-const activityOf = (row: any): string | null => (typeof row?.activity?.state === "string" ? row.activity.state : null);
+const activityOf = (row: Record<string, unknown>): string | null => (record(row.activity) && typeof row.activity.state === "string" ? row.activity.state : null);
 const flag = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null);
 
 /** The listing an operator release is decided on. A session the listing shows gone is
@@ -130,8 +139,8 @@ function releaseListing(value: unknown, sessionId: string, authority: SessionAut
 	const { indexSeq, row } = fresh(value, sessionId);
 	demand(row, "OVERRIDE_OBSERVED_GONE", "Fresh listing shows the session gone; run return to record it as returned");
 	if (!authority) return { kind: "unverifiable_without_authority", indexSeq, live: flag(row.live), activity: activityOf(row) };
-	if (row.endpointGeneration !== authority.endpointGeneration || row.endpointIncarnation !== authority.endpointIncarnation) return { kind: "foreign_incarnation", indexSeq };
-	const exact = row.locator?.cwd === authority.cwd && row.ambiguous === false && row.terminalUncertain === false;
+	if (!sameEndpoint(row, authority)) return { kind: "foreign_incarnation", indexSeq };
+	const exact = record(row.locator) && row.locator.cwd === authority.cwd && row.ambiguous === false && row.terminalUncertain === false;
 	demand(!(exact && row.terminal === true && row.live === false), "OVERRIDE_OBSERVED_GONE", "Fresh listing shows the exact session terminal; run return to record it as returned");
 	if (exact && row.live === true && row.terminal === false) return { kind: "exact_live", indexSeq, activity: activityOf(row) };
 	return { kind: "exact_unproven", indexSeq, live: flag(row.live), terminal: flag(row.terminal), activity: activityOf(row) };
@@ -199,16 +208,25 @@ export async function operatorReleaseResource(store: FleetStore, taskId: string,
 
 type CloseClass = "closed" | "stale" | "busy" | "legacy" | "suspect_legacy" | "unknown";
 /** Classifies the public close response (gjc.command-error envelope or broker form). */
-function classify(response: any, authority: SessionAuthority): CloseClass {
-	if (response?.ok === true) return response.operation === "session.close" && response.result?.sessionId === authority.sessionId ? "closed" : "unknown";
-	const code = response?.error?.code;
-	// gjc.command-error carries diagnostics as top-level [{code,message}]; tolerate error.diagnostics too.
-	const diagnostics: unknown[] = [...(Array.isArray(response?.diagnostics) ? response.diagnostics : []), ...(Array.isArray(response?.error?.diagnostics) ? response.error.diagnostics : [])];
+function classify(response: unknown, authority: SessionAuthority): CloseClass {
+	if (!record(response)) return "unknown";
+	if (response.ok === true) return response.operation === "session.close" && record(response.result) && response.result.sessionId === authority.sessionId ? "closed" : "unknown";
+	if (response.ok !== false || !record(response.error)) return "unknown";
+	const { code, outcomeCertainty } = response.error;
 	if (code === "endpoint_stale") return "stale";
 	if (code === "busy") return "busy";
-	if (code === "legacy_lifecycle_ambiguous" || (code === "operation_failed" && diagnostics.some((d: any) => d === LEGACY_DIAGNOSTIC || d?.code === LEGACY_DIAGNOSTIC))) return "legacy";
-	// A legacy refusal whose diagnostics the CLI omitted looks exactly like this.
-	if (code === "operation_failed" && response?.error?.outcomeCertainty === "unknown" && diagnostics.length === 0) return "suspect_legacy";
+	if (code === "legacy_lifecycle_ambiguous") return "legacy";
+	if (code === "operation_failed") {
+		// gjc.command-error carries diagnostics at the top level; tolerate error.diagnostics too.
+		let hasDiagnostics = false;
+		for (const diagnostics of [response.diagnostics, response.error.diagnostics]) {
+			if (!Array.isArray(diagnostics) || diagnostics.length === 0) continue;
+			hasDiagnostics = true;
+			if (diagnostics.some((d: unknown) => d === LEGACY_DIAGNOSTIC || (record(d) && d.code === LEGACY_DIAGNOSTIC))) return "legacy";
+		}
+		// A legacy refusal whose diagnostics the CLI omitted looks exactly like this.
+		if (outcomeCertainty === "unknown" && !hasDiagnostics) return "suspect_legacy";
+	}
 	return "unknown";
 }
 function latestClose(store: FleetStore, taskId: string): { ordinal: number; intent?: OperationIntent } {

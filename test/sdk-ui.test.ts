@@ -1,4 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ApprovalSessionContext, TaskApprovalChannel } from "../src/approval";
 import {
 	SdkUiApprovalBackend,
@@ -6,6 +9,9 @@ import {
 	type SdkUiRouter,
 	type SdkUiRouterOptions,
 } from "../src/index";
+import { observationDigest } from "../src/core";
+import { Fleet } from "../src/fleet";
+import { FleetStore } from "../src/store";
 
 // Controlled structural doubles only: these tests do not execute the SDK/native library.
 const context: ApprovalSessionContext = {
@@ -106,6 +112,72 @@ async function pending(channel: TaskApprovalChannel, router: RouterDouble) {
 	expect(found.questions).toHaveLength(1);
 	return found.questions[0]!;
 }
+
+// Supply the retained in-process channel; keep Fleet's discovery validation and journal real.
+class ApprovalFleet extends Fleet {
+	constructor(store: FleetStore, private readonly channel: TaskApprovalChannel) { super(store); }
+	protected override originalChannel() { return this.channel; }
+}
+
+test.each(["replayed", "expired"] as const)("Fleet refuses a %s native approval without another dispatch", async (scenario) => {
+	const dir = mkdtempSync(join(tmpdir(), "fleet-approval-state-"));
+	const store = new FleetStore(join(dir, "fleet.sqlite"));
+	const start = Date.now();
+	const clock = spyOn(Date, "now").mockReturnValue(start);
+	let channel: TaskApprovalChannel | undefined;
+	try {
+		const f = fixture(undefined, 30_000);
+		channel = await attach(f);
+		const q = await pending(channel, f.router);
+		const fleet = new ApprovalFleet(store, channel);
+		store.putNode({ id: "node", os: process.platform, arch: process.arch, roots: { repo: dir }, workspaceRoot: dir,
+			enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: [], operations: [],
+			transport: { command: "fixture-must-not-spawn", args: [] } });
+		const task = store.submit({ schemaVersion: 1, key: scenario, caller: "test", repoId: "repo",
+			baseCommit: "a".repeat(40), prompt: "test", required: {}, approvalContract: context.contract });
+		const answerRequest = { contract: context.contract, sessionId: context.sessionId, expectedTurnId: "original-turn",
+			questionId: q.questionId, answerBinding: q.answerBinding, answer: response };
+		store.reserve(task.id);
+		await expect(fleet.answer(task.id, answerRequest)).rejects.toMatchObject({ code: "APPROVAL_BLOCKED" });
+		expect(store.getOperation(task.id, `answer:${q.questionId}`)).toBeUndefined();
+		store.recordSession(task.id, context.sessionId);
+		store.recordTurn(task.id, answerRequest.expectedTurnId);
+		const body = { sessionId: answerRequest.sessionId, turnId: answerRequest.expectedTurnId,
+			status: "approval_required" as const, terminal: false, evidence: { questions: true } };
+		store.observe(task.id, { ...body, eventId: task.id + ":approval", digest: observationDigest(body) });
+
+		const answerKind = `answer:${q.questionId}`;
+		await expect(fleet.answer(task.id, { ...answerRequest, expectedTurnId: "stale-turn" })).rejects.toMatchObject({ code: "APPROVAL_BINDING" });
+		expect(store.getOperation(task.id, answerKind)).toBeUndefined();
+		expect(f.router.frames).toEqual([]);
+		if (scenario === "expired") {
+			clock.mockReturnValue(start + 30_000);
+			await expect(fleet.answer(task.id, answerRequest)).rejects.toMatchObject({ code: "APPROVAL_DISCOVERY" });
+			await expect(fleet.answer(task.id, answerRequest)).rejects.toMatchObject({ code: "APPROVAL_BLOCKED" });
+			expect(store.task(task.id)).toMatchObject({ phase: "blocked_unknown", held: true });
+			expect(store.getOperation(task.id, answerKind)).toBeUndefined();
+			expect(f.router.frames).toEqual([{ type: "lease_release", connectionId: "connection", leaseId: "lease" }]);
+		} else {
+			await expect(fleet.answer(task.id, answerRequest)).resolves.toMatchObject({ delivery: "sent_unconfirmed", consumption: "unproven" });
+			const original = store.getOperation(task.id, answerKind);
+			expect(original).toMatchObject({ payload: { answerBinding: q.answerBinding, answer: response } });
+			await expect(fleet.answer(task.id, answerRequest)).rejects.toMatchObject({ code: "APPROVAL_BINDING" });
+			f.router.emit(completion());
+			f.router.emit(message());
+			f.router.emit(request());
+			await expect(fleet.answer(task.id, answerRequest)).rejects.toMatchObject({ code: "APPROVAL_BINDING" });
+			expect(store.getOperation(task.id, answerKind)).toEqual(original);
+			expect(store.task(task.id)).toMatchObject({ phase: "approval_required", held: true });
+			expect(f.router.frames).toEqual([{ type: "reverse_response", id: "waiter", connectionId: "connection", leaseId: "lease", ok: true, result: response }]);
+		}
+	} finally {
+		try { await channel?.close(); } finally {
+			clock.mockRestore();
+			store.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});
 
 describe("sdk-ui-waiter-v1 controlled public Router injection", () => {
 	test("inert construction, rewritten wire ID, exact ACK/lease and safe receipt", async () => {

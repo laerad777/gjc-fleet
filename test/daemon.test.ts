@@ -334,6 +334,35 @@ test("review F1 (work units on): a queue pass checks a queued role task ahead of
 	for (const id of [role.id, plain.id]) expect([store.task(id)!.phase, store.task(id)!.attemptId]).toEqual(["queued", undefined]);
 }, 30_000);
 
+// Exercise the queue-pass catch: the same error is published in a log row and in daemon status.
+const privateCode = "fixture_opaque_env_value";
+const privateHome = ["", "home", "fixture-account", "work"].join("/");
+test.each([
+	["token-shaped code", { code: "ghp_" + "fixtureTokenOnly" }, "error"],
+	["key-shaped code", { code: "sk-" + "fixtureKeyOnly" }, "error"],
+	["unlabelled environment value", new FleetError(privateCode, "fixture failure"), "error"],
+	["home directory", new FleetError(privateHome, "fixture failure"), "error"],
+	["reviewed Fleet code", new FleetError("STORE_ERROR", privateHome), "STORE_ERROR"],
+] as const)("daemon queue diagnostics: %s", async (_label, thrown, expected) => {
+	const { fleet, store } = fixture();
+	fleet.submit({ ...input("queue-failure"), schemaVersion: 1 }, { samples: new Map() });
+	store.heldCharges = () => { throw thrown; };
+	const logs: Record<string, unknown>[] = [];
+	const d = daemon(fleet, { sample: async n => headroom([n.id], 1).samples.get(n.id)!, log: row => logs.push(row) });
+	d.acquire();
+	try {
+		await d.cycle();
+		await until(() => logs.some(row => row.event === "queue_pass_failed"));
+		const status = d.status();
+		expect(status).toMatchObject({ queue: { lastError: expected } });
+		expect(logs).toContainEqual(expect.objectContaining({ event: "queue_pass_failed", code: expected }));
+		const output = JSON.stringify({ status, logs });
+		for (const sentinel of ["fixtureTokenOnly", "fixtureKeyOnly", privateCode, "fixture-account"]) expect(output).not.toContain(sentinel);
+	} finally {
+		store.releaseDaemonLease(d.owner);
+	}
+});
+
 test("a queued task no node can admit is deferred without any node call, with bounded backoff", async () => {
 	const f = fixture(["n1"]);
 	const q = f.fleet.submit(input("q") as any, { samples: new Map() });

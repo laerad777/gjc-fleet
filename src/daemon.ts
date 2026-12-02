@@ -1,8 +1,10 @@
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
+import { types } from "node:util";
 import type { Json, NodeConfig, TaskState } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { digest, FleetError, selectNode } from "./core";
+import { DIAGNOSTIC_TEXT } from "./diagnostic";
 import { type Fleet, lateReceiptWatched } from "./fleet";
 import { preflightPlacement } from "./placement-preflight";
 import { inputOptions } from "./work-unit";
@@ -220,6 +222,9 @@ export class FleetDaemon {
 	/** The scheduling projection in rowid order, refreshed from the store's change feed every cycle. */
 	private rows = new Map<string, SchedulingRow>();
 	private index: SchedulingRow[] = [];
+	/** `index` grouped by node in index order, regrouped once per replacement of `index` (next() runs per lane). */
+	private byNode = new Map<string, SchedulingRow[]>();
+	private byNodeOf: SchedulingRow[] | undefined;
 	private cursor: { audit: number; rowid: number } | undefined;
 	private lastRebuildAt = 0;
 	private queue = { running: false, cursor: 0, lastPassAt: undefined as number | undefined, admissibleFound: 0, lastError: undefined as string | undefined };
@@ -453,9 +458,19 @@ export class FleetDaemon {
 	}
 	/** Least recently visited due work of this node (never visited first, then index order). */
 	private next(nodeId: string, now: number): Work | undefined {
+		if (this.byNodeOf !== this.index) {
+			this.byNode = new Map();
+			for (const row of this.index) {
+				if (row.nodeId === undefined) continue;
+				const rows = this.byNode.get(row.nodeId);
+				if (rows) rows.push(row);
+				else this.byNode.set(row.nodeId, [row]);
+			}
+			this.byNodeOf = this.index;
+		}
 		let best: Work | undefined;
-		for (const row of this.index) {
-			if (row.nodeId !== nodeId || this.inFlight.has(row.id)) continue;
+		for (const row of this.byNode.get(nodeId) ?? []) {
+			if (this.inFlight.has(row.id)) continue;
 			let work: Work | undefined;
 			const observation = observationKind(row, now);
 			if (observation) {
@@ -552,10 +567,13 @@ export class FleetDaemon {
 		try {
 			// A node in failure backoff gets no new poll sequence until a reachability check that writes nothing
 			// succeeds: an unreachable node does not add an abandoned_poll row (and a task row rewrite) per retry.
-			if (lane.failures > 0)
+			if (lane.failures > 0) {
 				await this.fleet.observationReachable(row.id).catch(() => {
 					throw new FleetError("OBSERVATION_UNAVAILABLE", "Node unreachable; no poll issued");
 				});
+				// A slow preflight can outlive our lease or stop request. Inspect would start a new connection.
+				if (!this.mayCall()) return;
+			}
 			polled = true;
 			// An unchanged observation writes no receipt and no audit row (bounded growth for long-lived tasks).
 			const out = await this.fleet.inspect(row.id, { tolerateReadFailure: true, recordUnchanged: false });
@@ -891,8 +909,17 @@ export class FleetDaemon {
 		return Date.parse(this.startedAt);
 	}
 }
+// Error codes are public in logs, status and recovery notes. A token can look exactly like a code.
+const publicErrorCodes = new Set([
+	"DAEMON_RUNNING", "DAEMON_LEASE_LOST", "NODE_BUSY", "SQLITE_BUSY", "SQLITE_LOCKED",
+	"ETIMEDOUT", "ECONNREFUSED", "EXECUTION_QUERY_FAILED",
+]);
+for (const code of DIAGNOSTIC_TEXT.keys()) {
+	if (code.startsWith("fleet:")) publicErrorCodes.add(code.slice(6).toUpperCase());
+	if (code.startsWith("transport:")) publicErrorCodes.add(code.slice(10));
+}
 function errorCode(error: unknown): string {
-	if (error instanceof FleetError) return error.code;
-	const code = (error as { code?: unknown })?.code;
-	return typeof code === "string" && /^[A-Za-z0-9_:.-]{1,64}$/.test(code) ? code : "error";
+	if (error === null || typeof error !== "object" || types.isProxy(error)) return "error";
+	const code = Object.getOwnPropertyDescriptor(error, "code")?.value;
+	return typeof code === "string" && publicErrorCodes.has(code) ? code : "error";
 }

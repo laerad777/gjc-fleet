@@ -326,15 +326,15 @@ export class ResultStore {
 			report.referenced.bytes += bytes;
 			// Missing means absent without following links; anything present but not
 			// plain (symlink, FIFO, directory) is reported as corrupt by read().
-			if (
-				!entry(this.directory) ||
-				!entry(join(this.directory, sha)) ||
-				!entry(join(this.directory, sha, "data"))
-			) {
-				report.missing.push({ sha256: sha, taskIds });
-				continue;
-			}
 			try {
+				if (
+					!plainDirectory(this.directory, "Result directory") ||
+					!plainDirectory(join(this.directory, sha), "Blob directory") ||
+					!entry(join(this.directory, sha, "data"))
+				) {
+					report.missing.push({ sha256: sha, taskIds });
+					continue;
+				}
 				this.read(sha, bytes);
 			} catch {
 				report.corrupt.push({ sha256: sha, taskIds });

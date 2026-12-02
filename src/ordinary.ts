@@ -1,4 +1,4 @@
-import { spawnTrusted } from "./spawn";
+import { forceKillTree, spawnTrusted } from "./spawn";
 /**
  * Discovery-only ordinary asks through the PUBLIC, Broker-bound CLI.
  * A retained action is evidence for display, not proof of a current owned ask.
@@ -180,7 +180,7 @@ async function observe(
 	let timer: ReturnType<typeof setTimeout>;
 	const deadline = new Promise<never>((_, reject) => {
 		timer = setTimeout(() => {
-			child.kill("SIGKILL");
+			forceKillTree(child);
 			reject(new Error("observation_timeout"));
 		}, 5000);
 	});
@@ -196,7 +196,7 @@ async function observe(
 			if (done) break;
 			size += value.length;
 			if (size > limit) {
-				child.kill("SIGKILL");
+				forceKillTree(child);
 				throw new Error("output_limit");
 			}
 			chunks.push(value);
@@ -226,7 +226,7 @@ async function observe(
 		return envelope;
 	} finally {
 		clearTimeout(timer!);
-		child.kill("SIGKILL");
+		forceKillTree(child);
 	}
 }
 

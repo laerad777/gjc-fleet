@@ -111,7 +111,7 @@ async function readBounded(
 			if (done) break;
 			size += value.length;
 			if (size > maxBytes) {
-				const partial = Buffer.concat(chunks).toString("utf8");
+				const partial = Buffer.concat([...chunks, value.subarray(0, maxBytes - (size - value.length))]).toString("utf8");
 				onOverflow(partial);
 				await reader.cancel().catch(() => {});
 				return { text: partial, overflow: true };

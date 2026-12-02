@@ -292,7 +292,8 @@ export function validateInputPackage(pkg: InputPackage): void {
 		fail("invalid_input_package");
 	if (!Array.isArray(pkg.changes) || pkg.changes.length > FILES)
 		fail("input_file_limit");
-	namesCheck(pkg.changes.map((c) => c.path));
+	// Wire JSON may carry null entries; report them like other non-object entries, not as an engine TypeError.
+	namesCheck(pkg.changes.map((c) => c?.path));
 	let total = 0;
 	for (const c of pkg.changes) {
 		exact(c, ["path", "before", "after"]);
