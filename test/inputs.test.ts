@@ -551,9 +551,8 @@ describe("bounded explicit input snapshots using task-owned Git fixtures", () =>
 			"new tracked bytes",
 		);
 		// Five previews and three apply attempts revalidate real six-object closures
-		// (over 160 Git processes with fixture/workspace setup); 5000ms timed out on Windows,
-		// and a loaded shared Windows host took 27.7–35.5 s.
-	}, 60_000);
+		// (over 160 Git processes with fixture/workspace setup); 5000ms timed out on Windows.
+	}, 15_000);
 
 	test("unsupported committed entries, excluded base paths and bounded byte/file budgets fail closed", async () => {
 		const f = await fixture();

@@ -738,9 +738,7 @@ describe("transcript and node failures (verdict unknown with a deny-by-default d
 
 describe("one bounded command per node", () => {
 	test("30 sessions on one node are read in one call; a second node gets its own call", async () => {
-		// The Windows hub runs the POSIX command through Git for Windows sh, where one `grep` start alone
-		// takes ~0.4 s on a loaded host: 30 sessions need more than the 20 s POSIX node deadline.
-		const w = world({ nodes: [node("n1")], progress: WIN ? { posixTimeoutMs: 50_000 } : undefined });
+		const w = world({ nodes: [node("n1")] });
 		const tasks = Array.from({ length: 30 }, (_, i) => w.active(`many-${i}`));
 		tasks.forEach((t, i) => transcript(t.sessionId, [user(), assistant("toolUse", 1)], i * 100));
 		const out = await w.fleet.refreshProgress();
