@@ -314,6 +314,57 @@ export function spawnTrustedNode(
 	) as ChildProcessWithoutNullStreams;
 }
 
+/** What process-tree teardown needs of a started child. */
+export interface KillableChild {
+	readonly pid?: number;
+	readonly exitCode?: number | null;
+	kill(signal?: NodeJS.Signals | number): void;
+}
+
+/** In-flight taskkill per child: repeated teardown of one child starts at most one. */
+const endingTrees = new WeakMap<KillableChild, Promise<void>>();
+/**
+ * Windows only: force-end a live child and every descendant with `taskkill /T /F`.
+ * Windows never ends children with their parent, and a launcher root (Git's
+ * `cmd\git.exe`, a `.cmd` shim run by cmd.exe) killed alone leaves the real program
+ * running and holding the inherited pipes. taskkill walks live parent links, so this
+ * must run before the root is killed. Settles when taskkill ends or cannot start;
+ * undefined when there is no tree to end (other platforms, an exited root, no pid).
+ */
+export function endWindowsTree(child: KillableChild): Promise<void> | undefined {
+	if (!WIN || typeof child.pid !== "number" || child.exitCode !== null) return undefined;
+	const running = endingTrees.get(child);
+	if (running) return running;
+	const { promise, resolve } = Promise.withResolvers<void>();
+	endingTrees.set(child, promise);
+	try {
+		const killer = nodeSpawn(
+			join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
+			["/PID", String(child.pid), "/T", "/F"],
+			{ stdio: "ignore", windowsHide: true },
+		);
+		killer.once("error", () => resolve());
+		killer.once("exit", () => resolve());
+	} catch {
+		resolve();
+	}
+	return promise;
+}
+
+/** SIGKILL the child; on Windows its descendants are ended first (`endWindowsTree`). Never awaited. */
+export function forceKillTree(child: KillableChild): void {
+	const kill = () => {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	};
+	const tree = endWindowsTree(child);
+	if (tree) void tree.then(kill);
+	else kill();
+}
+
 /**
  * Environment for every Git child. Starts from nothing (callers that merge it
  * into process.env get every inherited GIT_* variable cleared):

@@ -1,6 +1,6 @@
 import type { NodeConfig } from "./contracts";
 import { nodeObservationTimeoutMs, nodeRpcTimeoutMs } from "./core";
-import { spawnTrusted } from "./spawn";
+import { forceKillTree, spawnTrusted } from "./spawn";
 import { sha256 } from "./workspace";
 
 export class TransportError extends Error {
@@ -102,7 +102,7 @@ export class StdioRpc {
 			this.fail(new TransportError("transport_exited", "unknown")),
 		);
 	}
-	private fail(error: Error) {
+	private fail(error: Error, closing = false) {
 		if (this.stopped) return;
 		this.stopped = true;
 		for (const p of this.pending.values()) {
@@ -112,11 +112,18 @@ export class StdioRpc {
 		this.pending.clear();
 		// Tear-down is final: SIGKILL immediately so a SIGTERM trap (or a stuck SSH child) cannot
 		// outlive close()/timeout the way a grace-only kill would. Matches dashboard stream stop.
-		try {
-			this.child.kill("SIGKILL");
-		} catch {
-			/* already gone */
+		if (closing) {
+			// An ordinary close: a stdio server behind a launcher root (a `.cmd` shim) sees its
+			// stdin end with the root and exits, so no taskkill (a process start per close, ~0.5 s).
+			try {
+				this.child.kill("SIGKILL");
+			} catch {
+				/* already gone */
+			}
+			return;
 		}
+		// A failed or hung server may ignore EOF: on Windows its descendants are ended first.
+		forceKillTree(this.child);
 	}
 	private async drainStderr() {
 		try {
@@ -268,6 +275,6 @@ export class StdioRpc {
 		return value;
 	}
 	close() {
-		this.fail(new TransportError("transport_closed", "unknown"));
+		this.fail(new TransportError("transport_closed", "unknown"), true);
 	}
 }

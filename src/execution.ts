@@ -7,7 +7,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { spawnTrusted } from "./spawn";
+import { endWindowsTree, spawnTrusted } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -367,6 +367,10 @@ async function publicSdk(
 			try { void reader.cancel().catch(() => {}); } catch {}
 		}
 		if (!didExit) {
+			// Windows: a launcher root killed alone leaves its real program running, so
+			// the tree is ended first (taskkill /F also ends the root; SIGTERM is then a no-op).
+			const tree = endWindowsTree(child);
+			if (tree) await tree;
 			try { child.kill("SIGTERM"); } catch {}
 			if (!(await waitForExit(250))) {
 				try { child.kill("SIGKILL"); } catch {}

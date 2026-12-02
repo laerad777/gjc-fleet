@@ -7,11 +7,13 @@ import { readAnchored, readAnchoredFile } from "./safe-reader";
 import { canonicalJson, REVIEW_BRANCH } from "./core";
 import {
 	FLEET_GIT_NAME,
+	forceKillTree,
 	isolatedGitEnvironment,
 	resolveProgram,
 	spawnGit,
 	spawnTrusted,
 	UntrustedProgramError,
+	type KillableChild,
 } from "./spawn";
 export { isolatedGitEnvironment } from "./spawn";
 
@@ -239,6 +241,20 @@ export function requireCommandLine(argv: readonly string[], platform: string = p
 	if (platform === "win32" && windowsCommandLineLength(argv) > WINDOWS_COMMAND_LINE_LIMIT) throw new Error("command_line_limit");
 }
 /**
+ * Spawn options for a deadline. Bun's own `timeout` kills only the root; on Windows a
+ * launcher root (Git's `cmd\git.exe` starts `mingw64\bin\git.exe`) then leaves the real
+ * program holding the pipes and the collection never ends, so there `armWindowsDeadline`
+ * ends the whole tree instead.
+ */
+function deadlineOptions(timeoutMs: number | undefined) {
+	return timeoutMs && process.platform !== "win32" ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {};
+}
+function armWindowsDeadline(child: KillableChild & { readonly exited: Promise<number> }, timeoutMs: number | undefined): void {
+	if (!timeoutMs || process.platform !== "win32") return;
+	const timer = setTimeout(() => forceKillTree(child), timeoutMs);
+	void child.exited.then(() => clearTimeout(timer));
+}
+/**
  * Run argv in cwd. argv[0] comes from the trusted PATH only (`spawnTrusted`);
  * `untrusted` lists worker-controlled trees and defaults to cwd itself.
  * Collector timeouts/child tracking stay positional ahead of stdin/untrusted.
@@ -263,11 +279,12 @@ export async function run(
 		cwd,
 		untrusted,
 		...(env ? { env: { ...process.env, ...env } } : {}),
-		...(timeoutMs ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}),
+		...deadlineOptions(timeoutMs),
 		stdin: stdin === undefined ? "ignore" : Buffer.from(stdin, "utf8"),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	armWindowsDeadline(child, timeoutMs);
 	children?.add(child.exited);
 	return {
 		argv,
@@ -455,11 +472,12 @@ async function gitRecords(
 		cwd: spec.cwd,
 		untrusted: gitUntrusted(target, untrusted),
 		env: { ...process.env, ...spec.env },
-		...(spec.timeoutMs ? { timeout: spec.timeoutMs, killSignal: "SIGKILL" as const } : {}),
+		...deadlineOptions(spec.timeoutMs),
 		stdin: input ? Buffer.from(input.map((record) => record + "\0").join("")) : "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	armWindowsDeadline(child, spec.timeoutMs);
 	spec.children?.add(child.exited);
 	const drainStderr = async () => {
 		const reader = child.stderr.getReader();
