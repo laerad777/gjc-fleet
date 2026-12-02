@@ -254,7 +254,7 @@ function deferHeavyTimeline(task: DashboardTask): DashboardTask {
 	if (next.archivedFrom && next.archivedFrom.result !== undefined) {
 		next = { ...next, archivedFrom: slimArchivedFrom(next.archivedFrom) };
 	}
-	const title = next.title.length > LIVE_TITLE_MAX ? `${next.title.slice(0, LIVE_TITLE_MAX - 1)}…` : next.title;
+	const title = clip(next.title, LIVE_TITLE_MAX);
 	const stages = PIPELINE_STAGES.map(() => null);
 	const selection = next.selection
 		? {
@@ -699,10 +699,25 @@ function powershell(script: string): string {
 	return `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`;
 }
 
-/** First non-empty line, whitespace collapsed, capped. */
+/**
+ * Terminal and display controls a title must never carry: ANSI CSI/OSC/other ESC sequences (7- and
+ * 8-bit), remaining C0/DEL/C1 controls except the whitespace ones the headline collapses, and bidi
+ * embedding/override/isolate controls that would reorder the text rendered next to the title.
+ */
+const TITLE_CONTROLS =
+	/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]|(?:\u001b\]|\u009d)[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c)?|\u001b[ -/]*[0-~]?|[\u0000-\u0008\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+
+/** Cap at `max` UTF-16 units including the ellipsis, never ending on the high half of a surrogate pair. */
+function clip(text: string, max: number): string {
+	if (text.length <= max) return text;
+	const high = text.charCodeAt(max - 2);
+	return `${text.slice(0, high >= 0xd800 && high <= 0xdbff ? max - 2 : max - 1)}…`;
+}
+
+/** First non-empty line, controls stripped, whitespace collapsed, capped. */
 function headline(text: string | undefined, max = 110): string {
-	const line = (text ?? "").split("\n").map((part) => part.replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
-	return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+	const line = (text ?? "").split("\n").map((part) => part.replace(TITLE_CONTROLS, "").replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
+	return clip(line, max);
 }
 
 /** Pull the first user text out of a (possibly truncated) transcript line. */
