@@ -206,6 +206,13 @@ export function validateTaskInput(value: unknown, options: { workUnits?: WorkUni
 		"INVALID_INPUT",
 		"Task identity or prompt exceeds its byte limit",
 	);
+	// caller and key are the UNIQUE(caller, request_key) index columns, bound to SQLite as UTF-8: a lone
+	// surrogate cannot be encoded and would be stored as U+FFFD, aliasing distinct keys to one entry.
+	demand(
+		(value.key as string).isWellFormed() && (value.caller as string).isWellFormed(),
+		"INVALID_INPUT",
+		"Task key and caller must be well-formed Unicode",
+	);
 	demand(
 		/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.baseCommit as string),
 		"INVALID_INPUT",
