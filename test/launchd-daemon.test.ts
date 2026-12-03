@@ -21,6 +21,8 @@ test("paths are escaped and bad values are refused", () => {
 	expect(() => renderPlist({ ...options, repo: "relative" })).toThrow("repo_must_be_absolute_path");
 	expect(() => renderPlist({ ...options, db: "/a\n/b" })).toThrow("db_must_be_absolute_path");
 	expect(() => renderPlist({ ...options, db: "/srv/a\u000B.sqlite" })).toThrow("db_must_be_absolute_path"); // XML 1.0 cannot represent U+000B, even escaped
+	expect(() => renderPlist({ ...options, db: "/srv/a\uFFFF.sqlite" })).toThrow("db_must_be_absolute_path"); // U+FFFE/U+FFFF are likewise forbidden
+	expect(() => renderPlist({ ...options, db: "/srv/a\uFFFE.sqlite" })).toThrow("db_must_be_absolute_path");
 	expect(() => renderPlist({ ...options, label: "bad label" })).toThrow("invalid_label");
 	expect(() => renderPlist({ ...options, bun: "C:\\bun\\bun.exe" })).toThrow("bun_must_be_absolute_path"); // the plist is macOS/POSIX only
 	expect(() => renderPlist({ ...options, repo: "\\\\host\\share\\repo" })).toThrow("repo_must_be_absolute_path");
@@ -167,4 +169,20 @@ test("uninstall refuses to remove a plist whose embedded Label belongs to anothe
 		expect(await uninstallService("x", 501, absent, remove, home)).toBe(0); // matching Label, service absent: removed
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// File mode bits are not enforced on Windows; the repo gates permission tests the same way.
+test.skipIf(process.platform === "win32")("install fails instead of replacing when the existing plist cannot be inspected", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-lstat-");
+	try {
+		const subdir = join(dir, "LaunchAgents");
+		const target = join(subdir, "x.plist");
+		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
+		chmodSync(subdir, 0o000); // lstat of the child now fails EACCES: not confirmed absence
+		let calls = 0;
+		await expect(installService(target, "new", async () => { calls++; return 0; }, 501)).rejects.toMatchObject({ code: "EACCES" });
+		expect(calls).toBe(0); // nothing bootstrapped
+		chmodSync(subdir, 0o700);
+		expect(readFileSync(target, "utf8")).toBe("old"); // existing config untouched
+	} finally { chmodSync(join(dir, "LaunchAgents"), 0o700); rmSync(dir, { recursive: true, force: true }); }
 });

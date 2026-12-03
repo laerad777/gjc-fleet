@@ -15,9 +15,9 @@ const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;"
 export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 	if (!LABEL.test(o.label)) throw new Error("invalid_label");
 	// The plist is read by launchd on macOS, so only POSIX-absolute paths are usable; a Windows path would install but never run.
-	// Also reject characters XML 1.0 forbids outright (control chars other than tab), which xml() escaping cannot represent.
+	// Also reject characters XML 1.0 forbids outright (control chars other than tab, and U+FFFE/U+FFFF), which xml() escaping cannot represent.
 	for (const [name, value] of Object.entries({ bun: o.bun, repo: o.repo, db: o.db, logDir: o.logDir }))
-		if (!value || !isAbsolute(value) || /[\0-\x08\x0B\x0C\x0E-\x1F\r\n]/.test(value)) throw new Error(`${name}_must_be_absolute_path`);
+		if (!value || !isAbsolute(value) || /[\0-\x08\x0B\x0C\x0E-\x1F\r\n\uFFFE\uFFFF]/.test(value)) throw new Error(`${name}_must_be_absolute_path`);
 	return o;
 }
 
@@ -84,7 +84,12 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
 export async function installService(target: string, plist: string, run: Launchctl, uid: number): Promise<number> {
 	mkdirSync(dirname(target), { recursive: true });
 	let stat: ReturnType<typeof lstatSync> | undefined;
-	try { stat = lstatSync(target); } catch { stat = undefined; }
+	try {
+		stat = lstatSync(target);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; // only confirmed absence counts as absent
+		stat = undefined;
+	}
 	if (stat?.isSymbolicLink()) throw new Error("target_is_symlink");
 	if (stat && !stat.isFile()) throw new Error("target_not_regular_file");
 	const previous = stat ? readFileSync(target) : undefined;
