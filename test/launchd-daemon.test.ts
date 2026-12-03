@@ -1173,7 +1173,6 @@ test("install and uninstall reject a processing instruction without a separator 
 			good.replace("<plist", '<!DOCTYPE plist [<?probe=value?>]><plist'),
 			good.replace("</dict>", "<key>D</key><date><![CDATA[2026-01-01T00:00:00Z]]></date></dict>"),
 			good.replace("</dict>", "<key>D</key><data><![CDATA[QUJD]]></data></dict>"),
-			good.replace("</dict>", "<key>D</key><real><![CDATA[1.5]]></real></dict>"),
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
@@ -1185,7 +1184,7 @@ test("install and uninstall reject a processing instruction without a separator 
 			expect(readFileSync(target, "utf8")).toBe(broken);
 		}
 		// Well-formed processing instructions and a literal date stay accepted; CDATA stays valid in strings.
-		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>B</key><data>QUJD</data><key>R</key><real>1.5</real><key>S</key><string><![CDATA[a]]></string></dict>"));
+		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>B</key><data>QUJD</data><key>R</key><real><![CDATA[1.5]]></real><key>R2</key><real>&#49;.5</real><key>S</key><string><![CDATA[a]]></string></dict>"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -1255,6 +1254,42 @@ test("a surrogate in a path, a padded date, and an unwritable LaunchAgents direc
 				expect(calls).toEqual([]); // the service is not stopped when the plist cannot be removed
 				expect(existsSync(target)).toBe(true);
 			} finally { chmodSync(dir, 0o700); }
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused; valid subsets stay accepted", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-sub-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const withDoctype = (d: string) => good.replace("<plist", `${d}<plist`);
+		const bad = [
+			withDoctype("<!DOCTYPE plist [garbage]>"),
+			withDoctype("<!DOCTYPE plist [<!ELEMENT a>garbage]>"),
+			withDoctype("<!DOCTYPE plist [<!BOGUS a>]>"),
+			withDoctype("<!DOCTYPE plist [<!ENTITY a 'unterminated>]>"),
+			good.replace("</dict>", "<key>B</key><true><![CDATA[]]></true></dict>"),
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		const valid = [
+			withDoctype("<!DOCTYPE plist [<!-- c --><?pi data?><!ENTITY a 'x>y'><!ELEMENT b ANY> %pe; ]>"),
+			good.replace("</dict>", "<key>B</key><true></true><key>C</key><false/></dict>"),
+		];
+		for (const ok of valid) {
+			writeFileSync(target, ok);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+			expect(existsSync(target)).toBe(false);
 		}
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

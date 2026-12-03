@@ -141,6 +141,33 @@ const DOCTYPE_DECL = (() => {
 	const w = "[ \\t\\r\\n]", lit = `(?:"[^"]*"|'[^']*')`, pub = `(?:"[ \\r\\na-zA-Z0-9\\-'()+,./:=?;!*#@$_%]*"|'[ \\r\\na-zA-Z0-9\\-()+,./:=?;!*#@$_%]*')`;
 	return new RegExp(`^<!DOCTYPE${w}+[A-Za-z_:][\\w.:-]*(?:${w}+(?:SYSTEM${w}+${lit}|PUBLIC${w}+${pub}${w}+${lit}))?${w}*(?:\\[\\]${w}*)?>$`);
 })();
+/**
+ * The internal subset holds only whitespace, comments, processing instructions, parameter-entity
+ * references and markup declarations (ELEMENT, ATTLIST, ENTITY, NOTATION). Bare text is not XML.
+ * The declarations' own grammar is not parsed: each is skipped to its closing '>' outside quotes.
+ */
+const validInternalSubset = (sub: string): boolean => {
+	let p = 0;
+	while (p < sub.length) {
+		const c = sub[p]!;
+		if (c === " " || c === "\t" || c === "\r" || c === "\n") { p++; continue; }
+		if (sub.startsWith("<!--", p)) { const e = sub.indexOf("-->", p + 4); if (e < 0) return false; p = e + 3; continue; }
+		if (sub.startsWith("<?", p)) { const e = sub.indexOf("?>", p + 2); if (e < 0) return false; p = e + 2; continue; }
+		const ref = /^%[A-Za-z_:][\w.:-]*;/.exec(sub.slice(p, p + 80));
+		if (ref) { p += ref[0].length; continue; }
+		const decl = /^<!(?:ELEMENT|ATTLIST|ENTITY|NOTATION)[ \t\r\n]/.exec(sub.slice(p, p + 14));
+		if (!decl) return false;
+		p += decl[0].length;
+		for (;;) {
+			if (p >= sub.length) return false;
+			const d = sub[p]!;
+			if (d === '"' || d === "'") { const e = sub.indexOf(d, p + 1); if (e < 0) return false; p = e + 1; continue; }
+			p++;
+			if (d === ">") break;
+		}
+	}
+	return true;
+};
 const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
 const xmlTrim = (v: string): string => xmlTrimStart(v).replace(/[ \t\r\n]+$/, "");
 
@@ -189,7 +216,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	if (!XML_CHAR.test(text)) return undefined;
 	// dict, array and plist are containers; every other element is a scalar captured whole. Open and close
 	// tags carry their name so the structure check can require an exact match, not just a balanced count.
-	type Tok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string };
+	type Tok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string; raw: string; cdata: boolean };
 	const tokens: Tok[] = [];
 	let firstTag = true; // the document's root element must be <plist>
 	let plistOpens = 0;
@@ -262,6 +289,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (subsetStart >= 0 && subsetEnd < 0) return undefined;
 			const outer = subsetStart >= 0 ? text.slice(lt, subsetStart) + "[]" + text.slice(subsetEnd + 1, j + 1) : text.slice(lt, j + 1);
 			if (!DOCTYPE_DECL.test(outer)) return undefined;
+			if (subsetStart >= 0 && !validInternalSubset(text.slice(subsetStart + 1, subsetEnd))) return undefined;
 			i = j + 1;
 			continue;
 		}
@@ -357,11 +385,11 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			// A date is matched on its raw text, untrimmed: Apple's parser rejects whitespace around it.
 			if (format && !format.test(name === "date" ? raw : xmlTrim(decoded))) return undefined;
-			// Dates, data and reals are read straight from the raw text (Apple's parser rejects a reference such as
-			// &#50;026 and a CDATA section, which it does not interpret as scalar content).
-			if ((name === "date" || name === "data" || name === "real") && (rawCdata || raw.includes("&"))) return undefined;
+			// Dates and data are read straight from the raw text (Apple's parser rejects a reference such as
+			// &#50;026 and a CDATA section there). <real> goes through the string reader, which decodes both.
+			if ((name === "date" || name === "data") && (rawCdata || raw.includes("&"))) return undefined;
 		}
-		tokens.push({ kind: "elem", name, text: decoded });
+		tokens.push({ kind: "elem", name, text: decoded, raw, cdata: rawCdata });
 		i = closeGt + 1;
 	}
 	// Only a complete, well-formed plist can vouch for a Label: exactly one <plist> root holding one
@@ -403,8 +431,10 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (!top || top.name !== "dict" || top.expecting !== "key") return undefined;
 			top.expecting = "value";
 		} else if (t.name === "true" || t.name === "false") {
-			// a paired empty boolean (<true></true>) is accepted like <true/>; content is not
-			if ((t as { text: string }).text !== "" || !useValue()) return undefined;
+			// a paired empty boolean (<true></true>) is accepted like <true/>; content is not, and an empty
+			// CDATA section is content in Apple's reader, which expects the close tag right away
+			const b = t as { raw: string; cdata: boolean };
+			if (b.raw !== "" || b.cdata || !useValue()) return undefined;
 		} else if (!SCALARS.has(t.name) || !useValue()) return undefined;
 	}
 	if (stack.length !== 0) return undefined;
