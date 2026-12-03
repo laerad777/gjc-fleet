@@ -594,3 +594,34 @@ test("install and uninstall reject a plist with stray character data outside its
 		}
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a plist with XML-forbidden characters", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-badchar-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// Each scalar is unreadable to a real XML 1.0 parser, so the document cannot confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><string>&#0;</string></dict></plist>\n`, // NUL reference
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><string>&#xD800;</string></dict></plist>\n`, // surrogate reference
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><string>&#xFFFE;</string></dict></plist>\n`, // U+FFFE reference
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><string>a\x01b</string></dict></plist>\n`, // literal control char
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// A legal reference still decodes: &#120; is x.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>&#120;</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

@@ -99,11 +99,14 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  * undefined for anything else (unknown entities, malformed references, out-of-range code points): a
  * parser's reading of those is not knowable here, so the safe reading is no reading at all.
  */
+/** XML 1.0 Char: #x9 | #xA | #xD | #x20-#xD7FF | #xE000-#xFFFD | #x10000-#x10FFFF. */
+const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
+
 const decodeEntities = (raw: string): string | undefined => {
 	let out = "", i = 0;
 	while (i < raw.length) {
 		const amp = raw.indexOf("&", i);
-		if (amp < 0) return out + raw.slice(i);
+		if (amp < 0) { out += raw.slice(i); break; }
 		const semi = raw.indexOf(";", amp + 1);
 		if (semi < 0) return undefined;
 		const ref = raw.slice(amp + 1, semi);
@@ -120,7 +123,9 @@ const decodeEntities = (raw: string): string | undefined => {
 		} else return undefined;
 		i = semi + 1;
 	}
-	return out;
+	// Literal or referenced, every character must be legal XML 1.0: controls, surrogates and
+	// U+FFFE/U+FFFF make the document unreadable to a real parser, so fail closed.
+	return XML_CHAR.test(out) ? out : undefined;
 };
 
 const topLevelLabel = (plist: string | Buffer): string | undefined => {
