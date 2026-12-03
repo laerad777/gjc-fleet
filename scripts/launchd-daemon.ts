@@ -103,10 +103,21 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  */
 /** Value grammar for typed plist scalars (string and key are unconstrained); surrounding whitespace is ignored. */
 const SCALAR_FORMATS: Record<string, RegExp> = {
-	integer: /^[+-]?\d+$/,
 	real: /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/,
 	date: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
 	data: /^[A-Za-z0-9+/=\s]*$/,
+};
+
+/** Apple's parser takes decimal and hexadecimal integers but rejects anything outside 64 bits. */
+const isPlistInteger = (v: string): boolean => {
+	try {
+		if (/^0[xX][0-9a-fA-F]+$/.test(v)) return BigInt(v) <= 0xffffffffffffffffn;
+		if (!/^[+-]?\d+$/.test(v)) return false;
+		const n = BigInt(v);
+		return n >= -(1n << 63n) && n <= (1n << 63n) - 1n;
+	} catch {
+		return false;
+	}
 };
 
 /** XML 1.0 Char: #x9 | #xA | #xD | #x20-#xD7FF | #xE000-#xFFFD | #x10000-#x10FFFF. */
@@ -205,7 +216,13 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		const attrText = text.slice(nameEnd, selfClose ? gt - 1 : gt);
 		if (close) {
 			if (!/^\s*$/.test(attrText)) return undefined;
-		} else if (!/^(\s+[A-Za-z_][\w.:-]*\s*=\s*("[^"<]*"|'[^'<]*'))*\s*$/.test(attrText)) return undefined;
+		} else {
+			// Only name=quoted-value pairs (whitespace variants, no '<' in values), and no name twice:
+			// XML forbids duplicate attributes even when each pair is well-formed.
+			if (!/^(\s+[A-Za-z_][\w.:-]*\s*=\s*("[^"<]*"|'[^'<]*'))*\s*$/.test(attrText)) return undefined;
+			const attrNames = [...attrText.matchAll(/\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"[^"<]*"|'[^'<]*')/g)].map((m) => m[1]);
+			if (new Set(attrNames).size !== attrNames.length) return undefined;
+		}
 		if (firstTag) {
 			firstTag = false;
 			if (close || selfClose || name !== "plist") return undefined; // not a plist document: fail closed
@@ -234,8 +251,12 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (decoded === undefined) return undefined;
 		// Typed scalars must hold their type's value: an empty <integer> or a non-date <date> is
 		// rejected by real plist parsers, so fail closed. <string> and <key> carry no constraint.
-		const format = SCALAR_FORMATS[name];
-		if (format && !format.test(decoded.trim())) return undefined;
+		if (name === "integer") {
+			if (!isPlistInteger(decoded.trim())) return undefined;
+		} else {
+			const format = SCALAR_FORMATS[name];
+			if (format && !format.test(decoded.trim())) return undefined;
+		}
 		tokens.push({ kind: "elem", name, text: decoded });
 		i = closeGt + 1;
 	}

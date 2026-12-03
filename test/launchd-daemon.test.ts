@@ -616,6 +616,8 @@ test("install and uninstall reject a tag with malformed attributes", async () =>
 			`<plist><dict invalid><key>Label</key><string>x</string></dict></plist>\n`,
 			`<plist version=1.0><dict><key>Label</key><string>x</string></dict></plist>\n`, // unquoted value
 			`<plist><dict><key>Label</key><string>x</string></dict></plist bad>\n`, // attribute on an end tag
+			`<plist><dict a="1" a="2"><key>Label</key><string>x</string></dict></plist>\n`, // duplicate attribute
+			`<plist><dict a="1" b="2" a="3"><key>Label</key><string>x</string></dict></plist>\n`, // duplicate attribute, non-adjacent
 		];
 		for (const broken of malformed) {
 			writeFileSync(target, broken);
@@ -646,6 +648,8 @@ test("install and uninstall reject a typed scalar with invalid contents", async 
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer></integer></dict></plist>\n`, // empty integer
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>1.5</integer></dict></plist>\n`, // non-integer
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><date>yesterday</date></dict></plist>\n`, // non-date
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>18446744073709551616</integer></dict></plist>\n`, // decimal overflow
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0x10000000000000000</integer></dict></plist>\n`, // hex overflow
 		];
 		for (const broken of malformed) {
 			writeFileSync(target, broken);
@@ -658,7 +662,7 @@ test("install and uninstall reject a typed scalar with invalid contents", async 
 			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
 		}
 		// Valid typed values still parse, <integer>0</integer> included.
-		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0</integer><key>B</key><real>-1.5e3</real><key>C</key><date>2026-01-01T00:00:00Z</date></dict></plist>\n`);
+		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0</integer><key>H</key><integer>0x12</integer><key>M</key><integer>9223372036854775807</integer><key>N</key><integer>0xFFFFFFFFFFFFFFFF</integer><key>B</key><real>-1.5e3</real><key>C</key><date>2026-01-01T00:00:00Z</date></dict></plist>\n`);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
