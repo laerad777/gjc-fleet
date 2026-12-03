@@ -26,7 +26,7 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 	const home = mkdtempSync(tmpdir() + "/launchd-dry-");
 	try {
 		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d"], ["uninstall"]]) {
-			const proc = Bun.spawn(["bun", "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home }, stdout: "pipe", stderr: "pipe" });
+			const proc = Bun.spawn(["bun", "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
 			expect(await proc.exited).toBe(0);
 			expect(await new Response(proc.stdout).text()).toContain("dry run");
 		}
@@ -56,6 +56,7 @@ test("uninstall keeps the plist when a loaded service cannot be stopped, and rem
 });
 
 test("uninstall keeps the plist and fails when the service state is unclear", async () => {
+	await expect(uninstallService("../Preferences/com.example.other", 501, async () => 0, () => {}, "/srv/h")).rejects.toThrow("invalid_label");
 	for (const printed of [1, 36, 133]) {
 		const calls: string[] = [];
 		const run = async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? printed : 0; };

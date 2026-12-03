@@ -108,6 +108,7 @@ export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
  * it too and returns the failure code, so an unclear state is never reported as removed.
  */
 export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir()): Promise<number> {
+	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
 	const target = plistPath(label, home);
 	const domain = `gui/${uid}/${label}`;
 	const printed = await run("print", domain);
@@ -134,7 +135,8 @@ function parse(args: string[]) {
 }
 
 async function launchctl(...args: string[]): Promise<number> {
-	const proc = Bun.spawn(["launchctl", ...args], { stdout: "inherit", stderr: "inherit" });
+	// `print` dumps service state, including `launchctl setenv` values: keep it out of the terminal and logs
+	const proc = Bun.spawn(["launchctl", ...args], { stdout: args[0] === "print" ? "ignore" : "inherit", stderr: "inherit" });
 	return proc.exited;
 }
 
