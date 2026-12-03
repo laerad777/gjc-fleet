@@ -949,8 +949,12 @@ test("install and uninstall reject split surrogate references and invalid UTF-8,
 		writeFileSync(target, withNote("&#x10000; \uFFFD")); // a single valid reference and a literal U+FFFD stay accepted
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		// An in-place edit that keeps size and mtime and only swaps one invalid byte for another must be seen as a change.
-		const before = withNote("QQ");
-		const after = Buffer.from(before); after[after.indexOf("QQ")] = 0x52; // same size
+		// The original holds a literal U+FFFD (EF BF BD, valid). The edit swaps those three bytes for a truncated
+		// four-byte sequence (F0 9F 98) that a lossy UTF-8 decode also reads as one U+FFFD: only a raw-byte
+		// comparison sees the difference.
+		const before = withNote("\uFFFD");
+		const after = Buffer.from(before); after.set([0xf0, 0x9f, 0x98], after.indexOf(Buffer.from([0xef, 0xbf, 0xbd])));
+		expect(after.toString("utf8")).toBe(before.toString("utf8")); // same lossy text, different bytes
 		const fixed = new Date("2026-01-01T00:00:00Z"); // mtime pinned so only the bytes can trigger the refusal
 		writeFileSync(target, before); utimesSync(target, fixed, fixed);
 		const meta = (p: string) => { const st = statSync(p); return [st.ino, st.size, st.mtimeMs]; };
@@ -1312,5 +1316,29 @@ test("install refuses when inspecting the target fails with EACCES, without publ
 		expect(calls).toBe(0);
 		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // the directory stays writable, yet nothing was published
 		expect(readdirSync(join(home, "Library/LaunchAgents"))).toEqual(["x.plist"]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a DOCTYPE identifier holding '>' or '[' is refused, and uninstall never removes a plist that appeared after the checks", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-late-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		for (const d of ['<!DOCTYPE plist SYSTEM "a>b.dtd">', '<!DOCTYPE plist SYSTEM "a[b.dtd">', "<!DOCTYPE plist SYSTEM 'a>b.dtd'>"]) {
+			writeFileSync(target, good.replace("<plist", `${d}<plist`));
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(existsSync(target)).toBe(true);
+		}
+		rmSync(target);
+		// Absent at both checks, then a writer publishes a plist: it is neither checked nor removed.
+		let removed = 0;
+		expect(await uninstallService("x", 501, async () => { writeFileSync(target, good); return 113; }, () => { removed++; }, home)).toBe(1);
+		expect(removed).toBe(0);
+		rmSync(target);
+		// Absent throughout: success without calling remove.
+		expect(await uninstallService("x", 501, async () => 113, () => { removed++; }, home)).toBe(0);
+		expect(removed).toBe(0);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

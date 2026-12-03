@@ -142,7 +142,7 @@ const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/
 // other Unicode spaces that are not legal between XML tokens, so the scanner never relies on them.
 const PI_SEPARATED = /^<\?[A-Za-z_][\w.-]*(?:[ \t\r\n]|\?>)/;
 const DOCTYPE_DECL = (() => {
-	const w = "[ \\t\\r\\n]", lit = `(?:"[^"]*"|'[^']*')`, pub = `(?:"[ \\r\\na-zA-Z0-9\\-'()+,./:=?;!*#@$_%]*"|'[ \\r\\na-zA-Z0-9\\-()+,./:=?;!*#@$_%]*')`;
+	const w = "[ \\t\\r\\n]", lit = `(?:"[^">\\[]*"|'[^'>\\[]*')`, pub = `(?:"[ \\r\\na-zA-Z0-9\\-'()+,./:=?;!*#@$_%]*"|'[ \\r\\na-zA-Z0-9\\-()+,./:=?;!*#@$_%]*')`;
 	return new RegExp(`^<!DOCTYPE${w}+[A-Za-z_:][\\w.:-]*(?:${w}+(?:SYSTEM${w}+${lit}|PUBLIC${w}+${pub}${w}+${lit}))?${w}*(?:\\[\\]${w}*)?>$`);
 })();
 /**
@@ -591,7 +591,9 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		else return 1; // cannot confirm what the path holds now: leave it alone
 	}
 	if (checked === undefined) {
-		if (now !== undefined) return 1; // a plist appeared while the service was queried: it was never checked, so leave it
+		// Absent at both checks: there is nothing to remove, and a plist published after the last check was
+		// never verified, so it is never deleted here.
+		return now !== undefined ? 1 : 0; // a plist that appeared while the service was queried is left alone
 	} else if (now === undefined) {
 		return 0; // already gone: nothing left to remove
 	} else {
