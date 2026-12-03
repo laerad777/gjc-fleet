@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
 import { DEFAULT_LABEL, installService, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
@@ -997,5 +997,28 @@ test("install and uninstall refuse a declaration naming an encoding other than U
 			writeFileSync(target, ok + body);
 			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// Inode numbers are not stable identities on Windows filesystems, so the identity check is POSIX-gated.
+test.skipIf(process.platform === "win32")("uninstall leaves a byte-identical plist that replaced the checked file by rename", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-inode-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const fixed = new Date("2026-01-01T00:00:00Z");
+		writeFileSync(target, plistFor("x")); utimesSync(target, fixed, fixed);
+		const inoBefore = statSync(target).ino;
+		const swap = async () => {
+			const next = join(dir, "next.tmp");
+			writeFileSync(next, plistFor("x")); utimesSync(next, fixed, fixed); // same bytes, size and mtime
+			renameSync(next, target); // only the inode differs
+			return 113;
+		};
+		expect(await uninstallService("x", 501, swap, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(existsSync(target)).toBe(true); // the replacement stays
+		expect(statSync(target).ino).not.toBe(inoBefore);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
