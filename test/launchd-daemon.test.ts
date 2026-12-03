@@ -158,15 +158,22 @@ test("uninstall refuses to remove a plist whose embedded Label belongs to anothe
 		const target = join(dir, "x.plist");
 		const plistFor = (l: string) => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n</dict></plist>\n`;
 		const remove = (p: string) => rmSync(p, { force: true });
-		const absent = async () => 113;
+		const recording = (code: number) => { const calls: string[] = []; return { calls, fn: async (...a: string[]) => { calls.push(a[0]!); return code; } }; };
+		const absent = recording(113);
 		writeFileSync(target, plistFor("y"));
-		expect(await uninstallService("x", 501, absent, remove, home)).toBe(1); // mismatched Label: kept
+		expect(await uninstallService("x", 501, absent.fn, remove, home)).toBe(1); // mismatched Label: kept
+		expect(absent.calls).toEqual([]); // refused before any service change
+		expect(existsSync(target)).toBe(true);
+		const spoof = recording(0); // service even looks loaded: still no print, no bootout
+		writeFileSync(target, `<!-- <key>Label</key><string>x</string> -->\n` + plistFor("y"));
+		expect(await uninstallService("x", 501, spoof.fn, remove, home)).toBe(1); // comment-spoofed Label: kept
+		expect(spoof.calls).toEqual([]);
 		expect(existsSync(target)).toBe(true);
 		writeFileSync(target, "not a plist");
-		expect(await uninstallService("x", 501, absent, remove, home)).toBe(1); // no readable Label: kept
+		expect(await uninstallService("x", 501, recording(113).fn, remove, home)).toBe(1); // no readable Label: kept
 		expect(existsSync(target)).toBe(true);
 		writeFileSync(target, plistFor("x"));
-		expect(await uninstallService("x", 501, absent, remove, home)).toBe(0); // matching Label, service absent: removed
+		expect(await uninstallService("x", 501, recording(113).fn, remove, home)).toBe(0); // matching Label, service absent: removed
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

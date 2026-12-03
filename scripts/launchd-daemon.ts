@@ -77,8 +77,14 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
 	}
 }
 
-/** The file name is a convention; the embedded Label says which service a plist belongs to. */
-const embeddedLabel = (plist: string | Buffer) => plist.toString().match(/<key>Label<\/key>\s*<string>([^<]*)<\/string>/)?.[1];
+/**
+ * The file name is a convention; the embedded Label says which service a plist belongs to. Comments and
+ * CDATA sections are stripped first so a spoofed Label inside them cannot pass for the real one.
+ */
+const embeddedLabel = (plist: string | Buffer) => {
+	const text = plist.toString().replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
+	return text.match(/<key>Label<\/key>\s*<string>([^<]*)<\/string>/)?.[1];
+};
 
 /**
  * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
@@ -127,6 +133,8 @@ export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
 export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir()): Promise<number> {
 	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
 	const target = plistPath(label, home);
+	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML unescaping).
+	if (existsSync(target) && embeddedLabel(readFileSync(target, "utf8")) !== label) return 1; // missing or mismatched Label: keep the plist, report the refusal
 	const domain = `gui/${uid}/${label}`;
 	const printed = await run("print", domain);
 	if (printed === 0) {
@@ -135,8 +143,6 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
 		return printed; // state unclear: keep the plist, report the failure
 	}
-	// Refuse to delete another service's configuration (label chars need no XML unescaping).
-	if (existsSync(target) && embeddedLabel(readFileSync(target, "utf8")) !== label) return 1; // missing or mismatched Label: keep the plist, report the refusal
 	remove(target);
 	return 0;
 }
