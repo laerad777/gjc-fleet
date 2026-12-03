@@ -3,10 +3,10 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
-import { dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
+import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string }
 export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
@@ -58,16 +58,34 @@ export const plistPath = (label: string, home = homedir()) => {
 	return join(home, "Library/LaunchAgents", `${label}.plist`);
 };
 
+/** Writes via a completed temp file in the same directory, then atomically replaces the target. */
+function writeFileAtomic(target: string, content: string | Buffer): void {
+	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+	try {
+		writeFileSync(temp, content, { mode: 0o644, flag: "wx" });
+		renameSync(temp, target);
+	} catch (error) {
+		rmSync(temp, { force: true });
+		throw error;
+	}
+}
+
 /**
  * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
  * content when one existed, otherwise removed, so a reported failure leaves nothing for launchd to start at login.
  */
 export async function installService(target: string, plist: string, run: Launchctl, uid: number): Promise<number> {
 	mkdirSync(dirname(target), { recursive: true });
-	const previous = existsSync(target) ? readFileSync(target) : undefined;
-	writeFileSync(target, plist, { mode: 0o644 });
+	let stat: ReturnType<typeof lstatSync> | undefined;
+	try { stat = lstatSync(target); } catch { stat = undefined; }
+	if (stat?.isSymbolicLink()) throw new Error("target_is_symlink");
+	if (stat && !stat.isFile()) throw new Error("target_not_regular_file");
+	const previous = stat ? readFileSync(target) : undefined;
+	writeFileAtomic(target, plist);
 	const restore = () => {
-		if (previous) writeFileSync(target, previous, { mode: 0o644 });
+		const current = existsSync(target) ? readFileSync(target) : undefined;
+		if (!current?.equals(Buffer.from(plist))) return; // another install changed or removed it: leave it alone
+		if (previous) writeFileAtomic(target, previous);
 		else rmSync(target, { force: true });
 	};
 	let code: number;
@@ -82,17 +100,22 @@ export async function installService(target: string, plist: string, run: Launchc
 }
 
 export type Launchctl = (...args: string[]) => Promise<number>;
+/** `launchctl print` exits 113 when the service is not in the domain: confirmed absence, not a query error. */
+export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
 /**
- * Stops the service, then removes its plist. If the service is loaded and cannot be stopped, the plist is kept
- * and the exit code is returned, so a still-running daemon is never reported as removed.
+ * Stops the service, then removes its plist. The plist is removed only when the service is confirmed stopped
+ * or confirmed absent: a failed `bootout` keeps it, and a `print` failure that is not confirmed absence keeps
+ * it too and returns the failure code, so an unclear state is never reported as removed.
  */
 export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir()): Promise<number> {
 	const target = plistPath(label, home);
 	const domain = `gui/${uid}/${label}`;
-	const loaded = (await run("print", domain)) === 0;
-	if (loaded) {
+	const printed = await run("print", domain);
+	if (printed === 0) {
 		const code = await run("bootout", domain);
 		if (code !== 0) return code;
+	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
+		return printed; // state unclear: keep the plist, report the failure
 	}
 	remove(target);
 	return 0;

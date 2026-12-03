@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
 import { DEFAULT_LABEL, installService, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
@@ -53,6 +53,53 @@ test("uninstall keeps the plist when a loaded service cannot be stopped, and rem
 	const absent = run(113, 5);
 	expect(await uninstallService("x", 501, absent.fn, remove, "/srv/h")).toBe(0);
 	expect(absent.calls).toEqual(["print"]);
+});
+
+test("uninstall keeps the plist and fails when the service state is unclear", async () => {
+	for (const printed of [1, 36, 133]) {
+		const calls: string[] = [];
+		const run = async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? printed : 0; };
+		const removed: string[] = [];
+		expect(await uninstallService("x", 501, run, (p) => { removed.push(p); }, "/srv/h")).toBe(printed);
+		expect(removed).toEqual([]);
+		expect(calls).toEqual(["print"]); // no bootout against a service whose state we could not read
+	}
+});
+
+test("install refuses a symlink or non-regular target and writes nothing over it", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-symlink-");
+	try {
+		const subdir = join(dir, "LaunchAgents");
+		const target = join(subdir, "x.plist");
+		expect(await installService(target, "real", async () => 0, 501)).toBe(0);
+		const link = join(subdir, "link.plist");
+		let linked = false;
+		try { symlinkSync(target, link); linked = true; } catch { /* Windows without symlink privilege */ }
+		if (linked) {
+			await expect(installService(link, "new", async () => 0, 501)).rejects.toThrow("target_is_symlink");
+			expect(lstatSync(link).isSymbolicLink()).toBe(true);
+			expect(readFileSync(link, "utf8")).toBe("real");
+		}
+		const subdirTarget = join(subdir, "dir.plist");
+		expect(await installService(subdirTarget, "x", async () => 0, 501)).toBe(0); rmSync(subdirTarget);
+		mkdirSync(subdirTarget);
+		await expect(installService(subdirTarget, "new", async () => 0, 501)).rejects.toThrow("target_not_regular_file");
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a failed bootstrap leaves a plist that changed during install alone, and no temp files", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-race-");
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
+		const foreign = async () => { writeFileSync(target, "other"); return 7; };
+		expect(await installService(target, "new", foreign, 501)).toBe(7);
+		expect(readFileSync(target, "utf8")).toBe("other"); // another install's plist is not restored over
+		const removedMidInstall = async () => { rmSync(target); return 7; };
+		expect(await installService(target, "new", removedMidInstall, 501)).toBe(7);
+		expect(existsSync(target)).toBe(false);
+		expect(readdirSync(join(dir, "LaunchAgents")).filter((f) => f.includes(".tmp-"))).toEqual([]);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a failed bootstrap restores the previous plist, or removes the new one", async () => {
