@@ -1269,7 +1269,9 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 		const bad = [
 			withDoctype("<!DOCTYPE plist [garbage]>"),
 			withDoctype("<!DOCTYPE plist [<!BOGUS a>]>"),
+			withDoctype("<!DOCTYPE plist [<!ELEMENT a>]>"), // declarations are refused, not trusted
 			withDoctype("<!DOCTYPE plist [<!ENTITY a 'unterminated>]>"),
+			good.replace("<dict>", '<dict note="a>b">'), // Apple ends the tag at the first ">"
 			good.replace("</dict>", "<key>B</key><true><![CDATA[]]></true></dict>"),
 			good.replace("</dict>", "<key>R</key><real>1.5 </real></dict>"), // trailing whitespace after a real
 			good.replace("</dict>", "<key>R</key><real> nan</real></dict>"), // leading whitespace before a non-finite spelling
@@ -1285,7 +1287,9 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 			expect(readFileSync(target, "utf8")).toBe(broken);
 		}
 		const valid = [
-			withDoctype("<!DOCTYPE plist [<!-- c --><?pi data?><!ENTITY a 'x>y'><!ELEMENT b ANY> %pe; ]>"),
+			withDoctype("<!DOCTYPE plist [<!-- c --><?pi data?> %pe; ]>"),
+			good.replace("<dict>", '<dict note="a b">'),
+			good.replace("</dict>", `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003)}-${String.fromCharCode(0x2000)}1</integer></dict>`), // Apple whitespace before and after the sign
 			good.replace("</dict>", "<key>B</key><true></true><key>C</key><false/></dict>"),
 		];
 		for (const ok of valid) {
@@ -1293,5 +1297,20 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 			expect(existsSync(target)).toBe(false);
 		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install refuses when inspecting the target fails with EACCES, without publishing", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-insp-");
+	try {
+		const target = join(home, "Library/LaunchAgents/x.plist");
+		mkdirSync(join(home, "Library/LaunchAgents"), { recursive: true });
+		writeFileSync(target, plistFor("x"));
+		const deny = (() => { throw Object.assign(new Error("denied"), { code: "EACCES" }); }) as unknown as typeof lstatSync;
+		let calls = 0;
+		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => { calls++; return 0; }, 501, deny)).rejects.toMatchObject({ code: "EACCES" });
+		expect(calls).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // the directory stays writable, yet nothing was published
+		expect(readdirSync(join(home, "Library/LaunchAgents"))).toEqual(["x.plist"]);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

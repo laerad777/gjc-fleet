@@ -119,8 +119,12 @@ const SCALAR_FORMATS: Record<string, RegExp> = {
  * overflow of UINT64_MAX is rejected for both bases, and a negative magnitude past INT64_MIN underflows.
  * A positive value between INT64_MAX and UINT64_MAX is accepted (Apple stores it as a 128-bit number).
  */
+// Apple's isWhitespace (CFPropertyList.c) before an integer's sign and between the sign and the digits:
+// bytes below 0x21 and 0x7F, plus the 3-byte spaces U+2000-U+200B, U+202F, U+205F and U+3000.
+const APPLE_WS = "[\\x00-\\x20\\x7F\\u2000-\\u200B\\u202F\\u205F\\u3000]";
+const PLIST_INTEGER = new RegExp(`^${APPLE_WS}*([+-]?)${APPLE_WS}*(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$`);
 const isPlistInteger = (v: string): boolean => {
-	const m = /^([+-]?)[ \t\r\n]*(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$/.exec(v);
+	const m = PLIST_INTEGER.exec(v);
 	if (!m) return false;
 	try {
 		const n = m[2] !== undefined ? BigInt(`0x${m[2]}`) : BigInt(m[3]!);
@@ -142,9 +146,9 @@ const DOCTYPE_DECL = (() => {
 	return new RegExp(`^<!DOCTYPE${w}+[A-Za-z_:][\\w.:-]*(?:${w}+(?:SYSTEM${w}+${lit}|PUBLIC${w}+${pub}${w}+${lit}))?${w}*(?:\\[\\]${w}*)?>$`);
 })();
 /**
- * The internal subset holds only whitespace, comments, processing instructions, parameter-entity
- * references and markup declarations (ELEMENT, ATTLIST, ENTITY, NOTATION). Bare text is not XML.
- * The declarations' own grammar is not parsed: each is skipped to its closing '>' outside quotes.
+ * The internal subset may hold only whitespace, comments, processing instructions and parameter-entity
+ * references. Markup declarations (ELEMENT, ATTLIST, ENTITY, NOTATION) would need their own grammar
+ * check, so a subset containing one is refused: a real plist has no internal subset at all.
  */
 const validInternalSubset = (sub: string): boolean => {
 	let p = 0;
@@ -155,16 +159,7 @@ const validInternalSubset = (sub: string): boolean => {
 		if (sub.startsWith("<?", p)) { const e = sub.indexOf("?>", p + 2); if (e < 0) return false; p = e + 2; continue; }
 		const ref = /^%[A-Za-z_:][\w.:-]*;/.exec(sub.slice(p, p + 80));
 		if (ref) { p += ref[0].length; continue; }
-		const decl = /^<!(?:ELEMENT|ATTLIST|ENTITY|NOTATION)[ \t\r\n]/.exec(sub.slice(p, p + 14));
-		if (!decl) return false;
-		p += decl[0].length;
-		for (;;) {
-			if (p >= sub.length) return false;
-			const d = sub[p]!;
-			if (d === '"' || d === "'") { const e = sub.indexOf(d, p + 1); if (e < 0) return false; p = e + 1; continue; }
-			p++;
-			if (d === ">") break;
-		}
+		return false; // markup declarations are not validated here, so they are refused rather than trusted
 	}
 	return true;
 };
@@ -322,11 +317,11 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		} else {
 			// Only name=quoted-value pairs (whitespace variants, no '<' in values), and no name twice:
 			// XML forbids duplicate attributes even when each pair is well-formed.
-			if (!/^([ \t\r\n]+[A-Za-z_][\w.:-]*[ \t\r\n]*=[ \t\r\n]*("[^"<]*"|'[^'<]*'))*[ \t\r\n]*$/.test(attrText)) return undefined;
-			const attrNames = [...attrText.matchAll(/[ \t\r\n]+([A-Za-z_][\w.:-]*)[ \t\r\n]*=[ \t\r\n]*(?:"[^"<]*"|'[^'<]*')/g)].map((m) => m[1]);
+			if (!/^([ \t\r\n]+[A-Za-z_][\w.:-]*[ \t\r\n]*=[ \t\r\n]*("[^"<>]*"|'[^'<>]*'))*[ \t\r\n]*$/.test(attrText)) return undefined;
+			const attrNames = [...attrText.matchAll(/[ \t\r\n]+([A-Za-z_][\w.:-]*)[ \t\r\n]*=[ \t\r\n]*(?:"[^"<>]*"|'[^'<>]*')/g)].map((m) => m[1]);
 			if (new Set(attrNames).size !== attrNames.length) return undefined;
 			// Attribute values are XML text too: an undefined entity or malformed reference is not well-formed.
-			for (const m of attrText.matchAll(/=[ \t\r\n]*(?:"([^"<]*)"|'([^'<]*)')/g)) {
+			for (const m of attrText.matchAll(/=[ \t\r\n]*(?:"([^"<>]*)"|'([^'<>]*)')/g)) {
 				if (decodeEntities((m[1] ?? m[2] ?? "").replaceAll("]]>", "]]&gt;")) === undefined) return undefined;
 			}
 		}
@@ -381,8 +376,8 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		// rejected by real plist parsers, so fail closed. <string> and <key> carry no constraint.
 		if (name === "integer") {
 			// Validated on the raw text: &#49; decodes to 1 but Apple's integer parser rejects the '&'. Apple skips
-			// whitespace before the digits and rejects it after, so only the start is trimmed.
-			if (rawCdata || raw.includes("&") || !isPlistInteger(xmlTrimStart(raw))) return undefined;
+			// whitespace (Apple's isWhitespace set) before the digits and rejects it after.
+			if (rawCdata || raw.includes("&") || !isPlistInteger(raw)) return undefined;
 		} else {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			// A date is matched on its raw text, untrimmed, and a real with only leading whitespace skipped: Apple's
@@ -503,11 +498,11 @@ const readRegularFile = (target: string): Buffer => {
  * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
  * content when one existed, otherwise removed, so a reported failure leaves nothing for launchd to start at login.
  */
-export async function installService(target: string, plist: string, run: Launchctl, uid: number): Promise<number> {
+export async function installService(target: string, plist: string, run: Launchctl, uid: number, inspect: typeof lstatSync = lstatSync): Promise<number> {
 	mkdirSync(dirname(target), { recursive: true });
 	let stat: ReturnType<typeof lstatSync> | undefined;
 	try {
-		stat = lstatSync(target);
+		stat = inspect(target);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; // only confirmed absence counts as absent
 		stat = undefined;
