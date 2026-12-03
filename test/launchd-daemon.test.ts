@@ -12,7 +12,9 @@ const plistFor = (l: string, extra = "") => `<?xml version="1.0"?><plist version
 test("the plist runs `daemon run` for the given database and restarts it", () => {
 	const plist = renderPlist(options);
 	expect(plist).toContain("<string>com.gjc.fleet.daemon</string>");
-	for (const arg of ["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "daemon", "run"]) expect(plist).toContain(`<string>${arg}</string>`);
+	// The exact ordered argument vector, taken from the ProgramArguments array itself.
+	const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)![1]!;
+	expect([...args.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual(["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "daemon", "run"]);
 	expect(plist).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);
 	expect(plist).toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/); // restart after a crash, not a clean stop (docs/daemon.md)
 	expect(plist).toMatch(/<key>ExitTimeOut<\/key>\s*<integer>90<\/integer>/); // above the daemon's default 60 s drain (docs/daemon.md)
@@ -974,5 +976,26 @@ test("a control character in a comment, a '..' database path, and paired empty b
 		writeFileSync(target, plistFor("x", "\t<key>R</key><true></true><key>S</key><false></false>\n"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall refuse a declaration naming an encoding other than UTF-8", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-enc-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const body = plistFor("x").replace(`<?xml version="1.0"?>`, "");
+		const broken = `<?xml version="1.0" encoding="X-FLEET-TEST"?>` + body;
+		writeFileSync(target, broken);
+		let calls = 0;
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(broken);
+		for (const ok of [`<?xml version="1.0" encoding="UTF-8"?>`, `<?xml version="1.0" encoding='utf-8'?>`]) {
+			writeFileSync(target, ok + body);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		}
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

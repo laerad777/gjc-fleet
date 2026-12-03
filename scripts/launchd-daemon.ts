@@ -205,8 +205,9 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (target.toLowerCase() === "xml" && (lt !== 0 || target !== "xml")) return undefined;
 			const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined;
 			// The declaration must follow the XML grammar: mandatory version, then optional encoding
-			// and standalone in that order. <?xml?> and other shapes are malformed.
-			if (target === "xml" && !/^<\?xml\s+version\s*=\s*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:\s+encoding\s*=\s*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/.test(text.slice(lt, e + 2))) return undefined;
+			// and standalone in that order. <?xml?> and other shapes are malformed. The bytes were decoded
+			// as UTF-8, so any other declared encoding is one this scanner cannot honor: fail closed.
+			if (target === "xml" && !/^<\?xml\s+version\s*=\s*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:\s+encoding\s*=\s*(?:"[Uu][Tt][Ff]-8"|'[Uu][Tt][Ff]-8'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/.test(text.slice(lt, e + 2))) return undefined;
 			i = e + 2; continue;
 		}
 		if (text.startsWith("<!", lt)) {
