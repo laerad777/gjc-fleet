@@ -193,6 +193,37 @@ test.skipIf(process.platform === "win32")("uninstall leaves the service untouche
 		expect(existsSync(target)).toBe(true); // file kept
 	} finally { chmodSync(target, 0o600); rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a Label hidden inside a processing instruction or DOCTYPE", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-pi-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const plistFor = (l: string) => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n</dict></plist>\n`;
+		// Valid XML: the PI body and the DOCTYPE internal subset are not markup, so their tags never
+		// enter the token stream. The real top-level Label is y; the smuggled one says x.
+		const spoofs = [
+			`<?x <dict><key>Label</key><string>x</string></dict>?>\n` + plistFor("y"),
+			`<!DOCTYPE plist [ <!ENTITY spoof "<dict><key>Label</key><string>x</string></dict>"> ]>\n` + plistFor("y"),
+			`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\t<key>Label</key>\n\t<string>y</string>\n</dict></plist>\n`,
+		];
+		for (const spoofed of spoofs) {
+			writeFileSync(target, spoofed);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+		}
+		// A genuinely top-level Label under the same PI/DOCTYPE envelope still parses as that Label.
+		writeFileSync(target, `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
 // File mode bits are not enforced on Windows; the repo gates permission tests the same way.
 test.skipIf(process.platform === "win32")("install fails instead of replacing when the existing plist cannot be inspected", async () => {
 	const dir = mkdtempSync(tmpdir() + "/launchd-lstat-");

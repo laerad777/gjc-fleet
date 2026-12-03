@@ -82,22 +82,86 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
 
 /**
  * The file name is a convention; the top-level Label says which service a plist belongs to. This is a
- * structural read, not a regex over the whole file: only a Label key that is a direct child of the root
- * <dict> counts, so a nested Label (e.g. inside EnvironmentVariables) or one hidden in a comment or CDATA
- * section cannot pass for it. Label characters need no XML unescaping.
+ * structural read over the full XML surface, not a regex over the whole file: comments, CDATA sections,
+ * processing instructions and DOCTYPE/entity declarations are skipped whole (quotes and internal subsets
+ * included), and tags are parsed with their attribute and whitespace variants, so no construct can smuggle
+ * a fake Label past the depth tracking. Only a Label key that is a direct child of the root <dict> counts.
+ * Anything malformed reads as "no Label", which fails closed: install and uninstall refuse the file.
+ * Label characters need no XML unescaping, so entity references are compared literally (fail-safe).
  */
 const topLevelLabel = (plist: string | Buffer): string | undefined => {
-	const text = plist.toString().replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
-	// XML allows whitespace (and, for invalid-but-well-formed-XML input, attributes) inside a tag:
-	// <dict>, <dict >, <dict\t>, </dict > all parse as the same tag, and the tokenizer must agree.
-	const tokens = text.match(/<\/?dict(?:\s[^>]*)?\/?>|<key(?:\s[^>]*)?>[^<]*<\/key\s*>|<string(?:\s[^>]*)?>[^<]*<\/string\s*>/g) ?? [];
+	const text = plist.toString();
+	type Tok = { kind: "open" } | { kind: "close" } | { kind: "elem"; name: string; text: string };
+	const tokens: Tok[] = [];
+	const skipQuoted = (j: number): number => {
+		const q = text[j]!;
+		j++;
+		while (j < text.length && text[j] !== q) j++;
+		return j + 1;
+	};
+	let i = 0;
+	while (i < text.length) {
+		const lt = text.indexOf("<", i);
+		if (lt < 0) break;
+		if (text.startsWith("<!--", lt)) { const e = text.indexOf("-->", lt + 4); if (e < 0) return undefined; i = e + 3; continue; }
+		if (text.startsWith("<![CDATA[", lt)) { const e = text.indexOf("]]>", lt + 9); if (e < 0) return undefined; i = e + 3; continue; }
+		if (text.startsWith("<?", lt)) { const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined; i = e + 2; continue; }
+		if (text.startsWith("<!", lt)) {
+			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero, honoring quotes.
+			let j = lt + 2, brackets = 0;
+			while (j < text.length) {
+				const c = text[j]!;
+				if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
+				if (c === "[") brackets++;
+				else if (c === "]") brackets--;
+				else if (c === ">" && brackets === 0) break;
+				j++;
+			}
+			if (j >= text.length) return undefined;
+			i = j + 1;
+			continue;
+		}
+		const close = text.startsWith("</", lt);
+		let j = lt + (close ? 2 : 1);
+		const nameMatch = /^[A-Za-z_][\w.-]*/.exec(text.slice(j, j + 64));
+		if (!nameMatch) return undefined; // a bare '<' is not XML text: malformed input, fail closed
+		const name = nameMatch[0];
+		j += name.length;
+		let selfClose = false, gt = -1;
+		while (j < text.length) {
+			const c = text[j]!;
+			if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
+			if (c === ">") { gt = j; break; }
+			if (c === "/" && text[j + 1] === ">") { selfClose = true; gt = j + 1; break; }
+			if (c === "<") return undefined; // a tag inside a tag: malformed, fail closed
+			j++;
+		}
+		if (gt < 0) return undefined;
+		if (close) { if (name === "dict") tokens.push({ kind: "close" }); i = gt + 1; continue; }
+		if (selfClose) { i = gt + 1; continue; } // <dict/> and empty scalars hold nothing
+		if (name === "dict") tokens.push({ kind: "open" });
+		else if (name === "key" || name === "string") {
+			const end = text.indexOf(`</${name}`, gt + 1);
+			if (end < 0) return undefined;
+			const inner = text.slice(gt + 1, end);
+			if (inner.includes("<")) return undefined; // nested markup in a scalar: not a plist scalar, fail closed
+			tokens.push({ kind: "elem", name, text: inner });
+			const closeGt = text.indexOf(">", end);
+			if (closeGt < 0) return undefined;
+			i = closeGt + 1;
+			continue;
+		}
+		i = gt + 1;
+	}
 	let depth = 0;
-	for (let i = 0; i < tokens.length; i++) {
-		const t = tokens[i]!;
-		if (/^<dict(?:\s[^>]*)?>$/.test(t) && !/\/>$/.test(t)) depth++; // self-closing <dict/> holds no keys
-		else if (/^<\/dict\s*>$/.test(t)) depth--;
-		else if (depth === 1 && /^<key(?:\s[^>]*)?>\s*Label\s*<\/key\s*>$/.test(t))
-			return tokens[i + 1]?.match(/^<string(?:\s[^>]*)?>([^<]*)<\/string\s*>$/)?.[1];
+	for (let k = 0; k < tokens.length; k++) {
+		const t = tokens[k]!;
+		if (t.kind === "open") depth++;
+		else if (t.kind === "close") depth--;
+		else if (depth === 1 && t.name === "key" && t.text.trim() === "Label") {
+			const v = tokens[k + 1];
+			return v?.kind === "elem" && v.name === "string" ? v.text : undefined;
+		}
 	}
 	return undefined;
 };
