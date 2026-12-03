@@ -207,3 +207,36 @@ test("install refuses to replace a plist whose embedded Label belongs to another
 		expect(await installService(target, plistFor("y"), async () => 0, 501)).toBe(0); // same job: replace allowed
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a plist whose only matching Label is nested in a sub-dictionary", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-nested-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// The spoof: a nested Label=x inside EnvironmentVariables comes first; the real top-level Label is y.
+		const spoofed = `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>Label</key>
+		<string>x</string>
+	</dict>
+	<key>Label</key>
+	<string>y</string>
+</dict></plist>
+`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+		// A nested foreign Label does not block a matching top-level Label.
+		const own = spoofed.replace("<string>y</string>", "<string>x</string>");
+		writeFileSync(target, own);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

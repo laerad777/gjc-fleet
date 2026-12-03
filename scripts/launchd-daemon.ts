@@ -81,12 +81,23 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
 }
 
 /**
- * The file name is a convention; the embedded Label says which service a plist belongs to. Comments and
- * CDATA sections are stripped first so a spoofed Label inside them cannot pass for the real one.
+ * The file name is a convention; the top-level Label says which service a plist belongs to. This is a
+ * structural read, not a regex over the whole file: only a Label key that is a direct child of the root
+ * <dict> counts, so a nested Label (e.g. inside EnvironmentVariables) or one hidden in a comment or CDATA
+ * section cannot pass for it. Label characters need no XML unescaping.
  */
-const embeddedLabel = (plist: string | Buffer) => {
+const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	const text = plist.toString().replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
-	return text.match(/<key>Label<\/key>\s*<string>([^<]*)<\/string>/)?.[1];
+	const tokens = text.match(/<\/?dict>|<key>[^<]*<\/key>|<string>[^<]*<\/string>/g) ?? [];
+	let depth = 0;
+	for (let i = 0; i < tokens.length; i++) {
+		const t = tokens[i]!;
+		if (t === "<dict>") depth++;
+		else if (t === "</dict>") depth--;
+		else if (depth === 1 && /^<key>\s*Label\s*<\/key>$/.test(t))
+			return tokens[i + 1]?.match(/^<string>([^<]*)<\/string>$/)?.[1];
+	}
+	return undefined;
 };
 
 /**
@@ -105,7 +116,7 @@ export async function installService(target: string, plist: string, run: Launchc
 	if (stat?.isSymbolicLink()) throw new Error("target_is_symlink");
 	if (stat && !stat.isFile()) throw new Error("target_not_regular_file");
 	const previous = stat ? readFileSync(target) : undefined;
-	if (previous !== undefined && embeddedLabel(previous) !== embeddedLabel(plist)) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
+	if (previous !== undefined && topLevelLabel(previous) !== topLevelLabel(plist)) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
 	const mode = stat ? stat.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
 	writeFileAtomic(target, plist, mode);
 	const restore = () => {
@@ -137,7 +148,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
 	const target = plistPath(label, home);
 	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML unescaping).
-	if (existsSync(target) && embeddedLabel(readFileSync(target, "utf8")) !== label) return 1; // missing or mismatched Label: keep the plist, report the refusal
+	if (existsSync(target) && topLevelLabel(readFileSync(target, "utf8")) !== label) return 1; // missing or mismatched Label: keep the plist, report the refusal
 	const domain = `gui/${uid}/${label}`;
 	const printed = await run("print", domain);
 	if (printed === 0) {
