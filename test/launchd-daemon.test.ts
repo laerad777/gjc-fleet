@@ -1381,7 +1381,28 @@ test("a finite real may start with Apple whitespace, but nan keeps no leading wh
 		const ideographic = String.fromCharCode(0x3000);
 		writeFileSync(target, plistFor("x", `\t<key>R</key><real>${ideographic}2.5</real>\n`));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		writeFileSync(target, plistFor("x", `\t<key>R</key><real>${String.fromCharCode(0xa0)}2.5</real>\n`)); // the real reader also skips U+00A0
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		writeFileSync(target, plistFor("x", `\t<key>I</key><integer>${String.fromCharCode(0xa0)}2</integer>\n`)); // the integer reader does not
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
 		writeFileSync(target, plistFor("x", `\t<key>R</key><real>${ideographic}nan</real>\n`));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall reports why it refused", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-why-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		writeFileSync(target, plistFor("y"));
+		const reasons: string[] = [];
+		const calls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { calls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r))).toBe(1);
+		expect(reasons).toHaveLength(1);
+		expect(reasons[0]).toContain("Label x");
+		expect(calls).toEqual([]); // no launchctl call on this path
+		expect(readFileSync(target, "utf8")).toBe(plistFor("y"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

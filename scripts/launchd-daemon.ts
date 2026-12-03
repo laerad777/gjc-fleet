@@ -28,7 +28,7 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 	return o;
 }
 
-/** Keeps the daemon alive and starts it at login/boot. A second daemon is refused by the daemon's own owner lease. */
+/** Keeps the daemon alive and starts it at login (a user LaunchAgent is not loaded before a GUI login). A second daemon is refused by the daemon's own owner lease. */
 export function renderPlist(input: LaunchdOptions): string {
 	const o = validateLaunchdOptions(input);
 	// Suffixes are appended textually, not with join(): normalizing ".." here would make the argv and log
@@ -163,7 +163,9 @@ const validInternalSubset = (sub: string): boolean => {
 	}
 	return true;
 };
-const REAL_FINITE = new RegExp(`^${APPLE_WS}*[+-]?(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?$`);
+// The real reader scans decoded characters (CFString), whose whitespace also covers U+00A0; reported by review, not in the published source.
+const REAL_WS = "[\\x00-\\x20\\x7F\\u00A0\\u2000-\\u200B\\u202F\\u205F\\u3000]";
+const REAL_FINITE = new RegExp(`^${REAL_WS}*[+-]?(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?$`);
 /** Apple compares the untouched text with nan/inf spellings; only the numeric fallback skips leading whitespace. */
 const realOk = (v: string): boolean => /^(nan|[+-]?inf(inity)?)$/i.test(v) || REAL_FINITE.test(v);
 const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
@@ -561,7 +563,7 @@ export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
  * or confirmed absent: a failed `bootout` keeps it, and a `print` failure that is not confirmed absence keeps
  * it too and returns the failure code, so an unclear state is never reported as removed.
  */
-export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir()): Promise<number> {
+export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir(), refused: (reason: string) => void = () => {}): Promise<number> {
 	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
 	const target = plistPath(label, home);
 	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML
@@ -574,13 +576,13 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		checked = readRegularFileWithMode(target);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") checked = undefined;
-		else return 1; // plist present but unreadable (or not a regular file): keep the service and the file, report the refusal
+		else { refused("the plist is unreadable or not a regular file"); return 1; } // keep the service and the file, report the refusal
 	}
-	if (checked !== undefined && topLevelLabel(checked.bytes) !== label) return 1; // mismatched Label: keep the plist, report the refusal
+	if (checked !== undefined && topLevelLabel(checked.bytes) !== label) { refused(`the plist does not carry the Label ${label} as a well-formed top-level key`); return 1; } // mismatched Label: keep the plist, report the refusal
 	// Removal needs write and search access to the parent directory. Check that before stopping the service,
 	// so a plist we cannot remove never leaves a stopped service that reloads at the next login.
 	if (checked !== undefined) {
-		try { accessSync(dirname(target), constants.W_OK | constants.X_OK); } catch { return 1; }
+		try { accessSync(dirname(target), constants.W_OK | constants.X_OK); } catch { refused("the LaunchAgents directory is not writable, so the plist could not be removed"); return 1; }
 	}
 	const domain = `gui/${uid}/${label}`;
 	const printed = await run("print", domain);
@@ -595,17 +597,17 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		now = readRegularFileWithMode(target);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") now = undefined;
-		else return 1; // cannot confirm what the path holds now: leave it alone
+		else { refused("the plist could not be re-checked after the service was stopped"); return 1; } // leave it alone
 	}
 	if (checked === undefined) {
 		// Absent at both checks: there is nothing to remove, and a plist published after the last check was
 		// never verified, so it is never deleted here.
-		return now !== undefined ? 1 : 0; // a plist that appeared while the service was queried is left alone
+		if (now !== undefined) { refused("a plist appeared while the service was queried and was never checked"); return 1; }
+		return 0; // a plist that appeared while the service was queried is left alone
 	}
 	if (now === undefined) return 0; // already gone: nothing left to remove
 	// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
-	if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size) return 1;
-	if (!now.bytes.equals(checked.bytes)) return 1; // replaced while the service was queried: leave its replacement
+	if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size || !now.bytes.equals(checked.bytes)) { refused("the plist was replaced while the service was queried; the replacement was left in place"); return 1; } // leave its replacement
 	remove(target);
 	return 0;
 }
@@ -663,7 +665,7 @@ export async function main(argv: string[]) {
 		console.log(`${apply ? "uninstall" : "dry run"}: launchctl bootout gui/$UID/${label}, remove ${target}`);
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
-		return uninstallService(label, process.getuid!(), launchctl, (path) => rmSync(path, { force: true }));
+		return uninstallService(label, process.getuid!(), launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`));
 	}
 	throw new Error("usage: launchd-daemon.ts render|install|uninstall ...");
 }
