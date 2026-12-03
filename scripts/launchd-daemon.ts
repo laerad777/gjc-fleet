@@ -24,7 +24,9 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 /** Keeps the daemon alive and starts it at login/boot. A second daemon is refused by the daemon's own owner lease. */
 export function renderPlist(input: LaunchdOptions): string {
 	const o = validateLaunchdOptions(input);
-	const args = [o.bun, join(o.repo, "src/cli.ts"), "--db", o.db, "daemon", "run"];
+	// Suffixes are appended textually, not with join(): normalizing ".." here would make the argv and log
+	// paths diverge from the WorkingDirectory and log directory launchd resolves through symlinks.
+	const args = [o.bun, `${o.repo}/src/cli.ts`, "--db", o.db, "daemon", "run"];
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -49,9 +51,9 @@ ${args.map((a) => `		<string>${xml(a)}</string>`).join("\n")}
 	<key>ExitTimeOut</key>
 	<integer>90</integer>
 	<key>StandardOutPath</key>
-	<string>${xml(join(o.logDir, "daemon.out.log"))}</string>
+	<string>${xml(`${o.logDir}/daemon.out.log`)}</string>
 	<key>StandardErrorPath</key>
-	<string>${xml(join(o.logDir, "daemon.err.log"))}</string>
+	<string>${xml(`${o.logDir}/daemon.err.log`)}</string>
 </dict>
 </plist>
 `;
@@ -99,6 +101,14 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  * undefined for anything else (unknown entities, malformed references, out-of-range code points): a
  * parser's reading of those is not knowable here, so the safe reading is no reading at all.
  */
+/** Value grammar for typed plist scalars (string and key are unconstrained); surrounding whitespace is ignored. */
+const SCALAR_FORMATS: Record<string, RegExp> = {
+	integer: /^[+-]?\d+$/,
+	real: /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/,
+	date: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
+	data: /^[A-Za-z0-9+/=\s]*$/,
+};
+
 /** XML 1.0 Char: #x9 | #xA | #xD | #x20-#xD7FF | #xE000-#xFFFD | #x10000-#x10FFFF. */
 const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
 
@@ -178,6 +188,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (!nameMatch) return undefined; // a bare '<' is not XML text: malformed input, fail closed
 		const name = nameMatch[0];
 		j += name.length;
+		const nameEnd = j;
 		let selfClose = false, gt = -1;
 		while (j < text.length) {
 			const c = text[j]!;
@@ -188,6 +199,13 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			j++;
 		}
 		if (gt < 0) return undefined;
+		// The rest of the tag must be well-formed XML: only whitespace in an end tag, and only
+		// name="value" or name='value' attributes (whitespace variants allowed, no '<' in values)
+		// in an opening tag. A bare word like <dict invalid> is malformed, so fail closed.
+		const attrText = text.slice(nameEnd, selfClose ? gt - 1 : gt);
+		if (close) {
+			if (!/^\s*$/.test(attrText)) return undefined;
+		} else if (!/^(\s+[A-Za-z_][\w.:-]*\s*=\s*("[^"<]*"|'[^'<]*'))*\s*$/.test(attrText)) return undefined;
 		if (firstTag) {
 			firstTag = false;
 			if (close || selfClose || name !== "plist") return undefined; // not a plist document: fail closed
@@ -214,6 +232,10 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		// anywhere in the document makes its structure unknowable to a real parser, so fail closed.
 		const decoded = decodeEntities(inner);
 		if (decoded === undefined) return undefined;
+		// Typed scalars must hold their type's value: an empty <integer> or a non-date <date> is
+		// rejected by real plist parsers, so fail closed. <string> and <key> carry no constraint.
+		const format = SCALAR_FORMATS[name];
+		if (format && !format.test(decoded.trim())) return undefined;
 		tokens.push({ kind: "elem", name, text: decoded });
 		i = closeGt + 1;
 	}
@@ -382,7 +404,7 @@ export async function main(argv: string[]) {
 		console.log(`${apply ? "install" : "dry run"}: write ${target}, then launchctl bootstrap gui/$UID`);
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
-		if (!existsSync(o.bun) || !existsSync(join(o.repo, "src/cli.ts"))) throw new Error("bun_or_repo_not_found");
+		if (!existsSync(o.bun) || !existsSync(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
 		mkdirSync(o.logDir, { recursive: true });
 		return installService(target, plist, launchctl, process.getuid!());
 	}

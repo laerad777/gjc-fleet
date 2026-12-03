@@ -595,6 +595,75 @@ test("install and uninstall reject a plist with stray character data outside its
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("the rendered plist preserves a repo or log path containing '..'", () => {
+	// join() would collapse ".." and make argv/log paths diverge from the directories launchd resolves.
+	const plist = renderPlist({ ...options, repo: "/srv/alias/..", logDir: "/srv/logs/alias/.." });
+	expect(plist).toContain("<string>/srv/alias/../src/cli.ts</string>");
+	expect(plist).toContain("<string>/srv/alias/..</string>"); // WorkingDirectory: same path the operator gave
+	expect(plist).toContain("<string>/srv/logs/alias/../daemon.out.log</string>");
+	expect(plist).toContain("<string>/srv/logs/alias/../daemon.err.log</string>");
+});
+
+test("install and uninstall reject a tag with malformed attributes", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-badattr-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// A bare word in a tag is not an attribute assignment: malformed XML, so no Label can be trusted.
+		const malformed = [
+			`<plist><dict invalid><key>Label</key><string>x</string></dict></plist>\n`,
+			`<plist version=1.0><dict><key>Label</key><string>x</string></dict></plist>\n`, // unquoted value
+			`<plist><dict><key>Label</key><string>x</string></dict></plist bad>\n`, // attribute on an end tag
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// Valid attribute forms still parse.
+		writeFileSync(target, `<?xml version="1.0" encoding="UTF-8"?>\n<plist  version = "1.0" ><dict><key>Label</key><string>x</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a typed scalar with invalid contents", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-badscalar-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// Real plist parsers reject these typed values, so the documents cannot confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer></integer></dict></plist>\n`, // empty integer
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>1.5</integer></dict></plist>\n`, // non-integer
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><date>yesterday</date></dict></plist>\n`, // non-date
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// Valid typed values still parse, <integer>0</integer> included.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0</integer><key>B</key><real>-1.5e3</real><key>C</key><date>2026-01-01T00:00:00Z</date></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("install and uninstall reject a plist with XML-forbidden characters", async () => {
 	const home = mkdtempSync(tmpdir() + "/launchd-badchar-");
 	try {
