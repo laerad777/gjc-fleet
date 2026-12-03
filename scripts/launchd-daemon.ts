@@ -214,6 +214,11 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	// alternation - a <key> where a value belongs (or a missing value before </dict>) is malformed, and
 	// anything malformed reads as no Label so both commands refuse the file.
 	if (plistOpens !== 1) return undefined;
+	// Only the plist vocabulary can hold a value: string, data, date, integer and real scalars, the
+	// self-closing true/false, and dict/array containers. Any other element is not a plist value,
+	// so the document is malformed and reads as no Label.
+	const SCALARS = new Set(["string", "data", "date", "integer", "real"]);
+	const EMPTY_VALUES = new Set(["true", "false", "dict", "array"]);
 	const stack: { name: string; expecting: "key" | "value" | null; children: number }[] = [];
 	let rootSeen = false;
 	const useValue = (): boolean => {
@@ -237,12 +242,12 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (!top || top.name !== t.name) return undefined;
 			if (top.expecting === "value") return undefined; // a key with no value
 		} else if (t.kind === "selfclose") {
-			if (t.name === "key" || !useValue()) return undefined;
+			if (!EMPTY_VALUES.has(t.name) || !useValue()) return undefined;
 		} else if (t.name === "key") {
 			const top = stack[stack.length - 1];
 			if (!top || top.name !== "dict" || top.expecting !== "key") return undefined;
 			top.expecting = "value";
-		} else if (!useValue()) return undefined;
+		} else if (!SCALARS.has(t.name) || !useValue()) return undefined;
 	}
 	if (stack.length !== 0) return undefined;
 	// The Label must be a direct child of the root <dict> with a direct <string> value: the token right
