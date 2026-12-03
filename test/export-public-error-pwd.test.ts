@@ -118,6 +118,15 @@ test("publicExportFailure masks quote-wrapped pwd assignments, standalone and af
 	expect(longerIdentifier).toContain("kept-text");
 });
 
+test("publicExportFailure aliases pwd across newline and carriage return before = (review finding)", () => {
+	const newline = failure("cfg pwd\n= hunter2-leak end");
+	expect(newline).not.toContain("hunter2");
+	const carriageReturn = failure("cfg pwd\r\n= hunter2-leak end");
+	expect(carriageReturn).not.toContain("hunter2");
+	const quotedNewline = failure('cfg "pwd"\n= hunter2-leak end');
+	expect(quotedNewline).not.toContain("hunter2");
+});
+
 test("publicExportFailure masks a quote-wrapped key assignment after a comma (review finding)", () => {
 	const text = failure('cfg password=a,"token" = hunter2-leak end');
 	expect(text).not.toContain("hunter2");
