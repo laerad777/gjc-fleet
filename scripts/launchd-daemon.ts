@@ -186,7 +186,11 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			const target = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(lt, lt + 72))?.[1];
 			if (target === undefined) return undefined; // a PI without a target name is not XML
 			if (target.toLowerCase() === "xml" && (lt !== 0 || target !== "xml")) return undefined;
-			const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined; i = e + 2; continue;
+			const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined;
+			// The declaration must follow the XML grammar: mandatory version, then optional encoding
+			// and standalone in that order. <?xml?> and other shapes are malformed.
+			if (target === "xml" && !/^<\?xml\s+version\s*=\s*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:\s+encoding\s*=\s*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/.test(text.slice(lt, e + 2))) return undefined;
+			i = e + 2; continue;
 		}
 		if (text.startsWith("<!", lt)) {
 			// A DOCTYPE is legal only in the prolog, before the root element, at most once; anywhere
@@ -266,6 +270,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		// tag must be exactly this name (XML allows only whitespace before '>'): a prefix match like
 		// </keyBad> is a different tag and leaves the element unclosed, so fail closed.
 		let decoded = "";
+		let raw = "", rawCdata = false; // the undecoded text: Apple reads integer digits directly
 		let p = gt + 1, closeGt = -1;
 		for (;;) {
 			const lt2 = text.indexOf("<", p);
@@ -278,6 +283,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 				const literal = text.slice(lt2 + 9, e);
 				if (!XML_CHAR.test(literal)) return undefined; // CDATA holds literal text, but still XML 1.0 Chars
 				decoded += chunk + literal;
+				raw += text.slice(p, lt2); rawCdata = true;
 				p = e + 3;
 				continue;
 			}
@@ -288,13 +294,15 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			const chunk = decodeEntities(text.slice(p, lt2));
 			if (chunk === undefined) return undefined; // unknown entity or malformed reference: fail closed
 			decoded += chunk;
+			raw += text.slice(p, lt2);
 			closeGt = g;
 			break;
 		}
 		// Typed scalars must hold their type's value: an empty <integer> or a non-date <date> is
 		// rejected by real plist parsers, so fail closed. <string> and <key> carry no constraint.
 		if (name === "integer") {
-			if (!isPlistInteger(decoded.trim())) return undefined;
+			// Validated on the raw text: &#49; decodes to 1 but Apple's integer parser rejects the '&'.
+			if (rawCdata || raw.includes("&") || !isPlistInteger(raw.trim())) return undefined;
 		} else {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			if (format && !format.test(decoded.trim())) return undefined;

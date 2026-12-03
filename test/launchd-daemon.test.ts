@@ -56,16 +56,17 @@ test("a label that would leave LaunchAgents is refused before any path is built"
 test("uninstall keeps the plist when a loaded service cannot be stopped, and removes it otherwise", async () => {
 	const home = mkdtempSync(tmpdir() + "/launchd-status-");
 	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
 		const run = (loaded: number, bootout: number) => { const calls: string[] = []; return { calls, fn: async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? loaded : bootout; } }; };
-		const removed: string[] = [];
-		const remove = (p: string) => { removed.push(p); };
-		const stuck = run(0, 5);
-		expect(await uninstallService("x", 501, stuck.fn, remove, home)).toBe(5);
-		expect(removed).toEqual([]);
-		const stopped = run(0, 0);
-		expect(await uninstallService("x", 501, stopped.fn, remove, home)).toBe(0);
-		expect(removed).toEqual([join(home, "Library/LaunchAgents/x.plist")]);
-		const absent = run(113, 5);
+		const remove = (p: string) => rmSync(p, { force: true });
+		writeFileSync(target, plistFor("x"));
+		expect(await uninstallService("x", 501, run(0, 5).fn, remove, home)).toBe(5);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // failed bootout: plist intact
+		expect(await uninstallService("x", 501, run(0, 0).fn, remove, home)).toBe(0);
+		expect(existsSync(target)).toBe(false); // successful bootout: plist removed
+		const absent = run(113, 5); // no plist, no job: no bootout, success
 		expect(await uninstallService("x", 501, absent.fn, remove, home)).toBe(0);
 		expect(absent.calls).toEqual(["print"]);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -440,7 +441,7 @@ test("install and uninstall reject an array-valued Label and an unclosed array",
 		// wrong tag makes the whole document invalid: neither can confirm ownership.
 		const malformed = [
 			`<plist><dict><key>Label</key><array><string>x</string></array></dict></plist>\n`, // array-valued Label
-			`<plist><dict><key>Label</key><string>x</string><array></dict></plist>\n`, // unclosed array
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><array></dict></plist>\n`, // unclosed array in a value position
 		];
 		for (const broken of malformed) {
 			writeFileSync(target, broken);
@@ -695,6 +696,7 @@ test("install and uninstall reject a typed scalar with invalid contents", async 
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer></integer></dict></plist>\n`, // empty integer
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>1.5</integer></dict></plist>\n`, // non-integer
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><date>yesterday</date></dict></plist>\n`, // non-date
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>&#49;</integer></dict></plist>\n`, // integer digits are read raw, a reference is not a digit
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><real>+nan</real></dict></plist>\n`, // Apple takes nan only unsigned
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><real>infinityy</real></dict></plist>\n`, // not an Apple infinity spelling
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>${decOverflow}</integer></dict></plist>\n`, // decimal overflow
@@ -888,6 +890,8 @@ test("install and uninstall reject a bogus prolog declaration, a self-closed end
 		const body = plistFor("x").replace(`<?xml version="1.0"?>`, "");
 		const malformed = [
 			`<!bogus>\n` + body, // not a DOCTYPE
+			`<?xml?>\n` + body, // declaration without version
+			`<?xml encoding="UTF-8"?>\n` + body, // version is mandatory
 			`<plist><dict><key>Label</key><string>x</string></dict/></plist>\n`, // </dict/>
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><constructor>v</constructor></dict></plist>\n`, // inherited property name
 		];
