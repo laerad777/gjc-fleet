@@ -240,3 +240,38 @@ test("install and uninstall reject a plist whose only matching Label is nested i
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a nested-Label spoof hidden by valid-XML tag whitespace", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-tagws-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Valid XML: <dict > and <dict\t> are the same tag as <dict>. A parser that only recognizes
+		// the bare form loses the nested dict's depth and reads its Label=x as the top-level one.
+		for (const open of ["<dict >", "<dict\t>"]) {
+			const spoofed = `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>EnvironmentVariables</key>
+	${open}
+		<key>Label</key>
+		<string>x</string>
+	</dict>
+	<key>Label</key>
+	<string>y</string>
+</dict></plist>
+`;
+			writeFileSync(target, spoofed);
+			let calls = 0;
+			await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+		}
+		// The same whitespace variants on a genuinely top-level Label still parse as that Label.
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict >\n\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

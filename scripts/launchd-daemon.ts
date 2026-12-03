@@ -88,14 +88,16 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  */
 const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	const text = plist.toString().replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
-	const tokens = text.match(/<\/?dict>|<key>[^<]*<\/key>|<string>[^<]*<\/string>/g) ?? [];
+	// XML allows whitespace (and, for invalid-but-well-formed-XML input, attributes) inside a tag:
+	// <dict>, <dict >, <dict\t>, </dict > all parse as the same tag, and the tokenizer must agree.
+	const tokens = text.match(/<\/?dict(?:\s[^>]*)?\/?>|<key(?:\s[^>]*)?>[^<]*<\/key\s*>|<string(?:\s[^>]*)?>[^<]*<\/string\s*>/g) ?? [];
 	let depth = 0;
 	for (let i = 0; i < tokens.length; i++) {
 		const t = tokens[i]!;
-		if (t === "<dict>") depth++;
-		else if (t === "</dict>") depth--;
-		else if (depth === 1 && /^<key>\s*Label\s*<\/key>$/.test(t))
-			return tokens[i + 1]?.match(/^<string>([^<]*)<\/string>$/)?.[1];
+		if (/^<dict(?:\s[^>]*)?>$/.test(t) && !/\/>$/.test(t)) depth++; // self-closing <dict/> holds no keys
+		else if (/^<\/dict\s*>$/.test(t)) depth--;
+		else if (depth === 1 && /^<key(?:\s[^>]*)?>\s*Label\s*<\/key\s*>$/.test(t))
+			return tokens[i + 1]?.match(/^<string(?:\s[^>]*)?>([^<]*)<\/string\s*>$/)?.[1];
 	}
 	return undefined;
 };
