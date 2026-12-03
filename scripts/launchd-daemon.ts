@@ -87,8 +87,8 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  * included), and tags are parsed with their attribute and whitespace variants, so no construct can smuggle
  * a fake Label past the structure tracking. Only a Label key that is a direct child of the root <dict>
  * counts, and only with a direct <string> value: a string nested in an <array> or sub-<dict> value is not
- * a Label. The document must also be complete: one <plist> root with every container closed by its own
- * matching tag.
+ * a Label, and a second top-level Label makes ownership ambiguous. The document must also be complete:
+ * one <plist> root with every container closed by its own matching tag.
  * Anything malformed reads as "no Label", which fails closed: install and uninstall refuse the file.
  * Label characters need no XML unescaping, so entity references are compared literally (fail-safe).
  */
@@ -188,16 +188,19 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	// after the key has to be that string, so a nested string inside an <array> or <dict> value, a
 	// self-closed or non-string value, all read as no Label.
 	const level: string[] = [];
+	let label: string | undefined;
 	for (let k = 0; k < tokens.length; k++) {
 		const t = tokens[k]!;
 		if (t.kind === "open") level.push(t.name);
 		else if (t.kind === "close") level.pop();
 		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key" && t.text === "Label") {
+			if (label !== undefined) return undefined; // duplicate top-level Label: ownership is ambiguous, fail closed
 			const v = tokens[k + 1];
-			return v?.kind === "elem" && v.name === "string" ? v.text : undefined;
+			if (v?.kind !== "elem" || v.name !== "string") return undefined;
+			label = v.text;
 		}
 	}
-	return undefined;
+	return label;
 };
 
 /**
