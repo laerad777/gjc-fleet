@@ -41,6 +41,8 @@ const SHAPES = [
 	'cfg password="alpha-leak pwd=" after-text end',
 	'cfg pwd="first"pwd="second-leak" end',
 	'a pwd=password="first hunter2-leak" b',
+	'a pwd=foo="bar"baz-leak b',
+	"a pwd=hunter2-leak,extra-leak b",
 	"a pwd=foo='bar baz-leak' b",
 	'cfg --password "one-leak two-leak pwd=three-leak" end',
 	"cfg https://alice:alpha9-leak@db.example.invalid/path pwd=z-leak end",
@@ -51,6 +53,27 @@ for (const shape of SHAPES) {
 		expect(failure(shape)).toBe(failure(shape.replace(/\bpwd\b/g, "password")));
 	});
 }
+
+test("publicExportFailure keeps fragments after a nested close quote inside the value (review finding)", () => {
+	const text = failure('cfg password=foo="bar"baz-leak end');
+	expect(text).not.toContain("baz-leak");
+	expect(text).toContain("password=[redacted] end");
+	const multi = failure('cfg password=foo="b c"tail1-leak="d e"tail2-leak end');
+	expect(multi).not.toContain("tail1-leak");
+	expect(multi).not.toContain("tail2-leak");
+	expect(multi).not.toContain("d e");
+	expect(multi).toContain("password=[redacted] end");
+});
+
+test("publicExportFailure keeps commas inside an unquoted secret value (review finding)", () => {
+	const text = failure("cfg password=hunter2-leak,extra-leak end");
+	expect(text).not.toContain("hunter2");
+	expect(text).not.toContain("extra-leak");
+	expect(text).toContain("password=[redacted] end");
+	const prose = failure("cfg password=hunter2-leak, which rotated yesterday");
+	expect(prose).not.toContain("hunter2");
+	expect(prose).toContain(" which rotated yesterday");
+});
 
 test("publicExportFailure masks pwd values that password= masks, and keeps surrounding text", () => {
 	for (const shape of [
