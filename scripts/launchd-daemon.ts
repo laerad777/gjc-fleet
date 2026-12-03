@@ -140,7 +140,10 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	let i = 0;
 	while (i < text.length) {
 		const lt = text.indexOf("<", i);
-		if (lt < 0) break;
+		// Character data is only valid inside scalar elements: anywhere else it makes the document
+		// not well-formed XML (or not a plist), so fail closed. Whitespace between tags is fine.
+		if (lt < 0) { if (text.slice(i).trim() !== "") return undefined; break; }
+		if (text.slice(i, lt).trim() !== "") return undefined;
 		if (text.startsWith("<!--", lt)) { const e = text.indexOf("-->", lt + 4); if (e < 0) return undefined; i = e + 3; continue; }
 		if (text.startsWith("<![CDATA[", lt)) { const e = text.indexOf("]]>", lt + 9); if (e < 0) return undefined; i = e + 3; continue; }
 		if (text.startsWith("<?", lt)) { const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined; i = e + 2; continue; }
