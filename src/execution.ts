@@ -437,6 +437,9 @@ const ASSIGNMENT_AFTER_COMMA =
 /** A recognized assignment (bare or quote-wrapped key, mixed quotes tolerated) with a nonempty value starting here ends an unquoted value. */
 const ASSIGNMENT_KEY_AT =
 	/^(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*(?=[^\s,;&])|^(["'])(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=[ \t]*(?=[^\s,;&])/i;
+/** Key-plus-separator span of an assignment starting here; used to cover an ambiguous inner key inside an enclosing redaction. */
+const ASSIGNMENT_KEY_SPAN =
+	/^(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*|^(["'])(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=[ \t]*/i;
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
@@ -455,7 +458,9 @@ const ASSIGNMENT_KEY_AT =
  * following assignment must carry a value: password=token=x and
  * password=abc-token= stay inside the outer span, so the whole shape is
  * masked rather than skipped twice (empty inner values are never redacted
- * on their own) and left half-visible. The scan is a single forward pass - revisiting the suffix per quoted
+ * on their own) and left half-visible. The boundary only locates the inner
+ * value; redactSecretAssignments keeps the ambiguous inner key and separator
+ * inside the enclosing span, so no bytes the merge base masked are emitted. The scan is a single forward pass - revisiting the suffix per quoted
  * fragment would be quadratic on large diagnostics. Unterminated quotes fail
  * closed to EOS, like the JSON paths, so a redacted key never leaves value
  * bytes behind.
@@ -490,7 +495,14 @@ function scanAssignmentValueEnd(text: string, start: number): number {
 	}
 	return i;
 }
-/** Redact every `secret-key=value` span; keys with no value are left untouched. */
+/**
+ * Redact every `secret-key=value` span; keys with no value are left untouched.
+ * A comma splits genuinely separate assignments (merge-base behavior: the
+ * second key is re-emitted and its value masked). A mid-value boundary is
+ * ambiguous - `token=` may be part of the password itself - so the enclosing
+ * span covers the inner key and separator too (never re-emitting bytes the
+ * merge base masked) while the inner value is masked as its own span.
+ */
 function redactSecretAssignments(text: string): string {
 	let out = "";
 	let last = 0;
@@ -498,13 +510,22 @@ function redactSecretAssignments(text: string): string {
 	for (let match = SECRET_ASSIGNMENT_KEY.exec(text); match; match = SECRET_ASSIGNMENT_KEY.exec(text)) {
 		const keyAt = match.index;
 		const valueAt = keyAt + match[0].length;
-		const valueEnd = scanAssignmentValueEnd(text, valueAt);
+		let valueEnd = scanAssignmentValueEnd(text, valueAt);
 		if (valueEnd === valueAt) continue;
 		const quote = match[3] ?? "";
 		const key = match[1] ?? match[4]!;
 		const closeQuote = match[5] ?? quote;
 		const sep = match[2] ?? match[6]!;
 		out += text.slice(last, keyAt) + quote + key + closeQuote + sep + "[redacted]";
+		while (valueEnd < text.length && text[valueEnd] !== ",") {
+			const inner = ASSIGNMENT_KEY_SPAN.exec(text.slice(valueEnd));
+			if (!inner) break;
+			const innerValueAt = valueEnd + inner[0].length;
+			const innerValueEnd = scanAssignmentValueEnd(text, innerValueAt);
+			if (innerValueEnd === innerValueAt) break;
+			out += "[redacted]";
+			valueEnd = innerValueEnd;
+		}
 		last = valueEnd;
 		SECRET_ASSIGNMENT_KEY.lastIndex = valueEnd;
 		if (valueEnd >= text.length) break;
