@@ -1355,7 +1355,7 @@ test("an empty <key/> is accepted in key position only, and install keeps the mo
 		for (const broken of [
 			good.replace("</dict>", "<key/></dict>"), // a key with no value
 			good.replace("</dict>", "<key>A</key><key/></dict>"), // <key/> where a value belongs
-			good.replace("</dict>", "<array><key/></array></dict>"), // not in a dict
+			good.replace("</dict>", "<key>A</key><array><key/></array></dict>"), // not in a dict
 		]) {
 			writeFileSync(target, broken);
 			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
@@ -1369,5 +1369,19 @@ test("an empty <key/> is accepted in key position only, and install keeps the mo
 			expect(await installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => 0, 501, stale)).toBe(0);
 			expect(statSync(target).mode & 0o777).toBe(0o600);
 		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a finite real may start with Apple whitespace, but nan keeps no leading whitespace", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-real-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const ideographic = String.fromCharCode(0x3000);
+		writeFileSync(target, plistFor("x", `\t<key>R</key><real>${ideographic}2.5</real>\n`));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		writeFileSync(target, plistFor("x", `\t<key>R</key><real>${ideographic}nan</real>\n`));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

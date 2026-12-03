@@ -163,8 +163,9 @@ const validInternalSubset = (sub: string): boolean => {
 	}
 	return true;
 };
+const REAL_FINITE = new RegExp(`^${APPLE_WS}*[+-]?(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?$`);
 /** Apple compares the untouched text with nan/inf spellings; only the numeric fallback skips leading whitespace. */
-const realOk = (v: string): boolean => /^(nan|[+-]?inf(inity)?)$/i.test(v) || /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(xmlTrimStart(v));
+const realOk = (v: string): boolean => /^(nan|[+-]?inf(inity)?)$/i.test(v) || REAL_FINITE.test(v);
 const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
 const xmlTrim = (v: string): string => xmlTrimStart(v).replace(/[ \t\r\n]+$/, "");
 
@@ -488,13 +489,14 @@ function writeFileAtomicNoClobber(target: string, content: string): void {
  * read there is already non-blocking for every file type it can see.
  */
 // Bytes and permission bits come from the same open descriptor, so the mode always belongs to the content read.
-const readRegularFileWithMode = (target: string): { bytes: Buffer; mode: number } => {
-	if (process.platform === "win32") return { bytes: readFileSync(target), mode: statSync(target).mode };
+type FileSnapshot = { bytes: Buffer; mode: number; dev: number; ino: number; mtimeMs: number; size: number };
+const readRegularFileWithMode = (target: string): FileSnapshot => {
+	if (process.platform === "win32") { const st = statSync(target); return { bytes: readFileSync(target), mode: st.mode, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size }; }
 	const fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
 	try {
 		const st = fstatSync(fd);
 		if (!st.isFile()) throw Object.assign(new Error("not a regular file"), { code: "ENOTREG" });
-		return { bytes: readFileSync(fd), mode: st.mode };
+		return { bytes: readFileSync(fd), mode: st.mode, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
 	} finally {
 		closeSync(fd);
 	}
@@ -565,19 +567,16 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML
 	// unescaping). Only ENOENT counts as absent: an unreadable plist means an unclear state, so refuse before
 	// any print or bootout rather than severing a service whose plist we cannot inspect.
-	let current: Buffer | undefined; // raw bytes: decoded text can hide differences (invalid UTF-8 all reads as U+FFFD)
+	// Identity (inode, size, mtime) and bytes come from the same open descriptor in both snapshots, so a
+	// replacement between reading the bytes and recording the identity cannot be mistaken for the checked file.
+	let checked: FileSnapshot | undefined; // raw bytes: decoded text can hide differences (invalid UTF-8 all reads as U+FFFD)
 	try {
-		current = readRegularFile(target);
+		checked = readRegularFileWithMode(target);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") current = undefined;
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") checked = undefined;
 		else return 1; // plist present but unreadable (or not a regular file): keep the service and the file, report the refusal
 	}
-	if (current !== undefined && topLevelLabel(current) !== label) return 1; // mismatched Label: keep the plist, report the refusal
-	// Remember which file was checked. The launchctl calls below await external state, and a
-	// configuration tool can replace the plist while they are pending; removal must stay tied to the
-	// file whose Label was verified, not to whatever the path holds afterwards.
-	const statOf = (s: NonNullable<ReturnType<typeof lstatSync>>) => ({ dev: s.dev, ino: s.ino, mtimeMs: s.mtimeMs, size: s.size });
-	const checked = current !== undefined ? statOf(lstatSync(target)) : undefined;
+	if (checked !== undefined && topLevelLabel(checked.bytes) !== label) return 1; // mismatched Label: keep the plist, report the refusal
 	// Removal needs write and search access to the parent directory. Check that before stopping the service,
 	// so a plist we cannot remove never leaves a stopped service that reloads at the next login.
 	if (checked !== undefined) {
@@ -591,9 +590,9 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
 		return printed; // state unclear: keep the plist, report the failure
 	}
-	let now: ReturnType<typeof statOf> | undefined;
+	let now: FileSnapshot | undefined;
 	try {
-		now = statOf(lstatSync(target));
+		now = readRegularFileWithMode(target);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") now = undefined;
 		else return 1; // cannot confirm what the path holds now: leave it alone
@@ -602,19 +601,11 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		// Absent at both checks: there is nothing to remove, and a plist published after the last check was
 		// never verified, so it is never deleted here.
 		return now !== undefined ? 1 : 0; // a plist that appeared while the service was queried is left alone
-	} else if (now === undefined) {
-		return 0; // already gone: nothing left to remove
-	} else {
-		// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
-		if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size) return 1;
-		let bytes: Buffer;
-		try {
-			bytes = readRegularFile(target);
-		} catch {
-			return 1; // cannot confirm it is still the checked file: leave it alone
-		}
-		if (!bytes.equals(current!)) return 1; // replaced while the service was queried: leave its replacement
 	}
+	if (now === undefined) return 0; // already gone: nothing left to remove
+	// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
+	if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size) return 1;
+	if (!now.bytes.equals(checked.bytes)) return 1; // replaced while the service was queried: leave its replacement
 	remove(target);
 	return 0;
 }
