@@ -220,3 +220,10 @@ test("boundedText still splits a following assignment whose value is nonempty", 
 	expect(quoted).not.toContain("hunter2");
 	expect(quoted).toContain('"token" = [redacted]');
 });
+
+test("boundedText keeps an empty assignment before a ; or & delimiter inside the outer span", () => {
+	expect(boundedText(`cfg password=x-token=; next`)).toBe("cfg password=[redacted]; next");
+	expect(boundedText(`cfg password=x-token=& next`)).toBe("cfg password=[redacted]& next");
+	expect(boundedText(`cfg password=a,token=; next`)).toBe("cfg password=[redacted]; next");
+	expect(boundedText(`cfg password=a,"token"=; next`)).toBe("cfg password=[redacted]; next");
+});

@@ -433,10 +433,10 @@ const SECRET_ASSIGNMENT_KEY =
 	/\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)([ \t]*[=:][ \t]*)|(["'])\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)(["'])([ \t]*=[ \t]*)/gi;
 /** A comma that begins another recognized assignment (key may be quote-wrapped) ends an unquoted value. */
 const ASSIGNMENT_AFTER_COMMA =
-	/^,[ \t]*(?:(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:]|["'](?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=)[ \t]*(?=[^\s,])/i;
+	/^,[ \t]*(?:(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:]|["'](?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=)[ \t]*(?=[^\s,;&])/i;
 /** A recognized assignment (bare or quote-wrapped key, mixed quotes tolerated) with a nonempty value starting here ends an unquoted value. */
 const ASSIGNMENT_KEY_AT =
-	/^(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*(?=[^\s,])|^(["'])(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=[ \t]*(?=[^\s,])/i;
+	/^(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*(?=[^\s,;&])|^(["'])(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=[ \t]*(?=[^\s,;&])/i;
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
