@@ -42,6 +42,8 @@ ${args.map((a) => `		<string>${xml(a)}</string>`).join("\n")}
 	<true/>
 	<key>ThrottleInterval</key>
 	<integer>30</integer>
+	<key>ExitTimeOut</key>
+	<integer>90</integer>
 	<key>StandardOutPath</key>
 	<string>${xml(join(o.logDir, "daemon.out.log"))}</string>
 	<key>StandardErrorPath</key>
@@ -59,10 +61,10 @@ export const plistPath = (label: string, home = homedir()) => {
 };
 
 /** Writes via a completed temp file in the same directory, then atomically replaces the target. */
-function writeFileAtomic(target: string, content: string | Buffer): void {
+function writeFileAtomic(target: string, content: string | Buffer, mode = 0o644): void {
 	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
 	try {
-		writeFileSync(temp, content, { mode: 0o644, flag: "wx" });
+		writeFileSync(temp, content, { mode, flag: "wx" });
 		renameSync(temp, target);
 	} catch (error) {
 		rmSync(temp, { force: true });
@@ -85,7 +87,7 @@ export async function installService(target: string, plist: string, run: Launchc
 	const restore = () => {
 		const current = existsSync(target) ? readFileSync(target) : undefined;
 		if (!current?.equals(Buffer.from(plist))) return; // another install changed or removed it: leave it alone
-		if (previous) writeFileAtomic(target, previous);
+		if (previous) writeFileAtomic(target, previous, stat!.mode & 0o777); // restore the earlier permissions too, not just the bytes
 		else rmSync(target, { force: true });
 	};
 	let code: number;

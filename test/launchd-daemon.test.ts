@@ -12,6 +12,7 @@ test("the plist runs `daemon run` for the given database and restarts it", () =>
 	for (const arg of ["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "daemon", "run"]) expect(plist).toContain(`<string>${arg}</string>`);
 	expect(plist).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);
 	expect(plist).toMatch(/<key>KeepAlive<\/key>\s*<true\/>/);
+	expect(plist).toMatch(/<key>ExitTimeOut<\/key>\s*<integer>90<\/integer>/); // above the daemon's default 60 s drain (docs/daemon.md)
 	expect(plist.endsWith("</plist>\n")).toBe(true);
 });
 
