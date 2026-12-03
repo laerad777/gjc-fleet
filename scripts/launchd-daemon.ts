@@ -18,6 +18,10 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 	// Also reject characters XML 1.0 forbids outright (control chars other than tab, and U+FFFE/U+FFFF), which xml() escaping cannot represent.
 	for (const [name, value] of Object.entries({ bun: o.bun, repo: o.repo, db: o.db, logDir: o.logDir }))
 		if (!value || !isAbsolute(value) || /[\0-\x08\x0B\x0C\x0E-\x1F\r\n\uFFFE\uFFFF]/.test(value)) throw new Error(`${name}_must_be_absolute_path`);
+	// --db is resolved lexically by the CLI (path.resolve drops ".." without following symlinks), while
+	// repo and log paths reach launchd raw and resolve through symlinks. A ".." segment would therefore
+	// name two different files, so it is refused for the database instead of guessed at.
+	if (o.db.split("/").includes("..")) throw new Error("db_must_not_contain_dotdot");
 	return o;
 }
 
@@ -166,6 +170,9 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	try {
 		text = (typeof plist === "string" ? plist : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(plist)).replace(/^\uFEFF/, "");
 	} catch { return undefined; }
+	// Every character of the document, comments and CDATA included, must be a legal XML 1.0 Char:
+	// a control character inside a comment makes the file malformed even though the markup is skipped.
+	if (!XML_CHAR.test(text)) return undefined;
 	// dict, array and plist are containers; every other element is a scalar captured whole. Open and close
 	// tags carry their name so the structure check can require an exact match, not just a balanced count.
 	type Tok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string };
@@ -358,6 +365,9 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			const top = stack[stack.length - 1];
 			if (!top || top.name !== "dict" || top.expecting !== "key") return undefined;
 			top.expecting = "value";
+		} else if (t.name === "true" || t.name === "false") {
+			// a paired empty boolean (<true></true>) is accepted like <true/>; content is not
+			if ((t as { text: string }).text !== "" || !useValue()) return undefined;
 		} else if (!SCALARS.has(t.name) || !useValue()) return undefined;
 	}
 	if (stack.length !== 0) return undefined;

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
 import { DEFAULT_LABEL, installService, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
@@ -941,8 +941,38 @@ test("install and uninstall reject split surrogate references and invalid UTF-8,
 		// An in-place edit that keeps size and mtime and only swaps one invalid byte for another must be seen as a change.
 		const before = withNote("QQ");
 		const after = Buffer.from(before); after[after.indexOf("QQ")] = 0x52; // same size
-		writeFileSync(target, before);
-		expect(await uninstallService("x", 501, async () => { writeFileSync(target, after); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		const fixed = new Date("2026-01-01T00:00:00Z"); // mtime pinned so only the bytes can trigger the refusal
+		writeFileSync(target, before); utimesSync(target, fixed, fixed);
+		const meta = (p: string) => { const st = statSync(p); return [st.ino, st.size, st.mtimeMs]; };
+		const metaBefore = meta(target);
+		expect(await uninstallService("x", 501, async () => { writeFileSync(target, after); utimesSync(target, fixed, fixed); expect(meta(target)).toEqual(metaBefore); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
 		expect(readFileSync(target).equals(after)).toBe(true);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a control character in a comment, a '..' database path, and paired empty booleans", async () => {
+	expect(() => renderPlist({ ...options, db: "/srv/alias/../fleet.sqlite" })).toThrow("db_must_not_contain_dotdot");
+	expect(renderPlist({ ...options, db: "/srv/a..b/fleet.sqlite" })).toContain("/srv/a..b/fleet.sqlite"); // only a whole segment counts
+	const home = mkdtempSync(tmpdir() + "/launchd-bool-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const bad = [
+			plistFor("x").replace("<dict>", "<!-- \u0001 --><dict>"), // U+0001 inside a comment
+			plistFor("x", "\t<key>R</key><true>yes</true>\n"), // boolean with content
+			plistFor("x", "\t<key>R</key><true> </true>\n"),
+		];
+		for (const broken of bad) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		writeFileSync(target, plistFor("x", "\t<key>R</key><true></true><key>S</key><false></false>\n"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
