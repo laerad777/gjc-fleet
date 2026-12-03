@@ -27,7 +27,7 @@ test("paths are escaped and bad values are refused", () => {
 test("install and uninstall are dry runs by default and write nothing", async () => {
 	const home = mkdtempSync(tmpdir() + "/launchd-dry-");
 	try {
-		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d"], ["uninstall"]]) {
+		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d", "--log-dir", "/l"], ["uninstall"]]) { // explicit POSIX --log-dir: the default comes from homedir(), which is not a POSIX path on Windows
 			const proc = Bun.spawn(["bun", "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
 			expect(await proc.exited).toBe(0);
 			expect(await new Response(proc.stdout).text()).toContain("dry run");
