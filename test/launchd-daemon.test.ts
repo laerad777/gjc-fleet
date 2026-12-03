@@ -1121,3 +1121,36 @@ test("install and uninstall reject CDATA outside a scalar and an undefined entit
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject an invalid comment and a non-XML space outside tokens", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-ws-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const nbsp = String.fromCharCode(0xa0);
+		const bad = [
+			good.replace("<dict>", "<dict><!--a--b-->"), // "--" inside a comment
+			good.replace("<dict>", "<dict><!--a--->"), // comment ending in "-"
+			good.replace("</plist>", "</plist><!--a--b-->"),
+			good.replace("</plist>\n", `</plist>${nbsp}`), // U+00A0 is not XML whitespace
+			good.replace("<dict>", `<dict>${nbsp}`),
+			good.replace('<plist version="1.0">', `<plist${nbsp}version="1.0">`),
+			good.replace("</dict>", `<key>I</key><integer>${nbsp}1</integer></dict>`),
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		// A valid comment with single hyphens and XML whitespace stays accepted.
+		writeFileSync(target, good.replace("<dict>", "<dict><!-- a-b -->\r\n\t").replace("</plist>\n", "</plist>\r\n \t"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

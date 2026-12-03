@@ -112,7 +112,7 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
 const SCALAR_FORMATS: Record<string, RegExp> = {
 	real: /^([+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|nan|[+-]?inf(inity)?)$/i, // Apple also takes nan and (signed) inf/infinity
 	date: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
-	data: /^[A-Za-z0-9+/=\s]*$/,
+	data: /^[A-Za-z0-9+/= \t\r\n]*$/,
 };
 
 /** Apple's parser takes a sign, then decimal or 0x-hexadecimal digits as an unsigned 64-bit magnitude:
@@ -120,7 +120,7 @@ const SCALAR_FORMATS: Record<string, RegExp> = {
  * A positive value between INT64_MAX and UINT64_MAX is accepted (Apple stores it as a 128-bit number).
  */
 const isPlistInteger = (v: string): boolean => {
-	const m = /^([+-]?)\s*(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$/.exec(v);
+	const m = /^([+-]?)[ \t\r\n]*(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$/.exec(v);
 	if (!m) return false;
 	try {
 		const n = m[2] !== undefined ? BigInt(`0x${m[2]}`) : BigInt(m[3]!);
@@ -133,6 +133,11 @@ const isPlistInteger = (v: string): boolean => {
 
 /** XML 1.0 Char: #x9 | #xA | #xD | #x20-#xD7FF | #xE000-#xFFFD | #x10000-#x10FFFF. */
 const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
+
+// XML whitespace is only space, tab, CR and LF. String.trim() and \s also remove U+00A0, U+FEFF and
+// other Unicode spaces that are not legal between XML tokens, so the scanner never relies on them.
+const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
+const xmlTrim = (v: string): string => xmlTrimStart(v).replace(/[ \t\r\n]+$/, "");
 
 const decodeEntities = (raw: string): string | undefined => {
 	if (raw.includes("]]>")) return undefined; // XML forbids the literal sequence in text; "]]&gt;" is the legal spelling
@@ -195,9 +200,14 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		const lt = text.indexOf("<", i);
 		// Character data is only valid inside scalar elements: anywhere else it makes the document
 		// not well-formed XML (or not a plist), so fail closed. Whitespace between tags is fine.
-		if (lt < 0) { if (text.slice(i).trim() !== "") return undefined; break; }
-		if (text.slice(i, lt).trim() !== "") return undefined;
-		if (text.startsWith("<!--", lt)) { const e = text.indexOf("-->", lt + 4); if (e < 0) return undefined; i = e + 3; continue; }
+		if (lt < 0) { if (xmlTrim(text.slice(i)) !== "") return undefined; break; }
+		if (xmlTrim(text.slice(i, lt)) !== "") return undefined;
+		if (text.startsWith("<!--", lt)) {
+			const e = text.indexOf("-->", lt + 4);
+			// XML forbids "--" inside a comment and a comment ending in "-" ("--->").
+			if (e < 0 || text.slice(lt + 4, e).includes("--") || text.slice(lt + 4, e).endsWith("-")) return undefined;
+			i = e + 3; continue;
+		}
 		// A CDATA section is character data: legal only inside a scalar (handled in the scalar reader), never
 		// between tags or after the root, where it makes the document not well-formed.
 		if (text.startsWith("<![CDATA[", lt)) return undefined;
@@ -213,7 +223,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			// The declaration must follow the XML grammar: mandatory version, then optional encoding
 			// and standalone in that order. <?xml?> and other shapes are malformed. The bytes were decoded
 			// as UTF-8, so any other declared encoding is one this scanner cannot honor: fail closed.
-			if (target === "xml" && !/^<\?xml\s+version\s*=\s*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:\s+encoding\s*=\s*(?:"[Uu][Tt][Ff]-8"|'[Uu][Tt][Ff]-8'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/.test(text.slice(lt, e + 2))) return undefined;
+			if (target === "xml" && !/^<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(?:"[Uu][Tt][Ff]-8"|'[Uu][Tt][Ff]-8'))?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(?:"(?:yes|no)"|'(?:yes|no)'))?[ \t\r\n]*\?>$/.test(text.slice(lt, e + 2))) return undefined;
 			i = e + 2; continue;
 		}
 		if (text.startsWith("<!", lt)) {
@@ -223,14 +233,14 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			// comments and PIs push nothing, so the first element opens it.
 			if (tokens.length !== 0 || doctypeSeen) return undefined;
 			// Only a real DOCTYPE declaration is skipped; any other <!...> (such as <!bogus>) is malformed.
-			if (!/^<!DOCTYPE\s/.test(text.slice(lt, lt + 10))) return undefined;
+			if (!/^<!DOCTYPE[ \t\r\n]/.test(text.slice(lt, lt + 10))) return undefined;
 			doctypeSeen = true;
 			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero. Comments, CDATA
 			// sections, processing instructions and quoted strings are opaque units everywhere, including
 			// inside the internal subset: their ']', '>' or tag-shaped bytes never count as structure.
 			let j = lt + 2, brackets = 0;
 			while (j < text.length) {
-				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0) return undefined; j = e + 3; continue; }
+				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0 || text.slice(j + 4, e).includes("--") || text.slice(j + 4, e).endsWith("-")) return undefined; j = e + 3; continue; }
 				if (text.startsWith("<![CDATA[", j)) { const e = text.indexOf("]]>", j + 9); if (e < 0) return undefined; j = e + 3; continue; }
 				if (text.startsWith("<?", j)) { const t2 = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(j, j + 72))?.[1]; if (t2 === undefined || t2.toLowerCase() === "xml") return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
 				const c = text[j]!;
@@ -267,15 +277,15 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		// in an opening tag. A bare word like <dict invalid> is malformed, so fail closed.
 		const attrText = text.slice(nameEnd, selfClose ? gt - 1 : gt);
 		if (close) {
-			if (!/^\s*$/.test(attrText)) return undefined;
+			if (!/^[ \t\r\n]*$/.test(attrText)) return undefined;
 		} else {
 			// Only name=quoted-value pairs (whitespace variants, no '<' in values), and no name twice:
 			// XML forbids duplicate attributes even when each pair is well-formed.
-			if (!/^(\s+[A-Za-z_][\w.:-]*\s*=\s*("[^"<]*"|'[^'<]*'))*\s*$/.test(attrText)) return undefined;
-			const attrNames = [...attrText.matchAll(/\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"[^"<]*"|'[^'<]*')/g)].map((m) => m[1]);
+			if (!/^([ \t\r\n]+[A-Za-z_][\w.:-]*[ \t\r\n]*=[ \t\r\n]*("[^"<]*"|'[^'<]*'))*[ \t\r\n]*$/.test(attrText)) return undefined;
+			const attrNames = [...attrText.matchAll(/[ \t\r\n]+([A-Za-z_][\w.:-]*)[ \t\r\n]*=[ \t\r\n]*(?:"[^"<]*"|'[^'<]*')/g)].map((m) => m[1]);
 			if (new Set(attrNames).size !== attrNames.length) return undefined;
 			// Attribute values are XML text too: an undefined entity or malformed reference is not well-formed.
-			for (const m of attrText.matchAll(/=\s*(?:"([^"<]*)"|'([^'<]*)')/g)) {
+			for (const m of attrText.matchAll(/=[ \t\r\n]*(?:"([^"<]*)"|'([^'<]*)')/g)) {
 				if (decodeEntities((m[1] ?? m[2] ?? "").replaceAll("]]>", "]]&gt;")) === undefined) return undefined;
 			}
 		}
@@ -318,7 +328,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (!text.startsWith(`</${name}`, lt2)) return undefined; // markup inside a scalar is not plist content
 			const afterName = lt2 + 2 + name.length;
 			const g = text.indexOf(">", afterName);
-			if (g < 0 || !/^\s*$/.test(text.slice(afterName, g))) return undefined;
+			if (g < 0 || !/^[ \t\r\n]*$/.test(text.slice(afterName, g))) return undefined;
 			const chunk = decodeEntities(text.slice(p, lt2));
 			if (chunk === undefined) return undefined; // unknown entity or malformed reference: fail closed
 			decoded += chunk;
@@ -331,10 +341,10 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (name === "integer") {
 			// Validated on the raw text: &#49; decodes to 1 but Apple's integer parser rejects the '&'. Apple skips
 			// whitespace before the digits and rejects it after, so only the start is trimmed.
-			if (rawCdata || raw.includes("&") || !isPlistInteger(raw.trimStart())) return undefined;
+			if (rawCdata || raw.includes("&") || !isPlistInteger(xmlTrimStart(raw))) return undefined;
 		} else {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
-			if (format && !format.test(decoded.trim())) return undefined;
+			if (format && !format.test(xmlTrim(decoded))) return undefined;
 			// Dates are read straight from the raw text (Apple's parser rejects a reference such as &#50;026).
 			if (name === "date" && raw.includes("&")) return undefined;
 		}
