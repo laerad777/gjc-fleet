@@ -431,6 +431,9 @@ const SECRET =
 	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
 const SECRET_ASSIGNMENT_KEY =
 	/\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)([ \t]*[=:][ \t]*)/gi;
+/** A comma that begins another recognized assignment still ends an unquoted value. */
+const ASSIGNMENT_AFTER_COMMA =
+	/^,[ \t]*(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:]/i;
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
@@ -438,10 +441,12 @@ const SECRET_ASSIGNMENT_KEY =
  * or `name:"..."` quote (pwd=password="first hunter2-secret") extends through the
  * matching close and keeps scanning the same token, so fragments after the close
  * quote (foo="bar"baz) stay covered; stopping early would redact only the prefix
- * and expose the rest. The scan is a single forward pass - revisiting the suffix
- * per quoted fragment would be quadratic on large diagnostics. Unterminated quotes
- * fail closed to EOS, like the JSON paths, so a redacted key never leaves value
- * bytes behind.
+ * and expose the rest. A comma that starts another recognized assignment
+ * (password=a, token = b) still ends the value, so the second key is masked
+ * independently instead of being swallowed half-parsed. The scan is a single
+ * forward pass - revisiting the suffix per quoted fragment would be quadratic on
+ * large diagnostics. Unterminated quotes fail closed to EOS, like the JSON paths,
+ * so a redacted key never leaves value bytes behind.
  */
 function scanAssignmentValueEnd(text: string, start: number): number {
 	if (start >= text.length) return start;
@@ -451,6 +456,7 @@ function scanAssignmentValueEnd(text: string, start: number): number {
 	while (i < text.length) {
 		const c = text[i]!;
 		if (/[\s;&]/.test(c)) return i;
+		if (c === "," && ASSIGNMENT_AFTER_COMMA.test(text.slice(i))) return i;
 		if ((c === "=" || c === ":") && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === "'")) {
 			const quoteEnd = scanQuotedJson(text, i + 1);
 			if (quoteEnd >= text.length) return quoteEnd;

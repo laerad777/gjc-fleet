@@ -44,6 +44,7 @@ const SHAPES = [
 	'a pwd=foo="bar"baz-leak b',
 	"a pwd=hunter2-leak,extra-leak b",
 	'a pwd=x,token:"abc-leak def" end',
+	"a pwd=x,token = abc-leak end",
 	"a pwd=foo='bar baz-leak' b",
 	'cfg --password "one-leak two-leak pwd=three-leak" end',
 	"cfg https://alice:alpha9-leak@db.example.invalid/path pwd=z-leak end",
@@ -80,7 +81,16 @@ test("publicExportFailure masks a colon-separated key quoted value after a comma
 	const text = failure('cfg password=x,token:"abc-leak def" end');
 	expect(text).not.toContain("abc-leak");
 	expect(text).not.toContain("def");
-	expect(text).toContain("password=[redacted] end");
+	expect(text).toContain("password=[redacted],token:[redacted] end");
+});
+
+test("publicExportFailure masks a comma-following assignment independently (review finding)", () => {
+	const spaced = failure("cfg password=a,token = hunter2-leak end");
+	expect(spaced).not.toContain("hunter2");
+	expect(spaced).toContain("token = [redacted]");
+	const tight = failure("cfg password=a,token=hunter2-leak end");
+	expect(tight).not.toContain("hunter2");
+	expect(tight).toContain("token=[redacted]");
 });
 
 test("publicExportFailure scans long values with repeated quoted fragments in one pass (review finding)", () => {
