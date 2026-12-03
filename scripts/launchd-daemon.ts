@@ -77,6 +77,9 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
 	}
 }
 
+/** The file name is a convention; the embedded Label says which service a plist belongs to. */
+const embeddedLabel = (plist: string | Buffer) => plist.toString().match(/<key>Label<\/key>\s*<string>([^<]*)<\/string>/)?.[1];
+
 /**
  * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
  * content when one existed, otherwise removed, so a reported failure leaves nothing for launchd to start at login.
@@ -93,6 +96,7 @@ export async function installService(target: string, plist: string, run: Launchc
 	if (stat?.isSymbolicLink()) throw new Error("target_is_symlink");
 	if (stat && !stat.isFile()) throw new Error("target_not_regular_file");
 	const previous = stat ? readFileSync(target) : undefined;
+	if (previous !== undefined && embeddedLabel(previous) !== embeddedLabel(plist)) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
 	const mode = stat ? stat.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
 	writeFileAtomic(target, plist, mode);
 	const restore = () => {
@@ -131,12 +135,8 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
 		return printed; // state unclear: keep the plist, report the failure
 	}
-	// The file name is a convention; the embedded Label says which service the plist belongs to.
 	// Refuse to delete another service's configuration (label chars need no XML unescaping).
-	if (existsSync(target)) {
-		const embedded = readFileSync(target, "utf8").match(/<key>Label<\/key>\s*<string>([^<]*)<\/string>/)?.[1];
-		if (embedded !== label) return 1; // missing or mismatched Label: keep the plist, report the refusal
-	}
+	if (existsSync(target) && embeddedLabel(readFileSync(target, "utf8")) !== label) return 1; // missing or mismatched Label: keep the plist, report the refusal
 	remove(target);
 	return 0;
 }

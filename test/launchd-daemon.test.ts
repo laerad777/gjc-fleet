@@ -186,3 +186,17 @@ test.skipIf(process.platform === "win32")("install fails instead of replacing wh
 		expect(readFileSync(target, "utf8")).toBe("old"); // existing config untouched
 	} finally { chmodSync(join(dir, "LaunchAgents"), 0o700); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("install refuses to replace a plist whose embedded Label belongs to another service", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-install-label-");
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		const plistFor = (l: string) => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n</dict></plist>\n`;
+		expect(await installService(target, plistFor("y"), async () => 0, 501)).toBe(0);
+		let calls = 0;
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0); // refused before any write or bootstrap
+		expect(readFileSync(target, "utf8")).toBe(plistFor("y"));
+		expect(await installService(target, plistFor("y"), async () => 0, 501)).toBe(0); // same job: replace allowed
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
