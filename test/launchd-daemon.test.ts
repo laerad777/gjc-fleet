@@ -1091,3 +1091,33 @@ test("db directory spellings, uppercase hex prefix, referenced dates, uninstall 
 	}
 	expect(await main(["uninstall", "--label", "x"])).toBe(0); // dry run with only --label stays valid
 });
+
+test("install and uninstall reject CDATA outside a scalar and an undefined entity in an attribute", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-cdata-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const bad = [
+			good.replace("</plist>", "</plist><![CDATA[garbage]]>"), // after the root
+			good.replace("<dict>", "<dict><![CDATA[garbage]]>"), // between tags
+			good.replace('<plist version="1.0">', '<plist version="&unknown;">'), // undefined entity
+			good.replace('<plist version="1.0">', '<plist version="&#xD800;">'), // not an XML Char
+			good.replace('<plist version="1.0">', "<plist version='1.0&'>"), // bare ampersand
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		// Legal attribute references and CDATA inside a scalar stay accepted.
+		writeFileSync(target, good.replace('<plist version="1.0">', '<plist version="1&#x2E;0&amp;">').replace("</dict>", "<key>C</key><string><![CDATA[a<b]]></string></dict>"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

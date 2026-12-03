@@ -198,7 +198,9 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (lt < 0) { if (text.slice(i).trim() !== "") return undefined; break; }
 		if (text.slice(i, lt).trim() !== "") return undefined;
 		if (text.startsWith("<!--", lt)) { const e = text.indexOf("-->", lt + 4); if (e < 0) return undefined; i = e + 3; continue; }
-		if (text.startsWith("<![CDATA[", lt)) { const e = text.indexOf("]]>", lt + 9); if (e < 0) return undefined; i = e + 3; continue; }
+		// A CDATA section is character data: legal only inside a scalar (handled in the scalar reader), never
+		// between tags or after the root, where it makes the document not well-formed.
+		if (text.startsWith("<![CDATA[", lt)) return undefined;
 		if (text.startsWith("<?", lt)) {
 			// The XML declaration is legal only as the very first bytes of the document, spelled exactly
 			// "<?xml"; the reserved "xml" target in any other case or position is malformed, not a
@@ -272,6 +274,10 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (!/^(\s+[A-Za-z_][\w.:-]*\s*=\s*("[^"<]*"|'[^'<]*'))*\s*$/.test(attrText)) return undefined;
 			const attrNames = [...attrText.matchAll(/\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"[^"<]*"|'[^'<]*')/g)].map((m) => m[1]);
 			if (new Set(attrNames).size !== attrNames.length) return undefined;
+			// Attribute values are XML text too: an undefined entity or malformed reference is not well-formed.
+			for (const m of attrText.matchAll(/=\s*(?:"([^"<]*)"|'([^'<]*)')/g)) {
+				if (decodeEntities((m[1] ?? m[2] ?? "").replaceAll("]]>", "]]&gt;")) === undefined) return undefined;
+			}
 		}
 		if (firstTag) {
 			firstTag = false;
