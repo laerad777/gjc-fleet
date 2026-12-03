@@ -85,7 +85,8 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  * structural read over the full XML surface, not a regex over the whole file: comments, CDATA sections,
  * processing instructions and DOCTYPE/entity declarations are skipped whole (quotes and internal subsets
  * included), and tags are parsed with their attribute and whitespace variants, so no construct can smuggle
- * a fake Label past the depth tracking. Only a Label key that is a direct child of the root <dict> counts.
+ * a fake Label past the depth tracking. Only a Label key that is a direct child of the root <dict> counts,
+ * and only when the document is complete: one <plist> root with every tag closed and the dict balanced.
  * Anything malformed reads as "no Label", which fails closed: install and uninstall refuse the file.
  * Label characters need no XML unescaping, so entity references are compared literally (fail-safe).
  */
@@ -93,6 +94,8 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	const text = plist.toString();
 	type Tok = { kind: "open" } | { kind: "close" } | { kind: "elem"; name: string; text: string };
 	const tokens: Tok[] = [];
+	let firstTag = true; // the document's root element must be <plist>
+	let plistOpens = 0, plistBalance = 0;
 	const skipQuoted = (j: number): number => {
 		const q = text[j]!;
 		j++;
@@ -142,6 +145,14 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			j++;
 		}
 		if (gt < 0) return undefined;
+		if (firstTag) {
+			firstTag = false;
+			if (close || selfClose || name !== "plist") return undefined; // not a plist document: fail closed
+		}
+		if (name === "plist") {
+			if (close) { plistBalance--; if (plistBalance < 0) return undefined; }
+			else if (!selfClose) { plistOpens++; plistBalance++; }
+		}
 		if (close) { if (name === "dict") tokens.push({ kind: "close" }); i = gt + 1; continue; }
 		if (selfClose) { i = gt + 1; continue; } // <dict/> and empty scalars hold nothing
 		if (name === "dict") tokens.push({ kind: "open" });
@@ -158,7 +169,17 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		}
 		i = gt + 1;
 	}
+	// Only a complete document can vouch for a Label: exactly one <plist> root, every tag closed, the
+	// root <dict> balanced. A truncated or unbalanced file reads as no Label, so both commands refuse it.
+	if (plistOpens !== 1 || plistBalance !== 0) return undefined;
+	// Validate the whole token stream before reading anything from it: a Label found early must not
+	// excuse unbalanced structure later in the document.
 	let depth = 0;
+	for (const t of tokens) {
+		if (t.kind === "open") depth++;
+		else if (t.kind === "close") { depth--; if (depth < 0) return undefined; }
+	}
+	if (depth !== 0) return undefined;
 	for (let k = 0; k < tokens.length; k++) {
 		const t = tokens[k]!;
 		if (t.kind === "open") depth++;

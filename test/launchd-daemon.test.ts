@@ -361,3 +361,31 @@ test("install and uninstall reject a Label hidden in a comment inside the DOCTYP
 		expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a Label from an incomplete or unbalanced plist", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-trunc-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// Each is well-formed enough to contain a Label-shaped fragment but is not a complete plist
+		// document, so its Label cannot confirm ownership and both commands must refuse the file.
+		const malformed = [
+			`<plist><dict><key>Label</key><string>x</string>\n`, // truncated: no closing tags
+			`<plist><dict><key>Label</key><string>x</string></dict></dict></plist>\n`, // extra </dict>
+			`<dict><key>Label</key><string>x</string></dict>\n`, // no <plist> root
+			`<plist><dict><key>Label</key><string>x</string></dict></plist><plist></plist>\n`, // two roots
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
