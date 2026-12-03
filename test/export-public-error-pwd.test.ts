@@ -17,6 +17,14 @@ test("publicExportFailure redacts JSON pwd keys and keeps pwd paths/text", () =>
 	expect(text).toContain("pwd: /srv/a/pwdfile cwd=/x");
 });
 
+test("publicExportFailure masks the entire quoted value of a password= nested inside pwd= (review finding)", () => {
+	const text = failure('Required deliverable missing: db cfg pwd=password="first hunter2-secret" end');
+	expect(text).not.toContain("hunter2");
+	expect(text).not.toContain("first");
+	expect(text).toContain("password=[redacted]");
+	expect(text).toContain(" end");
+});
+
 // `pwd` goes through exactly the machinery that handles `password`, in every shape boundedText knows
 // (quoted, bare, JSON containers, URLs, flags, Bearer, enclosing quoted values). A gap there is a gap for both.
 const SHAPES = [
@@ -32,6 +40,8 @@ const SHAPES = [
 	"cfg passwd='one-leak two-leak pwd=three-leak' after-text end",
 	'cfg password="alpha-leak pwd=" after-text end',
 	'cfg pwd="first"pwd="second-leak" end',
+	'a pwd=password="first hunter2-leak" b',
+	"a pwd=foo='bar baz-leak' b",
 	'cfg --password "one-leak two-leak pwd=three-leak" end',
 	"cfg https://alice:alpha9-leak@db.example.invalid/path pwd=z-leak end",
 	"cfg https://alice:alpha9-pwd=leak@db.example.invalid/path end",
@@ -45,6 +55,8 @@ for (const shape of SHAPES) {
 test("publicExportFailure masks pwd values that password= masks, and keeps surrounding text", () => {
 	for (const shape of [
 		'a pwd="two words-leak" b',
+		'a pwd=password="first hunter2-leak" b',
+		"a pwd=foo='bar baz-leak' b",
 		"a pwd=Bearer abc123-leak b",
 		'cfg {"pwd":["alpha-leak","beta-leak"],"ok":1} end',
 		'cfg password="alpha-leak pwd=" after-text end',

@@ -429,8 +429,42 @@ const label = (value: unknown): value is string =>
 	typeof value === "string" && value.trim().length > 0;
 const SECRET =
 	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
-const SECRET_ASSIGNMENT =
-	/\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)([ \t]*[=:][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)/gi;
+const SECRET_ASSIGNMENT_KEY =
+	/\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)([ \t]*[=:][ \t]*)/gi;
+/**
+ * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
+ * token that itself opens a nested `name="..."` quote (pwd=password="first hunter2-secret")
+ * extends through the matching close: stopping the value at whitespace would redact only
+ * the prefix and expose the quoted tail. Unterminated quotes fail closed to EOS, like the
+ * JSON paths, so a redacted key never leaves value bytes behind.
+ */
+function scanAssignmentValueEnd(text: string, start: number): number {
+	if (start >= text.length) return start;
+	const ch = text[start]!;
+	if (ch === '"' || ch === "'") return scanQuotedJson(text, start);
+	let i = start;
+	while (i < text.length && !/[\s,;&]/.test(text[i]!)) i++;
+	const nested = /=["']/.exec(text.slice(start, i));
+	if (!nested) return i;
+	return scanQuotedJson(text, start + nested.index + 1);
+}
+/** Redact every `secret-key=value` span; keys with no value are left untouched. */
+function redactSecretAssignments(text: string): string {
+	let out = "";
+	let last = 0;
+	SECRET_ASSIGNMENT_KEY.lastIndex = 0;
+	for (let match = SECRET_ASSIGNMENT_KEY.exec(text); match; match = SECRET_ASSIGNMENT_KEY.exec(text)) {
+		const keyAt = match.index;
+		const valueAt = keyAt + match[0].length;
+		const valueEnd = scanAssignmentValueEnd(text, valueAt);
+		if (valueEnd === valueAt) continue;
+		out += text.slice(last, keyAt) + match[1] + match[2] + "[redacted]";
+		last = valueEnd;
+		SECRET_ASSIGNMENT_KEY.lastIndex = valueEnd;
+		if (valueEnd >= text.length) break;
+	}
+	return out + text.slice(last);
+}
 /** Decoded JSON object keys that redact their following value (case-insensitive). */
 const SECRET_JSON_KEY_NAME =
 	/^(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)$/i;
@@ -611,9 +645,7 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(SECRET_FLAG, (_m, flag: string, sep: string) => flag + sep + "[redacted]")
 		.replace(BEARER, "Bearer [redacted]");
 	text = redactJsonSecrets(text);
-	text = text
-		.replace(SECRET_ASSIGNMENT, (_m, key: string, sep: string) => key + sep + "[redacted]")
-		.replace(SECRET, "[redacted]");
+	text = redactSecretAssignments(text).replace(SECRET, "[redacted]");
 	if (text.length > limit) {
 		let cut = limit;
 		// Do not split an astral character: drop a high surrogate whose low half is cut off.
