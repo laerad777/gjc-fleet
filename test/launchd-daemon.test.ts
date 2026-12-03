@@ -459,3 +459,31 @@ test("install and uninstall reject a plist with duplicate top-level Labels", asy
 		expect(readFileSync(target, "utf8")).toBe(spoofed); // untouched
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a duplicate Label spelled with a character reference", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-charref-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// &#76; is L: the second key reads as "Label" to a real parser, so this is a duplicate-Label
+		// document with ambiguous ownership, and both commands must refuse it.
+		const spoofed = `<plist><dict><key>Label</key><string>x</string><key>&#76;abel</key><string>y</string></dict></plist>\n`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0); // refused before any write or bootstrap
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // untouched
+		// Decoding cuts the other way too: a real Label value spelled with a reference is that label.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>&#120;</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// An unknown entity cannot be read, so the file is refused.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>&foo;</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(existsSync(target)).toBe(true);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

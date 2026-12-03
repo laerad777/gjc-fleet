@@ -87,11 +87,42 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  * included), and tags are parsed with their attribute and whitespace variants, so no construct can smuggle
  * a fake Label past the structure tracking. Only a Label key that is a direct child of the root <dict>
  * counts, and only with a direct <string> value: a string nested in an <array> or sub-<dict> value is not
- * a Label, and a second top-level Label makes ownership ambiguous. The document must also be complete:
- * one <plist> root with every container closed by its own matching tag.
+ * a Label, and a second top-level Label makes ownership ambiguous - including one spelled with a
+ * character reference, since &#76;abel decodes to Label. The document must also be complete: one
+ * <plist> root with every container closed by its own matching tag.
  * Anything malformed reads as "no Label", which fails closed: install and uninstall refuse the file.
- * Label characters need no XML unescaping, so entity references are compared literally (fail-safe).
+ * Keys and values are compared after decoding the predefined entities and numeric character references;
+ * anything else (unknown entities, bad references) fails closed.
  */
+/**
+ * Decode the XML predefined entities and numeric character references in a scalar's text. Returns
+ * undefined for anything else (unknown entities, malformed references, out-of-range code points): a
+ * parser's reading of those is not knowable here, so the safe reading is no reading at all.
+ */
+const decodeEntities = (raw: string): string | undefined => {
+	let out = "", i = 0;
+	while (i < raw.length) {
+		const amp = raw.indexOf("&", i);
+		if (amp < 0) return out + raw.slice(i);
+		const semi = raw.indexOf(";", amp + 1);
+		if (semi < 0) return undefined;
+		const ref = raw.slice(amp + 1, semi);
+		out += raw.slice(i, amp);
+		if (ref === "lt") out += "<";
+		else if (ref === "gt") out += ">";
+		else if (ref === "amp") out += "&";
+		else if (ref === "quot") out += '"';
+		else if (ref === "apos") out += "'";
+		else if (/^#[0-9]+$/.test(ref) || /^#[xX][0-9a-fA-F]+$/.test(ref)) {
+			try {
+				out += String.fromCodePoint(ref[1] === "x" || ref[1] === "X" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10));
+			} catch { return undefined; }
+		} else return undefined;
+		i = semi + 1;
+	}
+	return out;
+};
+
 const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	const text = plist.toString();
 	// dict, array and plist are containers; every other element is a scalar captured whole. Open and close
@@ -193,11 +224,17 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		const t = tokens[k]!;
 		if (t.kind === "open") level.push(t.name);
 		else if (t.kind === "close") level.pop();
-		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key" && t.text === "Label") {
+		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key") {
+			// Character references are decoded before the key is read: &#76;abel IS Label to a real parser.
+			const key = decodeEntities(t.text);
+			if (key === undefined) return undefined;
+			if (key !== "Label") continue;
 			if (label !== undefined) return undefined; // duplicate top-level Label: ownership is ambiguous, fail closed
 			const v = tokens[k + 1];
 			if (v?.kind !== "elem" || v.name !== "string") return undefined;
-			label = v.text;
+			const value = decodeEntities(v.text);
+			if (value === undefined) return undefined;
+			label = value;
 		}
 	}
 	return label;
