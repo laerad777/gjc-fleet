@@ -1183,3 +1183,44 @@ test("install and uninstall reject a processing instruction without a separator 
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a malformed DOCTYPE and a malformed processing instruction", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-dt-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const withDoctype = (d: string) => good.replace("<plist", `${d}<plist`);
+		const bad = [
+			withDoctype("<!DOCTYPE >"), // nameless
+			withDoctype("<!DOCTYPE plist junk>"), // text that is not an external ID
+			withDoctype("<!DOCTYPE plist SYSTEM>"), // missing literal
+			withDoctype("<!DOCTYPE plist PUBLIC \"a\">"), // PUBLIC needs both literals
+			withDoctype("<!DOCTYPE plist [] junk>"), // junk after the subset
+			withDoctype("<!DOCTYPE plist ]>"), // unbalanced bracket
+			good.replace("<dict>", "<dict><?pi!?>"), // no separator after the target
+			good.replace("</plist>", "</plist><?pi!?>"),
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		const valid = [
+			withDoctype('<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'),
+			withDoctype("<!DOCTYPE plist>"),
+			withDoctype("<!DOCTYPE plist SYSTEM 'a.dtd' [<!-- c -->]>"),
+			good.replace("<dict>", "<dict><?pi !?>"),
+		];
+		for (const ok of valid) {
+			writeFileSync(target, ok);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+			expect(existsSync(target)).toBe(false);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

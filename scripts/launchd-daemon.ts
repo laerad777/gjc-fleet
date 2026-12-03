@@ -137,6 +137,10 @@ const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/
 // XML whitespace is only space, tab, CR and LF. String.trim() and \s also remove U+00A0, U+FEFF and
 // other Unicode spaces that are not legal between XML tokens, so the scanner never relies on them.
 const PI_SEPARATED = /^<\?[A-Za-z_][\w.-]*(?:[ \t\r\n]|\?>)/;
+const DOCTYPE_DECL = (() => {
+	const w = "[ \\t\\r\\n]", lit = `(?:"[^"]*"|'[^']*')`, pub = `(?:"[ \\r\\na-zA-Z0-9\\-'()+,./:=?;!*#@$_%]*"|'[ \\r\\na-zA-Z0-9\\-()+,./:=?;!*#@$_%]*')`;
+	return new RegExp(`^<!DOCTYPE${w}+[A-Za-z_:][\\w.:-]*(?:${w}+(?:SYSTEM${w}+${lit}|PUBLIC${w}+${pub}${w}+${lit}))?${w}*(?:\\[\\]${w}*)?>$`);
+})();
 const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
 const xmlTrim = (v: string): string => xmlTrimStart(v).replace(/[ \t\r\n]+$/, "");
 
@@ -240,19 +244,24 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero. Comments, CDATA
 			// sections, processing instructions and quoted strings are opaque units everywhere, including
 			// inside the internal subset: their ']', '>' or tag-shaped bytes never count as structure.
-			let j = lt + 2, brackets = 0;
+			let j = lt + 2, brackets = 0, subsetStart = -1, subsetEnd = -1;
 			while (j < text.length) {
 				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0 || text.slice(j + 4, e).includes("--") || text.slice(j + 4, e).endsWith("-")) return undefined; j = e + 3; continue; }
 				if (text.startsWith("<![CDATA[", j)) { const e = text.indexOf("]]>", j + 9); if (e < 0) return undefined; j = e + 3; continue; }
 				if (text.startsWith("<?", j)) { const t2 = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(j, j + 72))?.[1]; if (t2 === undefined || t2.toLowerCase() === "xml" || !PI_SEPARATED.test(text.slice(j, j + 72))) return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
 				const c = text[j]!;
 				if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
-				if (c === "[") brackets++;
-				else if (c === "]") brackets--;
+				if (c === "[") { if (brackets === 0 && subsetStart < 0) subsetStart = j; brackets++; }
+				else if (c === "]") { brackets--; if (brackets < 0) return undefined; if (brackets === 0 && subsetEnd < 0) subsetEnd = j; }
 				else if (c === ">" && brackets === 0) break;
 				j++;
 			}
 			if (j >= text.length) return undefined;
+			// The declaration outside the internal subset must match the DOCTYPE grammar: a name, an optional
+			// external ID, then the optional subset. A nameless or otherwise malformed one is not XML.
+			if (subsetStart >= 0 && subsetEnd < 0) return undefined;
+			const outer = subsetStart >= 0 ? text.slice(lt, subsetStart) + "[]" + text.slice(subsetEnd + 1, j + 1) : text.slice(lt, j + 1);
+			if (!DOCTYPE_DECL.test(outer)) return undefined;
 			i = j + 1;
 			continue;
 		}
