@@ -20,6 +20,7 @@ test("paths are escaped and bad values are refused", () => {
 	expect(renderPlist({ ...options, db: "/srv/a&b/<x>.sqlite" })).toContain("/srv/a&amp;b/&lt;x&gt;.sqlite");
 	expect(() => renderPlist({ ...options, repo: "relative" })).toThrow("repo_must_be_absolute_path");
 	expect(() => renderPlist({ ...options, db: "/a\n/b" })).toThrow("db_must_be_absolute_path");
+	expect(() => renderPlist({ ...options, db: "/srv/a\u000B.sqlite" })).toThrow("db_must_be_absolute_path"); // XML 1.0 cannot represent U+000B, even escaped
 	expect(() => renderPlist({ ...options, label: "bad label" })).toThrow("invalid_label");
 	expect(() => renderPlist({ ...options, bun: "C:\\bun\\bun.exe" })).toThrow("bun_must_be_absolute_path"); // the plist is macOS/POSIX only
 	expect(() => renderPlist({ ...options, repo: "\\\\host\\share\\repo" })).toThrow("repo_must_be_absolute_path");
@@ -134,13 +135,13 @@ test.skipIf(process.platform === "win32")("install keeps an existing plist's mod
 	try {
 		const target = join(dir, "LaunchAgents", "x.plist");
 		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
-		chmodSync(target, 0o600);
+		chmodSync(target, 0o640); // umask 077 narrows a plain 0640 create to 0600, so only the explicit chmod keeps 0640
 		expect(await installService(target, "new", async () => 0, 501)).toBe(0); // success: mode preserved, not widened
 		expect(readFileSync(target, "utf8")).toBe("new");
-		expect(statSync(target).mode & 0o777).toBe(0o600);
+		expect(statSync(target).mode & 0o777).toBe(0o640);
 		expect(await installService(target, "newer", async () => 7, 501)).toBe(7); // rollback: bytes and mode restored
 		expect(readFileSync(target, "utf8")).toBe("new");
-		expect(statSync(target).mode & 0o777).toBe(0o600);
+		expect(statSync(target).mode & 0o777).toBe(0o640);
 	} finally {
 		process.umask(oldUmask);
 		rmSync(dir, { recursive: true, force: true });
