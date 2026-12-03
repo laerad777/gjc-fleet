@@ -168,6 +168,8 @@ const validInternalSubset = (sub: string): boolean => {
 	}
 	return true;
 };
+/** Apple compares the untouched text with nan/inf spellings; only the numeric fallback skips leading whitespace. */
+const realOk = (v: string): boolean => /^(nan|[+-]?inf(inity)?)$/i.test(v) || /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(xmlTrimStart(v));
 const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
 const xmlTrim = (v: string): string => xmlTrimStart(v).replace(/[ \t\r\n]+$/, "");
 
@@ -385,7 +387,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			// A date is matched on its raw text, untrimmed, and a real with only leading whitespace skipped: Apple's
 			// parsers reject trailing whitespace after the value.
-			if (format && !format.test(name === "date" ? raw : name === "real" ? xmlTrimStart(decoded) : xmlTrim(decoded))) return undefined;
+			if (format && !(name === "date" ? format.test(raw) : name === "real" ? realOk(decoded) : format.test(xmlTrim(decoded)))) return undefined;
 			// Dates and data are read straight from the raw text (Apple's parser rejects a reference such as
 			// &#50;026 and a CDATA section there). <real> goes through the string reader, which decodes both.
 			if ((name === "date" || name === "data") && (rawCdata || raw.includes("&"))) return undefined;

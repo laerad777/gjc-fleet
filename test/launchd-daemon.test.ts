@@ -1184,7 +1184,7 @@ test("install and uninstall reject a processing instruction without a separator 
 			expect(readFileSync(target, "utf8")).toBe(broken);
 		}
 		// Well-formed processing instructions and a literal date stay accepted; CDATA stays valid in strings.
-		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>B</key><data>QUJD</data><key>R</key><real><![CDATA[1.5]]></real><key>R2</key><real>&#49;.5</real><key>R3</key><real> 2.5</real><key>S</key><string><![CDATA[a]]></string></dict>"));
+		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>B</key><data>QUJD</data><key>R</key><real><![CDATA[1.5]]></real><key>R2</key><real>&#49;.5</real><key>R3</key><real> 2.5</real><key>R4</key><real>nan</real><key>R5</key><real>-inf</real><key>S</key><string><![CDATA[a]]></string></dict>"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -1272,6 +1272,8 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 			withDoctype("<!DOCTYPE plist [<!ENTITY a 'unterminated>]>"),
 			good.replace("</dict>", "<key>B</key><true><![CDATA[]]></true></dict>"),
 			good.replace("</dict>", "<key>R</key><real>1.5 </real></dict>"), // trailing whitespace after a real
+			good.replace("</dict>", "<key>R</key><real> nan</real></dict>"), // leading whitespace before a non-finite spelling
+			good.replace("</dict>", "<key>R</key><real> -inf</real></dict>"),
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
