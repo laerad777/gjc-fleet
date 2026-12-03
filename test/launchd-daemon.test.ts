@@ -147,3 +147,24 @@ test.skipIf(process.platform === "win32")("install keeps an existing plist's mod
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("uninstall refuses to remove a plist whose embedded Label belongs to another service", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-label-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const plistFor = (l: string) => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n</dict></plist>\n`;
+		const remove = (p: string) => rmSync(p, { force: true });
+		const absent = async () => 113;
+		writeFileSync(target, plistFor("y"));
+		expect(await uninstallService("x", 501, absent, remove, home)).toBe(1); // mismatched Label: kept
+		expect(existsSync(target)).toBe(true);
+		writeFileSync(target, "not a plist");
+		expect(await uninstallService("x", 501, absent, remove, home)).toBe(1); // no readable Label: kept
+		expect(existsSync(target)).toBe(true);
+		writeFileSync(target, plistFor("x"));
+		expect(await uninstallService("x", 501, absent, remove, home)).toBe(0); // matching Label, service absent: removed
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

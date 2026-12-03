@@ -126,6 +126,12 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
 		return printed; // state unclear: keep the plist, report the failure
 	}
+	// The file name is a convention; the embedded Label says which service the plist belongs to.
+	// Refuse to delete another service's configuration (label chars need no XML unescaping).
+	if (existsSync(target)) {
+		const embedded = readFileSync(target, "utf8").match(/<key>Label<\/key>\s*<string>([^<]*)<\/string>/)?.[1];
+		if (embedded !== label) return 1; // missing or mismatched Label: keep the plist, report the refusal
+	}
 	remove(target);
 	return 0;
 }
