@@ -111,7 +111,7 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
 /** Value grammar for typed plist scalars (string and key are unconstrained); surrounding whitespace is ignored. */
 const SCALAR_FORMATS: Record<string, RegExp> = {
 	real: /^([+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|nan|[+-]?inf(inity)?)$/i, // Apple also takes nan and (signed) inf/infinity
-	date: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
+	date: /^-?\d+-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
 	data: /^[A-Za-z0-9+/= \t\r\n]*$/,
 };
 

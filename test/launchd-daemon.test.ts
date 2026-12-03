@@ -1148,6 +1148,11 @@ test("install and uninstall reject an invalid comment and a non-XML space outsid
 			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
 			expect(readFileSync(target, "utf8")).toBe(broken);
 		}
+		// A five-digit year is a valid plist date (Apple reads the full digit run).
+		writeFileSync(target, plistFor("x", "\t<key>D</key><date>10000-01-01T00:00:00Z</date><key>E</key><date>-0001-01-01T00:00:00Z</date>\n"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		writeFileSync(target, good);
 		// A valid comment with single hyphens and XML whitespace stays accepted.
 		writeFileSync(target, good.replace("<dict>", "<dict><!-- a-b -->\r\n\t").replace("</plist>\n", "</plist>\r\n \t"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
