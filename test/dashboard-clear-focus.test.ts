@@ -66,6 +66,32 @@ test("Clear moves focus to the map when no filters match any nodes", async () =>
 	}
 });
 
+test("Clear focuses the map on a small phone when only a CSS-hidden OS filter is enabled", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "fleet-dashboard-clear-hidden-"));
+	const store = new FleetStore(join(dir, "fleet.db"));
+	try {
+		store.putNode(node);
+		const els = await renderDashboardFixture(getDashboardState(store), { hash: "#flt=linux", width: 390 });
+		const bar = els.get("fbar")!;
+		const chips = bar.children as (typeof bar)[];
+		const byTest = (id: string) => chips.find((chip) => chip.getAttribute("data-testid") === id)!;
+		const linux = byTest("filter-linux");
+		const clear = byTest("filter-clear");
+		expect(linux.disabled).toBe(false);
+		expect(linux.hidden).toBe(false);
+		expect(clear.hidden).toBe(false);
+		// At this width the Linux chip has display:none, not the HTML hidden attribute.
+		linux.getClientRects = () => [];
+		clear.focus();
+		bar.listeners.get("click")!({ target: clear });
+		expect(clear.hidden).toBe(true);
+		expect(focusedElement()).toBe(els.get("stage"));
+	} finally {
+		store.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("phone grid keeps the touch-target minimum on coarse pointers and pans instead of shrinking", () => {
 	const html = renderDashboardHtml();
 	const grid = html.slice(html.indexOf("function gridMobile"), html.indexOf("/* ---- zoom and pan"));

@@ -120,6 +120,14 @@ test("a phone queue keeps its place and the link bus stays below it", async () =
 		expect(bus).not.toBeNull();
 		const busY = Number(bus![1]);
 		const html = renderDashboardHtml();
+		// A separate UI change must not translate the pill away from the
+		// screen position used to compute the bus, or change its box contract.
+		const pillCss = /^\.ql\.pill\{([^}]+)\}/m.exec(html)?.[1] ?? "";
+		expect(html).toMatch(/^\.ql\{[^}]*transform:translateX\(-50%\)/m);
+		expect(pillCss).not.toMatch(/(?:^|;)\s*(?:transform|translate|inset(?:-[^:]+)?|left|right|top|bottom|margin(?:-[^:]+)?):/);
+		expect(pillCss).toContain("padding:var(--ql-pad-y)");
+		expect(pillCss).toContain("border:var(--ql-border)");
+		expect(pillCss).toContain("line-height:var(--ql-line)");
 		const token = (name: string) => {
 			const found = new RegExp(name + ":(\\d+(?:\\.\\d+)?)").exec(html);
 			if (!found) throw new Error("missing " + name);
