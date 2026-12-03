@@ -178,6 +178,21 @@ test("uninstall refuses to remove a plist whose embedded Label belongs to anothe
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("uninstall leaves the service untouched when the plist is unreadable", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-unreadable-");
+	const dir = join(home, "Library/LaunchAgents");
+	mkdirSync(dir, { recursive: true });
+	const target = join(dir, "x.plist");
+	try {
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`);
+		chmodSync(target, 0o000); // exists, but cannot be read
+		const calls: string[] = [];
+		const run = async (...a: string[]) => { calls.push(a[0]!); return 0; }; // service looks loaded: a bootout here would sever it
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(calls).toEqual([]); // refused before any print or bootout
+		expect(existsSync(target)).toBe(true); // file kept
+	} finally { chmodSync(target, 0o600); rmSync(home, { recursive: true, force: true }); }
+});
 // File mode bits are not enforced on Windows; the repo gates permission tests the same way.
 test.skipIf(process.platform === "win32")("install fails instead of replacing when the existing plist cannot be inspected", async () => {
 	const dir = mkdtempSync(tmpdir() + "/launchd-lstat-");

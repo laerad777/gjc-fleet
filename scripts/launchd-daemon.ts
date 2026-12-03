@@ -149,8 +149,17 @@ export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
 export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir()): Promise<number> {
 	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
 	const target = plistPath(label, home);
-	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML unescaping).
-	if (existsSync(target) && topLevelLabel(readFileSync(target, "utf8")) !== label) return 1; // missing or mismatched Label: keep the plist, report the refusal
+	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML
+	// unescaping). Only ENOENT counts as absent: an unreadable plist means an unclear state, so refuse before
+	// any print or bootout rather than severing a service whose plist we cannot inspect.
+	let current: string | undefined;
+	try {
+		current = readFileSync(target, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") current = undefined;
+		else return 1; // plist present but unreadable: keep the service and the file, report the refusal
+	}
+	if (current !== undefined && topLevelLabel(current) !== label) return 1; // mismatched Label: keep the plist, report the refusal
 	const domain = `gui/${uid}/${label}`;
 	const printed = await run("print", domain);
 	if (printed === 0) {
