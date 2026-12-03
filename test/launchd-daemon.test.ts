@@ -341,3 +341,23 @@ test("install and uninstall reject a plist whose only matching Label key is padd
 		expect(readFileSync(target, "utf8")).toBe(spoofed); // untouched
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a Label hidden in a comment inside the DOCTYPE internal subset", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-dtcomment-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Valid XML: a comment inside the DOCTYPE internal subset is opaque, so its ] and > never close
+		// the declaration and its tags never enter the token stream. The real top-level Label is y.
+		const spoofed = `<!DOCTYPE plist [<!-- ]> <dict><key>Label</key><string>x</string></dict> -->]>\n<plist><dict><key>Label</key><string>y</string></dict></plist>\n`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0); // refused before any write or bootstrap
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

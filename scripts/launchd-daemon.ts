@@ -107,9 +107,14 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (text.startsWith("<![CDATA[", lt)) { const e = text.indexOf("]]>", lt + 9); if (e < 0) return undefined; i = e + 3; continue; }
 		if (text.startsWith("<?", lt)) { const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined; i = e + 2; continue; }
 		if (text.startsWith("<!", lt)) {
-			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero, honoring quotes.
+			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero. Comments, CDATA
+			// sections, processing instructions and quoted strings are opaque units everywhere, including
+			// inside the internal subset: their ']', '>' or tag-shaped bytes never count as structure.
 			let j = lt + 2, brackets = 0;
 			while (j < text.length) {
+				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0) return undefined; j = e + 3; continue; }
+				if (text.startsWith("<![CDATA[", j)) { const e = text.indexOf("]]>", j + 9); if (e < 0) return undefined; j = e + 3; continue; }
+				if (text.startsWith("<?", j)) { const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
 				const c = text[j]!;
 				if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
 				if (c === "[") brackets++;
