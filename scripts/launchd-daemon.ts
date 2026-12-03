@@ -161,14 +161,17 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			i = gt + 1;
 			continue;
 		}
-		// a scalar element: capture it whole; markup inside a scalar is not a plist scalar, so fail closed
+		// a scalar element: capture it whole; markup inside a scalar is not a plist scalar, so fail closed.
+		// The close tag must be exactly this name (XML allows only whitespace before '>'): a prefix match
+		// like </keyBad> is a different tag and leaves the element unclosed, so fail closed.
 		const end = text.indexOf(`</${name}`, gt + 1);
 		if (end < 0) return undefined;
+		const afterName = end + 2 + name.length;
+		const closeGt = text.indexOf(">", afterName);
+		if (closeGt < 0 || !/^\s*$/.test(text.slice(afterName, closeGt))) return undefined;
 		const inner = text.slice(gt + 1, end);
 		if (inner.includes("<")) return undefined;
 		tokens.push({ kind: "elem", name, text: inner });
-		const closeGt = text.indexOf(">", end);
-		if (closeGt < 0) return undefined;
 		i = closeGt + 1;
 	}
 	// Only a complete document can vouch for a Label: exactly one <plist> root and every container closed
