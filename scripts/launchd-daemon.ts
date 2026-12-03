@@ -202,17 +202,47 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (closeGt < 0 || !/^\s*$/.test(text.slice(afterName, closeGt))) return undefined;
 		const inner = text.slice(gt + 1, end);
 		if (inner.includes("<")) return undefined;
-		tokens.push({ kind: "elem", name, text: inner });
+		// Every scalar's references are decoded up front: an unknown entity or malformed reference
+		// anywhere in the document makes its structure unknowable to a real parser, so fail closed.
+		const decoded = decodeEntities(inner);
+		if (decoded === undefined) return undefined;
+		tokens.push({ kind: "elem", name, text: decoded });
 		i = closeGt + 1;
 	}
-	// Only a complete document can vouch for a Label: exactly one <plist> root and every container closed
-	// by its own matching tag - an unclosed or crossed <dict>/<array> invalidates the whole file, and a
-	// Label found early must not excuse unbalanced structure later. Anything less reads as no Label.
+	// Only a complete, well-formed plist can vouch for a Label: exactly one <plist> root holding one
+	// element, every container closed by its own matching tag, and dict children in strict key/value
+	// alternation - a <key> where a value belongs (or a missing value before </dict>) is malformed, and
+	// anything malformed reads as no Label so both commands refuse the file.
 	if (plistOpens !== 1) return undefined;
-	const stack: string[] = [];
+	const stack: { name: string; expecting: "key" | "value" | null; children: number }[] = [];
+	let rootSeen = false;
+	const useValue = (): boolean => {
+		const top = stack[stack.length - 1];
+		if (!top) return false;
+		if (top.name === "plist") { top.children++; return top.children <= 1; } // one root object
+		if (top.name === "array") return true;
+		if (top.expecting !== "value") return false;
+		top.expecting = "key";
+		return true;
+	};
 	for (const t of tokens) {
-		if (t.kind === "open") stack.push(t.name);
-		else if (t.kind === "close" && stack.pop() !== t.name) return undefined;
+		if (t.kind === "open") {
+			if (stack.length === 0) {
+				if (rootSeen || t.name !== "plist") return undefined;
+				rootSeen = true;
+			} else if (!useValue()) return undefined;
+			stack.push({ name: t.name, expecting: t.name === "dict" ? "key" : null, children: 0 });
+		} else if (t.kind === "close") {
+			const top = stack.pop();
+			if (!top || top.name !== t.name) return undefined;
+			if (top.expecting === "value") return undefined; // a key with no value
+		} else if (t.kind === "selfclose") {
+			if (t.name === "key" || !useValue()) return undefined;
+		} else if (t.name === "key") {
+			const top = stack[stack.length - 1];
+			if (!top || top.name !== "dict" || top.expecting !== "key") return undefined;
+			top.expecting = "value";
+		} else if (!useValue()) return undefined;
 	}
 	if (stack.length !== 0) return undefined;
 	// The Label must be a direct child of the root <dict> with a direct <string> value: the token right
@@ -224,17 +254,12 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		const t = tokens[k]!;
 		if (t.kind === "open") level.push(t.name);
 		else if (t.kind === "close") level.pop();
-		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key") {
-			// Character references are decoded before the key is read: &#76;abel IS Label to a real parser.
-			const key = decodeEntities(t.text);
-			if (key === undefined) return undefined;
-			if (key !== "Label") continue;
+		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key" && t.text === "Label") {
+			// Text is already decoded, so a reference-spelled key (&#76;abel) is Label here too.
 			if (label !== undefined) return undefined; // duplicate top-level Label: ownership is ambiguous, fail closed
 			const v = tokens[k + 1];
 			if (v?.kind !== "elem" || v.name !== "string") return undefined;
-			const value = decodeEntities(v.text);
-			if (value === undefined) return undefined;
-			label = value;
+			label = v.text;
 		}
 	}
 	return label;

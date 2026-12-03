@@ -487,3 +487,53 @@ test("install and uninstall reject a duplicate Label spelled with a character re
 		expect(existsSync(target)).toBe(true);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a dict with broken key/value structure", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-kv-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// None of these is a well-formed plist dict, so the Label-shaped bytes cannot confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Other</key><key>Label</key><string>x</string></dict></plist>\n`, // key where Other's value belongs
+			`<plist><dict><key>Label</key><string>x</string><key>Other</key></dict></plist>\n`, // key with no value
+			`<plist><dict><string>x</string><key>Label</key><string>x</string></dict></plist>\n`, // value where a key belongs
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// A valid dict with several key/value pairs, including container values, still parses.
+		writeFileSync(target, `<plist><dict><key>EnvironmentVariables</key><dict><key>A</key><string>1</string></dict><key>Label</key><string>x</string><key>ProgramArguments</key><array><string>/bin/echo</string></array></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a plist with an unknown entity in any scalar", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-entity-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// The unknown entity is nowhere near the Label, but a real parser cannot read the document,
+		// so its Label cannot confirm ownership.
+		const broken = `<plist><dict><key>Label</key><string>x</string><key>A</key><string>&unknown;</string></dict></plist>\n`;
+		writeFileSync(target, broken);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]);
+		expect(readFileSync(target, "utf8")).toBe(broken);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
