@@ -261,7 +261,10 @@ function jsonKeyIs(raw: string, name: string): boolean {
 	}
 }
 function aliasPwdKeys(text: string): string {
-	return text.replace(/(?<![A-Za-z0-9_])pwd(?=[ \t]*=)/gi, "password").replace(/"((?:\\.|[^"\\]){1,256})"(?=[ \t\r\n]*:)/g, (key, raw: string) => (jsonKeyIs(raw, "pwd") ? '"password"' : key));
+	return text
+		.replace(/(?<![A-Za-z0-9_])pwd(?=[ \t]*=)/gi, "password")
+		.replace(/(["'])pwd\1(?=[ \t]*=)/gi, (_m, quote: string) => `${quote}password${quote}`)
+		.replace(/"((?:\\.|[^"\\]){1,256})"(?=[ \t\r\n]*:)/g, (key, raw: string) => (jsonKeyIs(raw, "pwd") ? '"password"' : key));
 }
 
 /** Public export refusal line: structured code plus redacted, length-capped free text (boundedText redacts first, then caps). */

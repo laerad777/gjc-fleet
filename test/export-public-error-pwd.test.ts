@@ -47,6 +47,8 @@ const SHAPES = [
 	"a pwd=x,token = abc-leak end",
 	'a pwd="abc-leak"def-leak end',
 	'a pwd=x,"token" = abc-leak end',
+	'cfg "pwd" = abc-leak end',
+	"cfg 'pwd' = abc-leak end",
 	"a pwd=foo='bar baz-leak' b",
 	'cfg --password "one-leak two-leak pwd=three-leak" end',
 	"cfg https://alice:alpha9-leak@db.example.invalid/path pwd=z-leak end",
@@ -100,6 +102,20 @@ test("publicExportFailure keeps suffix text after a closed quoted value inside t
 	expect(text).not.toContain("abc-leak");
 	expect(text).not.toContain("def-leak");
 	expect(text).toContain("password=[redacted] end");
+});
+
+test("publicExportFailure masks quote-wrapped pwd assignments, standalone and after a comma (review finding)", () => {
+	const standalone = failure('cfg "pwd" = hunter2-leak end');
+	expect(standalone).not.toContain("hunter2");
+	expect(standalone).toContain('"password" = [redacted]');
+	const singleQuoted = failure("cfg 'pwd' = hunter2-leak end");
+	expect(singleQuoted).not.toContain("hunter2");
+	expect(singleQuoted).toContain("'password' = [redacted]");
+	const afterComma = failure('cfg token=a,"pwd" = hunter2-leak end');
+	expect(afterComma).not.toContain("hunter2");
+	expect(afterComma).toContain('"password" = [redacted]');
+	const longerIdentifier = failure('cfg "xpwd" = kept-text end');
+	expect(longerIdentifier).toContain("kept-text");
 });
 
 test("publicExportFailure masks a quote-wrapped key assignment after a comma (review finding)", () => {
