@@ -28,3 +28,17 @@ test("the six references must be distinct repositories and commits", () => {
 		),
 	).toThrow();
 });
+test("reference repositories are distinct ignoring URL casing", () => {
+	expect(() =>
+		validateInventory(
+			mutate((i) => {
+				i.references[1].repository = i.references[0].repository.replace(
+					/(github\.com\/)([a-zA-Z])/,
+					(_m: string, prefix: string, c: string) => prefix + (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()),
+				);
+			}),
+			pkg,
+			lockText,
+		),
+	).toThrow();
+});
