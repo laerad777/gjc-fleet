@@ -433,10 +433,10 @@ const SECRET_ASSIGNMENT_KEY =
 	/\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)([ \t]*[=:][ \t]*)|(["'])\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)(["'])([ \t]*=[ \t]*)/gi;
 /** A comma that begins another recognized assignment (key may be quote-wrapped) ends an unquoted value. */
 const ASSIGNMENT_AFTER_COMMA =
-	/^,[ \t]*(?:(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:]|["'](?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=)/i;
-/** A recognized assignment (bare or quote-wrapped key, mixed quotes tolerated) starting here ends an unquoted value. */
+	/^,[ \t]*(?:(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:]|["'](?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=)[ \t]*(?=[^\s,])/i;
+/** A recognized assignment (bare or quote-wrapped key, mixed quotes tolerated) with a nonempty value starting here ends an unquoted value. */
 const ASSIGNMENT_KEY_AT =
-	/^(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:]|^(["'])(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=/i;
+	/^(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:][ \t]*(?=[^\s,])|^(["'])(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=[ \t]*(?=[^\s,])/i;
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
@@ -451,10 +451,11 @@ const ASSIGNMENT_KEY_AT =
  * value - password=a, token = b or password="abc"token = x, keys may be
  * quote-wrapped, even with mismatched quotes), so the second key is masked
  * independently instead of being swallowed half-parsed and leaving its value
- * behind. The boundary must fall after the value's first byte: a value that
- * itself begins with an assignment (password=token=x) stays inside the outer
- * span, so the whole shape is masked rather than skipped twice and left
- * visible. The scan is a single forward pass - revisiting the suffix per quoted
+ * behind. The boundary must fall after the value's first byte and the
+ * following assignment must carry a value: password=token=x and
+ * password=abc-token= stay inside the outer span, so the whole shape is
+ * masked rather than skipped twice (empty inner values are never redacted
+ * on their own) and left half-visible. The scan is a single forward pass - revisiting the suffix per quoted
  * fragment would be quadratic on large diagnostics. Unterminated quotes fail
  * closed to EOS, like the JSON paths, so a redacted key never leaves value
  * bytes behind.

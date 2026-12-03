@@ -205,3 +205,18 @@ test("boundedText keeps an assignment-shaped value inside the outer redaction sp
 	expect(text).not.toContain("hunter2");
 	expect(text).not.toContain("token=");
 });
+
+test("boundedText keeps a trailing empty assignment inside the outer redaction span", () => {
+	expect(boundedText(`cfg password=abc-token=`)).toBe("cfg password=[redacted]");
+	expect(boundedText(`cfg password=a,token=`)).toBe("cfg password=[redacted]");
+	expect(boundedText(`cfg password=a,"token"=`)).toBe("cfg password=[redacted]");
+});
+
+test("boundedText still splits a following assignment whose value is nonempty", () => {
+	const text = boundedText(`cfg password=abc-token=hunter2-secret end`);
+	expect(text).not.toContain("hunter2");
+	expect(text).toContain("token=[redacted]");
+	const quoted = boundedText(`cfg password=a,"token" = hunter2-secret end`);
+	expect(quoted).not.toContain("hunter2");
+	expect(quoted).toContain('"token" = [redacted]');
+});
