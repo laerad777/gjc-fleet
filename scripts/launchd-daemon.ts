@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { chmodSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
@@ -22,6 +22,9 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 	// repo and log paths reach launchd raw and resolve through symlinks. A ".." segment would therefore
 	// name two different files, so it is refused for the database instead of guessed at.
 	if (o.db.split("/").includes("..")) throw new Error("db_must_not_contain_dotdot");
+	// A trailing slash or a final "." segment names a directory spelling; the CLI's path.resolve drops it and
+	// opens a different path than the plist shows.
+	if (o.db.endsWith("/") || o.db.endsWith("/.")) throw new Error("db_must_not_name_a_directory");
 	return o;
 }
 
@@ -146,10 +149,10 @@ const decodeEntities = (raw: string): string | undefined => {
 		else if (ref === "amp") out += "&";
 		else if (ref === "quot") out += '"';
 		else if (ref === "apos") out += "'";
-		else if (/^#[0-9]+$/.test(ref) || /^#[xX][0-9a-fA-F]+$/.test(ref)) {
+		else if (/^#[0-9]+$/.test(ref) || /^#x[0-9a-fA-F]+$/.test(ref)) {
 			let piece: string;
 			try {
-				piece = String.fromCodePoint(ref[1] === "x" || ref[1] === "X" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10));
+				piece = String.fromCodePoint(ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10));
 			} catch { return undefined; }
 			// Each reference must be a legal XML Char on its own: &#xD800;&#xDC00; would otherwise
 			// join into one valid supplementary character after concatenation.
@@ -326,6 +329,8 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		} else {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			if (format && !format.test(decoded.trim())) return undefined;
+			// Dates are read straight from the raw text (Apple's parser rejects a reference such as &#50;026).
+			if (name === "date" && raw.includes("&")) return undefined;
 		}
 		tokens.push({ kind: "elem", name, text: decoded });
 		i = closeGt + 1;
@@ -554,6 +559,14 @@ function parse(args: string[]) {
 	return { flags, apply };
 }
 
+export function isExecutableFile(p: string): boolean {
+	try {
+		if (!statSync(p).isFile()) return false;
+		accessSync(p, constants.X_OK);
+		return true;
+	} catch { return false; }
+}
+
 async function launchctl(...args: string[]): Promise<number> {
 	// `print` dumps service state, including `launchctl setenv` values: keep it out of the terminal and logs
 	const proc = Bun.spawn(["launchctl", ...args], { stdout: args[0] === "print" ? "ignore" : "inherit", stderr: "inherit" });
@@ -563,6 +576,8 @@ async function launchctl(...args: string[]): Promise<number> {
 export async function main(argv: string[]) {
 	const [command, ...rest] = argv;
 	const { flags, apply } = parse(rest);
+	// uninstall identifies the job by --label alone: install-only flags would be silently ignored.
+	if (command === "uninstall") for (const f of ["--bun", "--repo", "--db", "--log-dir"]) if (flags.has(f)) throw new Error(`uninstall_does_not_accept:${f}`);
 	const label = flags.get("--label") ?? DEFAULT_LABEL;
 	const target = plistPath(label); // validates the label for every command, before any path use
 	const options = () => validateLaunchdOptions({
@@ -576,7 +591,7 @@ export async function main(argv: string[]) {
 		console.log(`${apply ? "install" : "dry run"}: write ${target}, then launchctl bootstrap gui/$UID`);
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
-		if (!existsSync(o.bun) || !existsSync(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
+		if (!isExecutableFile(o.bun) || !existsSync(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
 		mkdirSync(o.logDir, { recursive: true });
 		return installService(target, plist, launchctl, process.getuid!());
 	}

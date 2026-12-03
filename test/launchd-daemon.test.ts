@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
-import { DEFAULT_LABEL, installService, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, installService, isExecutableFile, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -1054,4 +1054,40 @@ test("install and uninstall reject a literal ]]> in scalar text, and a trailing 
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("db directory spellings, uppercase hex prefix, referenced dates, uninstall install-only flags and a directory --bun are refused", async () => {
+	expect(() => renderPlist({ ...options, db: "/srv/fleet.sqlite/" })).toThrow("db_must_not_name_a_directory");
+	expect(() => renderPlist({ ...options, db: "/srv/fleet.sqlite/." })).toThrow("db_must_not_name_a_directory");
+	expect(renderPlist({ ...options, db: "/srv/fleet.sqlite" })).toContain("/srv/fleet.sqlite");
+	const home = mkdtempSync(tmpdir() + "/launchd-misc-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		for (const broken of [
+			plistFor("&#X78;"), // XML allows only the lowercase hexadecimal prefix
+			plistFor("x", "\t<key>D</key><date>&#50;026-01-01T00:00:00Z</date>\n"),
+		]) {
+			writeFileSync(target, broken);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		writeFileSync(target, plistFor("&#x78;", "\t<key>D</key><date>2026-01-01T00:00:00Z</date><key>H</key><string>&#x4A;</string>\n"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		// A directory is not an executable file; a plain non-executable file is not either (POSIX, non-root).
+		expect(isExecutableFile(home)).toBe(false);
+		expect(isExecutableFile(join(home, "missing"))).toBe(false);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			const f = join(home, "bun");
+			writeFileSync(f, "#!/bin/sh\n"); chmodSync(f, 0o644);
+			expect(isExecutableFile(f)).toBe(false);
+			chmodSync(f, 0o755);
+			expect(isExecutableFile(f)).toBe(true);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+	for (const flag of ["--bun", "--repo", "--db", "--log-dir"]) {
+		await expect(main(["uninstall", flag, "/srv/other", "--apply"])).rejects.toThrow(`uninstall_does_not_accept:${flag}`);
+	}
+	expect(await main(["uninstall", "--label", "x"])).toBe(0); // dry run with only --label stays valid
 });
