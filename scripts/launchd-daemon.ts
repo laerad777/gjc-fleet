@@ -17,7 +17,7 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 	// The plist is read by launchd on macOS, so only POSIX-absolute paths are usable; a Windows path would install but never run.
 	// Also reject characters XML 1.0 forbids outright (control chars other than tab, and U+FFFE/U+FFFF), which xml() escaping cannot represent.
 	for (const [name, value] of Object.entries({ bun: o.bun, repo: o.repo, db: o.db, logDir: o.logDir }))
-		if (!value || !isAbsolute(value) || /[\0-\x08\x0B\x0C\x0E-\x1F\r\n\uFFFE\uFFFF]/.test(value)) throw new Error(`${name}_must_be_absolute_path`);
+		if (!value || !isAbsolute(value) || /[\0-\x08\x0B\x0C\x0E-\x1F\r\n\uFFFE\uFFFF]/.test(value) || !XML_CHAR.test(value)) throw new Error(`${name}_must_be_absolute_path`);
 	// --db is resolved lexically by the CLI (path.resolve drops ".." without following symlinks), while
 	// repo and log paths reach launchd raw and resolve through symlinks. A ".." segment would therefore
 	// name two different files, so it is refused for the database instead of guessed at.
@@ -355,7 +355,8 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (rawCdata || raw.includes("&") || !isPlistInteger(xmlTrimStart(raw))) return undefined;
 		} else {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
-			if (format && !format.test(xmlTrim(decoded))) return undefined;
+			// A date is matched on its raw text, untrimmed: Apple's parser rejects whitespace around it.
+			if (format && !format.test(name === "date" ? raw : xmlTrim(decoded))) return undefined;
 			// Dates are read straight from the raw text (Apple's parser rejects a reference such as &#50;026, or CDATA).
 			if (name === "date" && (rawCdata || raw.includes("&"))) return undefined;
 		}
@@ -540,6 +541,11 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	// file whose Label was verified, not to whatever the path holds afterwards.
 	const statOf = (s: NonNullable<ReturnType<typeof lstatSync>>) => ({ dev: s.dev, ino: s.ino, mtimeMs: s.mtimeMs, size: s.size });
 	const checked = current !== undefined ? statOf(lstatSync(target)) : undefined;
+	// Removal needs write and search access to the parent directory. Check that before stopping the service,
+	// so a plist we cannot remove never leaves a stopped service that reloads at the next login.
+	if (checked !== undefined) {
+		try { accessSync(dirname(target), constants.W_OK | constants.X_OK); } catch { return 1; }
+	}
 	const domain = `gui/${uid}/${label}`;
 	const printed = await run("print", domain);
 	if (printed === 0) {

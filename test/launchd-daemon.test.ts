@@ -40,7 +40,7 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 		// path on Windows. On POSIX it lives inside the temporary home so its absence can be asserted.
 		const logDir = process.platform === "win32" ? "/l" : join(home, "logs");
 		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d", "--log-dir", logDir], ["uninstall"]]) {
-			const proc = Bun.spawn(["bun", "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+			const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
 			expect(await proc.exited).toBe(0);
 			expect(await new Response(proc.stdout).text()).toContain("dry run");
 		}
@@ -817,7 +817,7 @@ test.skipIf(process.platform === "win32")("uninstall refuses a non-regular plist
 		const probe = `import { uninstallService } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
 const calls = []; const code = await uninstallService("x", 501, async (...a) => { calls.push(a[0]); return 113; }, () => {}, ${JSON.stringify(home)});
 console.log(JSON.stringify({ code, calls }));`;
-		const child = Bun.spawn(["bun", "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
 		// The watchdog fires before Bun's 5 s per-test deadline so a blocking regression reports itself.
 		let blocked = false;
 		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000);
@@ -1221,6 +1221,33 @@ test("install and uninstall reject a malformed DOCTYPE and a malformed processin
 			writeFileSync(target, ok);
 			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 			expect(existsSync(target)).toBe(false);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a surrogate in a path, a padded date, and an unwritable LaunchAgents directory are refused", async () => {
+	const lone = String.fromCharCode(0xd800);
+	expect(() => renderPlist({ ...options, db: `/srv/${lone}/fleet.sqlite` })).toThrow("db_must_be_absolute_path");
+	expect(() => renderPlist({ ...options, repo: `/srv/a${lone}` })).toThrow("repo_must_be_absolute_path");
+	expect(renderPlist({ ...options, repo: "/srv/\u{1F600}" })).toContain("\u{1F600}"); // a valid pair stays accepted
+	const home = mkdtempSync(tmpdir() + "/launchd-pre-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const padded = plistFor("x", "\t<key>D</key><date> 2026-01-01T00:00:00Z</date>\n");
+		writeFileSync(target, padded);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(padded);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			writeFileSync(target, plistFor("x"));
+			chmodSync(dir, 0o500); // searchable, not writable
+			try {
+				const calls: string[] = [];
+				expect(await uninstallService("x", 501, async (...a: string[]) => { calls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+				expect(calls).toEqual([]); // the service is not stopped when the plist cannot be removed
+				expect(existsSync(target)).toBe(true);
+			} finally { chmodSync(dir, 0o700); }
 		}
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
