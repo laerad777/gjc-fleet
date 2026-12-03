@@ -435,26 +435,31 @@ const SECRET_ASSIGNMENT_KEY =
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
  * `password=a,b` cannot leave `,b` behind. A token that opens a nested `name="..."`
- * quote (pwd=password="first hunter2-secret") extends through the matching close and
- * keeps scanning the same token, so fragments after the close quote (foo="bar"baz)
- * stay covered; stopping early would redact only the prefix and expose the rest.
- * Unterminated quotes fail closed to EOS, like the JSON paths, so a redacted key
- * never leaves value bytes behind.
+ * or `name:"..."` quote (pwd=password="first hunter2-secret") extends through the
+ * matching close and keeps scanning the same token, so fragments after the close
+ * quote (foo="bar"baz) stay covered; stopping early would redact only the prefix
+ * and expose the rest. The scan is a single forward pass - revisiting the suffix
+ * per quoted fragment would be quadratic on large diagnostics. Unterminated quotes
+ * fail closed to EOS, like the JSON paths, so a redacted key never leaves value
+ * bytes behind.
  */
 function scanAssignmentValueEnd(text: string, start: number): number {
 	if (start >= text.length) return start;
 	const ch = text[start]!;
 	if (ch === '"' || ch === "'") return scanQuotedJson(text, start);
 	let i = start;
-	let segment = start;
-	for (;;) {
-		while (i < text.length && !/[\s;&]/.test(text[i]!)) i++;
-		const nested = /=["']/.exec(text.slice(segment, i));
-		if (!nested) return i;
-		i = scanQuotedJson(text, segment + nested.index + 1);
-		if (i >= text.length) return i;
-		segment = i;
+	while (i < text.length) {
+		const c = text[i]!;
+		if (/[\s;&]/.test(c)) return i;
+		if ((c === "=" || c === ":") && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === "'")) {
+			const quoteEnd = scanQuotedJson(text, i + 1);
+			if (quoteEnd >= text.length) return quoteEnd;
+			i = quoteEnd;
+			continue;
+		}
+		i++;
 	}
+	return i;
 }
 /** Redact every `secret-key=value` span; keys with no value are left untouched. */
 function redactSecretAssignments(text: string): string {

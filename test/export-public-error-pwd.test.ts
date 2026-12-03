@@ -43,6 +43,7 @@ const SHAPES = [
 	'a pwd=password="first hunter2-leak" b',
 	'a pwd=foo="bar"baz-leak b',
 	"a pwd=hunter2-leak,extra-leak b",
+	'a pwd=x,token:"abc-leak def" end',
 	"a pwd=foo='bar baz-leak' b",
 	'cfg --password "one-leak two-leak pwd=three-leak" end',
 	"cfg https://alice:alpha9-leak@db.example.invalid/path pwd=z-leak end",
@@ -73,6 +74,20 @@ test("publicExportFailure keeps commas inside an unquoted secret value (review f
 	const prose = failure("cfg password=hunter2-leak, which rotated yesterday");
 	expect(prose).not.toContain("hunter2");
 	expect(prose).toContain(" which rotated yesterday");
+});
+
+test("publicExportFailure masks a colon-separated key quoted value after a comma (review finding)", () => {
+	const text = failure('cfg password=x,token:"abc-leak def" end');
+	expect(text).not.toContain("abc-leak");
+	expect(text).not.toContain("def");
+	expect(text).toContain("password=[redacted] end");
+});
+
+test("publicExportFailure scans long values with repeated quoted fragments in one pass (review finding)", () => {
+	const big = "cfg password=" + 'x=""'.repeat(20000) + "leak end";
+	const text = failure(big);
+	expect(text).not.toContain("leak");
+	expect(text).toContain("password=[redacted]");
 });
 
 test("publicExportFailure masks pwd values that password= masks, and keeps surrounding text", () => {
