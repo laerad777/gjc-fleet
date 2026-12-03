@@ -136,6 +136,7 @@ const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/
 
 // XML whitespace is only space, tab, CR and LF. String.trim() and \s also remove U+00A0, U+FEFF and
 // other Unicode spaces that are not legal between XML tokens, so the scanner never relies on them.
+const PI_SEPARATED = /^<\?[A-Za-z_][\w.-]*(?:[ \t\r\n]|\?>)/;
 const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
 const xmlTrim = (v: string): string => xmlTrimStart(v).replace(/[ \t\r\n]+$/, "");
 
@@ -218,6 +219,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			// ordinary processing instructions a parser accepts anywhere.
 			const target = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(lt, lt + 72))?.[1];
 			if (target === undefined) return undefined; // a PI without a target name is not XML
+			if (!PI_SEPARATED.test(text.slice(lt, lt + 72))) return undefined; // the target must be followed by whitespace or "?>"
 			if (target.toLowerCase() === "xml" && (lt !== 0 || target !== "xml")) return undefined;
 			const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined;
 			// The declaration must follow the XML grammar: mandatory version, then optional encoding
@@ -242,7 +244,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			while (j < text.length) {
 				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0 || text.slice(j + 4, e).includes("--") || text.slice(j + 4, e).endsWith("-")) return undefined; j = e + 3; continue; }
 				if (text.startsWith("<![CDATA[", j)) { const e = text.indexOf("]]>", j + 9); if (e < 0) return undefined; j = e + 3; continue; }
-				if (text.startsWith("<?", j)) { const t2 = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(j, j + 72))?.[1]; if (t2 === undefined || t2.toLowerCase() === "xml") return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
+				if (text.startsWith("<?", j)) { const t2 = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(j, j + 72))?.[1]; if (t2 === undefined || t2.toLowerCase() === "xml" || !PI_SEPARATED.test(text.slice(j, j + 72))) return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
 				const c = text[j]!;
 				if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
 				if (c === "[") brackets++;
@@ -345,8 +347,8 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		} else {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			if (format && !format.test(xmlTrim(decoded))) return undefined;
-			// Dates are read straight from the raw text (Apple's parser rejects a reference such as &#50;026).
-			if (name === "date" && raw.includes("&")) return undefined;
+			// Dates are read straight from the raw text (Apple's parser rejects a reference such as &#50;026, or CDATA).
+			if (name === "date" && (rawCdata || raw.includes("&"))) return undefined;
 		}
 		tokens.push({ kind: "elem", name, text: decoded });
 		i = closeGt + 1;

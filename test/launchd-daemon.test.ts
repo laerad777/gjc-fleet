@@ -1154,3 +1154,32 @@ test("install and uninstall reject an invalid comment and a non-XML space outsid
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a processing instruction without a separator and a CDATA date", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-pi-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const bad = [
+			good.replace("<dict>", "<dict><?probe=value?>"),
+			good.replace("</plist>", "</plist><?probe=value?>"),
+			good.replace("<plist", '<!DOCTYPE plist [<?probe=value?>]><plist'),
+			good.replace("</dict>", "<key>D</key><date><![CDATA[2026-01-01T00:00:00Z]]></date></dict>"),
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		// Well-formed processing instructions and a literal date stay accepted; CDATA stays valid in strings.
+		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>S</key><string><![CDATA[a]]></string></dict>"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
