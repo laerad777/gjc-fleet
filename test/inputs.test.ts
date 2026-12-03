@@ -517,7 +517,7 @@ describe("bounded explicit input snapshots using task-owned Git fixtures", () =>
 		);
 	});
 
-	test("source symlinks, hardlinks, directories, parent symlinks and destination link attacks reject", async () => {
+	test("source symlinks, hardlinks, directories and parent symlinks reject at preview", async () => {
 		const f = await fixture();
 		await symlink("tracked.bin", join(f.repo, "leaf-link"));
 		await link(join(f.repo, "tracked.bin"), join(f.repo, "hard"));
@@ -525,35 +525,53 @@ describe("bounded explicit input snapshots using task-owned Git fixtures", () =>
 		await symlink("folder", join(f.repo, "parent-link"));
 		for (const path of ["leaf-link", "hard", "folder", "parent-link/new"])
 			await expect(f.preview([path])).rejects.toThrow();
-		await unlink(join(f.repo, "hard"));
+	}, 15_000);
+
+	// Each destination link attack gets its own fixture, preview and workspace so one test stays
+	// well inside the original 15s budget (each fixture, preview and apply revalidates real
+	// Git object closures; a combined test ran over 160 Git processes).
+	async function appliedFixture() {
+		const f = await fixture();
+		await mkdir(join(f.repo, "folder"));
 		await writeFile(join(f.repo, "tracked.bin"), "new tracked bytes");
 		await writeFile(join(f.repo, "folder/new"), "new nested bytes");
 		const pkg = await f.preview(["tracked.bin", "folder/new"]),
 			approved = authorizeInput(pkg, pkg.digest, "operator");
 		const identity = await owned(f, pkg);
+		return { f, approved, identity };
+	}
+
+	test("a destination symlink in place of a tracked file rejects at apply", async () => {
+		const { f, approved, identity } = await appliedFixture();
 		await unlink(join(identity.path, "tracked.bin"));
 		await symlink(
 			join(f.repo, "tracked.bin"),
 			join(identity.path, "tracked.bin"),
 		);
 		await expect(applyInput(identity, approved)).rejects.toThrow();
+		expect(await readFile(join(f.repo, "tracked.bin"), "utf8")).toBe(
+			"new tracked bytes",
+		);
+	}, 15_000);
+
+	test("a destination hardlink in place of a tracked file rejects at apply", async () => {
+		const { f, approved, identity } = await appliedFixture();
 		await unlink(join(identity.path, "tracked.bin"));
 		await link(join(f.repo, "tracked.bin"), join(identity.path, "tracked.bin"));
 		await expect(applyInput(identity, approved)).rejects.toThrow();
-		await unlink(join(identity.path, "tracked.bin"));
-		await writeFile(
-			join(identity.path, "tracked.bin"),
-			Buffer.from([0, 1, 255, 0, 128]),
+		expect(await readFile(join(f.repo, "tracked.bin"), "utf8")).toBe(
+			"new tracked bytes",
 		);
+	}, 15_000);
+
+	test("a destination parent symlink rejects at apply", async () => {
+		const { f, approved, identity } = await appliedFixture();
 		await symlink(join(f.repo, "folder"), join(identity.path, "folder"));
 		await expect(applyInput(identity, approved)).rejects.toThrow();
 		expect(await readFile(join(f.repo, "tracked.bin"), "utf8")).toBe(
 			"new tracked bytes",
 		);
-		// Five previews and three apply attempts revalidate real six-object closures
-		// (over 160 Git processes with fixture/workspace setup); 5000ms timed out on Windows,
-		// and a loaded shared Windows host took 27.7–35.5 s.
-	}, 60_000);
+	}, 15_000);
 
 	test("unsupported committed entries, excluded base paths and bounded byte/file budgets fail closed", async () => {
 		const f = await fixture();
