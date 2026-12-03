@@ -808,10 +808,15 @@ test.skipIf(process.platform === "win32")("uninstall refuses a non-regular plist
 const calls = []; const code = await uninstallService("x", 501, async (...a) => { calls.push(a[0]); return 113; }, () => {}, ${JSON.stringify(home)});
 console.log(JSON.stringify({ code, calls }));`;
 		const child = Bun.spawn(["bun", "-e", probe], { stdout: "pipe", stderr: "pipe" });
-		const timer = setTimeout(() => child.kill(9), 10_000);
-		const out = await new Response(child.stdout).text();
-		await child.exited;
-		clearTimeout(timer);
+		// The watchdog fires before Bun's 5 s per-test deadline so a blocking regression reports itself.
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000);
+		let out = "";
+		try {
+			out = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("uninstall blocked on a writerless FIFO plist");
 		expect(JSON.parse(out)).toEqual({ code: 1, calls: [] }); // refused, no print, no bootout
 		expect(lstatSync(target).isFIFO()).toBe(true); // left in place
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -907,5 +912,37 @@ test("install and uninstall reject a bogus prolog declaration, a self-closed end
 		}
 		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string></dict ></plist>\n`); // whitespace before > stays valid
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject split surrogate references and invalid UTF-8, and compare raw bytes", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-utf8-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const withNote = (note: string) => Buffer.from(plistFor("x", `\t<key>N</key><string>${note}</string>\n`));
+		const malformed = [
+			withNote("&#xD800;&#xDC00;"), // two invalid references that would join into a valid pair
+			Buffer.from(withNote("@").toString("latin1").replace("@", "\xff"), "latin1"), // invalid UTF-8 byte inside a well-formed document
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]);
+			expect(readFileSync(target).equals(broken)).toBe(true);
+		}
+		writeFileSync(target, withNote("&#x10000; \uFFFD")); // a single valid reference and a literal U+FFFD stay accepted
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		// An in-place edit that keeps size and mtime and only swaps one invalid byte for another must be seen as a change.
+		const before = withNote("QQ");
+		const after = Buffer.from(before); after[after.indexOf("QQ")] = 0x52; // same size
+		writeFileSync(target, before);
+		expect(await uninstallService("x", 501, async () => { writeFileSync(target, after); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(readFileSync(target).equals(after)).toBe(true);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

@@ -142,9 +142,14 @@ const decodeEntities = (raw: string): string | undefined => {
 		else if (ref === "quot") out += '"';
 		else if (ref === "apos") out += "'";
 		else if (/^#[0-9]+$/.test(ref) || /^#[xX][0-9a-fA-F]+$/.test(ref)) {
+			let piece: string;
 			try {
-				out += String.fromCodePoint(ref[1] === "x" || ref[1] === "X" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10));
+				piece = String.fromCodePoint(ref[1] === "x" || ref[1] === "X" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10));
 			} catch { return undefined; }
+			// Each reference must be a legal XML Char on its own: &#xD800;&#xDC00; would otherwise
+			// join into one valid supplementary character after concatenation.
+			if (!XML_CHAR.test(piece)) return undefined;
+			out += piece;
 		} else return undefined;
 		i = semi + 1;
 	}
@@ -155,7 +160,12 @@ const decodeEntities = (raw: string): string | undefined => {
 
 const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	// Apple's parser skips one leading UTF-8 BOM; anything else must start the document exactly.
-	const text = plist.toString().replace(/^\uFEFF/, "");
+	// Strict UTF-8: invalid bytes would decode to U+FFFD and pass as ordinary text, so a plist that
+	// is not valid UTF-8 reads as no Label. ignoreBOM keeps the BOM so the strip below sees it.
+	let text: string;
+	try {
+		text = (typeof plist === "string" ? plist : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(plist)).replace(/^\uFEFF/, "");
+	} catch { return undefined; }
 	// dict, array and plist are containers; every other element is a scalar captured whole. Open and close
 	// tags carry their name so the structure check can require an exact match, not just a balanced count.
 	type Tok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string };
@@ -472,9 +482,9 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML
 	// unescaping). Only ENOENT counts as absent: an unreadable plist means an unclear state, so refuse before
 	// any print or bootout rather than severing a service whose plist we cannot inspect.
-	let current: string | undefined;
+	let current: Buffer | undefined; // raw bytes: decoded text can hide differences (invalid UTF-8 all reads as U+FFFD)
 	try {
-		current = readRegularFile(target).toString("utf8");
+		current = readRegularFile(target);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") current = undefined;
 		else return 1; // plist present but unreadable (or not a regular file): keep the service and the file, report the refusal
@@ -513,7 +523,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		} catch {
 			return 1; // cannot confirm it is still the checked file: leave it alone
 		}
-		if (bytes.toString("utf8") !== current) return 1; // replaced while the service was queried: leave its replacement
+		if (!bytes.equals(current!)) return 1; // replaced while the service was queried: leave its replacement
 	}
 	remove(target);
 	return 0;
