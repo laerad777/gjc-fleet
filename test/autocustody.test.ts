@@ -14,9 +14,16 @@ const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 const CLI = join(import.meta.dir,"../src/cli.ts");
 const fast = {cycleMs:20,leaseMs:4000,nodeGapMs:()=>0,returnPaceMs:0,returnEveryMs:20,graceMs:5000};
-async function run(d: FleetDaemon, ms=180) {
+async function run(d: FleetDaemon, ms=180, until?: () => boolean) {
  const done=d.run();
- try {await Bun.sleep(ms);} finally {d.stop();await done;}
+ try {
+  if(!until) await Bun.sleep(ms);
+  else {
+   // Poll for the condition; `ms` stays the upper bound so a missing record still fails the assertions below.
+   const deadline=Date.now()+ms;
+   while(!until()&&Date.now()<deadline) await Bun.sleep(10);
+  }
+ } finally {d.stop();await done;}
 }
 async function fixture(authorized=true) {
  const repo=await repositoryFixture("au-");
@@ -71,7 +78,8 @@ test("CLI submission -> store -> daemon -> real node selected custody -> existin
  const f=await fixture();
  expect(f.store.task(f.id)!.input.autoCustody).toEqual({paths:["answer.txt"]});
  expect(()=>f.store.submit({...f.request,autoCustody:{paths:["other.txt"]}} as any)).toThrow("Caller/key");
- await run(f.daemon(),700);
+ // Poll until the return is confirmed instead of a fixed sleep; slow hosts need more than 700ms. 15s stays under the 20s test timeout.
+ await run(f.daemon(),15000,()=>f.store.getOperation(f.id,"resource-return-confirmed")!==undefined);
  const t=f.store.task(f.id)!;
  expect((t.resultManifest as any).files.map((x:any)=>x.path)).toEqual(["answer.txt"]);
  expect((t.resultManifest as any).custody).toEqual({kind:"selected",paths:["answer.txt"],selectionDigest:digest(["answer.txt"])});
