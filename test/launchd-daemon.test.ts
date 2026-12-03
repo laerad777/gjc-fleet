@@ -1172,6 +1172,8 @@ test("install and uninstall reject a processing instruction without a separator 
 			good.replace("</plist>", "</plist><?probe=value?>"),
 			good.replace("<plist", '<!DOCTYPE plist [<?probe=value?>]><plist'),
 			good.replace("</dict>", "<key>D</key><date><![CDATA[2026-01-01T00:00:00Z]]></date></dict>"),
+			good.replace("</dict>", "<key>D</key><data><![CDATA[QUJD]]></data></dict>"),
+			good.replace("</dict>", "<key>D</key><real><![CDATA[1.5]]></real></dict>"),
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
@@ -1183,7 +1185,7 @@ test("install and uninstall reject a processing instruction without a separator 
 			expect(readFileSync(target, "utf8")).toBe(broken);
 		}
 		// Well-formed processing instructions and a literal date stay accepted; CDATA stays valid in strings.
-		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>S</key><string><![CDATA[a]]></string></dict>"));
+		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>B</key><data>QUJD</data><key>R</key><real>1.5</real><key>S</key><string><![CDATA[a]]></string></dict>"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }

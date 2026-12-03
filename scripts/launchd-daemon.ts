@@ -357,8 +357,9 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			// A date is matched on its raw text, untrimmed: Apple's parser rejects whitespace around it.
 			if (format && !format.test(name === "date" ? raw : xmlTrim(decoded))) return undefined;
-			// Dates are read straight from the raw text (Apple's parser rejects a reference such as &#50;026, or CDATA).
-			if (name === "date" && (rawCdata || raw.includes("&"))) return undefined;
+			// Dates, data and reals are read straight from the raw text (Apple's parser rejects a reference such as
+			// &#50;026 and a CDATA section, which it does not interpret as scalar content).
+			if ((name === "date" || name === "data" || name === "real") && (rawCdata || raw.includes("&"))) return undefined;
 		}
 		tokens.push({ kind: "elem", name, text: decoded });
 		i = closeGt + 1;
