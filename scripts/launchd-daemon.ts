@@ -383,8 +383,9 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (rawCdata || raw.includes("&") || !isPlistInteger(xmlTrimStart(raw))) return undefined;
 		} else {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
-			// A date is matched on its raw text, untrimmed: Apple's parser rejects whitespace around it.
-			if (format && !format.test(name === "date" ? raw : xmlTrim(decoded))) return undefined;
+			// A date is matched on its raw text, untrimmed, and a real with only leading whitespace skipped: Apple's
+			// parsers reject trailing whitespace after the value.
+			if (format && !format.test(name === "date" ? raw : name === "real" ? xmlTrimStart(decoded) : xmlTrim(decoded))) return undefined;
 			// Dates and data are read straight from the raw text (Apple's parser rejects a reference such as
 			// &#50;026 and a CDATA section there). <real> goes through the string reader, which decodes both.
 			if ((name === "date" || name === "data") && (rawCdata || raw.includes("&"))) return undefined;
@@ -632,8 +633,9 @@ export function isExecutableFile(p: string): boolean {
 }
 
 async function launchctl(...args: string[]): Promise<number> {
+	// Absolute path: a PATH-resolved wrapper must not decide whether a job is still registered.
 	// `print` dumps service state, including `launchctl setenv` values: keep it out of the terminal and logs
-	const proc = Bun.spawn(["launchctl", ...args], { stdout: args[0] === "print" ? "ignore" : "inherit", stderr: "inherit" });
+	const proc = Bun.spawn(["/bin/launchctl", ...args], { stdout: args[0] === "print" ? "ignore" : "inherit", stderr: "inherit" });
 	return proc.exited;
 }
 
