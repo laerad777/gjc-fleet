@@ -251,9 +251,25 @@ export async function exportResult(fleet: Fleet, taskId: string, destination: st
 
 const USAGE = "usage_export_TASK_ID_DEST_[--include_GLOB]..._[--require_GLOB]...";
 
-/** Public export refusal line: structured code plus length-capped, redacted free text. */
+/** boundedText (src/execution.ts, owned elsewhere) redacts password/passwd but has no `pwd` key. Rename `pwd=` assignments and JSON keys that decode to "pwd" (escapes included) to `password` first so its existing quote, flag, URL, Bearer and JSON handling masks them. `pwd: /path`, `cwd=`, `pwdfile` and `mypwd=` do not match. */
+/** True when the JSON key `raw` (still escaped, e.g. p\u0077d) decodes to `name`, ignoring case. */
+function jsonKeyIs(raw: string, name: string): boolean {
+	try {
+		return (JSON.parse('"' + raw + '"') as string).toLowerCase() === name;
+	} catch {
+		return false;
+	}
+}
+function aliasPwdKeys(text: string): string {
+	return text
+		.replace(/(?<![A-Za-z0-9_])pwd(?=[ \t\r\n]*=)/gi, "password")
+		.replace(/(["'])pwd\1(?=[ \t\r\n]*=)/gi, (_m, quote: string) => `${quote}password${quote}`)
+		.replace(/"((?:\\.|[^"\\]){1,256})"(?=[ \t\r\n]*:)/g, (key, raw: string) => (jsonKeyIs(raw, "pwd") ? '"password"' : key));
+}
+
+/** Public export refusal line: structured code plus redacted, length-capped free text (boundedText redacts first, then caps). */
 export function publicExportFailure(taskId: string, error: FleetError): string {
-	return JSON.stringify({ ok: false, taskId, code: error.code, error: boundedText(error.message) });
+	return JSON.stringify({ ok: false, taskId, code: error.code, error: boundedText(aliasPwdKeys(error.message)) });
 }
 
 /** CLI: a Fleet refusal is one JSON line on stdout with its code and exit 1; transport and other errors propagate. */
