@@ -88,7 +88,8 @@ export function validateInventory(inventory: any, pkg: any, lockText: string): v
 		"Six fixed research references must be retained",
 	);
 	demand(
-		new Set(inventory.references.map((r: any) => String(r.repository).toLowerCase())).size === 6 &&
+		inventory.references.every((r: any) => typeof r.commit === "string") &&
+			new Set(inventory.references.map((r: any) => String(r.repository).toLowerCase())).size === 6 &&
 			new Set(inventory.references.map((r: any) => r.commit)).size === 6,
 		"REFERENCE_INVENTORY",
 		"Six distinct research references must be retained",

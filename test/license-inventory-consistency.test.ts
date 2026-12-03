@@ -42,3 +42,25 @@ test("reference repositories are distinct ignoring URL casing", () => {
 		),
 	).toThrow();
 });
+test("the six references must have distinct commits", () => {
+	expect(() =>
+		validateInventory(
+			mutate((i) => {
+				i.references[1].commit = i.references[0].commit;
+			}),
+			pkg,
+			lockText,
+		),
+	).toThrow();
+});
+test("reference commits must be strings", () => {
+	expect(() =>
+		validateInventory(
+			mutate((i) => {
+				i.references[0].commit = [i.references[0].commit];
+			}),
+			pkg,
+			lockText,
+		),
+	).toThrow();
+});
