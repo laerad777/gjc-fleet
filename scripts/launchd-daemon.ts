@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
@@ -60,11 +60,15 @@ export const plistPath = (label: string, home = homedir()) => {
 	return join(home, "Library/LaunchAgents", `${label}.plist`);
 };
 
-/** Writes via a completed temp file in the same directory, then atomically replaces the target. */
-function writeFileAtomic(target: string, content: string | Buffer, mode = 0o644): void {
+/**
+ * Writes via a completed temp file in the same directory, then atomically replaces the target. When `mode`
+ * is given (a replaced file's mode) it is applied exactly: the create mode alone is narrowed by umask.
+ */
+function writeFileAtomic(target: string, content: string | Buffer, mode?: number): void {
 	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
 	try {
-		writeFileSync(temp, content, { mode, flag: "wx" });
+		writeFileSync(temp, content, { mode: mode ?? 0o644, flag: "wx" });
+		if (mode !== undefined) chmodSync(temp, mode);
 		renameSync(temp, target);
 	} catch (error) {
 		rmSync(temp, { force: true });
@@ -83,11 +87,12 @@ export async function installService(target: string, plist: string, run: Launchc
 	if (stat?.isSymbolicLink()) throw new Error("target_is_symlink");
 	if (stat && !stat.isFile()) throw new Error("target_not_regular_file");
 	const previous = stat ? readFileSync(target) : undefined;
-	writeFileAtomic(target, plist);
+	const mode = stat ? stat.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
+	writeFileAtomic(target, plist, mode);
 	const restore = () => {
 		const current = existsSync(target) ? readFileSync(target) : undefined;
 		if (!current?.equals(Buffer.from(plist))) return; // another install changed or removed it: leave it alone
-		if (previous) writeFileAtomic(target, previous, stat!.mode & 0o777); // restore the earlier permissions too, not just the bytes
+		if (previous) writeFileAtomic(target, previous, mode); // restore the earlier permissions too, not just the bytes
 		else rmSync(target, { force: true });
 	};
 	let code: number;

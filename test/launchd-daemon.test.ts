@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
 import { DEFAULT_LABEL, installService, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
@@ -125,4 +125,24 @@ test("a failed bootstrap restores the previous plist, or removes the new one", a
 		expect(await installService(target, "newer", async () => 0, 501)).toBe(0);
 		expect(readFileSync(target, "utf8")).toBe("newer");
 	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// File mode bits are not enforced on Windows; the repo gates permission tests the same way.
+test.skipIf(process.platform === "win32")("install keeps an existing plist's mode on success and on rollback, under a restrictive umask", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-mode-");
+	const oldUmask = process.umask(0o077);
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
+		chmodSync(target, 0o600);
+		expect(await installService(target, "new", async () => 0, 501)).toBe(0); // success: mode preserved, not widened
+		expect(readFileSync(target, "utf8")).toBe("new");
+		expect(statSync(target).mode & 0o777).toBe(0o600);
+		expect(await installService(target, "newer", async () => 7, 501)).toBe(7); // rollback: bytes and mode restored
+		expect(readFileSync(target, "utf8")).toBe("new");
+		expect(statSync(target).mode & 0o777).toBe(0o600);
+	} finally {
+		process.umask(oldUmask);
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
