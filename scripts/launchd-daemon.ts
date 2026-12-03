@@ -194,6 +194,8 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			// fail closed instead of discarding it. tokens is still empty only in the prolog:
 			// comments and PIs push nothing, so the first element opens it.
 			if (tokens.length !== 0 || doctypeSeen) return undefined;
+			// Only a real DOCTYPE declaration is skipped; any other <!...> (such as <!bogus>) is malformed.
+			if (!/^<!DOCTYPE\s/.test(text.slice(lt, lt + 10))) return undefined;
 			doctypeSeen = true;
 			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero. Comments, CDATA
 			// sections, processing instructions and quoted strings are opaque units everywhere, including
@@ -231,6 +233,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			j++;
 		}
 		if (gt < 0) return undefined;
+		if (close && selfClose) return undefined; // </dict/> is not a valid end tag
 		// The rest of the tag must be well-formed XML: only whitespace in an end tag, and only
 		// name="value" or name='value' attributes (whitespace variants allowed, no '<' in values)
 		// in an opening tag. A bare word like <dict invalid> is malformed, so fail closed.
@@ -293,7 +296,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (name === "integer") {
 			if (!isPlistInteger(decoded.trim())) return undefined;
 		} else {
-			const format = SCALAR_FORMATS[name];
+			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			if (format && !format.test(decoded.trim())) return undefined;
 		}
 		tokens.push({ kind: "elem", name, text: decoded });
@@ -375,7 +378,10 @@ function writeFileAtomicNoClobber(target: string, content: string): void {
 		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("target_appeared_during_install"); // another writer won the race: refuse rather than replace
 		throw error;
 	}
-	rmSync(temp, { force: true });
+	// The target is published; a failed temp cleanup must not abort the install past that point
+	// (it would skip bootstrap and rollback and leave a live plist). The leftover is a dot-file
+	// that launchd ignores, so cleanup is best effort.
+	try { rmSync(temp, { force: true }); } catch { /* published already: keep going */ }
 }
 
 /**

@@ -189,7 +189,7 @@ test("uninstall refuses to remove a plist whose embedded Label belongs to anothe
 		expect(absent.calls).toEqual([]); // refused before any service change
 		expect(existsSync(target)).toBe(true);
 		const spoof = recording(0); // service even looks loaded: still no print, no bootout
-		writeFileSync(target, `<!-- <key>Label</key><string>x</string> -->\n` + plistFor("y"));
+		writeFileSync(target, `<?xml version="1.0"?>\n<!-- <key>Label</key><string>x</string> -->\n` + plistFor("y").replace(`<?xml version="1.0"?>`, ""));
 		expect(await uninstallService("x", 501, spoof.fn, remove, home)).toBe(1); // comment-spoofed Label: kept
 		expect(spoof.calls).toEqual([]);
 		expect(existsSync(target)).toBe(true);
@@ -800,10 +800,17 @@ test.skipIf(process.platform === "win32")("uninstall refuses a non-regular plist
 		const target = join(dir, "x.plist");
 		const made = Bun.spawnSync(["mkfifo", target]);
 		expect(made.exitCode).toBe(0);
-		// A plain read of a writerless FIFO blocks forever; the refusal must come from the file type.
-		const runCalls: string[] = [];
-		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
-		expect(runCalls).toEqual([]); // no print, no bootout
+		// A plain read of a writerless FIFO blocks forever, and a blocked read would freeze this runner
+		// thread, so the probe runs in a child with a parent-side timeout.
+		const probe = `import { uninstallService } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const calls = []; const code = await uninstallService("x", 501, async (...a) => { calls.push(a[0]); return 113; }, () => {}, ${JSON.stringify(home)});
+console.log(JSON.stringify({ code, calls }));`;
+		const child = Bun.spawn(["bun", "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		const timer = setTimeout(() => child.kill(9), 10_000);
+		const out = await new Response(child.stdout).text();
+		await child.exited;
+		clearTimeout(timer);
+		expect(JSON.parse(out)).toEqual({ code: 1, calls: [] }); // refused, no print, no bootout
 		expect(lstatSync(target).isFIFO()).toBe(true); // left in place
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -869,5 +876,32 @@ test("install and uninstall read a Label after one UTF-8 BOM, and reject a DOCTY
 		writeFileSync(target, `<?xml version="1.0"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a bogus prolog declaration, a self-closed end tag and an inherited element name", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-misc-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const body = plistFor("x").replace(`<?xml version="1.0"?>`, "");
+		const malformed = [
+			`<!bogus>\n` + body, // not a DOCTYPE
+			`<plist><dict><key>Label</key><string>x</string></dict/></plist>\n`, // </dict/>
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><constructor>v</constructor></dict></plist>\n`, // inherited property name
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string></dict ></plist>\n`); // whitespace before > stays valid
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
