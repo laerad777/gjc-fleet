@@ -158,7 +158,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		const t = tokens[k]!;
 		if (t.kind === "open") depth++;
 		else if (t.kind === "close") depth--;
-		else if (depth === 1 && t.name === "key" && t.text.trim() === "Label") {
+		else if (depth === 1 && t.name === "key" && t.text === "Label") {
 			const v = tokens[k + 1];
 			return v?.kind === "elem" && v.name === "string" ? v.text : undefined;
 		}

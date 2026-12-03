@@ -321,3 +321,23 @@ test("install and uninstall reject a nested-Label spoof hidden by valid-XML tag 
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject a plist whose only matching Label key is padded", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-padded-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// A real plist parser reads the padded key literally as " Label ", not "Label": this job has no
+		// Label, so the file cannot be confirmed as x's and both commands must refuse.
+		const spoofed = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key> Label </key>\n\t<string>x</string>\n</dict></plist>\n`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // untouched
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
