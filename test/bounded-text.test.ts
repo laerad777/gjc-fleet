@@ -198,3 +198,10 @@ test("boundedText assignment scan stays one pass with key-boundary detection", (
 	expect(text).not.toContain("leak");
 	expect(text).toContain("password=[redacted]");
 });
+
+test("boundedText keeps an assignment-shaped value inside the outer redaction span", () => {
+	expect(boundedText(`cfg password=token= end`)).toBe("cfg password=[redacted] end");
+	const text = boundedText(`cfg password=token=hunter2-secret end`);
+	expect(text).not.toContain("hunter2");
+	expect(text).not.toContain("token=");
+});

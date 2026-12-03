@@ -451,7 +451,10 @@ const ASSIGNMENT_KEY_AT =
  * value - password=a, token = b or password="abc"token = x, keys may be
  * quote-wrapped, even with mismatched quotes), so the second key is masked
  * independently instead of being swallowed half-parsed and leaving its value
- * behind. The scan is a single forward pass - revisiting the suffix per quoted
+ * behind. The boundary must fall after the value's first byte: a value that
+ * itself begins with an assignment (password=token=x) stays inside the outer
+ * span, so the whole shape is masked rather than skipped twice and left
+ * visible. The scan is a single forward pass - revisiting the suffix per quoted
  * fragment would be quadratic on large diagnostics. Unterminated quotes fail
  * closed to EOS, like the JSON paths, so a redacted key never leaves value
  * bytes behind.
@@ -469,7 +472,8 @@ function scanAssignmentValueEnd(text: string, start: number): number {
 		if (/[\s;&]/.test(c)) return i;
 		if (c === "," && ASSIGNMENT_AFTER_COMMA.test(text.slice(i))) return i;
 		if (
-			(i === start || !/[A-Za-z0-9_]/.test(text[i - 1]!)) &&
+			i > start &&
+			!/[A-Za-z0-9_]/.test(text[i - 1]!) &&
 			(c === '"' || c === "'" || /[taspc]/i.test(c)) &&
 			ASSIGNMENT_KEY_AT.test(text.slice(i))
 		) {
