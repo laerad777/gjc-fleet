@@ -43,7 +43,7 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 			expect(await new Response(proc.stdout).text()).toContain("dry run");
 		}
 		expect(existsSync(join(home, "Library/LaunchAgents"))).toBe(false); // the plist directory, not just "Library": the runtime may create its own caches under HOME
-		expect(existsSync(logDir)).toBe(false); // a dry run must not create the log directory either
+		if (process.platform !== "win32") expect(existsSync(logDir)).toBe(false); // a dry run must not create the log directory either; on Windows logDir is the drive-root-relative "/l", which can exist for other reasons
 		expect(plistPath("x", home)).toBe(join(home, "Library/LaunchAgents/x.plist"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -235,7 +235,7 @@ test("install and uninstall reject a Label hidden inside a processing instructio
 			decl + `\n<?x <dict><key>Label</key><string>x</string></dict>?>\n` + bodyFor("y"),
 			decl + `\n<!DOCTYPE plist [ <!ENTITY spoof "<dict><key>Label</key><string>x</string></dict>"> ]>\n` + bodyFor("y"),
 			`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\t<key>Label</key>\n\t<string>y</string>\n</dict></plist>\n`,
-			plistFor("y") + decl + `\n`, // a declaration after the root element: malformed, not a skipped PI
+			plistFor("x") + decl + `\n`, // a declaration after the root element: malformed, not a skipped PI - matching Label, so accepting the declaration would pass the ownership check
 		];
 		for (const spoofed of spoofs) {
 			writeFileSync(target, spoofed);
@@ -253,6 +253,11 @@ test("install and uninstall reject a Label hidden inside a processing instructio
 		expect(existsSync(target)).toBe(false);
 		// And under the same valid PI envelope, so a parser that rejected all PIs would fail this control.
 		writeFileSync(target, decl + `\n<?x some instruction?>\n` + bodyFor("x"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// xml-stylesheet is an ordinary PI target, not the reserved "xml" declaration target: a parser
+		// accepts it in the prolog and after the root, so a matching Label under it must still be read.
+		writeFileSync(target, decl + `\n<?xml-stylesheet href="a"?>\n` + bodyFor("x") + `<?xml-stylesheet href="b"?>\n`);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -690,6 +695,8 @@ test("install and uninstall reject a typed scalar with invalid contents", async 
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer></integer></dict></plist>\n`, // empty integer
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>1.5</integer></dict></plist>\n`, // non-integer
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><date>yesterday</date></dict></plist>\n`, // non-date
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><real>+nan</real></dict></plist>\n`, // Apple takes nan only unsigned
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><real>infinityy</real></dict></plist>\n`, // not an Apple infinity spelling
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>${decOverflow}</integer></dict></plist>\n`, // decimal overflow
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>${hexOverflow}</integer></dict></plist>\n`, // hex overflow
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>-${negUnderflow}</integer></dict></plist>\n`, // negative underflow past INT64_MIN
@@ -706,7 +713,7 @@ test("install and uninstall reject a typed scalar with invalid contents", async 
 		}
 		// Valid typed values still parse: zero, hexadecimal (signed included), and the full Apple range -
 		// positives up to UINT64_MAX (past INT64_MAX Apple stores as 128-bit) and down to INT64_MIN.
-		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0</integer><key>H</key><integer>0x12</integer><key>S</key><integer>-0x12</integer><key>M</key><integer>${int64Max}</integer><key>W</key><integer>${uint64MaxDec}</integer><key>L</key><integer>-${int64MinMagnitude}</integer><key>N</key><integer>${uint64MaxHex}</integer><key>B</key><real>-1.5e3</real><key>C</key><date>2026-01-01T00:00:00Z</date></dict></plist>\n`);
+		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0</integer><key>H</key><integer>0x12</integer><key>S</key><integer>-0x12</integer><key>M</key><integer>${int64Max}</integer><key>W</key><integer>${uint64MaxDec}</integer><key>L</key><integer>-${int64MinMagnitude}</integer><key>N</key><integer>${uint64MaxHex}</integer><key>B</key><real>-1.5e3</real><key>F</key><real>nan</real><key>G</key><real>-Infinity</real><key>I</key><real>+inf</real><key>C</key><date>2026-01-01T00:00:00Z</date></dict></plist>\n`);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -827,6 +834,40 @@ test("uninstall leaves a plist that was replaced or created while the service wa
 		// Untouched while queried: removed as before.
 		writeFileSync(target, plistFor("x"));
 		expect(await uninstallService("x", 501, async () => 113, remove, home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall read a Label after one UTF-8 BOM, and reject a DOCTYPE outside the prolog", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-bom-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Apple's parser skips one leading UTF-8 BOM; the declaration after it is still first.
+		writeFileSync(target, "\uFEFF" + plistFor("x"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// A DOCTYPE is prolog-only: inside the root dictionary, or a second one in the prolog, a parser
+		// rejects the document, so both commands must refuse the file - matching Label or not.
+		const malformed = [
+			`<plist><dict><!DOCTYPE plist><key>Label</key><string>x</string></dict></plist>\n`, // DOCTYPE inside the root
+			`<!DOCTYPE plist>\n<!DOCTYPE plist>\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""), // twice in the prolog
+			plistFor("x") + `<!DOCTYPE plist>\n`, // after the root
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]);
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// The generated Apple DOCTYPE in the prolog stays accepted.
+		writeFileSync(target, `<?xml version="1.0"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

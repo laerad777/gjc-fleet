@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
@@ -103,7 +103,7 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  */
 /** Value grammar for typed plist scalars (string and key are unconstrained); surrounding whitespace is ignored. */
 const SCALAR_FORMATS: Record<string, RegExp> = {
-	real: /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/,
+	real: /^([+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|nan|[+-]?inf(inity)?)$/i, // Apple also takes nan and (signed) inf/infinity
 	date: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
 	data: /^[A-Za-z0-9+/=\s]*$/,
 };
@@ -154,13 +154,15 @@ const decodeEntities = (raw: string): string | undefined => {
 };
 
 const topLevelLabel = (plist: string | Buffer): string | undefined => {
-	const text = plist.toString();
+	// Apple's parser skips one leading UTF-8 BOM; anything else must start the document exactly.
+	const text = plist.toString().replace(/^\uFEFF/, "");
 	// dict, array and plist are containers; every other element is a scalar captured whole. Open and close
 	// tags carry their name so the structure check can require an exact match, not just a balanced count.
 	type Tok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string };
 	const tokens: Tok[] = [];
 	let firstTag = true; // the document's root element must be <plist>
 	let plistOpens = 0;
+	let doctypeSeen = false;
 	const skipQuoted = (j: number): number => {
 		const q = text[j]!;
 		j++;
@@ -178,12 +180,21 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (text.startsWith("<![CDATA[", lt)) { const e = text.indexOf("]]>", lt + 9); if (e < 0) return undefined; i = e + 3; continue; }
 		if (text.startsWith("<?", lt)) {
 			// The XML declaration is legal only as the very first bytes of the document, spelled exactly
-			// "<?xml"; a parser rejects it (and any other case of the reserved "xml" target) anywhere
-			// else, so a declaration after the root or inside content is malformed, not a skipped PI.
-			if (text.slice(lt, lt + 5).toLowerCase() === "<?xml" && (lt !== 0 || !text.startsWith("<?xml", lt))) return undefined;
+			// "<?xml"; the reserved "xml" target in any other case or position is malformed, not a
+			// skipped PI. The comparison is the complete target name: xml-stylesheet and friends are
+			// ordinary processing instructions a parser accepts anywhere.
+			const target = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(lt, lt + 72))?.[1];
+			if (target === undefined) return undefined; // a PI without a target name is not XML
+			if (target.toLowerCase() === "xml" && (lt !== 0 || target !== "xml")) return undefined;
 			const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined; i = e + 2; continue;
 		}
 		if (text.startsWith("<!", lt)) {
+			// A DOCTYPE is legal only in the prolog, before the root element, at most once; anywhere
+			// else (inside the root dictionary, after the root) a parser rejects the document, so
+			// fail closed instead of discarding it. tokens is still empty only in the prolog:
+			// comments and PIs push nothing, so the first element opens it.
+			if (tokens.length !== 0 || doctypeSeen) return undefined;
+			doctypeSeen = true;
 			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero. Comments, CDATA
 			// sections, processing instructions and quoted strings are opaque units everywhere, including
 			// inside the internal subset: their ']', '>' or tag-shaped bytes never count as structure.
@@ -191,7 +202,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			while (j < text.length) {
 				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0) return undefined; j = e + 3; continue; }
 				if (text.startsWith("<![CDATA[", j)) { const e = text.indexOf("]]>", j + 9); if (e < 0) return undefined; j = e + 3; continue; }
-				if (text.startsWith("<?", j)) { if (text.slice(j, j + 5).toLowerCase() === "<?xml") return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
+				if (text.startsWith("<?", j)) { const t2 = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(j, j + 72))?.[1]; if (t2 === undefined || t2.toLowerCase() === "xml") return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
 				const c = text[j]!;
 				if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
 				if (c === "[") brackets++;
@@ -350,6 +361,24 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 };
 
 /**
+ * Publishes a completed temp file without replacing: link(2) is atomic and fails EEXIST when the path
+ * already exists, so a target created between the absence check and the write is never clobbered - the
+ * race a plain rename would lose. Used for a first install only; replacements go through rename.
+ */
+function writeFileAtomicNoClobber(target: string, content: string): void {
+	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+	try {
+		writeFileSync(temp, content, { mode: 0o644, flag: "wx" });
+		linkSync(temp, target);
+	} catch (error) {
+		rmSync(temp, { force: true });
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("target_appeared_during_install"); // another writer won the race: refuse rather than replace
+		throw error;
+	}
+	rmSync(temp, { force: true });
+}
+
+/**
  * Reads an existing plist without following symlinks and without blocking: a plain open-for-read on a
  * named pipe with no writer blocks before any byte arrives, so on POSIX the open is O_NONBLOCK|O_NOFOLLOW
  * and the descriptor must belong to a regular file before it is read. Windows has no such pipes; a plain
@@ -389,7 +418,10 @@ export async function installService(target: string, plist: string, run: Launchc
 	const previous = stat ? readRegularFile(target) : undefined;
 	if (previous !== undefined && topLevelLabel(previous) !== proposed) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
 	const mode = stat ? stat.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
-	writeFileAtomic(target, plist, mode);
+	// A first install publishes without replacing: the absence was checked before this write, and a
+	// rename would silently take over a file another tool created in between, ownership unread.
+	if (stat) writeFileAtomic(target, plist, mode);
+	else writeFileAtomicNoClobber(target, plist);
 	const restore = () => {
 		let current: Buffer | undefined;
 		try {
