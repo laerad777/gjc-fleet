@@ -1342,3 +1342,32 @@ test("a DOCTYPE identifier holding '>' or '[' is refused, and uninstall never re
 		expect(removed).toBe(0);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("an empty <key/> is accepted in key position only, and install keeps the mode of the file it read", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-key-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		writeFileSync(target, good.replace("</dict>", "<key/><string>note</string></dict>"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		for (const broken of [
+			good.replace("</dict>", "<key/></dict>"), // a key with no value
+			good.replace("</dict>", "<key>A</key><key/></dict>"), // <key/> where a value belongs
+			good.replace("</dict>", "<array><key/></array></dict>"), // not in a dict
+		]) {
+			writeFileSync(target, broken);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		rmSync(target);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			// The inspected stat claims 0644 (a stale view); the file actually read is 0600. The mode must follow the read.
+			writeFileSync(target, good); chmodSync(target, 0o600);
+			const stale = ((p: string) => { const st = lstatSync(p); return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { mode: (st.mode & ~0o777) | 0o644 }); }) as unknown as typeof lstatSync;
+			expect(await installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => 0, 501, stale)).toBe(0);
+			expect(statSync(target).mode & 0o777).toBe(0o600);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

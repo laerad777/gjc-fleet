@@ -423,7 +423,11 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			if (!top || top.name !== t.name) return undefined;
 			if (top.expecting === "value") return undefined; // a key with no value
 		} else if (t.kind === "selfclose") {
-			if (!EMPTY_VALUES.has(t.name) || !useValue()) return undefined;
+			if (t.name === "key") { // <key/> is an empty key to Apple's reader, valid only where a key belongs
+				const top = stack[stack.length - 1];
+				if (!top || top.name !== "dict" || top.expecting !== "key") return undefined;
+				top.expecting = "value";
+			} else if (!EMPTY_VALUES.has(t.name) || !useValue()) return undefined;
 		} else if (t.name === "key") {
 			const top = stack[stack.length - 1];
 			if (!top || top.name !== "dict" || top.expecting !== "key") return undefined;
@@ -483,16 +487,19 @@ function writeFileAtomicNoClobber(target: string, content: string): void {
  * and the descriptor must belong to a regular file before it is read. Windows has no such pipes; a plain
  * read there is already non-blocking for every file type it can see.
  */
-const readRegularFile = (target: string): Buffer => {
-	if (process.platform === "win32") return readFileSync(target);
+// Bytes and permission bits come from the same open descriptor, so the mode always belongs to the content read.
+const readRegularFileWithMode = (target: string): { bytes: Buffer; mode: number } => {
+	if (process.platform === "win32") return { bytes: readFileSync(target), mode: statSync(target).mode };
 	const fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
 	try {
-		if (!fstatSync(fd).isFile()) throw Object.assign(new Error("not a regular file"), { code: "ENOTREG" });
-		return readFileSync(fd);
+		const st = fstatSync(fd);
+		if (!st.isFile()) throw Object.assign(new Error("not a regular file"), { code: "ENOTREG" });
+		return { bytes: readFileSync(fd), mode: st.mode };
 	} finally {
 		closeSync(fd);
 	}
 };
+const readRegularFile = (target: string): Buffer => readRegularFileWithMode(target).bytes;
 
 /**
  * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
@@ -514,9 +521,10 @@ export async function installService(target: string, plist: string, run: Launchc
 	// command can own, so refuse before any write.
 	const proposed = topLevelLabel(plist);
 	if (proposed === undefined) throw new Error("proposed_plist_invalid");
-	const previous = stat ? readRegularFile(target) : undefined;
+	const read = stat ? readRegularFileWithMode(target) : undefined;
+	const previous = read?.bytes;
 	if (previous !== undefined && topLevelLabel(previous) !== proposed) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
-	const mode = stat ? stat.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
+	const mode = read ? read.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
 	// A first install publishes without replacing: the absence was checked before this write, and a
 	// rename would silently take over a file another tool created in between, ownership unread.
 	if (stat) writeFileAtomic(target, plist, mode);
