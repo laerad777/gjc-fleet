@@ -20,6 +20,8 @@ test("paths are escaped and bad values are refused", () => {
 	expect(() => renderPlist({ ...options, repo: "relative" })).toThrow("repo_must_be_absolute_path");
 	expect(() => renderPlist({ ...options, db: "/a\n/b" })).toThrow("db_must_be_absolute_path");
 	expect(() => renderPlist({ ...options, label: "bad label" })).toThrow("invalid_label");
+	expect(() => renderPlist({ ...options, bun: "C:\\bun\\bun.exe" })).toThrow("bun_must_be_absolute_path"); // the plist is macOS/POSIX only
+	expect(() => renderPlist({ ...options, repo: "\\\\host\\share\\repo" })).toThrow("repo_must_be_absolute_path");
 });
 
 test("install and uninstall are dry runs by default and write nothing", async () => {

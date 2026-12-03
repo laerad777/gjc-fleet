@@ -5,7 +5,6 @@
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { win32 } from "node:path";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string }
@@ -15,8 +14,9 @@ const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;"
 
 export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 	if (!LABEL.test(o.label)) throw new Error("invalid_label");
+	// The plist is read by launchd on macOS, so only POSIX-absolute paths are usable; a Windows path would install but never run.
 	for (const [name, value] of Object.entries({ bun: o.bun, repo: o.repo, db: o.db, logDir: o.logDir }))
-		if (!value || !(isAbsolute(value) || win32.isAbsolute(value)) || /[\0\r\n]/.test(value)) throw new Error(`${name}_must_be_absolute_path`);
+		if (!value || !isAbsolute(value) || /[\0\r\n]/.test(value)) throw new Error(`${name}_must_be_absolute_path`);
 	return o;
 }
 
