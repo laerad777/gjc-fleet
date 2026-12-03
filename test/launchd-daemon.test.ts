@@ -389,3 +389,33 @@ test("install and uninstall reject a Label from an incomplete or unbalanced plis
 		}
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("install and uninstall reject an array-valued Label and an unclosed array", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-array-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// The array's nested string is not the top-level Label's value, and an array closed by the
+		// wrong tag makes the whole document invalid: neither can confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Label</key><array><string>x</string></array></dict></plist>\n`, // array-valued Label
+			`<plist><dict><key>Label</key><string>x</string><array></dict></plist>\n`, // unclosed array
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// A valid plist with a real string Label next to an unrelated array still parses as that Label.
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>x</string><key>ProgramArguments</key><array><string>/bin/echo</string></array></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

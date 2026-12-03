@@ -85,17 +85,21 @@ function writeFileAtomic(target: string, content: string | Buffer, mode?: number
  * structural read over the full XML surface, not a regex over the whole file: comments, CDATA sections,
  * processing instructions and DOCTYPE/entity declarations are skipped whole (quotes and internal subsets
  * included), and tags are parsed with their attribute and whitespace variants, so no construct can smuggle
- * a fake Label past the depth tracking. Only a Label key that is a direct child of the root <dict> counts,
- * and only when the document is complete: one <plist> root with every tag closed and the dict balanced.
+ * a fake Label past the structure tracking. Only a Label key that is a direct child of the root <dict>
+ * counts, and only with a direct <string> value: a string nested in an <array> or sub-<dict> value is not
+ * a Label. The document must also be complete: one <plist> root with every container closed by its own
+ * matching tag.
  * Anything malformed reads as "no Label", which fails closed: install and uninstall refuse the file.
  * Label characters need no XML unescaping, so entity references are compared literally (fail-safe).
  */
 const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	const text = plist.toString();
-	type Tok = { kind: "open" } | { kind: "close" } | { kind: "elem"; name: string; text: string };
+	// dict, array and plist are containers; every other element is a scalar captured whole. Open and close
+	// tags carry their name so the structure check can require an exact match, not just a balanced count.
+	type Tok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string };
 	const tokens: Tok[] = [];
 	let firstTag = true; // the document's root element must be <plist>
-	let plistOpens = 0, plistBalance = 0;
+	let plistOpens = 0;
 	const skipQuoted = (j: number): number => {
 		const q = text[j]!;
 		j++;
@@ -149,42 +153,43 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			firstTag = false;
 			if (close || selfClose || name !== "plist") return undefined; // not a plist document: fail closed
 		}
-		if (name === "plist") {
-			if (close) { plistBalance--; if (plistBalance < 0) return undefined; }
-			else if (!selfClose) { plistOpens++; plistBalance++; }
-		}
-		if (close) { if (name === "dict") tokens.push({ kind: "close" }); i = gt + 1; continue; }
-		if (selfClose) { i = gt + 1; continue; } // <dict/> and empty scalars hold nothing
-		if (name === "dict") tokens.push({ kind: "open" });
-		else if (name === "key" || name === "string") {
-			const end = text.indexOf(`</${name}`, gt + 1);
-			if (end < 0) return undefined;
-			const inner = text.slice(gt + 1, end);
-			if (inner.includes("<")) return undefined; // nested markup in a scalar: not a plist scalar, fail closed
-			tokens.push({ kind: "elem", name, text: inner });
-			const closeGt = text.indexOf(">", end);
-			if (closeGt < 0) return undefined;
-			i = closeGt + 1;
+		if (close) { tokens.push({ kind: "close", name }); i = gt + 1; continue; }
+		if (selfClose) { tokens.push({ kind: "selfclose", name }); i = gt + 1; continue; } // <dict/> and empty scalars hold nothing
+		if (name === "plist" || name === "dict" || name === "array") {
+			if (name === "plist") plistOpens++;
+			tokens.push({ kind: "open", name });
+			i = gt + 1;
 			continue;
 		}
-		i = gt + 1;
+		// a scalar element: capture it whole; markup inside a scalar is not a plist scalar, so fail closed
+		const end = text.indexOf(`</${name}`, gt + 1);
+		if (end < 0) return undefined;
+		const inner = text.slice(gt + 1, end);
+		if (inner.includes("<")) return undefined;
+		tokens.push({ kind: "elem", name, text: inner });
+		const closeGt = text.indexOf(">", end);
+		if (closeGt < 0) return undefined;
+		i = closeGt + 1;
 	}
-	// Only a complete document can vouch for a Label: exactly one <plist> root, every tag closed, the
-	// root <dict> balanced. A truncated or unbalanced file reads as no Label, so both commands refuse it.
-	if (plistOpens !== 1 || plistBalance !== 0) return undefined;
-	// Validate the whole token stream before reading anything from it: a Label found early must not
-	// excuse unbalanced structure later in the document.
-	let depth = 0;
+	// Only a complete document can vouch for a Label: exactly one <plist> root and every container closed
+	// by its own matching tag - an unclosed or crossed <dict>/<array> invalidates the whole file, and a
+	// Label found early must not excuse unbalanced structure later. Anything less reads as no Label.
+	if (plistOpens !== 1) return undefined;
+	const stack: string[] = [];
 	for (const t of tokens) {
-		if (t.kind === "open") depth++;
-		else if (t.kind === "close") { depth--; if (depth < 0) return undefined; }
+		if (t.kind === "open") stack.push(t.name);
+		else if (t.kind === "close" && stack.pop() !== t.name) return undefined;
 	}
-	if (depth !== 0) return undefined;
+	if (stack.length !== 0) return undefined;
+	// The Label must be a direct child of the root <dict> with a direct <string> value: the token right
+	// after the key has to be that string, so a nested string inside an <array> or <dict> value, a
+	// self-closed or non-string value, all read as no Label.
+	const level: string[] = [];
 	for (let k = 0; k < tokens.length; k++) {
 		const t = tokens[k]!;
-		if (t.kind === "open") depth++;
-		else if (t.kind === "close") depth--;
-		else if (depth === 1 && t.name === "key" && t.text === "Label") {
+		if (t.kind === "open") level.push(t.name);
+		else if (t.kind === "close") level.pop();
+		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key" && t.text === "Label") {
 			const v = tokens[k + 1];
 			return v?.kind === "elem" && v.name === "string" ? v.text : undefined;
 		}
