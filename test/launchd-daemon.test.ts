@@ -99,7 +99,13 @@ test("install refuses a symlink or non-regular target and writes nothing over it
 		expect(await installService(target, real, async () => 0, 501)).toBe(0);
 		const link = join(subdir, "link.plist");
 		let linked = false;
-		try { symlinkSync(target, link); linked = true; } catch { /* Windows without symlink privilege */ }
+		try {
+			symlinkSync(target, link); linked = true;
+		} catch (error) {
+			// Only Windows without symlink privilege may skip the symlink case; on POSIX a failed fixture is a failed test.
+			const code = (error as NodeJS.ErrnoException).code;
+			if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES")) throw error;
+		}
 		if (linked) {
 			await expect(installService(link, other, async () => 0, 501)).rejects.toThrow("target_is_symlink");
 			expect(lstatSync(link).isSymbolicLink()).toBe(true);
@@ -322,7 +328,9 @@ test("install and uninstall reject a plist whose only matching Label is nested i
 		expect(runCalls).toEqual([]); // no print, no bootout
 		expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
 		// A nested foreign Label does not block a matching top-level Label.
-		const own = spoofed.replace("<string>y</string>", "<string>x</string>");
+		// The nested Label is a different value (z) and the root Label is x, so a parser that wrongly
+		// rejects a foreign nested Label would fail this control.
+		const own = spoofed.replace("<string>x</string>", "<string>z</string>").replace("<string>y</string>", "<string>x</string>");
 		writeFileSync(target, own);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
@@ -1020,5 +1028,30 @@ test.skipIf(process.platform === "win32")("uninstall leaves a byte-identical pli
 		expect(existsSync(target)).toBe(true); // the replacement stays
 		expect(statSync(target).ino).not.toBe(inoBefore);
 		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a literal ]]> in scalar text, and a trailing space in an integer", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-text-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const bad = [
+			plistFor("x", "\t<key>N</key><string>a]]>b</string>\n"), // literal ]]> is forbidden in text
+			plistFor("x", "\t<key>N</key><integer>1 </integer>\n"), // Apple rejects whitespace after the digits
+		];
+		for (const broken of bad) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		// The escaped spelling and native leading whitespace stay accepted.
+		writeFileSync(target, plistFor("x", "\t<key>N</key><string>a]]&gt;b</string><key>I</key><integer> 7</integer>\n"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

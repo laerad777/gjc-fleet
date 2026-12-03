@@ -132,6 +132,7 @@ const isPlistInteger = (v: string): boolean => {
 const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
 
 const decodeEntities = (raw: string): string | undefined => {
+	if (raw.includes("]]>")) return undefined; // XML forbids the literal sequence in text; "]]&gt;" is the legal spelling
 	let out = "", i = 0;
 	while (i < raw.length) {
 		const amp = raw.indexOf("&", i);
@@ -319,8 +320,9 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		// Typed scalars must hold their type's value: an empty <integer> or a non-date <date> is
 		// rejected by real plist parsers, so fail closed. <string> and <key> carry no constraint.
 		if (name === "integer") {
-			// Validated on the raw text: &#49; decodes to 1 but Apple's integer parser rejects the '&'.
-			if (rawCdata || raw.includes("&") || !isPlistInteger(raw.trim())) return undefined;
+			// Validated on the raw text: &#49; decodes to 1 but Apple's integer parser rejects the '&'. Apple skips
+			// whitespace before the digits and rejects it after, so only the start is trimmed.
+			if (rawCdata || raw.includes("&") || !isPlistInteger(raw.trimStart())) return undefined;
 		} else {
 			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
 			if (format && !format.test(decoded.trim())) return undefined;
