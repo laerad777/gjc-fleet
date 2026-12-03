@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
@@ -108,13 +108,17 @@ const SCALAR_FORMATS: Record<string, RegExp> = {
 	data: /^[A-Za-z0-9+/=\s]*$/,
 };
 
-/** Apple's parser takes decimal and hexadecimal integers but rejects anything outside 64 bits. */
+/** Apple's parser takes a sign, then decimal or 0x-hexadecimal digits as an unsigned 64-bit magnitude:
+ * overflow of UINT64_MAX is rejected for both bases, and a negative magnitude past INT64_MIN underflows.
+ * A positive value between INT64_MAX and UINT64_MAX is accepted (Apple stores it as a 128-bit number).
+ */
 const isPlistInteger = (v: string): boolean => {
+	const m = /^([+-]?)\s*(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$/.exec(v);
+	if (!m) return false;
 	try {
-		if (/^0[xX][0-9a-fA-F]+$/.test(v)) return BigInt(v) <= 0xffffffffffffffffn;
-		if (!/^[+-]?\d+$/.test(v)) return false;
-		const n = BigInt(v);
-		return n >= -(1n << 63n) && n <= (1n << 63n) - 1n;
+		const n = m[2] !== undefined ? BigInt(`0x${m[2]}`) : BigInt(m[3]!);
+		if (n > 0xffffffffffffffffn) return false; // magnitude beyond 64 bits: overflow in either base
+		return m[1] !== "-" || n <= 1n << 63n; // negative range ends at INT64_MIN
 	} catch {
 		return false;
 	}
@@ -172,7 +176,13 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		if (text.slice(i, lt).trim() !== "") return undefined;
 		if (text.startsWith("<!--", lt)) { const e = text.indexOf("-->", lt + 4); if (e < 0) return undefined; i = e + 3; continue; }
 		if (text.startsWith("<![CDATA[", lt)) { const e = text.indexOf("]]>", lt + 9); if (e < 0) return undefined; i = e + 3; continue; }
-		if (text.startsWith("<?", lt)) { const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined; i = e + 2; continue; }
+		if (text.startsWith("<?", lt)) {
+			// The XML declaration is legal only as the very first bytes of the document, spelled exactly
+			// "<?xml"; a parser rejects it (and any other case of the reserved "xml" target) anywhere
+			// else, so a declaration after the root or inside content is malformed, not a skipped PI.
+			if (text.slice(lt, lt + 5).toLowerCase() === "<?xml" && (lt !== 0 || !text.startsWith("<?xml", lt))) return undefined;
+			const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined; i = e + 2; continue;
+		}
 		if (text.startsWith("<!", lt)) {
 			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero. Comments, CDATA
 			// sections, processing instructions and quoted strings are opaque units everywhere, including
@@ -181,7 +191,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			while (j < text.length) {
 				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0) return undefined; j = e + 3; continue; }
 				if (text.startsWith("<![CDATA[", j)) { const e = text.indexOf("]]>", j + 9); if (e < 0) return undefined; j = e + 3; continue; }
-				if (text.startsWith("<?", j)) { const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
+				if (text.startsWith("<?", j)) { if (text.slice(j, j + 5).toLowerCase() === "<?xml") return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
 				const c = text[j]!;
 				if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
 				if (c === "[") brackets++;
@@ -235,20 +245,38 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			i = gt + 1;
 			continue;
 		}
-		// a scalar element: capture it whole; markup inside a scalar is not a plist scalar, so fail closed.
-		// The close tag must be exactly this name (XML allows only whitespace before '>'): a prefix match
-		// like </keyBad> is a different tag and leaves the element unclosed, so fail closed.
-		const end = text.indexOf(`</${name}`, gt + 1);
-		if (end < 0) return undefined;
-		const afterName = end + 2 + name.length;
-		const closeGt = text.indexOf(">", afterName);
-		if (closeGt < 0 || !/^\s*$/.test(text.slice(afterName, closeGt))) return undefined;
-		const inner = text.slice(gt + 1, end);
-		if (inner.includes("<")) return undefined;
-		// Every scalar's references are decoded up front: an unknown entity or malformed reference
-		// anywhere in the document makes its structure unknowable to a real parser, so fail closed.
-		const decoded = decodeEntities(inner);
-		if (decoded === undefined) return undefined;
+		// a scalar element: capture its content, then require its exact close tag. Apple's parser reads
+		// string content as text plus CDATA sections (comments and nested elements inside a scalar are
+		// rejected there), so the scan treats <![CDATA[...]]> as opaque literal text - its bytes can
+		// never look like the close tag - and any other '<' must begin the close tag itself. The close
+		// tag must be exactly this name (XML allows only whitespace before '>'): a prefix match like
+		// </keyBad> is a different tag and leaves the element unclosed, so fail closed.
+		let decoded = "";
+		let p = gt + 1, closeGt = -1;
+		for (;;) {
+			const lt2 = text.indexOf("<", p);
+			if (lt2 < 0) return undefined; // the element is never closed
+			if (text.startsWith("<![CDATA[", lt2)) {
+				const e = text.indexOf("]]>", lt2 + 9);
+				if (e < 0) return undefined;
+				const chunk = decodeEntities(text.slice(p, lt2));
+				if (chunk === undefined) return undefined;
+				const literal = text.slice(lt2 + 9, e);
+				if (!XML_CHAR.test(literal)) return undefined; // CDATA holds literal text, but still XML 1.0 Chars
+				decoded += chunk + literal;
+				p = e + 3;
+				continue;
+			}
+			if (!text.startsWith(`</${name}`, lt2)) return undefined; // markup inside a scalar is not plist content
+			const afterName = lt2 + 2 + name.length;
+			const g = text.indexOf(">", afterName);
+			if (g < 0 || !/^\s*$/.test(text.slice(afterName, g))) return undefined;
+			const chunk = decodeEntities(text.slice(p, lt2));
+			if (chunk === undefined) return undefined; // unknown entity or malformed reference: fail closed
+			decoded += chunk;
+			closeGt = g;
+			break;
+		}
 		// Typed scalars must hold their type's value: an empty <integer> or a non-date <date> is
 		// rejected by real plist parsers, so fail closed. <string> and <key> carry no constraint.
 		if (name === "integer") {
@@ -322,6 +350,23 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 };
 
 /**
+ * Reads an existing plist without following symlinks and without blocking: a plain open-for-read on a
+ * named pipe with no writer blocks before any byte arrives, so on POSIX the open is O_NONBLOCK|O_NOFOLLOW
+ * and the descriptor must belong to a regular file before it is read. Windows has no such pipes; a plain
+ * read there is already non-blocking for every file type it can see.
+ */
+const readRegularFile = (target: string): Buffer => {
+	if (process.platform === "win32") return readFileSync(target);
+	const fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+	try {
+		if (!fstatSync(fd).isFile()) throw Object.assign(new Error("not a regular file"), { code: "ENOTREG" });
+		return readFileSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+};
+
+/**
  * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
  * content when one existed, otherwise removed, so a reported failure leaves nothing for launchd to start at login.
  */
@@ -336,12 +381,22 @@ export async function installService(target: string, plist: string, run: Launchc
 	}
 	if (stat?.isSymbolicLink()) throw new Error("target_is_symlink");
 	if (stat && !stat.isFile()) throw new Error("target_not_regular_file");
-	const previous = stat ? readFileSync(target) : undefined;
-	if (previous !== undefined && topLevelLabel(previous) !== topLevelLabel(plist)) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
+	// The proposed plist must carry a Label this scanner can confirm: writing an unreadable plist (or
+	// accepting one because an unreadable existing file "matched" it) would plant a file no later
+	// command can own, so refuse before any write.
+	const proposed = topLevelLabel(plist);
+	if (proposed === undefined) throw new Error("proposed_plist_invalid");
+	const previous = stat ? readRegularFile(target) : undefined;
+	if (previous !== undefined && topLevelLabel(previous) !== proposed) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
 	const mode = stat ? stat.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
 	writeFileAtomic(target, plist, mode);
 	const restore = () => {
-		const current = existsSync(target) ? readFileSync(target) : undefined;
+		let current: Buffer | undefined;
+		try {
+			current = existsSync(target) ? readRegularFile(target) : undefined;
+		} catch {
+			return; // cannot confirm what is there now: leave it alone
+		}
 		if (!current?.equals(Buffer.from(plist))) return; // another install changed or removed it: leave it alone
 		if (previous) writeFileAtomic(target, previous, mode); // restore the earlier permissions too, not just the bytes
 		else rmSync(target, { force: true });
@@ -373,12 +428,17 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	// any print or bootout rather than severing a service whose plist we cannot inspect.
 	let current: string | undefined;
 	try {
-		current = readFileSync(target, "utf8");
+		current = readRegularFile(target).toString("utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") current = undefined;
-		else return 1; // plist present but unreadable: keep the service and the file, report the refusal
+		else return 1; // plist present but unreadable (or not a regular file): keep the service and the file, report the refusal
 	}
 	if (current !== undefined && topLevelLabel(current) !== label) return 1; // mismatched Label: keep the plist, report the refusal
+	// Remember which file was checked. The launchctl calls below await external state, and a
+	// configuration tool can replace the plist while they are pending; removal must stay tied to the
+	// file whose Label was verified, not to whatever the path holds afterwards.
+	const statOf = (s: NonNullable<ReturnType<typeof lstatSync>>) => ({ dev: s.dev, ino: s.ino, mtimeMs: s.mtimeMs, size: s.size });
+	const checked = current !== undefined ? statOf(lstatSync(target)) : undefined;
 	const domain = `gui/${uid}/${label}`;
 	const printed = await run("print", domain);
 	if (printed === 0) {
@@ -386,6 +446,28 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		if (code !== 0) return code;
 	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
 		return printed; // state unclear: keep the plist, report the failure
+	}
+	let now: ReturnType<typeof statOf> | undefined;
+	try {
+		now = statOf(lstatSync(target));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") now = undefined;
+		else return 1; // cannot confirm what the path holds now: leave it alone
+	}
+	if (checked === undefined) {
+		if (now !== undefined) return 1; // a plist appeared while the service was queried: it was never checked, so leave it
+	} else if (now === undefined) {
+		return 0; // already gone: nothing left to remove
+	} else {
+		// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
+		if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size) return 1;
+		let bytes: Buffer;
+		try {
+			bytes = readRegularFile(target);
+		} catch {
+			return 1; // cannot confirm it is still the checked file: leave it alone
+		}
+		if (bytes.toString("utf8") !== current) return 1; // replaced while the service was queried: leave its replacement
 	}
 	remove(target);
 	return 0;

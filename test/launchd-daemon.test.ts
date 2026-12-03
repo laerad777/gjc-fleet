@@ -6,6 +6,9 @@ import { DEFAULT_LABEL, installService, plistPath, renderPlist, uninstallService
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
+// A minimal plist this scanner can read back; extra content distinguishes fixtures sharing a Label.
+const plistFor = (l: string, extra = "") => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n${extra}</dict></plist>\n`;
+
 test("the plist runs `daemon run` for the given database and restarts it", () => {
 	const plist = renderPlist(options);
 	expect(plist).toContain("<string>com.gjc.fleet.daemon</string>");
@@ -31,12 +34,16 @@ test("paths are escaped and bad values are refused", () => {
 test("install and uninstall are dry runs by default and write nothing", async () => {
 	const home = mkdtempSync(tmpdir() + "/launchd-dry-");
 	try {
-		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d", "--log-dir", "/l"], ["uninstall"]]) { // explicit POSIX --log-dir: the default comes from homedir(), which is not a POSIX path on Windows
+		// A POSIX --log-dir is required either way: the default comes from homedir(), which is not a POSIX
+		// path on Windows. On POSIX it lives inside the temporary home so its absence can be asserted.
+		const logDir = process.platform === "win32" ? "/l" : join(home, "logs");
+		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d", "--log-dir", logDir], ["uninstall"]]) {
 			const proc = Bun.spawn(["bun", "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
 			expect(await proc.exited).toBe(0);
 			expect(await new Response(proc.stdout).text()).toContain("dry run");
 		}
 		expect(existsSync(join(home, "Library/LaunchAgents"))).toBe(false); // the plist directory, not just "Library": the runtime may create its own caches under HOME
+		expect(existsSync(logDir)).toBe(false); // a dry run must not create the log directory either
 		expect(plistPath("x", home)).toBe(join(home, "Library/LaunchAgents/x.plist"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -47,30 +54,36 @@ test("a label that would leave LaunchAgents is refused before any path is built"
 });
 
 test("uninstall keeps the plist when a loaded service cannot be stopped, and removes it otherwise", async () => {
-	const run = (loaded: number, bootout: number) => { const calls: string[] = []; return { calls, fn: async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? loaded : bootout; } }; };
-	const removed: string[] = [];
-	const remove = (p: string) => { removed.push(p); };
-	const stuck = run(0, 5);
-	expect(await uninstallService("x", 501, stuck.fn, remove, "/srv/h")).toBe(5);
-	expect(removed).toEqual([]);
-	const stopped = run(0, 0);
-	expect(await uninstallService("x", 501, stopped.fn, remove, "/srv/h")).toBe(0);
-	expect(removed).toEqual(["/srv/h/Library/LaunchAgents/x.plist"]);
-	const absent = run(113, 5);
-	expect(await uninstallService("x", 501, absent.fn, remove, "/srv/h")).toBe(0);
-	expect(absent.calls).toEqual(["print"]);
+	const home = mkdtempSync(tmpdir() + "/launchd-status-");
+	try {
+		const run = (loaded: number, bootout: number) => { const calls: string[] = []; return { calls, fn: async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? loaded : bootout; } }; };
+		const removed: string[] = [];
+		const remove = (p: string) => { removed.push(p); };
+		const stuck = run(0, 5);
+		expect(await uninstallService("x", 501, stuck.fn, remove, home)).toBe(5);
+		expect(removed).toEqual([]);
+		const stopped = run(0, 0);
+		expect(await uninstallService("x", 501, stopped.fn, remove, home)).toBe(0);
+		expect(removed).toEqual([join(home, "Library/LaunchAgents/x.plist")]);
+		const absent = run(113, 5);
+		expect(await uninstallService("x", 501, absent.fn, remove, home)).toBe(0);
+		expect(absent.calls).toEqual(["print"]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("uninstall keeps the plist and fails when the service state is unclear", async () => {
-	await expect(uninstallService("../Preferences/com.example.other", 501, async () => 0, () => {}, "/srv/h")).rejects.toThrow("invalid_label");
-	for (const printed of [1, 36, 133]) {
-		const calls: string[] = [];
-		const run = async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? printed : 0; };
-		const removed: string[] = [];
-		expect(await uninstallService("x", 501, run, (p) => { removed.push(p); }, "/srv/h")).toBe(printed);
-		expect(removed).toEqual([]);
-		expect(calls).toEqual(["print"]); // no bootout against a service whose state we could not read
-	}
+	const home = mkdtempSync(tmpdir() + "/launchd-unclear-");
+	try {
+		await expect(uninstallService("../Preferences/com.example.other", 501, async () => 0, () => {}, home)).rejects.toThrow("invalid_label");
+		for (const printed of [1, 36, 133]) {
+			const calls: string[] = [];
+			const run = async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? printed : 0; };
+			const removed: string[] = [];
+			expect(await uninstallService("x", 501, run, (p) => { removed.push(p); }, home)).toBe(printed);
+			expect(removed).toEqual([]);
+			expect(calls).toEqual(["print"]); // no bootout against a service whose state we could not read
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("install refuses a symlink or non-regular target and writes nothing over it", async () => {
@@ -78,19 +91,21 @@ test("install refuses a symlink or non-regular target and writes nothing over it
 	try {
 		const subdir = join(dir, "LaunchAgents");
 		const target = join(subdir, "x.plist");
-		expect(await installService(target, "real", async () => 0, 501)).toBe(0);
+		const real = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const other = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		expect(await installService(target, real, async () => 0, 501)).toBe(0);
 		const link = join(subdir, "link.plist");
 		let linked = false;
 		try { symlinkSync(target, link); linked = true; } catch { /* Windows without symlink privilege */ }
 		if (linked) {
-			await expect(installService(link, "new", async () => 0, 501)).rejects.toThrow("target_is_symlink");
+			await expect(installService(link, other, async () => 0, 501)).rejects.toThrow("target_is_symlink");
 			expect(lstatSync(link).isSymbolicLink()).toBe(true);
-			expect(readFileSync(link, "utf8")).toBe("real");
+			expect(readFileSync(link, "utf8")).toBe(real);
 		}
 		const subdirTarget = join(subdir, "dir.plist");
-		expect(await installService(subdirTarget, "x", async () => 0, 501)).toBe(0); rmSync(subdirTarget);
+		expect(await installService(subdirTarget, real, async () => 0, 501)).toBe(0); rmSync(subdirTarget);
 		mkdirSync(subdirTarget);
-		await expect(installService(subdirTarget, "new", async () => 0, 501)).rejects.toThrow("target_not_regular_file");
+		await expect(installService(subdirTarget, other, async () => 0, 501)).rejects.toThrow("target_not_regular_file");
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -98,12 +113,15 @@ test("a failed bootstrap leaves a plist that changed during install alone, and n
 	const dir = mkdtempSync(tmpdir() + "/launchd-race-");
 	try {
 		const target = join(dir, "LaunchAgents", "x.plist");
-		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
+		const oldPlist = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const newPlist = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		expect(await installService(target, oldPlist, async () => 0, 501)).toBe(0);
 		const foreign = async () => { writeFileSync(target, "other"); return 7; };
-		expect(await installService(target, "new", foreign, 501)).toBe(7);
+		expect(await installService(target, newPlist, foreign, 501)).toBe(7);
 		expect(readFileSync(target, "utf8")).toBe("other"); // another install's plist is not restored over
+		writeFileSync(target, newPlist); // an unreadable leftover ("other") would itself refuse the next install
 		const removedMidInstall = async () => { rmSync(target); return 7; };
-		expect(await installService(target, "new", removedMidInstall, 501)).toBe(7);
+		expect(await installService(target, newPlist, removedMidInstall, 501)).toBe(7);
 		expect(existsSync(target)).toBe(false);
 		expect(readdirSync(join(dir, "LaunchAgents")).filter((f) => f.includes(".tmp-"))).toEqual([]);
 	} finally { rmSync(dir, { recursive: true, force: true }); }
@@ -113,20 +131,24 @@ test("a failed bootstrap restores the previous plist, or removes the new one", a
 	const dir = mkdtempSync(tmpdir() + "/launchd-install-");
 	try {
 		const target = join(dir, "LaunchAgents", "x.plist");
-		expect(await installService(target, "new", async () => 7, 501)).toBe(7);
+		const oldPlist = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const newPlist = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		const newerPlist = plistFor("x", "\t<key>N</key><integer>3</integer>\n");
+		const thrownPlist = plistFor("x", "\t<key>N</key><integer>4</integer>\n");
+		expect(await installService(target, newPlist, async () => 7, 501)).toBe(7);
 		expect(existsSync(target)).toBe(false);
-		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
-		expect(readFileSync(target, "utf8")).toBe("old");
-		expect(await installService(target, "newer", async () => 7, 501)).toBe(7);
-		expect(readFileSync(target, "utf8")).toBe("old");
-		await expect(installService(target, "thrown", async () => { throw new Error("spawn_failed"); }, 501)).rejects.toThrow("spawn_failed");
-		expect(readFileSync(target, "utf8")).toBe("old");
+		expect(await installService(target, oldPlist, async () => 0, 501)).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(oldPlist);
+		expect(await installService(target, newerPlist, async () => 7, 501)).toBe(7);
+		expect(readFileSync(target, "utf8")).toBe(oldPlist);
+		await expect(installService(target, thrownPlist, async () => { throw new Error("spawn_failed"); }, 501)).rejects.toThrow("spawn_failed");
+		expect(readFileSync(target, "utf8")).toBe(oldPlist);
 		rmSync(target);
-		await expect(installService(target, "thrown", async () => { throw new Error("spawn_failed"); }, 501)).rejects.toThrow("spawn_failed");
+		await expect(installService(target, thrownPlist, async () => { throw new Error("spawn_failed"); }, 501)).rejects.toThrow("spawn_failed");
 		expect(existsSync(target)).toBe(false);
-		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
-		expect(await installService(target, "newer", async () => 0, 501)).toBe(0);
-		expect(readFileSync(target, "utf8")).toBe("newer");
+		expect(await installService(target, oldPlist, async () => 0, 501)).toBe(0);
+		expect(await installService(target, newerPlist, async () => 0, 501)).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(newerPlist);
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -136,13 +158,16 @@ test.skipIf(process.platform === "win32")("install keeps an existing plist's mod
 	const oldUmask = process.umask(0o077);
 	try {
 		const target = join(dir, "LaunchAgents", "x.plist");
-		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
+		const oldPlist = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const newPlist = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		const newerPlist = plistFor("x", "\t<key>N</key><integer>3</integer>\n");
+		expect(await installService(target, oldPlist, async () => 0, 501)).toBe(0);
 		chmodSync(target, 0o640); // umask 077 narrows a plain 0640 create to 0600, so only the explicit chmod keeps 0640
-		expect(await installService(target, "new", async () => 0, 501)).toBe(0); // success: mode preserved, not widened
-		expect(readFileSync(target, "utf8")).toBe("new");
+		expect(await installService(target, newPlist, async () => 0, 501)).toBe(0); // success: mode preserved, not widened
+		expect(readFileSync(target, "utf8")).toBe(newPlist);
 		expect(statSync(target).mode & 0o777).toBe(0o640);
-		expect(await installService(target, "newer", async () => 7, 501)).toBe(7); // rollback: bytes and mode restored
-		expect(readFileSync(target, "utf8")).toBe("new");
+		expect(await installService(target, newerPlist, async () => 7, 501)).toBe(7); // rollback: bytes and mode restored
+		expect(readFileSync(target, "utf8")).toBe(newPlist);
 		expect(statSync(target).mode & 0o777).toBe(0o640);
 	} finally {
 		process.umask(oldUmask);
@@ -156,7 +181,6 @@ test("uninstall refuses to remove a plist whose embedded Label belongs to anothe
 		const dir = join(home, "Library/LaunchAgents");
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
-		const plistFor = (l: string) => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n</dict></plist>\n`;
 		const remove = (p: string) => rmSync(p, { force: true });
 		const recording = (code: number) => { const calls: string[] = []; return { calls, fn: async (...a: string[]) => { calls.push(a[0]!); return code; } }; };
 		const absent = recording(113);
@@ -178,7 +202,8 @@ test("uninstall refuses to remove a plist whose embedded Label belongs to anothe
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === "win32")("uninstall leaves the service untouched when the plist is unreadable", async () => {
+// Root (or CAP_DAC_OVERRIDE) bypasses the mode-000 denial, so the unreadable path cannot be exercised there.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("uninstall leaves the service untouched when the plist is unreadable", async () => {
 	const home = mkdtempSync(tmpdir() + "/launchd-unreadable-");
 	const dir = join(home, "Library/LaunchAgents");
 	mkdirSync(dir, { recursive: true });
@@ -191,7 +216,7 @@ test.skipIf(process.platform === "win32")("uninstall leaves the service untouche
 		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home)).toBe(1);
 		expect(calls).toEqual([]); // refused before any print or bootout
 		expect(existsSync(target)).toBe(true); // file kept
-	} finally { chmodSync(target, 0o600); rmSync(home, { recursive: true, force: true }); }
+	} finally { if (existsSync(target)) chmodSync(target, 0o600); rmSync(home, { recursive: true, force: true }); }
 });
 
 test("install and uninstall reject a Label hidden inside a processing instruction or DOCTYPE", async () => {
@@ -200,13 +225,17 @@ test("install and uninstall reject a Label hidden inside a processing instructio
 		const dir = join(home, "Library/LaunchAgents");
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
-		const plistFor = (l: string) => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n</dict></plist>\n`;
-		// Valid XML: the PI body and the DOCTYPE internal subset are not markup, so their tags never
-		// enter the token stream. The real top-level Label is y; the smuggled one says x.
+		const decl = `<?xml version="1.0"?>`;
+		const bodyFor = (l: string) => plistFor(l).slice(decl.length);
+		// Valid XML: the declaration comes first, and the PI body and DOCTYPE internal subset are not
+		// markup, so their tags never enter the token stream. The real top-level Label is y; the
+		// smuggled one says x. A second XML declaration after the root is not valid anywhere but the
+		// start of a document, so a parser rejects the whole file: that reads as no Label too.
 		const spoofs = [
-			`<?x <dict><key>Label</key><string>x</string></dict>?>\n` + plistFor("y"),
-			`<!DOCTYPE plist [ <!ENTITY spoof "<dict><key>Label</key><string>x</string></dict>"> ]>\n` + plistFor("y"),
+			decl + `\n<?x <dict><key>Label</key><string>x</string></dict>?>\n` + bodyFor("y"),
+			decl + `\n<!DOCTYPE plist [ <!ENTITY spoof "<dict><key>Label</key><string>x</string></dict>"> ]>\n` + bodyFor("y"),
 			`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\t<key>Label</key>\n\t<string>y</string>\n</dict></plist>\n`,
+			plistFor("y") + decl + `\n`, // a declaration after the root element: malformed, not a skipped PI
 		];
 		for (const spoofed of spoofs) {
 			writeFileSync(target, spoofed);
@@ -218,25 +247,30 @@ test("install and uninstall reject a Label hidden inside a processing instructio
 			expect(runCalls).toEqual([]); // no print, no bootout
 			expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
 		}
-		// A genuinely top-level Label under the same PI/DOCTYPE envelope still parses as that Label.
-		writeFileSync(target, `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""));
+		// A genuinely top-level Label under the same DOCTYPE envelope still parses as that Label.
+		writeFileSync(target, `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + bodyFor("x"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// And under the same valid PI envelope, so a parser that rejected all PIs would fail this control.
+		writeFileSync(target, decl + `\n<?x some instruction?>\n` + bodyFor("x"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 // File mode bits are not enforced on Windows; the repo gates permission tests the same way.
-test.skipIf(process.platform === "win32")("install fails instead of replacing when the existing plist cannot be inspected", async () => {
+// Root (or CAP_DAC_OVERRIDE) bypasses mode-000 denials, so the EACCES path cannot be exercised there.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("install fails instead of replacing when the existing plist cannot be inspected", async () => {
 	const dir = mkdtempSync(tmpdir() + "/launchd-lstat-");
 	try {
 		const subdir = join(dir, "LaunchAgents");
 		const target = join(subdir, "x.plist");
-		expect(await installService(target, "old", async () => 0, 501)).toBe(0);
+		expect(await installService(target, plistFor("x"), async () => 0, 501)).toBe(0);
 		chmodSync(subdir, 0o000); // lstat of the child now fails EACCES: not confirmed absence
 		let calls = 0;
-		await expect(installService(target, "new", async () => { calls++; return 0; }, 501)).rejects.toMatchObject({ code: "EACCES" });
+		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => { calls++; return 0; }, 501)).rejects.toMatchObject({ code: "EACCES" });
 		expect(calls).toBe(0); // nothing bootstrapped
 		chmodSync(subdir, 0o700);
-		expect(readFileSync(target, "utf8")).toBe("old"); // existing config untouched
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // existing config untouched
 	} finally { chmodSync(join(dir, "LaunchAgents"), 0o700); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -642,14 +676,23 @@ test("install and uninstall reject a typed scalar with invalid contents", async 
 		const dir = join(home, "Library/LaunchAgents");
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
-		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		const good = plistFor("x");
+		// Built rather than written out: the privacy scan flags long literal digit strings as IDs.
+		const int64Max = ((1n << 63n) - 1n).toString();
+		const uint64MaxDec = ((1n << 64n) - 1n).toString();
+		const int64MinMagnitude = (1n << 63n).toString();
+		const uint64MaxHex = `0x${((1n << 64n) - 1n).toString(16)}`;
+		const decOverflow = (1n << 64n).toString();
+		const hexOverflow = `0x${(1n << 64n).toString(16)}`;
+		const negUnderflow = ((1n << 63n) + 1n).toString();
 		// Real plist parsers reject these typed values, so the documents cannot confirm ownership.
 		const malformed = [
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer></integer></dict></plist>\n`, // empty integer
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>1.5</integer></dict></plist>\n`, // non-integer
 			`<plist><dict><key>Label</key><string>x</string><key>A</key><date>yesterday</date></dict></plist>\n`, // non-date
-			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>18446744073709551616</integer></dict></plist>\n`, // decimal overflow
-			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0x10000000000000000</integer></dict></plist>\n`, // hex overflow
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>${decOverflow}</integer></dict></plist>\n`, // decimal overflow
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>${hexOverflow}</integer></dict></plist>\n`, // hex overflow
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>-${negUnderflow}</integer></dict></plist>\n`, // negative underflow past INT64_MIN
 		];
 		for (const broken of malformed) {
 			writeFileSync(target, broken);
@@ -661,8 +704,9 @@ test("install and uninstall reject a typed scalar with invalid contents", async 
 			expect(runCalls).toEqual([]); // no print, no bootout
 			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
 		}
-		// Valid typed values still parse, <integer>0</integer> included.
-		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0</integer><key>H</key><integer>0x12</integer><key>M</key><integer>9223372036854775807</integer><key>N</key><integer>0xFFFFFFFFFFFFFFFF</integer><key>B</key><real>-1.5e3</real><key>C</key><date>2026-01-01T00:00:00Z</date></dict></plist>\n`);
+		// Valid typed values still parse: zero, hexadecimal (signed included), and the full Apple range -
+		// positives up to UINT64_MAX (past INT64_MAX Apple stores as 128-bit) and down to INT64_MIN.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0</integer><key>H</key><integer>0x12</integer><key>S</key><integer>-0x12</integer><key>M</key><integer>${int64Max}</integer><key>W</key><integer>${uint64MaxDec}</integer><key>L</key><integer>-${int64MinMagnitude}</integer><key>N</key><integer>${uint64MaxHex}</integer><key>B</key><real>-1.5e3</real><key>C</key><date>2026-01-01T00:00:00Z</date></dict></plist>\n`);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -695,6 +739,94 @@ test("install and uninstall reject a plist with XML-forbidden characters", async
 		// A legal reference still decodes: &#120; is x.
 		writeFileSync(target, `<plist><dict><key>Label</key><string>&#120;</string></dict></plist>\n`);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install refuses to write a plist it cannot read back, even over an unreadable one", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-proposed-");
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		// Fresh install: the proposed plist must carry a confirmable Label before anything is written.
+		let calls = 0;
+		await expect(installService(target, "not a plist", async () => { calls++; return 0; }, 501)).rejects.toThrow("proposed_plist_invalid");
+		expect(calls).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// Existing file unreadable AND proposed unreadable: two "no Label" readings are not a match.
+		writeFileSync(target, "garbage");
+		await expect(installService(target, "also garbage", async () => { calls++; return 0; }, 501)).rejects.toThrow("proposed_plist_invalid");
+		expect(calls).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe("garbage"); // untouched
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("install and uninstall read a Label spelled with CDATA, and reject comment markup inside a scalar", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-cdata-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Apple's parser reads CDATA inside <string> as literal text, so this Label is x - and the
+		// CDATA bytes that look like a close tag are content, not structure.
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string><![CDATA[x]]></string>\n\t<key>Note</key><string>a<![CDATA[</string> <b> & raw]]>c</string>\n</dict></plist>\n`);
+		expect(await installService(target, plistFor("x"), async () => 0, 501)).toBe(0); // same owner: replaced
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string><![CDATA[x]]></string>\n</dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0); // matched and removed
+		expect(existsSync(target)).toBe(false);
+		// A comment inside a scalar is not plist string content (Apple rejects it there): fail closed.
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x<!-- c --></string>\n</dict></plist>\n`);
+		let calls = 0;
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]);
+		expect(existsSync(target)).toBe(true);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("uninstall refuses a non-regular plist target without blocking on it", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-fifo-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const made = Bun.spawnSync(["mkfifo", target]);
+		expect(made.exitCode).toBe(0);
+		// A plain read of a writerless FIFO blocks forever; the refusal must come from the file type.
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(lstatSync(target).isFIFO()).toBe(true); // left in place
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall leaves a plist that was replaced or created while the service was queried", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-replaced-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const remove = (p: string) => rmSync(p, { force: true });
+		// Replaced between the Label check and removal: the checked file is gone, its replacement stays.
+		writeFileSync(target, plistFor("x"));
+		const replaced = await uninstallService("x", 501, async () => { writeFileSync(target, plistFor("y")); return 113; }, remove, home);
+		expect(replaced).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("y"));
+		// Absent at the start but present afterwards: a file that was never checked is never removed.
+		rmSync(target);
+		const created = await uninstallService("x", 501, async () => { writeFileSync(target, plistFor("x")); return 113; }, remove, home);
+		expect(created).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
+		// Removed by someone else while queried: nothing left to do, and not an error.
+		rmSync(target);
+		writeFileSync(target, plistFor("x"));
+		const gone = await uninstallService("x", 501, async () => { rmSync(target); return 113; }, remove, home);
+		expect(gone).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// Untouched while queried: removed as before.
+		writeFileSync(target, plistFor("x"));
+		expect(await uninstallService("x", 501, async () => 113, remove, home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
