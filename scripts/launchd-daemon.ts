@@ -736,6 +736,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	if (printed === 0) {
 		if (printer && !samePlistPath(state.path, target)) { refused("the service is loaded from another path, so it was not stopped and the plist was not touched"); return 1; }
 	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
+		refused(`launchctl print exited ${printed}, so the service state is unclear; nothing was stopped or removed`);
 		return printed; // state unclear: keep the plist, report the failure
 	}
 	let now: FileSnapshot | undefined;
@@ -774,9 +775,12 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	const putBack = () => {
 		if (now === undefined) return;
 		try { linkSync(backup!, target); } catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") return; // the plist is already there
+			// EEXIST means the destination is occupied, not that the original is back: only the very same file counts as restored.
+			let same = false;
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { same = lstatSync(target).ino === lstatSync(backup!).ino; } catch { same = false; } }
+			if (same) return;
 			keepBackup = true; // never delete the only copy of the original
-			refused(`the service could not be stopped and the plist could not be restored; the original is kept at ${backup}`);
+			refused(`the service could not be stopped and the plist could not be restored${(error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : ""}; the original is kept at ${backup}`);
 		}
 	};
 	try {
@@ -787,7 +791,10 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		return 0;
 	} finally {
-		if (backup && !keepBackup) rmSync(backup, { force: true });
+		if (backup && !keepBackup) {
+			// A cleanup failure is reported on its own and never replaces the outcome of the stop (its status or error).
+			try { rmSync(backup, { force: true }); } catch { refused(`the uninstall finished but the recovery copy ${backup} could not be removed; delete it by hand`); }
+		}
 	}
 }
 

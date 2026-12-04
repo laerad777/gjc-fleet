@@ -1820,3 +1820,41 @@ test("a mode tightened while the loaded-service lookup ran is kept by the replac
 		expect(statSync(target).mode & 0o777).toBe(0o600);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("uninstall reports an unclear print, keeps the original when another plist took its place, and reports a cleanup failure on its own", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-edge-");
+	try {
+		const good = plistFor("x");
+		const foreign = plistFor("x", "\t<key>N</key><integer>9</integer>\n");
+		writeFileSync(target, good);
+		const reasons: string[] = [];
+		expect(await uninstallService("x", 501, async () => 5, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r))).toBe(5);
+		expect(reasons.length).toBe(1); expect(reasons[0]).toContain("5");
+		expect(readFileSync(target, "utf8")).toBe(good);
+		// Another writer publishes a different plist while the stop is pending, and the stop fails: that plist stays, the original's recovery name stays too.
+		const rs: string[] = [];
+		const run = async (...a: string[]) => { if (a[0] === "bootout") { writeFileSync(target, foreign); return 7; } return 0; };
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => rs.push(r))).toBe(7);
+		expect(readFileSync(target, "utf8")).toBe(foreign);
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe(good);
+		expect(rs.join(" ")).toContain("kept at");
+		// Same when the stop rejects: the original error surfaces and the original is still kept.
+		rmSync(join(dir, kept[0]!));
+		writeFileSync(target, good);
+		await expect(uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") { writeFileSync(target, foreign); throw new Error("spawn failed"); } return 0; }, (p) => rmSync(p, { force: true }), home)).rejects.toThrow("spawn failed");
+		expect(readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-")).length).toBe(1);
+		for (const n of readdirSync(dir)) rmSync(join(dir, n));
+		// The stop succeeds but the recovery name cannot be removed (directory made read-only meanwhile): uninstall still reports success, plus the leftover.
+		if (process.getuid?.() !== 0) {
+			writeFileSync(target, good);
+			const r3: string[] = [];
+			try {
+				expect(await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") chmodSync(dir, 0o500); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => r3.push(r))).toBe(0);
+			} finally { chmodSync(dir, 0o700); }
+			expect(r3.join(" ")).toContain("could not be removed");
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
