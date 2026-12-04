@@ -565,28 +565,27 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
 	try {
 		const st = fstatSync(fd);
 		if (!st.isFile() || st.dev !== expect.dev || st.ino !== expect.ino) throw new Error("target_changed_during_install");
-		writeSync(fd, bytes, 0, bytes.length, 0);
+		for (let done = 0; done < bytes.length;) { const n = writeSync(fd, bytes, done, bytes.length - done, done); if (n <= 0) throw new Error("short_write"); done += n; } // a short write must not leave a partial plist
 		ftruncateSync(fd, bytes.length);
 		fsyncSync(fd);
 	} finally { closeSync(fd); }
 }
 
-/** One apply at a time per label: a directory is created atomically, and a lock whose process is gone is taken over. */
-export async function withApplyLock<T>(lockDir: string, fn: () => Promise<T>): Promise<T> {
-	mkdirSync(dirname(lockDir), { recursive: true });
-	for (let attempt = 0; ; attempt++) {
-		try { mkdirSync(lockDir); break; } catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			let alive = true;
-			try { process.kill(Number(readFileSync(join(lockDir, "pid"), "utf8")), 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === "EPERM"; }
-			if (alive || attempt > 0) throw new Error("apply_in_progress");
-			rmSync(lockDir, { recursive: true, force: true }); // stale: its process is gone
-		}
-	}
+/**
+ * One apply at a time per label, held by the OS: an exclusive flock(2) on a stable file, kept through the
+ * callback and released when the descriptor closes, including when the process dies. No owner record is read
+ * to decide ownership, so there is no stale-lock takeover to race.
+ */
+export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
+	mkdirSync(dirname(lockFile), { recursive: true });
+	const { dlopen } = await import("bun:ffi");
+	const lib = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { flock: { args: ["int", "int"], returns: "int" } });
+	const fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT, 0o600);
 	try {
-		writeFileSync(join(lockDir, "pid"), String(process.pid));
+		const LOCK_EX = 2, LOCK_NB = 4;
+		if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
 		return await fn();
-	} finally { rmSync(lockDir, { recursive: true, force: true }); }
+	} finally { closeSync(fd); lib.close(); }
 }
 
 /** A default-label install must not add a second registration of the daemon the guide names dev.gjc.fleet-daemon: it would retry against the first one's owner lease. Returns the reason to refuse, if any. */
@@ -676,8 +675,12 @@ export async function installService(target: string, plist: string, run: Launchc
 			let again: FileSnapshot;
 			try { again = readRegularFileWithMode(target); } catch { throw new Error("target_changed_during_install"); }
 			if (again.dev !== read.dev || again.ino !== read.ino || again.mtimeMs !== read.mtimeMs || again.size !== read.size || !again.bytes.equals(read.bytes)) throw new Error("target_changed_during_install");
-			if (inPlace) writeFileInPlace(target, plist, read);
-			else writeFileAtomic(target, plist, mode);
+			if (inPlace) {
+				try { writeFileInPlace(target, plist, read); } catch (error) {
+					try { writeFileInPlace(target, read.bytes, read); } catch { /* best effort: the original failure is the one reported */ } // a failed in-place write must not leave the proposed plist live
+					throw error;
+				}
+			} else writeFileAtomic(target, plist, mode);
 		} else {
 			// A first install publishes without replacing: the absence was checked before this write, and a
 			// rename would silently take over a file another tool created in between, ownership unread.
@@ -746,20 +749,33 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		if (printed === 0) { const code = await run("bootout", domain); if (code !== 0) return code; } // loaded from this very path, plist already gone: stop it
 		return 0;
 	}
+	let backup: string | undefined;
 	if (now !== undefined) {
 		// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
 		if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size || !now.bytes.equals(checked.bytes)) { refused("the plist was replaced while the service was queried; the replacement was left in place"); return 1; } // leave its replacement
-		try { remove(target); } catch { refused("the plist could not be removed, so the service was not stopped"); return 1; } // delete permission proven (or refused) before anything stops
+		// A second name for the same inode keeps the original file with its ACL and mode until the service is stopped.
+		// Where the directory denies adding entries the copy is not possible; the bytes are then rewritten if the stop fails.
+		const keep = join(dirname(target), `.${basename(target)}.uninstall-${process.pid}`);
+		try { linkSync(target, keep); backup = keep; } catch { backup = undefined; }
+		try { remove(target); } catch { if (backup) rmSync(backup, { force: true }); refused("the plist could not be removed, so the service was not stopped"); return 1; } // delete permission proven (or refused) before anything stops
 	}
-	if (printed === 0) {
-		const code = await run("bootout", domain);
-		if (code !== 0) {
-			// The service is still running: put the plist back so the state is as it was, and report the failure.
-			if (now !== undefined) { try { writeFileAtomicNoClobber(target, checked.bytes, checked.mode & 0o777); } catch { refused("bootout failed and the plist could not be restored"); } }
-			return code;
+	const putBack = () => {
+		if (now === undefined) return;
+		try {
+			if (backup) linkSync(backup, target); // the very same file: inode, mode and ACL
+			else writeFileAtomicNoClobber(target, checked.bytes, checked.mode & 0o777);
+		} catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") refused("the service could not be stopped and the plist could not be restored"); }
+	};
+	try {
+		if (printed === 0) {
+			let code: number;
+			try { code = await run("bootout", domain); } catch (error) { putBack(); throw error; } // a stop that never ran leaves the service as it was
+			if (code !== 0) { putBack(); return code; } // the service is still running: the plist is back as it was
 		}
+		return 0;
+	} finally {
+		if (backup) rmSync(backup, { force: true });
 	}
-	return 0;
 }
 
 function parse(args: string[]) {
@@ -796,7 +812,7 @@ const launchctlPrint: Printer = async (domain) => {
 	return { code, path: code === 0 ? loadedServicePath(stdout) : undefined };
 };
 
-const lockPath = (label: string) => join(homedir(), "Library/Application Support/gjc-fleet", `launchd-${logDirName(label)}.lock`);
+const lockPath = (label: string) => join(homedir(), "Library/Application Support/gjc-fleet", `launchd-${logDirName(label)}.lock`); // a file held with flock(2)
 
 export async function main(argv: string[]) {
 	const [command, ...rest] = argv;
@@ -827,7 +843,7 @@ export async function main(argv: string[]) {
 		});
 	}
 	if (command === "uninstall") {
-		console.log(`${apply ? "uninstall" : "dry run"}: launchctl bootout gui/$UID/${label}, remove ${target}`);
+		console.log(`${apply ? "uninstall" : "dry run"}: remove ${target}, then launchctl bootout gui/$UID/${label} (the plist is put back if the stop fails)`);
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
 		const uid = process.getuid!();

@@ -1688,7 +1688,8 @@ test("a plist swapped after it was read is never overwritten, and a skipped roll
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("only one apply runs per label, and a lock left by a dead process is taken over", async () => {
+test("only one apply runs per label: the lock is held by the OS and released on every exit", async () => {
+	if (process.platform === "win32") return; // flock(2) is POSIX; install and uninstall are macOS-only
 	const d = mkdtempSync(tmpdir() + "/launchd-lock-");
 	try {
 		const lock = join(d, "locks", "x.lock");
@@ -1698,12 +1699,34 @@ test("only one apply runs per label, and a lock left by a dead process is taken 
 			inner = "ran"; return 7;
 		});
 		expect(result).toBe(7); expect(inner).toBe("ran");
-		expect(existsSync(lock)).toBe(false); // released
 		await expect(withApplyLock(lock, async () => { throw new Error("boom"); })).rejects.toThrow("boom");
-		expect(existsSync(lock)).toBe(false); // released on failure too
-		mkdirSync(lock, { recursive: true }); writeFileSync(join(lock, "pid"), "2147483646"); // no such process
+		expect(await withApplyLock(lock, async () => "free again")).toBe("free again"); // released on success and on failure
+		// A lock file left behind by a dead process (stale pid text inside) is no lock at all: ownership is the OS lock, not file contents.
+		writeFileSync(lock, "2147483646");
 		expect(await withApplyLock(lock, async () => "took over")).toBe("took over");
 	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("uninstall keeps the original file until the stop succeeds, and restores it when the stop fails or never runs", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-keep-");
+	try {
+		const good = plistFor("x");
+		writeFileSync(target, good); chmodSync(target, 0o640);
+		const ino = statSync(target).ino;
+		// stop fails: the same inode (so its ACL) is back, and no recovery name is left
+		expect(await uninstallService("x", 501, async (...a: string[]) => (a[0] === "bootout" ? 7 : 0), (p) => rmSync(p, { force: true }), home)).toBe(7);
+		expect(statSync(target).ino).toBe(ino);
+		expect(statSync(target).mode & 0o777).toBe(0o640);
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+		// stop never runs (the command rejects): restored, the original error surfaces
+		await expect(uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") throw new Error("spawn failed"); return 0; }, (p) => rmSync(p, { force: true }), home)).rejects.toThrow("spawn failed");
+		expect(statSync(target).ino).toBe(ino);
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+		// stop succeeds: the plist stays removed and the recovery name is gone
+		expect(await uninstallService("x", 501, async () => 0, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(readdirSync(dir)).toEqual([]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("a default-label install is refused while the guide's dev.gjc.fleet-daemon is registered", async () => {
