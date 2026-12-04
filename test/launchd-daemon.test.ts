@@ -2516,6 +2516,23 @@ test("a missing database under an uncreatable directory is refused", () => {
 	} finally { if (existsSync(`${d}/ro`)) chmodSync(`${d}/ro`, 0o700); rmSync(d, { recursive: true, force: true }); }
 });
 
+test("normalization-folded spellings through a missing component still name the database on APFS", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbnorm-");
+	try {
+		mkdirSync(`${d}/café`); // present in NFD; the database and "new" are both absent
+		const db = `${d}/café/daemon.out.log`;
+		const logDir = `${d}/new/../café`; // the NFC spelling, through a missing component
+		// APFS and HFS+ compare names normalization-insensitively on every volume; probe the volume too so a
+		// normalization-sensitive volume (Linux ext4) keeps the names distinct and valid.
+		const ni = (() => { try { return statSync(`${d}/café`).ino === statSync(`${d}/café`).ino; } catch { return false; } })();
+		if (process.platform === "darwin" || ni) {
+			expect(() => assertDbSeparateFromLogs(db, logDir)).toThrow("db_overlaps_log:daemon.out.log");
+		} else {
+			expect(() => assertDbSeparateFromLogs(db, logDir)).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("the database is never the apply lock or a directory its setup creates", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dblock-");
 	try {

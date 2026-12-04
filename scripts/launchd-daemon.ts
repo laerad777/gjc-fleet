@@ -170,7 +170,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		} catch { return false; }
 	};
 	const foldsCase = volumeFoldsCase(nearestExistingDir(logDir)) || volumeFoldsCase(nearestExistingDir(db));
-	const norm = (s: string): string => (foldsCase ? s.toLowerCase() : s);
+	// APFS (and HFS+) also compare names normalization-insensitively on every volume: NFC and NFD spellings of
+	// one name reach the same entry, and a spelling through a missing component has no inode to prove it
+	// (APFS_INCOMPAT_NORMALIZATION_INSENSITIVE, Apple File System Reference). Fold to NFC on the target
+	// platform; Linux compares bytes, so distinct normalizations stay valid there.
+	const norm = (s: string): string => {
+		let r = process.platform === "darwin" ? s.normalize("NFC") : s;
+		if (foldsCase) r = r.toLowerCase();
+		return r;
+	};
 	const dbReal = resolveDest(db);
 	// The store runs in WAL mode (src/store/core.ts): committed data lives in <db>-wal and its index in
 	// <db>-shm, so the database's identity is all three files. A log that reaches one of them gets daemon
