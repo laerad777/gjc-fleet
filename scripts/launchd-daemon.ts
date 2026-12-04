@@ -551,11 +551,12 @@ const samePlistPath = (loaded: string | undefined, target: string): boolean => {
 	try { return loaded === join(realpathSync(dirname(target)), basename(target)); } catch { return false; } // a symlinked LaunchAgents parent stays allowed
 };
 
-/** True when the file carries a macOS ACL: `ls -le` lists its entries as numbered lines. Always false elsewhere, where the ACL model differs. */
-export function fileHasAcl(path: string): boolean {
-	if (process.platform !== "darwin") return false;
-	const r = spawnSync("/bin/ls", ["-lde", path], { encoding: "utf8" });
-	return r.status === 0 && /^\s+\d+: /m.test(r.stdout);
+/** True when the file carries a macOS ACL: `ls -le` lists its entries as numbered lines. Always false elsewhere, where the ACL model differs. A failed inspection throws: an unknown ACL state is not "no ACL", because a rename would then drop one silently. */
+export function fileHasAcl(path: string, spawn: typeof spawnSync = spawnSync, platform: string = process.platform): boolean {
+	if (platform !== "darwin") return false;
+	const r = spawn("/bin/ls", ["-lde", path], { encoding: "utf8" });
+	if (r.error || r.status !== 0 || typeof r.stdout !== "string") throw new Error("acl_inspection_failed");
+	return /^\s+\d+: /m.test(r.stdout);
 }
 
 /** Overwrites an existing file in place so its inode, mode and ACL stay: only used when a rename would drop an ACL. The inode must still be the one that was read. */
@@ -572,7 +573,7 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
 }
 
 /**
- * One apply at a time per label, held by the OS: an exclusive flock(2) on a stable file, kept through the
+ * One apply at a time (any label), held by the OS: an exclusive flock(2) on a stable file, kept through the
  * callback and released when the descriptor closes, including when the process dies. No owner record is read
  * to decide ownership, so there is no stale-lock takeover to race.
  */
@@ -753,21 +754,31 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		return 0;
 	}
 	let backup: string | undefined;
+	let recoverable = true;
 	if (now !== undefined) {
 		// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
 		if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size || !now.bytes.equals(checked.bytes)) { refused("the plist was replaced while the service was queried; the replacement was left in place"); return 1; } // leave its replacement
 		// A second name for the same inode keeps the original file with its ACL and mode until the service is stopped.
-		// Where the directory denies adding entries the copy is not possible; the bytes are then rewritten if the stop fails.
 		const keep = join(dirname(target), `.${basename(target)}.uninstall-${process.pid}`);
-		try { linkSync(target, keep); backup = keep; } catch { backup = undefined; }
+		try { linkSync(target, keep); backup = keep; } catch { recoverable = false; }
+	}
+	if (now !== undefined && !recoverable) {
+		// Without a recovery copy a failed stop could not be undone (the original and its ACL would be gone), and stopping
+		// first could leave a stopped service whose plist cannot be deleted: so nothing is stopped or removed.
+		refused("the directory does not allow keeping a recovery copy of the plist, so the service was not stopped and the plist was not removed");
+		return 1;
+	}
+	if (now !== undefined) {
 		try { remove(target); } catch { if (backup) rmSync(backup, { force: true }); refused("the plist could not be removed, so the service was not stopped"); return 1; } // delete permission proven (or refused) before anything stops
 	}
+	let keepBackup = false;
 	const putBack = () => {
 		if (now === undefined) return;
-		try {
-			if (backup) linkSync(backup, target); // the very same file: inode, mode and ACL
-			else writeFileAtomicNoClobber(target, checked.bytes, checked.mode & 0o777);
-		} catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") refused("the service could not be stopped and the plist could not be restored"); }
+		try { linkSync(backup!, target); } catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") return; // the plist is already there
+			keepBackup = true; // never delete the only copy of the original
+			refused(`the service could not be stopped and the plist could not be restored; the original is kept at ${backup}`);
+		}
 	};
 	try {
 		if (printed === 0) {
@@ -777,7 +788,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		return 0;
 	} finally {
-		if (backup) rmSync(backup, { force: true });
+		if (backup && !keepBackup) rmSync(backup, { force: true });
 	}
 }
 
@@ -815,7 +826,9 @@ const launchctlPrint: Printer = async (domain) => {
 	return { code, path: code === 0 ? loadedServicePath(stdout) : undefined };
 };
 
-const lockPath = (label: string) => join(homedir(), "Library/Application Support/gjc-fleet", `launchd-${logDirName(label)}.lock`); // a file held with flock(2)
+// One lock for every label: the default label and dev.gjc.fleet-daemon check each other's absence, so they must not run apart. A file held with flock(2).
+export const applyLockPath = (home = homedir()) => join(home, "Library/Application Support/gjc-fleet", "launchd-apply.lock");
+const lockPath = () => applyLockPath();
 
 export async function main(argv: string[]) {
 	const [command, ...rest] = argv;
@@ -837,7 +850,7 @@ export async function main(argv: string[]) {
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
 		const uid = process.getuid!();
-		return withApplyLock(lockPath(label), async () => {
+		return withApplyLock(lockPath(), async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
 			mkdirSync(o.logDir, { recursive: true });
@@ -850,7 +863,7 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
 		const uid = process.getuid!();
-		return withApplyLock(lockPath(label), async () => {
+		return withApplyLock(lockPath(), async () => {
 			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
 			if (code === 0 && await legacyRegistration(label, uid, homedir(), launchctlPrint)) console.error(`warning: ${counterpartLabel(label)} is still registered; this command only removed ${label}`);
 			return code;

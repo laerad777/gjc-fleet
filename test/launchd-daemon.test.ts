@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, checkLogFiles, defaultLogDir, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, checkLogFiles, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -1552,14 +1552,10 @@ test("uninstall proves delete permission by removing first, never by a W_OK pref
 	try {
 		const good = plistFor("x");
 		writeFileSync(target, good); chmodSync(target, 0o600);
-		// An ACL can allow deleting an entry while denying adding files, so the directory's W_OK says nothing about delete:
-		// the injected remove stands for a delete the filesystem allows. The old W_OK preflight refused before any print.
-		if (process.platform !== "win32") chmodSync(dir, 0o500);
+		// The plist is removed before the service is stopped (no W_OK preflight stands in for delete permission).
 		const events: string[] = [];
-		try {
-			const run = async (...a: string[]) => { events.push(a[0]!); return 0; };
-			expect(await uninstallService("x", 501, run, () => { events.push("remove"); }, home)).toBe(0);
-		} finally { if (process.platform !== "win32") chmodSync(dir, 0o700); }
+		const run = async (...a: string[]) => { events.push(a[0]!); return 0; };
+		expect(await uninstallService("x", 501, run, (p) => { events.push("remove"); rmSync(p, { force: true }); }, home)).toBe(0);
 		expect(events).toEqual(["print", "remove", "bootout"]); // removed before the service is stopped
 		// A failed removal never stops the service.
 		writeFileSync(target, good);
@@ -1746,5 +1742,65 @@ test("a default-label install is refused while the guide's dev.gjc.fleet-daemon 
 		expect(await legacyRegistration(LEGACY_LABEL, 501, home, async () => ({ code: 5 }))).toContain("unclear");
 		writeFileSync(plistPath(DEFAULT_LABEL, home), plistFor(DEFAULT_LABEL));
 		expect(await legacyRegistration(LEGACY_LABEL, 501, home, absent)).toContain("plist");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the default label and dev.gjc.fleet-daemon applies share one lock, so their absence checks cannot interleave", async () => {
+	if (process.platform === "win32") return; // flock(2) is POSIX
+	const home = mkdtempSync(tmpdir() + "/launchd-pair-");
+	try {
+		// Both labels' applies take applyLockPath(): there is no per-label lock to hold apart.
+		await withApplyLock(applyLockPath(home), async () => {
+			await expect(withApplyLock(applyLockPath(home), async () => "other label")).rejects.toThrow("apply_in_progress");
+		});
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall refuses when no recovery copy can be kept, and a failed restore keeps the recovery copy", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-norec-");
+	try {
+		const good = plistFor("x");
+		writeFileSync(target, good);
+		// A name already in use makes the second hard link impossible, like a directory that denies adding entries.
+		const blocker = join(dir, `.x.plist.uninstall-${process.pid}`);
+		writeFileSync(blocker, "occupied");
+		const events: string[] = [];
+		const reasons: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { events.push(a[0]!); return 0; }, () => { events.push("remove"); }, home, (r) => reasons.push(r))).toBe(1);
+		expect(events).toEqual(["print"]); // neither removed nor stopped: the original could not be restored if the stop failed
+		expect(readFileSync(target, "utf8")).toBe(good);
+		expect(reasons.length).toBe(1);
+		rmSync(blocker);
+		if (process.getuid?.() !== 0) {
+			// The restore link fails (directory not writable at that moment): the only copy of the original must stay.
+			const rs: string[] = [];
+			const run = async (...a: string[]) => { if (a[0] === "bootout") { chmodSync(dir, 0o500); return 7; } return 0; };
+			try {
+				expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => rs.push(r))).toBe(7);
+			} finally { chmodSync(dir, 0o700); }
+			const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+			expect(kept.length).toBe(1);
+			expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe(good);
+			expect(rs.join(" ")).toContain("kept at");
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an ACL inspection that fails is not read as no ACL, and install refuses before replacing", async () => {
+	const ls = (status: number, stdout = "") => (() => ({ status, stdout, error: undefined })) as unknown as typeof import("node:child_process").spawnSync;
+	expect(fileHasAcl("/x", ls(0, "-rw-r--r--  1 u  s  9 Jan  1 00:00 /x\n"), "darwin")).toBe(false);
+	expect(fileHasAcl("/x", ls(0, "-rw-r--r--+ 1 u  s  9 Jan  1 00:00 /x\n 0: user:a allow read\n"), "darwin")).toBe(true);
+	expect(() => fileHasAcl("/x", ls(1), "darwin")).toThrow("acl_inspection_failed");
+	expect(() => fileHasAcl("/x", (() => ({ status: null, error: new Error("spawn") })) as unknown as typeof import("node:child_process").spawnSync, "darwin")).toThrow("acl_inspection_failed");
+	expect(fileHasAcl("/x", ls(1), "linux")).toBe(false); // other hosts have no macOS ACLs to lose
+	const { home, target } = mkHome("launchd-aclfail-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old);
+		let ran = 0;
+		await expect(installService(target, plistFor("x"), async () => { ran++; return 0; }, 501, lstatSync, { hasAcl: () => { throw new Error("acl_inspection_failed"); } })).rejects.toThrow("acl_inspection_failed");
+		expect(ran).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(old);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
