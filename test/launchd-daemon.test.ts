@@ -1685,6 +1685,50 @@ test("a plist swapped after it was read is never overwritten, and a skipped roll
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("a byte-identical replacement of the published plist is not rolled back, and a rejected bootstrap still reports a skipped rollback", async () => {
+	if (process.platform === "win32") return; // rename-over-open semantics differ
+	const { home, dir, target } = mkHome("launchd-ident-");
+	try {
+		const proposed = plistFor("x");
+		// A configuration manager replaces the published plist with a byte-identical copy (new inode) while bootstrap is pending.
+		const reports: string[] = [];
+		const code = await installService(target, proposed, async () => { writeFileSync(join(dir, "c.tmp"), proposed); renameSync(join(dir, "c.tmp"), target); return 4; }, 501, lstatSync, { report: (m) => reports.push(m) });
+		expect(code).toBe(4);
+		expect(readFileSync(target, "utf8")).toBe(proposed); // the replacement is left alone
+		expect(reports.join(" ")).toContain("changed after it was published");
+		// The same skip is reported when bootstrap rejects: the original error propagates and the rollback outcome is still reported.
+		const r2: string[] = [];
+		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => { writeFileSync(target, plistFor("z")); throw new Error("spawn failed"); }, 501, lstatSync, { report: (m) => r2.push(m) })).rejects.toThrow("spawn failed");
+		expect(r2.join(" ")).toContain("bootstrap failed; rollback skipped");
+		expect(readFileSync(target, "utf8")).toBe(plistFor("z"));
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a recovery copy that cannot be verified is not restored; it is kept and named", async () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // needs an unreadable file
+	const { home, dir, target } = mkHome("launchd-nover-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		let keptName: string | undefined;
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				keptName = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				chmodSync(join(dir, keptName!), 0o000); // the recovery copy becomes unreadable during the stop
+				return 7;
+			}
+			return 0;
+		};
+		let code: number | undefined;
+		try { code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r)); } finally { if (keptName) chmodSync(join(dir, keptName), 0o600); }
+		expect(code).toBe(7);
+		expect(existsSync(target)).toBe(false); // unverified bytes are never restored
+		expect(readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-")).length).toBe(1);
+		expect(reasons.join(" ")).toContain("could not be verified");
+		expect(reasons.join(" ")).toContain("kept at");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("only one apply runs per label: the lock is held by the OS and released on every exit", async () => {
 	if (process.platform === "win32") return; // flock(2) is POSIX; install and uninstall are macOS-only
 	const d = mkdtempSync(tmpdir() + "/launchd-lock-");

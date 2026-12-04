@@ -668,18 +668,22 @@ export async function installService(target: string, plist: string, run: Launchc
 	// place before anything is published, and roll the plist back before the process exits.
 	const sigs = Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[];
 	const signals = options.signals ?? process;
-	const restore = (): "restored" | "removed" | "skipped" => {
+	// The inode this install publishes: rollback must not remove or overwrite a byte-identical replacement.
+	let published: { dev: number; ino: number } | undefined;
+	const restore = (): string => {
 		let current: FileSnapshot | undefined;
 		try {
 			current = existsSync(target) ? readRegularFileWithMode(target) : undefined;
 		} catch {
-			return "skipped"; // cannot confirm what is there now: leave it alone
+			return "skipped (its current state could not be read)"; // cannot confirm what is there now: leave it alone
 		}
-		if (!current?.bytes.equals(Buffer.from(plist))) return "skipped"; // another install changed or removed it: leave it alone
+		// When the published inode is known, both its identity and its bytes must match; before it is known (an
+		// interrupt during the publish itself) the bytes alone decide, as before.
+		if (!current?.bytes.equals(Buffer.from(plist)) || (published !== undefined && (current!.dev !== published.dev || current!.ino !== published.ino))) return "skipped (it changed after it was published)"; // another install changed or replaced it: leave it alone
 		if (previous) {
 			// The method follows the ACL of the inode that is there now: one added while bootstrap was pending counts. An ACL state that cannot be read leaves the inode alone.
 			let aclNow: boolean;
-			try { aclNow = hasAclFn(target); } catch { return "skipped"; }
+			try { aclNow = hasAclFn(target); } catch { return "skipped (its ACL could not be inspected)"; }
 			if (aclNow) writeFileInPlace(target, previous, current); // same inode: the ACL and the current mode stay
 			else writeFileAtomic(target, previous, current.mode & 0o777); // restore the previous bytes; the mode is whatever the published file has now, so a later chmod is not reverted
 			return "restored";
@@ -687,11 +691,10 @@ export async function installService(target: string, plist: string, run: Launchc
 		rmSync(target, { force: true });
 		return "removed";
 	};
+	const runRestore = (): string => { try { return restore(); } catch { return "failed"; } };
 	const handlers = sigs.map((name) => {
 		const handler = () => {
-			let outcome: string;
-			try { outcome = restore(); } catch { outcome = "failed"; }
-			options.report?.(`interrupted by ${name}: rollback ${outcome}`);
+			options.report?.(`interrupted by ${name}: rollback ${runRestore()}`);
 			(options.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
 		};
 		signals.on(name, handler);
@@ -714,14 +717,18 @@ export async function installService(target: string, plist: string, run: Launchc
 			// rename would silently take over a file another tool created in between, ownership unread.
 			writeFileAtomicNoClobber(target, plist);
 		}
+		// Record the published inode so the rollback never removes or overwrites a byte-identical replacement.
+		const pst = lstatSync(target);
+		published = { dev: pst.dev, ino: pst.ino };
 		let code: number;
 		try {
 			code = await run("bootstrap", `gui/${uid}`, target);
 		} catch (error) {
-			restore();
+			const outcome = runRestore();
+			if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); // the original error stays the reported one
 			throw error;
 		}
-		if (code !== 0 && restore() === "skipped") options.report?.("bootstrap failed and the plist changed after it was published, so it was left in place");
+		if (code !== 0) { const outcome = runRestore(); if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); }
 		return code;
 	} finally {
 		for (const [name, handler] of handlers) signals.off(name, handler);
@@ -799,7 +806,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		if (now === undefined) return "none";
 		// The recovery name shares the plist's inode, so a writer holding it open could have changed the contents since
 		// verification: never silently put back bytes that were not verified.
-		try { if (lstatSync(backup!).size !== now.size || !readFileSync(backup!).equals(now.bytes)) { keepBackup = true; keptWhy = " (its contents changed while the service was being stopped)"; return "retained"; } } catch { /* an unreadable recovery name succeeds or fails at the link below */ }
+		try { if (lstatSync(backup!).size !== now.size || !readFileSync(backup!).equals(now.bytes)) { keepBackup = true; keptWhy = " (its contents changed while the service was being stopped)"; return "retained"; } } catch { keepBackup = true; keptWhy = " (the recovery copy could not be verified)"; return "retained"; } // never restore bytes that could not be verified
 		try { linkSync(backup!, target); return "restored"; } catch (error) {
 			// EEXIST means the destination is occupied, not that the original is back: only the very same file counts as restored.
 			let same = false;
