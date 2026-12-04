@@ -1272,6 +1272,8 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 		const withDoctype = (d: string) => good.replace("<plist", `${d}<plist`);
 		const bad = [
 			withDoctype("<!DOCTYPE plist [garbage]>"),
+			withDoctype("<!DOCTYPE plist [%missing;]>"), // an undeclared parameter-entity reference is not well-formed
+			withDoctype("<!DOCTYPE plist [<!-- c --> %pe; ]>"),
 			withDoctype("<!DOCTYPE plist [<!BOGUS a>]>"),
 			withDoctype("<!DOCTYPE plist [<!ELEMENT a>]>"), // declarations are refused, not trusted
 			withDoctype("<!DOCTYPE plist [<!ENTITY a 'unterminated>]>"),
@@ -1291,7 +1293,7 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 			expect(readFileSync(target, "utf8")).toBe(broken);
 		}
 		const valid = [
-			withDoctype("<!DOCTYPE plist [<!-- c --><?pi data?> %pe; ]>"),
+			withDoctype("<!DOCTYPE plist [<!-- c --><?pi data?> ]>"),
 			good.replace("<dict>", '<dict note="a b">'),
 			good.replace("</dict>", `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003)}-${String.fromCharCode(0x2000)}1</integer></dict>`), // Apple whitespace before and after the sign
 			good.replace("</dict>", "<key>B</key><true></true><key>C</key><false/></dict>"),

@@ -203,7 +203,7 @@ launchd (`~/Library/LaunchAgents/dev.gjc.fleet-daemon.plist`, `launchctl bootstr
 `bun scripts/launchd-daemon.ts render|install|uninstall` renders, installs or removes the same kind of plist
 (`--label` defaults to `com.gjc.fleet.daemon`; install and uninstall are dry runs without `--apply`). Its log files
 default to `~/Library/Logs/gjc-fleet/<dir>/daemon.out.log` and `daemon.err.log`, one directory per label, so two
-agents on different databases never share a log file. The directory is the label with uppercase letters and "_" escaped (`A` becomes `_a`, `_` becomes `__`) so labels that differ only in case stay distinct on a case-insensitive volume. `--log-dir DIR` overrides the directory.
+agents on different databases never share a log file. The directory is the label with uppercase letters and "_" escaped (`A` becomes `_a`, `_` becomes `__`) so labels that differ only in case stay distinct on a case-insensitive volume. A name that would exceed 200 bytes (a long label with many capitals) is shortened to its first 150 bytes, `~` and 32 hex characters of the label's SHA-256, which keeps it under the 255-byte filename limit; distinct labels collide only with negligible (2^-128) probability. `--log-dir DIR` overrides the directory.
 
 systemd (`/etc/systemd/system/fleet-daemon.service` or a user unit):
 

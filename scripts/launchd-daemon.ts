@@ -170,9 +170,7 @@ const validInternalSubset = (sub: string): boolean => {
 		if (c === " " || c === "\t" || c === "\r" || c === "\n") { p++; continue; }
 		if (sub.startsWith("<!--", p)) { const e = sub.indexOf("-->", p + 4); if (e < 0) return false; p = e + 3; continue; }
 		if (sub.startsWith("<?", p)) { const e = sub.indexOf("?>", p + 2); if (e < 0) return false; p = e + 2; continue; }
-		const ref = /^%[A-Za-z_:][\w.:-]*;/.exec(sub.slice(p, p + 80));
-		if (ref) { p += ref[0].length; continue; }
-		return false; // markup declarations are not validated here, so they are refused rather than trusted
+		return false; // declarations and parameter-entity references (declared or not) are not validated here, so they are refused rather than trusted
 	}
 	return true;
 };
