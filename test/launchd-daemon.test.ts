@@ -2517,7 +2517,10 @@ test("a missing database under an uncreatable directory is refused", () => {
 });
 
 test("an upper-cased log spelling through a missing component names the database on a case-insensitive volume", () => {
-	const d = mkdtempSync(tmpdir() + "/launchd-dbcase2-"); // lowercase ancestors, and neither file exists
+	// mkdtemp's random suffix can contain uppercase, and the probe this regresses against only missed
+	// all-lowercase names: pick a deterministic lowercase name so the old probe misses here every time.
+	const d = join(process.platform === "win32" ? tmpdir() : "/tmp", `launchd-casefold-${process.pid}-${Date.now().toString(36)}`);
+	mkdirSync(d, { recursive: true });
 	try {
 		const ci = (() => { try { return statSync(d.toUpperCase()).ino === statSync(d).ino; } catch { return false; } })();
 		if (ci) {
