@@ -1863,11 +1863,13 @@ test("uninstall reports an unclear print, keeps the original when another plist 
 test("the apply lock file stays reopenable after a restrictive umask", async () => {
 	if (process.platform === "win32") return; // POSIX modes and flock(2)
 	const d = mkdtempSync(tmpdir() + "/launchd-umask-");
-	const old = process.umask(0o277); // would create the file as 0400
+	const old = process.umask(0o277); // would create the file as 0400 and a new directory as 0500
 	try {
-		const lock = join(d, "x.lock");
+		const sub = join(d, "priv"); // absent: the first apply must still be able to create and use the lock file in it
+		const lock = join(sub, "x.lock");
 		await withApplyLock(lock, async () => "first");
 		process.umask(old);
+		expect(statSync(sub).mode & 0o777).toBe(0o700);
 		expect(statSync(lock).mode & 0o777).toBe(0o600);
 		expect(await withApplyLock(lock, async () => "second")).toBe("second");
 	} finally { process.umask(old); rmSync(d, { recursive: true, force: true }); }
@@ -1915,5 +1917,28 @@ test("an interrupted uninstall puts the plist back and says the stop may have ha
 		expect(readdirSync(dir)).toEqual(["x.plist"]);
 		expect(reasons.join(" ")).toContain("may or may not have been stopped");
 		expect(signals.listenerCount("SIGTERM")).toBe(0);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an interrupted uninstall that finds another plist in place keeps the original and says so", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-uisig2-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const signals = new EventEmitter();
+		const exits: number[] = [];
+		const reasons: string[] = [];
+		// Another writer publishes a plist while bootout runs, then the interrupt lands: the original cannot be put back.
+		await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") { writeFileSync(target, plistFor("y")); signals.emit("SIGHUP"); } return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, { signals, exit: (c) => { exits.push(c); } });
+		expect(exits).toEqual([129]);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("y")); // the interloper is left alone
+		const msg = reasons.join(" ");
+		expect(msg).toContain("could not be put back");
+		expect(msg).toContain("another plist is in its place");
+		expect(msg).toContain("kept at");
+		expect(msg).toContain("may or may not have been stopped");
+		const kept = readdirSync(dir).find((f) => f.startsWith(".x.plist.uninstall-"));
+		expect(kept).toBeDefined();
+		expect(readFileSync(join(dir, kept!), "utf8")).toBe(plistFor("x")); // the kept copy is the original
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

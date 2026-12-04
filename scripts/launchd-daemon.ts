@@ -578,7 +578,13 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
  * to decide ownership, so there is no stale-lock takeover to race.
  */
 export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
-	mkdirSync(dirname(lockFile), { recursive: true });
+	const dir = dirname(lockFile);
+	let made = false;
+	try { statSync(dir); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") made = true; }
+	mkdirSync(dir, { recursive: true });
+	// A restrictive umask would create the private lock directory without owner write, so the lock file could not
+	// be created in it now or reopened later. Only a directory this invocation made is fixed; existing parents keep their modes.
+	if (made) chmodSync(dir, 0o700);
 	const { dlopen } = await import("bun:ffi");
 	const lib = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { flock: { args: ["int", "int"], returns: "int" } });
 	const fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT, 0o600);
@@ -774,15 +780,17 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		return 1;
 	}
 	let keepBackup = false;
-	const putBack = () => {
-		if (now === undefined) return;
-		try { linkSync(backup!, target); } catch (error) {
+	let keptWhy = ""; // why the original could not be put back, for the caller that reports it
+	const putBack = (): "restored" | "retained" | "none" => {
+		if (now === undefined) return "none";
+		try { linkSync(backup!, target); return "restored"; } catch (error) {
 			// EEXIST means the destination is occupied, not that the original is back: only the very same file counts as restored.
 			let same = false;
 			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { same = lstatSync(target).ino === lstatSync(backup!).ino; } catch { same = false; } }
-			if (same) return;
+			if (same) return "restored";
 			keepBackup = true; // never delete the only copy of the original
-			refused(`the service could not be stopped and the plist could not be restored${(error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : ""}; the original is kept at ${backup}`);
+			keptWhy = (error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : "";
+			return "retained";
 		}
 	};
 	// An interrupt between removing the plist and the end of the stop must leave a recoverable state: the plist is put back
@@ -791,9 +799,11 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	const signals = interrupt.signals ?? process;
 	const handlers = now === undefined ? [] : sigs.map((name) => {
 		const handler = () => {
-			putBack();
+			const outcome = putBack();
 			if (backup && !keepBackup) { try { rmSync(backup, { force: true }); } catch { /* reported by the next run's leftover scan is not needed: the plist is back */ } }
-			refused(`interrupted by ${name}: the plist was put back; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
+			// Say what actually happened to the plist; the stop status is unknown either way.
+			const restored = outcome === "retained" ? `the plist could not be put back${keptWhy}; the original is kept at ${backup}` : "the plist was put back";
+			refused(`interrupted by ${name}: ${restored}; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
 			(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
 		};
 		signals.on(name, handler);
@@ -805,8 +815,8 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		if (printed === 0) {
 			let code: number;
-			try { code = await run("bootout", domain); } catch (error) { putBack(); throw error; } // a stop that never ran leaves the service as it was
-			if (code !== 0) { putBack(); return code; } // the service is still running: the plist is back as it was
+			try { code = await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}; the original is kept at ${backup}`); throw error; } // a stop that never ran leaves the service as it was
+			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}; the original is kept at ${backup}`); return code; } // the service is still running: the plist is back as it was
 		}
 		return 0;
 	} finally {
