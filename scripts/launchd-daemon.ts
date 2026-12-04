@@ -59,8 +59,15 @@ export function checkLogFiles(logDir: string): void {
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-		if (st && !st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
-		if (st) { try { accessSync(`${logDir}/${name}`, constants.W_OK); } catch { throw new Error(`log_path_not_writable:${name}`); } } // launchd opens it for append; a failed open starts the job with the stream unredirected
+		if (st === undefined) {
+			// launchd opens the log paths with creation enabled: create them now (mode 0600), which proves the
+			// directory lets this user create them, instead of publishing an agent that cannot open its logs.
+			try { closeSync(openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)); }
+			catch { throw new Error(`log_path_not_creatable:${name}`); }
+			continue;
+		}
+		if (!st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
+		try { accessSync(`${logDir}/${name}`, constants.W_OK); } catch { throw new Error(`log_path_not_writable:${name}`); } // launchd opens it for append; a failed open starts the job with the stream unredirected
 	}
 }
 
@@ -707,7 +714,8 @@ export async function installService(target: string, plist: string, run: Launchc
 	const runRestore = (): string => { try { return restore(); } catch { return "failed"; } };
 	const handlers = sigs.map((name) => {
 		const handler = () => {
-			options.report?.(`interrupted by ${name}: rollback ${runRestore()}`);
+			const outcome = runRestore(); // must run even when no reporter is configured: the rollback itself is not optional
+			options.report?.(`interrupted by ${name}: rollback ${outcome}`);
 			(options.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
 		};
 		signals.on(name, handler);
@@ -823,8 +831,13 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		if (now === undefined) return "none";
 		// The recovery name shares the plist's inode, so a writer holding it open could have changed the contents since
 		// verification: never silently put back bytes that were not verified.
-		try { if (lstatSync(backup!).size !== now.size || !readFileSync(backup!).equals(now.bytes)) { keepBackup = true; keptWhy = " (its contents changed while the service was being stopped)"; return "retained"; } } catch { keepBackup = true; keptWhy = " (the recovery copy could not be verified)"; return "retained"; } // never restore bytes that could not be verified
-		try { linkSync(backup!, target); return "restored"; } catch (error) {
+		let verified: { dev: number; ino: number };
+		try {
+			const st = lstatSync(backup!);
+			if (st.size !== now.size || !readFileSync(backup!).equals(now.bytes)) { keepBackup = true; keptWhy = " (its contents changed while the service was being stopped)"; return "retained"; }
+			verified = { dev: st.dev, ino: st.ino };
+		} catch { keepBackup = true; keptWhy = " (the recovery copy could not be verified)"; return "retained"; } // never restore bytes that could not be verified
+		try { linkSync(backup!, target); } catch (error) {
 			// EEXIST means the destination is occupied, not that the original is back: only the very same file counts as restored.
 			let same = false;
 			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { same = lstatSync(target).ino === lstatSync(backup!).ino; } catch { same = false; } }
@@ -833,6 +846,12 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			keptWhy = (error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : "";
 			return "retained";
 		}
+		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
+		try {
+			const st2 = lstatSync(target);
+			if (st2.dev !== verified.dev || st2.ino !== verified.ino || st2.size !== now.size || !readFileSync(target).equals(now.bytes)) { keepBackup = true; keptWhy = " (the recovery copy was replaced while it was being restored)"; return "retained"; }
+		} catch { keepBackup = true; keptWhy = " (the restore could not be verified)"; return "retained"; }
+		return "restored";
 	};
 	// An interrupt between removing the plist and the end of the stop must leave a recoverable state: the plist is put back
 	// (or its recovery copy is kept and named), and the message says the stop may already have happened.

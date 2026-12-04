@@ -1517,10 +1517,12 @@ test("rollback keeps a mode changed after publish, and a first install never rep
 test("install refuses a log path that is not a regular file before publishing", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-logs-");
 	try {
-		checkLogFiles(d); // nothing there yet: launchd creates the files
+		checkLogFiles(d); // nothing there yet: the check creates the files, as launchd would
+		expect(statSync(`${d}/daemon.out.log`).mode & 0o777).toBe(0o600);
+		expect(statSync(`${d}/daemon.err.log`).mode & 0o777).toBe(0o600);
 		writeFileSync(`${d}/daemon.out.log`, "");
 		checkLogFiles(d);
-		mkdirSync(`${d}/daemon.err.log`);
+		rmSync(`${d}/daemon.err.log`); mkdirSync(`${d}/daemon.err.log`);
 		expect(() => checkLogFiles(d)).toThrow("log_path_not_regular_file:daemon.err.log");
 		rmSync(`${d}/daemon.err.log`, { recursive: true }); rmSync(`${d}/daemon.out.log`);
 		mkdirSync(`${d}/daemon.out.log`);
@@ -1535,6 +1537,13 @@ test("install refuses a log path that is not a regular file before publishing", 
 			expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.out.log");
 			chmodSync(`${d}/daemon.out.log`, 0o644);
 			checkLogFiles(d);
+			// A directory that allows no new entries fails for missing logs but still accepts existing writable ones.
+			rmSync(`${d}/daemon.out.log`); rmSync(`${d}/daemon.err.log`);
+			chmodSync(d, 0o500);
+			try { expect(() => checkLogFiles(d)).toThrow("log_path_not_creatable:daemon.out.log"); } finally { chmodSync(d, 0o700); }
+			writeFileSync(`${d}/daemon.out.log`, ""); writeFileSync(`${d}/daemon.err.log`, "");
+			chmodSync(d, 0o500);
+			try { checkLogFiles(d); } finally { chmodSync(d, 0o700); }
 		}
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -1660,6 +1669,12 @@ test("an interrupt between publish and bootstrap rolls the plist back before exi
 		await installService(target, next, () => { signals.emit("SIGTERM"); return Promise.resolve(0); }, 501, lstatSync, opts());
 		expect(exits).toEqual([143]);
 		expect(readFileSync(target, "utf8")).toBe(old);
+		// The rollback runs even when no reporter is configured.
+		rmSync(target);
+		signals = new EventEmitter(); exits.length = 0;
+		await installService(target, next, () => { signals.emit("SIGHUP"); return Promise.resolve(0); }, 501, lstatSync, { signals, exit: (c) => { exits.push(c); } });
+		expect(exits).toEqual([129]);
+		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
