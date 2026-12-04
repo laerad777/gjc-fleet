@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -97,7 +97,34 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// a component cannot contain the remaining parts anyway; its resolution is its directory's resolution
 	// plus its name. statSync follows symlinks (a symlink to a directory still resolves through realpath)
 	// and only reads metadata, so it never blocks; a symlinked file's target is compared through dev/ino.
+	// The kernel resolves a path per component: a ".." right of a symlinked component backs out of the link's
+	// TARGET, not its name (mkdir "link/../x" with link -> /state/real/child creates /state/real/x), while
+	// realpathSync folds ".." lexically against the previous name. Resolve the way the kernel does: lstat each
+	// component, splice a symlink's target into the walk, and pop the resolved prefix on "..". Only metadata is
+	// read, so no component is ever opened (a writerless FIFO cannot block this walk).
+	const resolveKernel = (p: string): string => {
+		if (!p.startsWith("/")) return join(p); // callers pass absolute paths; a relative one gets a lexical normalization
+		let resolved: string[] = [];
+		let queue = p.split("/").filter((s) => s !== "" && s !== ".");
+		let hops = 0;
+		while (queue.length > 0) {
+			const seg = queue.shift()!;
+			if (seg === "..") { resolved.pop(); continue; }
+			const cur = `/${[...resolved, seg].join("/")}`;
+			let lst: ReturnType<typeof lstatSync>;
+			try { lst = lstatSync(cur); } catch { resolved.push(seg); continue; } // missing or not traversable: append the spelling
+			if (lst.isSymbolicLink() && hops++ < 40) { // the bound only stops a symlink loop, which mkdir would refuse with ELOOP
+				const target = readlinkSync(cur);
+				if (target.startsWith("/")) resolved = [];
+				queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
+				continue;
+			}
+			resolved.push(seg);
+		}
+		return `/${resolved.join("/")}`;
+	};
 	const resolveDest = (p: string): string => {
+		if (process.platform !== "win32") return resolveKernel(p);
 		const missing: string[] = [];
 		let cur = p;
 		for (;;) {
@@ -146,30 +173,32 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	if (dbFiles.some((f) => logDirReal === f || logDirReal.startsWith(`${f}/`))) throw new Error("db_overlaps_log_dir");
 	// ensureDirWritable creates the missing components of logDir top-down, and a ".." spelling can make one of
 	// them a database file's path (logDir = "/state/fleet.db/../logs" creates /state/fleet.db as a directory).
-	// Compare every planned mkdir destination, lexically normalized as mkdir's own resolution would, before any
-	// of them is created. A ".." that passes only through existing directories plans no such creation and stays valid.
+	// Compare every planned mkdir destination before any of them is created. A ".." that passes only through
+	// existing directories plans no such creation and stays valid.
 	{
-		// The walk collects raw spellings but dbFiles are resolved, so compare in both spaces: a planned
-		// destination is resolved through its existing ancestors (a symlinked ancestor like macOS's /var
-		// must not hide the match) and also compared as its lexical spelling.
+		// mkdir passes each path to the syscall unnormalized, which resolves ".." per component: a ".." right of a
+		// symlinked component backs out of the symlink's TARGET, not its name ("/state/alias/../x" with alias ->
+		// /state/real/child reaches /state/real/x, never /state/x). So keep every planned destination in its raw
+		// spelling and compare it three ways: raw, its lexical fold, and its resolution through existing ancestors.
 		const planned: string[] = [];
 		for (let d = logDir; ;) {
 			let exists = true;
 			try { statSync(d); } catch { exists = false; }
 			if (exists) break;
-			planned.push(join(d)); // join normalizes "." and ".." lexically, the same spelling mkdir resolves
+			planned.push(d);
 			const parent = dirname(d);
 			if (parent === d) break;
 			d = parent;
 		}
 		const dbSpellings = new Set([...dbFiles, join(db), `${join(db)}-wal`, `${join(db)}-shm`]);
-		for (const p of planned) if (dbSpellings.has(p) || dbSpellings.has(resolveDest(p))) throw new Error("db_overlaps_log_dir");
+		const reaches = (spellings: Set<string>, p: string) => spellings.has(p) || spellings.has(join(p)) || spellings.has(resolveDest(p));
+		for (const p of planned) if (reaches(dbSpellings, p)) throw new Error("db_overlaps_log_dir");
 		if (plistDest !== undefined && plistReal !== undefined) {
 			// A ".." spelling can also route the walk through the managed plist's own path
 			// ("$LaunchAgents/x.plist/../logs"): mkdir would create the plist path as a directory, which every
 			// later install then rejects as target_not_regular_file. Refuse before anything is created.
 			const plistSpellings = new Set([plistReal, join(plistDest)]);
-			for (const p of planned) if (plistSpellings.has(p) || plistSpellings.has(resolveDest(p))) throw new Error("log_dir_overlaps_plist");
+			for (const p of planned) if (reaches(plistSpellings, p)) throw new Error("log_dir_overlaps_plist");
 		}
 	}
 	if (plistDest !== undefined && plistReal !== undefined) {
@@ -186,6 +215,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// directory (or a missing ancestor of it), or lock setup would create the path as a directory.
 		const lockDirReal = resolveDest(dirname(lockFile));
 		if (dbFiles.some((f) => lockDirReal === f || lockDirReal.startsWith(`${f}/`))) throw new Error("db_overlaps_lock_dir");
+	}
+};
+
+/** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused. A missing path is fine; the database is created there. */
+export const assertDbFilesUsable = (db: string): void => {
+	for (const p of [db, `${db}-wal`, `${db}-shm`]) {
+		let st: ReturnType<typeof lstatSync> | undefined;
+		try { st = lstatSync(p); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error("db_not_inspectable"); }
+		if (st !== undefined && (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1)) throw new Error("db_not_regular_file");
 	}
 };
 
@@ -1115,11 +1153,7 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
-		// An existing --db path that is not a regular file (a directory, say) can never be opened as the store: the daemon
-		// would fail at startup and launchd would keep restarting it. A missing path is fine; the database is created there.
-		let dbStat: ReturnType<typeof lstatSync> | undefined;
-		try { dbStat = lstatSync(o.db); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("db_not_inspectable"); }
-		if (dbStat !== undefined && !dbStat.isFile()) throw new Error("db_not_regular_file");
+		assertDbFilesUsable(o.db);
 		const uid = process.getuid!();
 		const lock = lockPath();
 		// Read-only, before the lock creates anything: a refused conflict must not leave the lock's directory or

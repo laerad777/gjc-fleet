@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -2416,6 +2416,11 @@ test("log setup never creates a database file's path as a directory through a '.
 			mkdirSync(`${d}/real`);
 			symlinkSync(`${d}/real`, `${d}/alias`);
 			expect(() => assertDbSeparateFromLogs(`${d}/alias/fleet.db`, `${d}/alias/fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
+			// A ".." right of a symlinked component backs out of the symlink's target, not its name: mkdir on
+			// "alias/../fleet.db" creates real/fleet.db. The lexical fold alone would compare "fleet.db" beside the alias.
+			mkdirSync(`${d}/target/child`, { recursive: true });
+			symlinkSync(`${d}/target/child`, `${d}/link`);
+			expect(() => assertDbSeparateFromLogs(`${d}/target/fleet.db`, `${d}/link/../fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
 		}
 		mkdirSync(`${d}/sub`);
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/sub/../logs`)).not.toThrow(); // ".." through an existing directory is fine
@@ -2440,6 +2445,29 @@ test("log setup never creates the managed plist's path as a directory through a 
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+
+test("install rejects a database layout the store cannot open", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dblayout-");
+	try {
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow(); // all three missing: the store creates them
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow(); // a regular unshared file is fine
+		mkdirSync(`${d}/fleet.db-wal`);
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_not_regular_file"); // a directory sidecar: StoreCore refuses it
+		rmSync(`${d}/fleet.db-wal`, { recursive: true });
+		linkSync(`${d}/fleet.db`, `${d}/fleet.db-shm`);
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_not_regular_file"); // a hard-linked sidecar (nlink > 1): StoreCore refuses it
+		rmSync(`${d}/fleet.db-shm`);
+		linkSync(`${d}/fleet.db`, `${d}/shared.db`);
+		expect(() => assertDbFilesUsable(`${d}/shared.db`)).toThrow("db_not_regular_file"); // a hard-linked main file: StoreCore refuses it
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			rmSync(`${d}/shared.db`);
+			symlinkSync(`${d}/fleet.db`, `${d}/shared.db`);
+			expect(() => assertDbFilesUsable(`${d}/shared.db`)).toThrow("db_not_regular_file"); // a symlinked main file: StoreCore refuses it
+		}
+		expect(existsSync(`${d}/fleet.db-wal`)).toBe(false); // the check creates nothing
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
 
 test("the database is never the apply lock or a directory its setup creates", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dblock-");
