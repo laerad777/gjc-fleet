@@ -1303,6 +1303,7 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 			good.replace("</dict>", "<key>R</key><real>1.5 </real></dict>"), // trailing whitespace after a real
 			good.replace("</dict>", "<key>R</key><real> nan</real></dict>"), // leading whitespace before a non-finite spelling
 			good.replace("</dict>", "<key>R</key><real> -inf</real></dict>"),
+			good.replace("</dict>", "<key>I</key><integer>  x</integer></dict>"), // whitespace then a nondigit is not an integer
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
@@ -1317,6 +1318,7 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 			withDoctype("<!DOCTYPE plist [<!-- c --><?pi data?> ]>"),
 			good.replace("<dict>", '<dict note="a b">'),
 			good.replace("</dict>", `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003)}-${String.fromCharCode(0x2000)}1</integer></dict>`), // Apple whitespace before and after the sign
+			good.replace("</dict>", `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003, 0x7f)}42</integer></dict>`), // unsigned: one Apple-whitespace run, no sign
 			good.replace("</dict>", "<key>B</key><true></true><key>C</key><false/></dict>"),
 		];
 		for (const ok of valid) {
@@ -2182,5 +2184,6 @@ test("a successful stop leaves a replaced recovery copy in place and names it", 
 		expect(kept.length).toBe(1);
 		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe("someone else"); // the replacement was not deleted by pathname
 		expect(reasons.join(" ")).toContain("left in place"); // "was replaced" or "changed while the service was being stopped" (a freed inode can be reused)
+		expect(reasons.join(" ")).toContain(join(dir, kept[0]!)); // the warning names the retained recovery entry
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

@@ -171,7 +171,9 @@ const SCALAR_FORMATS: Record<string, RegExp> = {
 // Apple's isWhitespace (CFPropertyList.c) before an integer's sign and between the sign and the digits:
 // bytes below 0x21 and 0x7F, plus the 3-byte spaces U+2000-U+200B, U+202F, U+205F and U+3000.
 const APPLE_WS = "[\\x00-\\x20\\x7F\\u2000-\\u200B\\u202F\\u205F\\u3000]";
-const PLIST_INTEGER = new RegExp(`^${APPLE_WS}*([+-]?)${APPLE_WS}*(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$`);
+// The sign and the whitespace after it are one optional branch: two adjacent whitespace repetitions could
+// split an unsigned value's whitespace prefix every way before rejecting, which is quadratic on a long prefix.
+const PLIST_INTEGER = new RegExp(`^${APPLE_WS}*(?:([+-])${APPLE_WS}*)?(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$`);
 const isPlistInteger = (v: string): boolean => {
 	const m = PLIST_INTEGER.exec(v);
 	if (!m) return false;
@@ -850,7 +852,14 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			// EEXIST means the destination is occupied, not that the original is back: only the verified inode counts as restored.
 			let same = false;
 			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { const t = lstatSync(target); same = t.dev === now.dev && t.ino === now.ino; } catch { same = false; } }
-			if (same) return "restored";
+			if (same) {
+				// A writer that relinked the original inode and then edited it changes the bytes under both names, so
+				// identity alone is not a restore: the live bytes must still be the verified ones (same check as after a successful link).
+				let ok = false;
+				try { ok = lstatSync(target).size === now.size && readFileSync(target).equals(now.bytes); } catch { ok = false; }
+				if (!ok) { keepBackup = true; keptWhy = ` (the live plist no longer has the verified bytes); ${backup} names the same inode and was left in place`; return "retained"; }
+				return "restored";
+			}
 			keepBackup = true; // never delete the only copy of the original
 			keptWhy = `${(error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : ""}; the original is kept at ${backup}`;
 			return "retained";
