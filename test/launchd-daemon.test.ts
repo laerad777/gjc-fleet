@@ -1446,3 +1446,13 @@ test("a directory at src/cli.ts is not an executable CLI", () => {
 		expect(isRegularFile(`${d}/src/missing.ts`)).toBe(false);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test("default log directory names stay within the 255-byte name limit and distinct", () => {
+	const upper = "A".repeat(128);
+	const nearly = "A".repeat(127) + "B";
+	const labels = [upper, nearly, "A".repeat(100), "A".repeat(100) + "a", "a".repeat(128), "_".repeat(128), "Z".repeat(128), "a".repeat(100)];
+	const names = labels.map(logDirName);
+	for (const n of names) { expect(Buffer.byteLength(n)).toBeLessThanOrEqual(255); expect(n).toBe(n.toLowerCase()); }
+	expect(new Set(names).size).toBe(labels.length);
+	expect(logDirName("app.A")).toBe("app._a"); // short labels keep the readable form
+});

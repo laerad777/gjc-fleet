@@ -4,6 +4,7 @@
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
 import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
@@ -31,7 +32,11 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 /** Keeps the daemon alive and starts it at login (a user LaunchAgent is not loaded before a GUI login). A second daemon is refused by the daemon's own owner lease. */
 /** Per-label default log directory: one agent per database means two labels must not share daemon.out.log/daemon.err.log. */
 /** Case-insensitive volumes fold app.A and app.a into one directory, so the directory name is all lowercase and injective: "_" becomes "__" and an uppercase letter becomes "_" plus its lowercase form. */
-export const logDirName = (label: string): string => label.replace(/[A-Z_]/g, (c) => (c === "_" ? "__" : `_${c.toLowerCase()}`));
+export const logDirName = (label: string): string => {
+	const name = label.replace(/[A-Z_]/g, (c) => (c === "_" ? "__" : `_${c.toLowerCase()}`));
+	// Escaping can double a 128-character label; a name over 200 bytes becomes a 150-byte prefix, "~" (never produced by the escaping) and a SHA-256 of the label, so it stays under the 255-byte name limit and distinct.
+	return name.length <= 200 ? name : `${name.slice(0, 150)}~${createHash("sha256").update(label).digest("hex").slice(0, 32)}`;
+};
 export const defaultLogDir = (label: string, home = homedir()): string => join(home, "Library/Logs/gjc-fleet", logDirName(label));
 export function isRegularFile(p: string): boolean {
 	try { return statSync(p).isFile(); } catch { return false; }
