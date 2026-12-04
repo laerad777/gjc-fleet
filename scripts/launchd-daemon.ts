@@ -74,9 +74,28 @@ export function checkLogFiles(logDir: string): void {
 			continue;
 		}
 		if (!st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
-		try { accessSync(`${logDir}/${name}`, constants.W_OK); } catch { throw new Error(`log_path_not_writable:${name}`); } // launchd opens it for append; a failed open starts the job with the stream unredirected
+		// launchd opens the log with O_APPEND, and an ACL can allow appends while denying writes to existing data,
+		// which accessSync(W_OK) would reject: prove the append open itself, without creating or truncating the file.
+		let fd: number | undefined;
+		try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_APPEND); } catch { throw new Error(`log_path_not_writable:${name}`); } // a failed open starts the job with the stream unredirected
+		closeSync(fd);
 	}
 }
+
+/** The database must never be one of the daemon's logs: launchd appends stdout and stderr there, which would corrupt the store. Compares resolved destinations, and for existing files the device and inode, so a hard link or symlink cannot bypass the check. */
+export const assertDbSeparateFromLogs = (db: string, logDir: string): void => {
+	const dbReal = (() => { try { return realpathSync(db); } catch { return db; } })();
+	const dbStat = (() => { try { return lstatSync(db); } catch { return undefined; } })();
+	for (const name of ["daemon.out.log", "daemon.err.log"]) {
+		const log = `${logDir}/${name}`; // the same textual suffix renderPlist publishes, so the check matches the plist
+		const logReal = (() => { try { return realpathSync(log); } catch { return log; } })();
+		if (dbReal === logReal) throw new Error(`db_overlaps_log:${name}`);
+		if (dbStat !== undefined) {
+			const st = (() => { try { return lstatSync(log); } catch { return undefined; } })();
+			if (st !== undefined && st.dev === dbStat.dev && st.ino === dbStat.ino) throw new Error(`db_overlaps_log:${name}`);
+		}
+	}
+};
 
 export function renderPlist(input: LaunchdOptions): string {
 	const o = validateLaunchdOptions(input);
@@ -846,7 +865,11 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		// (O_NONBLOCK, fstat before read) supplies identity and bytes, so a replacement cannot split the two checks
 		// or turn the read into a blocking open of a non-regular file.
 		let snap: FileSnapshot;
-		try { snap = readRegularFileWithMode(backup!); } catch { keepBackup = true; keptWhy = ` (the recovery copy could not be verified); the recovery copy is kept at ${backup}`; return "retained"; } // never restore bytes that could not be verified
+		try { snap = readRegularFileWithMode(backup!); } catch (error) {
+			keepBackup = true;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") { keptWhy = " (the recovery copy is missing)"; return "retained"; } // another process removed it: nothing is left to restore from, so do not claim it is kept
+			keptWhy = ` (the recovery copy could not be verified); the recovery copy is kept at ${backup}`; return "retained"; // never restore bytes that could not be verified
+		}
 		if (snap.dev !== now.dev || snap.ino !== now.ino) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while the service was being stopped); the replacement is at ${backup}`; return "retained"; }
 		if (snap.size !== now.size || !snap.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (its contents changed while the service was being stopped); the original is kept at ${backup}`; return "retained"; }
 		try { linkSync(backup!, target); } catch (error) {
@@ -989,6 +1012,7 @@ export async function main(argv: string[]) {
 		let dbStat: ReturnType<typeof lstatSync> | undefined;
 		try { dbStat = lstatSync(o.db); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("db_not_inspectable"); }
 		if (dbStat !== undefined && !dbStat.isFile()) throw new Error("db_not_regular_file");
+		assertDbSeparateFromLogs(o.db, o.logDir); // before any log is created or the plist is published
 		const uid = process.getuid!();
 		return withApplyLock(lockPath(), async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, checkLogFiles, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbSeparateFromLogs, checkLogFiles, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -2211,4 +2211,43 @@ test("a non-regular replacement of the recovery copy is never read or restored; 
 		expect(reasons.join(" ")).toContain("could not be verified"); // O_NOFOLLOW refuses the symlink before any read
 		expect(reasons.join(" ")).toContain("kept at");
 	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a recovery copy deleted during the stop is reported missing, not kept", async () => {
+	if (process.platform === "win32") return; // recovery-copy naming uses inode semantics
+	const { home, dir, target } = mkHome("launchd-nobk-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				rmSync(join(dir, kept!), { force: true }); // another process removes the recovery entry while the stop is pending
+				return 7;
+			}
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r));
+		expect(code).toBe(7);
+		expect(existsSync(target)).toBe(false); // nothing was restored
+		expect(reasons.join(" ")).toContain("recovery copy is missing");
+		expect(reasons.join(" ")).not.toContain("kept at"); // the message never points at a path that holds nothing
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the database is never one of the daemon's logs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dblog-");
+	try {
+		writeFileSync(`${d}/daemon.out.log`, "");
+		writeFileSync(`${d}/daemon.err.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/daemon.out.log`, d)).toThrow("db_overlaps_log:daemon.out.log"); // the same path
+		linkSync(`${d}/daemon.out.log`, `${d}/linked.db`);
+		expect(() => assertDbSeparateFromLogs(`${d}/linked.db`, d)).toThrow("db_overlaps_log:daemon.out.log"); // a hard link is the same file
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(`${d}/daemon.err.log`, `${d}/aliased.db`);
+			expect(() => assertDbSeparateFromLogs(`${d}/aliased.db`, d)).toThrow("db_overlaps_log:daemon.err.log"); // a symlink resolves to the log
+		}
+		expect(() => assertDbSeparateFromLogs(`${d}/other.db`, d)).not.toThrow(); // a separate database is fine
+		expect(() => assertDbSeparateFromLogs(`${d}/state/fleet.db`, d)).not.toThrow(); // a missing database can still be created
+	} finally { rmSync(d, { recursive: true, force: true }); }
 });
