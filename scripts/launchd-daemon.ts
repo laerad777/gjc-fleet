@@ -42,6 +42,15 @@ export function isRegularFile(p: string): boolean {
 	try { return statSync(p).isFile(); } catch { return false; }
 }
 
+/** A regular file (symlinks followed) the GUI user can read: Bun must read src/cli.ts to run it. */
+export function isReadableRegularFile(p: string): boolean {
+	try {
+		if (!statSync(p).isFile()) return false;
+		accessSync(p, constants.R_OK);
+		return true;
+	} catch { return false; }
+}
+
 export function renderPlist(input: LaunchdOptions): string {
 	const o = validateLaunchdOptions(input);
 	// Suffixes are appended textually, not with join(): normalizing ".." here would make the argv and log
@@ -668,7 +677,7 @@ export async function main(argv: string[]) {
 		console.log(`${apply ? "install" : "dry run"}: write ${target}, then launchctl bootstrap gui/$UID`);
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
-		if (!isExecutableFile(o.bun) || !isRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
+		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
 		mkdirSync(o.logDir, { recursive: true });
 		return installService(target, plist, launchctl, process.getuid!());
 	}

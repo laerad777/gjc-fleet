@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path/posix";
-import { DEFAULT_LABEL, defaultLogDir, installService, isExecutableFile, isRegularFile, logDirName, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
+import { dirname, join } from "node:path/posix";
+import { DEFAULT_LABEL, defaultLogDir, installService, isExecutableFile, isReadableRegularFile, isRegularFile, logDirName, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -78,6 +78,10 @@ test("uninstall keeps the plist and fails when the service state is unclear", as
 	const home = mkdtempSync(tmpdir() + "/launchd-unclear-");
 	try {
 		await expect(uninstallService("../Preferences/com.example.other", 501, async () => 0, () => {}, home)).rejects.toThrow("invalid_label");
+		const kept = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const keptPath = plistPath("x", home);
+		mkdirSync(dirname(keptPath), { recursive: true });
+		writeFileSync(keptPath, kept);
 		for (const printed of [1, 36, 133]) {
 			const calls: string[] = [];
 			const run = async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? printed : 0; };
@@ -85,6 +89,7 @@ test("uninstall keeps the plist and fails when the service state is unclear", as
 			expect(await uninstallService("x", 501, run, (p) => { removed.push(p); }, home)).toBe(printed);
 			expect(removed).toEqual([]);
 			expect(calls).toEqual(["print"]); // no bootout against a service whose state we could not read
+			expect(readFileSync(keptPath, "utf8")).toBe(kept); // the matching plist survives the inconclusive print
 		}
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -1446,6 +1451,13 @@ test("a directory at src/cli.ts is not an executable CLI", () => {
 		writeFileSync(`${d}/src/real.ts`, "x");
 		expect(isRegularFile(`${d}/src/real.ts`)).toBe(true);
 		expect(isRegularFile(`${d}/src/missing.ts`)).toBe(false);
+		expect(isReadableRegularFile(`${d}/src/real.ts`)).toBe(true);
+		expect(isReadableRegularFile(`${d}/src/cli.ts`)).toBe(false);
+		expect(isReadableRegularFile(`${d}/src/missing.ts`)).toBe(false);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			chmodSync(`${d}/src/real.ts`, 0o000);
+			try { expect(isReadableRegularFile(`${d}/src/real.ts`)).toBe(false); } finally { chmodSync(`${d}/src/real.ts`, 0o644); }
+		}
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
