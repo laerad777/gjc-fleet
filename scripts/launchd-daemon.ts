@@ -149,6 +149,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// Compare every planned mkdir destination, lexically normalized as mkdir's own resolution would, before any
 	// of them is created. A ".." that passes only through existing directories plans no such creation and stays valid.
 	{
+		// The walk collects raw spellings but dbFiles are resolved, so compare in both spaces: a planned
+		// destination is resolved through its existing ancestors (a symlinked ancestor like macOS's /var
+		// must not hide the match) and also compared as its lexical spelling.
 		const planned: string[] = [];
 		for (let d = logDir; ;) {
 			let exists = true;
@@ -159,7 +162,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			if (parent === d) break;
 			d = parent;
 		}
-		for (const p of planned) if (dbFiles.includes(p)) throw new Error("db_overlaps_log_dir");
+		const dbSpellings = new Set([...dbFiles, join(db), `${join(db)}-wal`, `${join(db)}-shm`]);
+		for (const p of planned) if (dbSpellings.has(p) || dbSpellings.has(resolveDest(p))) throw new Error("db_overlaps_log_dir");
 	}
 	if (plistDest !== undefined && plistReal !== undefined) {
 		// installService creates the plist's directory: no database file's path may be that directory (or a

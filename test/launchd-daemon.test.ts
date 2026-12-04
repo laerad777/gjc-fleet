@@ -2412,6 +2412,10 @@ test("log setup never creates a database file's path as a directory through a '.
 		if (process.platform !== "win32") {
 			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
 			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-wal/../logs`)).toThrow("db_overlaps_log_dir"); // the WAL path too
+			// A symlinked ancestor (like macOS's /var -> /private/var) must not hide the match behind a spelling difference.
+			mkdirSync(`${d}/real`);
+			symlinkSync(`${d}/real`, `${d}/alias`);
+			expect(() => assertDbSeparateFromLogs(`${d}/alias/fleet.db`, `${d}/alias/fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
 		}
 		mkdirSync(`${d}/sub`);
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/sub/../logs`)).not.toThrow(); // ".." through an existing directory is fine
