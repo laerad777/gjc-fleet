@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
-import { DEFAULT_LABEL, installService, isExecutableFile, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, defaultLogDir, installService, isExecutableFile, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -1404,5 +1404,25 @@ test("uninstall reports why it refused", async () => {
 		expect(reasons[0]).toContain("Label x");
 		expect(calls).toEqual([]); // no launchctl call on this path
 		expect(readFileSync(target, "utf8")).toBe(plistFor("y"));
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the default log directory is per label", async () => {
+	expect(defaultLogDir("a.one", "/srv/h")).toBe("/srv/h/Library/Logs/gjc-fleet/a.one");
+	expect(defaultLogDir("a.two", "/srv/h")).not.toBe(defaultLogDir("a.one", "/srv/h"));
+	if (process.platform === "win32") return;
+	const home = mkdtempSync(tmpdir() + "/launchd-logs-");
+	try {
+		const render = async (...extra: string[]) => {
+			const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", "render", "--bun", "/b", "--repo", "/r", "--db", "/d", ...extra], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+			expect(await proc.exited).toBe(0);
+			return new Response(proc.stdout).text();
+		};
+		const one = await render("--label", "a.one");
+		const two = await render("--label", "a.two");
+		expect(one).toContain(`${home}/Library/Logs/gjc-fleet/a.one/daemon.out.log`);
+		expect(two).toContain(`${home}/Library/Logs/gjc-fleet/a.two/daemon.err.log`);
+		expect(one).not.toContain("a.two");
+		expect(await render("--label", "a.one", "--log-dir", "/srv/logs")).toContain("/srv/logs/daemon.out.log"); // explicit override unchanged
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

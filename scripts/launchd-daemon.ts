@@ -29,6 +29,9 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 }
 
 /** Keeps the daemon alive and starts it at login (a user LaunchAgent is not loaded before a GUI login). A second daemon is refused by the daemon's own owner lease. */
+/** Per-label default log directory: one agent per database means two labels must not share daemon.out.log/daemon.err.log. */
+export const defaultLogDir = (label: string, home = homedir()): string => join(home, "Library/Logs/gjc-fleet", label);
+
 export function renderPlist(input: LaunchdOptions): string {
 	const o = validateLaunchdOptions(input);
 	// Suffixes are appended textually, not with join(): normalizing ".." here would make the argv and log
@@ -648,7 +651,7 @@ export async function main(argv: string[]) {
 	const target = plistPath(label); // validates the label for every command, before any path use
 	const options = () => validateLaunchdOptions({
 		label, bun: flags.get("--bun") ?? "", repo: flags.get("--repo") ?? "", db: flags.get("--db") ?? "",
-		logDir: flags.get("--log-dir") ?? join(homedir(), "Library/Logs/gjc-fleet"),
+		logDir: flags.get("--log-dir") ?? defaultLogDir(label),
 	});
 	if (command === "render") { process.stdout.write(renderPlist(options())); return 0; }
 	if (command === "install") {
