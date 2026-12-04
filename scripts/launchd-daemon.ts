@@ -164,6 +164,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		}
 		const dbSpellings = new Set([...dbFiles, join(db), `${join(db)}-wal`, `${join(db)}-shm`]);
 		for (const p of planned) if (dbSpellings.has(p) || dbSpellings.has(resolveDest(p))) throw new Error("db_overlaps_log_dir");
+		if (plistDest !== undefined && plistReal !== undefined) {
+			// A ".." spelling can also route the walk through the managed plist's own path
+			// ("$LaunchAgents/x.plist/../logs"): mkdir would create the plist path as a directory, which every
+			// later install then rejects as target_not_regular_file. Refuse before anything is created.
+			const plistSpellings = new Set([plistReal, join(plistDest)]);
+			for (const p of planned) if (plistSpellings.has(p) || plistSpellings.has(resolveDest(p))) throw new Error("log_dir_overlaps_plist");
+		}
 	}
 	if (plistDest !== undefined && plistReal !== undefined) {
 		// installService creates the plist's directory: no database file's path may be that directory (or a
@@ -700,7 +707,7 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
  * to decide ownership, so there is no stale-lock takeover to race.
  */
 /** Creates dir and missing parents one component at a time, giving each directory this invocation creates owner write and search access despite a restrictive umask. Existing directories keep their modes. */
-export function ensureDirWritable(dir: string, leafMode = 0o755, hooks?: { afterMkdir?: (path: string) => void }): void {
+export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 	const missing: string[] = [];
 	for (let d = dir; ;) {
 		let st: ReturnType<typeof statSync> | undefined;
@@ -718,20 +725,14 @@ export function ensureDirWritable(dir: string, leafMode = 0o755, hooks?: { after
 	}
 	for (const p of missing) {
 		try {
-			// Create the entry with owner access no matter the process umask (0777 would make it mode 0000, and opening
-			// a directory needs owner-read, which would strand the permission repair). The umask change is synchronous
-			// with the mkdir, so no other code observes it. No permission is ever changed through the pathname: the
-			// only mode change is fchmod on the directory this call opened, so a path swapped for a symlink after the
-			// mkdir fails the O_NOFOLLOW open instead of redirecting the change (chmodSync follows symlinks).
-			const oldUmask = process.umask(0o022);
-			try { mkdirSync(p); } finally { process.umask(oldUmask); }
-			hooks?.afterMkdir?.(p); // test seam: exercises the swap window between the mkdir and the mode repair
+			// Each entry is created with its final mode atomically: mkdir applies the complement of the umask, so the
+			// umask is cleared synchronously with the mkdir and the wanted mode is passed in. No permission is ever
+			// changed after creation, so nothing can be redirected to a swapped-in path: a symlink (chmodSync would
+			// follow it) or a real directory put in the new entry's place (O_NOFOLLOW does not reject one) keeps its
+			// own mode, because there is no post-creation chmod at all.
 			const want = p === dir ? leafMode : 0o755;
-			if (process.platform === "win32") chmodSync(p, want); // no fchmod on directories there, and symlink creation needs privileges
-			else {
-				const fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
-				try { fchmodSync(fd, want); } finally { closeSync(fd); }
-			}
+			const oldUmask = process.umask(0o000);
+			try { mkdirSync(p, { mode: want }); } finally { process.umask(oldUmask); }
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
 	}
 }
@@ -1121,6 +1122,10 @@ export async function main(argv: string[]) {
 		if (dbStat !== undefined && !dbStat.isFile()) throw new Error("db_not_regular_file");
 		const uid = process.getuid!();
 		const lock = lockPath();
+		// Read-only, before the lock creates anything: a refused conflict must not leave the lock's directory or
+		// file where the operator asked for the database. The same check runs again under the lock, which is the
+		// authoritative one; this early pass only avoids creating paths a refusal would strand.
+		assertDbSeparateFromLogs(o.db, o.logDir, target, lock);
 		return withApplyLock(lock, async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);

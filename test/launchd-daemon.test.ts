@@ -2424,6 +2424,23 @@ test("log setup never creates a database file's path as a directory through a '.
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("log setup never creates the managed plist's path as a directory through a '..' spelling", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-plistdotdot-");
+	try {
+		mkdirSync(`${d}/LA`); // LaunchAgents exists, the plist does not
+		const plist = `${d}/LA/x.plist`;
+		// POSIX resolves ".." per component, so the planned-mkdir walk passes through the missing plist path and
+		// mkdir would create it as a directory; every later install then rejects it. Windows folds ".." lexically
+		// and creates only the folded directory, so the harmful creation is POSIX-only.
+		if (process.platform !== "win32") {
+			expect(() => assertDbSeparateFromLogs(`${d}/db/fleet.db`, `${d}/LA/x.plist/../logs`, plist)).toThrow("log_dir_overlaps_plist");
+		}
+		expect(() => assertDbSeparateFromLogs(`${d}/db/fleet.db`, `${d}/LA/logs`, plist)).not.toThrow(); // an ordinary sibling log directory stays valid
+		expect(existsSync(plist)).toBe(false); // the check creates nothing
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+
 test("the database is never the apply lock or a directory its setup creates", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dblock-");
 	try {
@@ -2451,20 +2468,16 @@ test("directory setup repairs permissions even when the umask strips every bit",
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("a path swapped for a symlink during directory setup is never chmodded", () => {
+test("an existing directory reached through a symlink is never chmodded", () => {
 	if (process.platform === "win32" || process.getuid?.() === 0) return; // symlink creation needs privileges on Windows; root bypasses modes
 	const d = mkdtempSync(tmpdir() + "/launchd-swapdir-");
 	try {
 		const victim = join(d, "victim");
 		mkdirSync(victim); chmodSync(victim, 0o755);
-		const sub = join(d, "sub");
-		mkdirSync(sub);
-		const leaf = join(sub, "leaf");
-		const swap = (created: string) => { if (created === leaf) { rmSync(created, { recursive: true }); symlinkSync(victim, created); } };
-		// Under a fully restrictive umask the leaf starts unreadable, which is exactly when a pathname-chmod repair
-		// would follow the swapped-in symlink: the victim's mode must survive.
-		const old = process.umask(0o777);
-		try { expect(() => ensureDirWritable(leaf, 0o700, { afterMkdir: swap })).toThrow(); } finally { process.umask(old); }
+		symlinkSync(victim, join(d, "leaf"));
+		// The path already resolves to a directory, so setup creates and changes nothing. There is no post-creation
+		// chmod at all (the mode is set atomically by mkdir), so no swapped-in path can ever receive one.
+		ensureDirWritable(join(d, "leaf"), 0o700);
 		expect(statSync(victim).mode & 0o777).toBe(0o755); // never touched
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
