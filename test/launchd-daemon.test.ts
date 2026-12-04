@@ -1981,14 +1981,30 @@ test("the apply lock file stays reopenable after a restrictive umask", async () 
 	const d = mkdtempSync(tmpdir() + "/launchd-umask-");
 	const old = process.umask(0o277); // would create the file as 0400 and a new directory as 0500
 	try {
-		const sub = join(d, "priv"); // absent: the first apply must still be able to create and use the lock file in it
+		const mid = join(d, "mid"); // two missing components: each new directory must allow creating its own child
+		const sub = join(mid, "priv");
 		const lock = join(sub, "x.lock");
 		await withApplyLock(lock, async () => "first");
 		process.umask(old);
+		expect(statSync(mid).mode & 0o777).toBe(0o755);
 		expect(statSync(sub).mode & 0o777).toBe(0o700);
 		expect(statSync(lock).mode & 0o777).toBe(0o600);
 		expect(await withApplyLock(lock, async () => "second")).toBe("second");
 	} finally { process.umask(old); rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a publish whose identity cannot be recorded is rolled back and reported", async () => {
+	if (process.platform === "win32") return;
+	const { home, target } = mkHome("launchd-pst-");
+	try {
+		let calls = 0;
+		const inspect = ((p: string) => { calls++; if (calls === 2) { const e = new Error("io") as NodeJS.ErrnoException; e.code = "EIO"; throw e; } return lstatSync(p); }) as typeof lstatSync;
+		const reports: string[] = [];
+		await expect(installService(target, plistFor("x"), async () => 0, 501, inspect, { report: (m) => reports.push(m) })).rejects.toThrow("io");
+		expect(existsSync(target)).toBe(false); // no live plist is left behind
+		expect(reports.join(" ")).toContain("could not be inspected");
+		expect(reports.join(" ")).toContain("rollback removed");
+	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("rollback follows the ACL state of the inode that is there now", async () => {

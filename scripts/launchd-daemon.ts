@@ -579,12 +579,21 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
  */
 export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
 	const dir = dirname(lockFile);
-	let made = false;
-	try { statSync(dir); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") made = true; }
-	mkdirSync(dir, { recursive: true });
-	// A restrictive umask would create the private lock directory without owner write, so the lock file could not
-	// be created in it now or reopened later. Only a directory this invocation made is fixed; existing parents keep their modes.
-	if (made) chmodSync(dir, 0o700);
+	// Create missing components one at a time: a restrictive umask must not leave a new directory in which its own
+	// child cannot be created. Only directories this invocation creates are chmodded; existing ones keep their modes.
+	const missing: string[] = [];
+	for (let d = dir; ;) {
+		let exists = true;
+		try { statSync(d); } catch { exists = false; }
+		if (exists) break;
+		missing.unshift(d);
+		const parent = dirname(d);
+		if (parent === d) break;
+		d = parent;
+	}
+	for (const p of missing) {
+		try { mkdirSync(p); chmodSync(p, p === dir ? 0o700 : 0o755); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+	}
 	const { dlopen } = await import("bun:ffi");
 	const lib = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { flock: { args: ["int", "int"], returns: "int" } });
 	// Never follow a symlink: chmodding through one could narrow the mode of an unrelated file the operator can open.
@@ -718,8 +727,12 @@ export async function installService(target: string, plist: string, run: Launchc
 			writeFileAtomicNoClobber(target, plist);
 		}
 		// Record the published inode so the rollback never removes or overwrites a byte-identical replacement.
-		const pst = lstatSync(target);
-		published = { dev: pst.dev, ino: pst.ino };
+		try { const pst = inspect(target); published = { dev: pst.dev, ino: pst.ino }; }
+		catch (error) {
+			// The publish succeeded but its identity cannot be recorded: roll back best-effort so no live RunAtLoad plist is left behind.
+			options.report?.(`the published plist could not be inspected; rollback ${runRestore()}`);
+			throw error;
+		}
 		let code: number;
 		try {
 			code = await run("bootstrap", `gui/${uid}`, target);
