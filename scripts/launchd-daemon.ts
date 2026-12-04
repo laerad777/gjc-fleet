@@ -51,12 +51,13 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
-/** The configured stdout and stderr log paths: an existing one that is not a regular file (a directory, say) would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed; a missing file is created by launchd. */
+/** The configured stdout and stderr log paths: an existing one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed; a missing file is created by launchd. */
 export function checkLogFiles(logDir: string): void {
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 		if (st && !st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
+		if (st) { try { accessSync(`${logDir}/${name}`, constants.W_OK); } catch { throw new Error(`log_path_not_writable:${name}`); } } // launchd opens it for append; a failed open starts the job with the stream unredirected
 	}
 }
 

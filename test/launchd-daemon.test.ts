@@ -1523,5 +1523,16 @@ test("install refuses a log path that is not a regular file before publishing", 
 		rmSync(`${d}/daemon.err.log`, { recursive: true }); rmSync(`${d}/daemon.out.log`);
 		mkdirSync(`${d}/daemon.out.log`);
 		expect(() => checkLogFiles(d)).toThrow("log_path_not_regular_file:daemon.out.log");
+		rmSync(`${d}/daemon.out.log`, { recursive: true, force: true });
+		// Windows ignores mode bits and root bypasses them, so the read-only case runs on POSIX non-root only.
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			writeFileSync(`${d}/daemon.err.log`, ""); chmodSync(`${d}/daemon.err.log`, 0o444);
+			expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.err.log");
+			chmodSync(`${d}/daemon.err.log`, 0o644);
+			writeFileSync(`${d}/daemon.out.log`, ""); chmodSync(`${d}/daemon.out.log`, 0o444);
+			expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.out.log");
+			chmodSync(`${d}/daemon.out.log`, 0o644);
+			checkLogFiles(d);
+		}
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
