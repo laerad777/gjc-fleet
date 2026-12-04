@@ -54,8 +54,9 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
-/** The configured stdout and stderr log paths: an existing one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed; a missing file is created by launchd. */
-export function checkLogFiles(logDir: string): void {
+/** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
+export function checkLogFiles(logDir: string, protectedPaths: string[] = []): void {
+	const protectedIds = protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -71,13 +72,18 @@ export function checkLogFiles(logDir: string): void {
 				if (fd !== undefined) { try { rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; delete it by hand)`; } }
 				throw new Error(`log_path_not_creatable:${name}${left}`);
 			} finally { if (fd !== undefined) closeSync(fd); }
-			continue;
+		} else {
+			if (!st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
+			// A log that IS the Bun executable or the entrypoint script (through a symlink) is corrupted by the
+			// daemon's own output on the first run: refuse it before publishing.
+			if (protectedIds.some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
 		}
-		if (!st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
 		// launchd opens the log with O_APPEND, and an ACL can allow appends while denying writes to existing data,
 		// which accessSync(W_OK) would reject: prove the append open itself, without creating or truncating the file.
-		// O_NONBLOCK keeps a writerless FIFO swapped in after the stat above from blocking while the apply lock is
-		// held, and the descriptor's fstat re-checks the regular-file requirement on the file actually opened.
+		// This runs on a file this call created too: an inherited ACL can allow the create while denying appends,
+		// and only this open reveals that before publishing. O_NONBLOCK keeps a writerless FIFO swapped in after
+		// the stat above from blocking while the apply lock is held, and the descriptor's fstat re-checks the
+		// regular-file requirement on the file actually opened.
 		let fd: number | undefined;
 		try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_APPEND | constants.O_NONBLOCK); }
 		catch { throw new Error(`log_path_not_writable:${name}`); } // a failed open starts the job with the stream unredirected
@@ -266,7 +272,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	}
 };
 
-/** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused. A missing path is fine; the database is created there. */
+/** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused, and an existing file the GUI user cannot write or does not own is refused because the store opens it read-write and chmods it at startup. A missing path is fine; the database is created there. */
 export const assertDbFilesUsable = (db: string): void => {
 	let anyMissing = false;
 	for (const p of [db, `${db}-wal`, `${db}-shm`]) {
@@ -277,7 +283,15 @@ export const assertDbFilesUsable = (db: string): void => {
 			if (code === "ENOTDIR") { anyMissing = true; break; } // a file sits where a parent directory must be: the ancestor walk below refuses it
 			throw new Error("db_not_inspectable");
 		}
-		if (st !== undefined && (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1)) throw new Error("db_not_regular_file");
+		if (st !== undefined) {
+			if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) throw new Error("db_not_regular_file");
+			// StoreCore opens the database read-write and chmods it to 0o600 at startup (src/store/core.ts), and
+			// chmod needs ownership: a database the GUI user cannot write, or one owned by another account, would
+			// install into a daemon that fails every start while launchd restarts it.
+			try { accessSync(p, constants.R_OK | constants.W_OK); } catch { throw new Error("db_not_writable"); }
+			const uid = process.getuid?.();
+			if (uid !== undefined && uid !== 0 && st.uid !== uid) throw new Error("db_not_owned");
+		}
 	}
 	if (!anyMissing) return;
 	// The store creates whatever is missing (the database, its sidecars, and missing parents) at open time, so
@@ -1236,7 +1250,7 @@ export async function main(argv: string[]) {
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			checkLogFiles(o.logDir);
+			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`]); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}

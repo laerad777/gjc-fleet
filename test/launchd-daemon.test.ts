@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
@@ -1517,6 +1517,39 @@ test("rollback keeps a mode changed after publish, and a first install never rep
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("install probes appends on logs it creates: an inherited ACL can deny them", () => {
+	if (process.platform !== "darwin") return; // only macOS ACLs split the create and append rights this way
+	const d = mkdtempSync(tmpdir() + "/launchd-logacl-");
+	let user = "";
+	try {
+		user = spawnSync("id", ["-un"]).stdout.toString().trim();
+		if (user === "" || spawnSync("chmod", ["+a", `${user} deny append,file_inherit`, d]).status !== 0) return; // no ACL support here
+		// The scenario needs a volume where creating the file succeeds while the inherited deny blocks appends.
+		let splits = false;
+		try {
+			closeSync(openSync(`${d}/probe`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600));
+			try { const fd = openSync(`${d}/probe`, constants.O_WRONLY | constants.O_APPEND); closeSync(fd); } catch { splits = true; }
+		} catch { /* the create itself was denied: no create/append split on this volume */ }
+		if (!splits) return;
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.out.log"); // old code skipped the probe on files it created
+	} finally {
+		if (user !== "") spawnSync("chmod", ["-a", `${user} deny append,file_inherit`, d]);
+		rmSync(d, { recursive: true, force: true });
+	}
+});
+
+test("install refuses a log that resolves to the entrypoint the agent runs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logentry-");
+	try {
+		const entry = `${d}/cli.ts`; writeFileSync(entry, "// entrypoint\n");
+		writeFileSync(`${d}/daemon.err.log`, "");
+		symlinkSync(entry, `${d}/daemon.out.log`);
+		expect(() => checkLogFiles(d, [entry])).toThrow("log_path_is_entrypoint:daemon.out.log"); // launchd would append the daemon's output over its own source
+		rmSync(`${d}/daemon.out.log`); writeFileSync(`${d}/daemon.out.log`, "");
+		checkLogFiles(d, [entry]); // a separate regular log stays accepted
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("install refuses a log path that is not a regular file before publishing", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-logs-");
 	try {
@@ -2448,6 +2481,20 @@ test("log setup never creates the managed plist's path as a directory through a 
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+
+test("install refuses an existing database the daemon cannot write", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbusable-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow();
+		if (process.platform !== "win32" && process.getuid?.() !== 0) { // Windows ignores mode bits; root bypasses them
+			chmodSync(`${d}/fleet.db`, 0o444);
+			expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_not_writable"); // StoreCore opens the database read-write at startup
+			chmodSync(`${d}/fleet.db`, 0o600);
+			expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow();
+		}
+	} finally { try { chmodSync(`${d}/fleet.db`, 0o600); } catch { /* already gone */ } rmSync(d, { recursive: true, force: true }); }
+});
 
 test("install rejects a database layout the store cannot open", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dblayout-");
