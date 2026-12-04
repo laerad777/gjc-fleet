@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path/posix";
-import { DEFAULT_LABEL, defaultLogDir, installService, isExecutableFile, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, defaultLogDir, installService, isExecutableFile, isRegularFile, logDirName, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -1425,4 +1425,24 @@ test("the default log directory is per label", async () => {
 		expect(one).not.toContain("a.two");
 		expect(await render("--label", "a.one", "--log-dir", "/srv/logs")).toContain("/srv/logs/daemon.out.log"); // explicit override unchanged
 	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("default log directory names never collide on a case-insensitive volume", () => {
+	const labels = ["app.A", "app.a", "app_a", "app.a_", "App.a", "a_A", "a__a", "a_a", "aA", "a.A", "a-A"];
+	const names = labels.map(logDirName);
+	expect(new Set(names.map((n) => n.toLowerCase())).size).toBe(labels.length);
+	expect(names.every((n) => n === n.toLowerCase())).toBe(true);
+	expect(defaultLogDir("app.A", "/srv/h")).not.toBe(defaultLogDir("app.a", "/srv/h"));
+});
+
+test("a directory at src/cli.ts is not an executable CLI", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-cli-");
+	try {
+		mkdirSync(`${d}/src/cli.ts`, { recursive: true });
+		expect(existsSync(`${d}/src/cli.ts`)).toBe(true);
+		expect(isRegularFile(`${d}/src/cli.ts`)).toBe(false);
+		writeFileSync(`${d}/src/real.ts`, "x");
+		expect(isRegularFile(`${d}/src/real.ts`)).toBe(true);
+		expect(isRegularFile(`${d}/src/missing.ts`)).toBe(false);
+	} finally { rmSync(d, { recursive: true, force: true }); }
 });

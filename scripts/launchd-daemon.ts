@@ -30,7 +30,12 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 
 /** Keeps the daemon alive and starts it at login (a user LaunchAgent is not loaded before a GUI login). A second daemon is refused by the daemon's own owner lease. */
 /** Per-label default log directory: one agent per database means two labels must not share daemon.out.log/daemon.err.log. */
-export const defaultLogDir = (label: string, home = homedir()): string => join(home, "Library/Logs/gjc-fleet", label);
+/** Case-insensitive volumes fold app.A and app.a into one directory, so the directory name is all lowercase and injective: "_" becomes "__" and an uppercase letter becomes "_" plus its lowercase form. */
+export const logDirName = (label: string): string => label.replace(/[A-Z_]/g, (c) => (c === "_" ? "__" : `_${c.toLowerCase()}`));
+export const defaultLogDir = (label: string, home = homedir()): string => join(home, "Library/Logs/gjc-fleet", logDirName(label));
+export function isRegularFile(p: string): boolean {
+	try { return statSync(p).isFile(); } catch { return false; }
+}
 
 export function renderPlist(input: LaunchdOptions): string {
 	const o = validateLaunchdOptions(input);
@@ -660,7 +665,7 @@ export async function main(argv: string[]) {
 		console.log(`${apply ? "install" : "dry run"}: write ${target}, then launchctl bootstrap gui/$UID`);
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
-		if (!isExecutableFile(o.bun) || !existsSync(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
+		if (!isExecutableFile(o.bun) || !isRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
 		mkdirSync(o.logDir, { recursive: true });
 		return installService(target, plist, launchctl, process.getuid!());
 	}
