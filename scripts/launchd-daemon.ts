@@ -938,7 +938,7 @@ export async function main(argv: string[]) {
 		return withApplyLock(lockPath(), async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
-			mkdirSync(o.logDir, { recursive: true });
+			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			checkLogFiles(o.logDir);
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
