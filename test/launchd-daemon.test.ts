@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
@@ -2281,6 +2282,37 @@ test("the database and log destinations are compared through symlinked ancestors
 		symlinkSync(`${d}/real`, `${d}/alias`); // /alias -> /real, and neither has a "new" subdirectory
 		expect(() => assertDbSeparateFromLogs(`${d}/real/new/daemon.out.log`, `${d}/alias/new`)).toThrow("db_overlaps_log:daemon.out.log");
 		expect(() => assertDbSeparateFromLogs(`${d}/real/new/fleet.sqlite`, `${d}/alias/new`)).not.toThrow(); // a separate missing database stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database is never a directory install creates, and the log directory is never the plist path", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbpdir-");
+	try {
+		// A fresh home has no LaunchAgents directory: install creates it, so the database must not be that path.
+		const agents = join(d, "Library", "LaunchAgents");
+		const plist = `${agents}/com.example.plist`;
+		expect(() => assertDbSeparateFromLogs(agents, `${d}/logs`, plist)).toThrow("db_overlaps_plist_dir"); // the database path would be created as a directory
+		expect(() => assertDbSeparateFromLogs(join(d, "Library"), `${d}/logs`, plist)).toThrow("db_overlaps_plist_dir"); // a missing ancestor above the plist directory too
+		expect(() => assertDbSeparateFromLogs(`${agents}/fleet.db`, `${d}/logs`, plist)).not.toThrow(); // a missing database file beneath it stays valid
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plist)).not.toThrow(); // a separate database is fine
+		// The log directory must not be the managed plist path or below it: creating it would strand every later install.
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, plist, plist)).toThrow("log_dir_overlaps_plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${plist}/logs`, plist)).toThrow("log_dir_overlaps_plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, agents, plist)).not.toThrow(); // logs next to the plist stay valid
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plist)).not.toThrow(); // a sibling log directory is fine
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a writerless FIFO log reaches the regular-file refusal without being opened by the overlap check", () => {
+	if (process.platform === "win32") return; // no FIFOs on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbfifo-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		writeFileSync(`${d}/daemon.out.log`, "");
+		const mkfifo = spawnSync("mkfifo", [`${d}/daemon.err.log`]); // a writerless FIFO: opening it read-only blocks forever
+		if (mkfifo.status !== 0) return; // no mkfifo on this host: nothing to exercise
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d)).not.toThrow(); // the overlap check resolves the FIFO without opening it
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_regular_file:daemon.err.log"); // the preflight then refuses it
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

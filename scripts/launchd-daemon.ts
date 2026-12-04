@@ -86,15 +86,25 @@ export function checkLogFiles(logDir: string): void {
 	}
 }
 
-/** The database must never be one of the daemon's logs, the managed plist, or an ancestor of the log directory: launchd appends stdout and stderr to the logs, install publishes the plist, and creating the log directory would turn a missing database into an unopenable directory. Missing destinations are compared through their nearest existing ancestors, and existing files through the device and inode an open would follow (symlinks included), so a hard link, a symlink, or an equivalently spelled path cannot bypass the check. */
+/** The database must never be one of the daemon's logs, the managed plist, the plist's directory (or a missing ancestor of it), or an ancestor of the log directory, and the log directory must never be the plist path or below it: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, and creating any of those directories at the database path or the plist path would strand the daemon or every later install. Missing destinations are compared through their nearest existing ancestors, and existing files through the device and inode an open would follow (symlinks included), so a hard link, a symlink, or an equivalently spelled path cannot bypass the check. */
 export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
-	// normalizes "." and resolves symlinked directories above the missing parts.
+	// normalizes "." and resolves symlinked directories above the missing parts. An existing leaf that is
+	// not a directory is resolved through its directory rather than realpathed itself: on macOS Bun 1.3.x
+	// implements realpathSync as open(O_RDONLY) + F_GETPATH without O_NONBLOCK (Bun 1.4.4 asks getattrlist
+	// instead), so realpathing a writerless FIFO leaf here would block while the apply lock is held, before
+	// checkLogFiles could refuse it. A symlink leaf's target is still compared, through dev/ino in statSync.
 	const resolveDest = (p: string): string => {
 		const missing: string[] = [];
 		let cur = p;
 		for (;;) {
 			try {
+				if (missing.length === 0 && !lstatSync(cur).isDirectory()) {
+					// Never open a non-directory leaf: its resolution is its directory's resolution plus its name.
+					missing.push(basename(cur));
+					cur = dirname(cur);
+					continue;
+				}
 				let out = realpathSync(cur);
 				for (let i = missing.length - 1; i >= 0; i--) out = join(out, missing[i]!);
 				return out;
@@ -118,6 +128,16 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// The log directory must not be the database path or below it: creating it would make the database a directory.
 	const logDirReal = resolveDest(logDir);
 	if (logDirReal === dbReal || logDirReal.startsWith(`${dbReal}/`)) throw new Error("db_overlaps_log_dir");
+	if (plistDest !== undefined) {
+		// installService creates the plist's directory: the database path must not be that directory (or a missing
+		// ancestor of it), or install would create the database path as a directory the daemon cannot open.
+		const plistDirReal = resolveDest(dirname(plistDest));
+		if (dbReal === plistDirReal || plistDirReal.startsWith(`${dbReal}/`)) throw new Error("db_overlaps_plist_dir");
+		// The log directory must not be the plist path or below it: creating it would leave a directory where
+		// installService publishes the plist, which every later install then rejects as target_not_regular_file.
+		const plistReal = resolveDest(plistDest);
+		if (logDirReal === plistReal || logDirReal.startsWith(`${plistReal}/`)) throw new Error("log_dir_overlaps_plist");
+	}
 };
 
 export function renderPlist(input: LaunchdOptions): string {
