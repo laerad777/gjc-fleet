@@ -86,23 +86,38 @@ export function checkLogFiles(logDir: string): void {
 	}
 }
 
-/** The database must never be one of the daemon's logs: launchd appends stdout and stderr there, which would corrupt the store. Missing leaves are compared through their resolved parent directories, and existing files through the device and inode an open would follow (symlinks included), so a hard link, a symlink, or an equivalently spelled path cannot bypass the check. */
-export const assertDbSeparateFromLogs = (db: string, logDir: string): void => {
-	// A missing leaf cannot be resolved itself; its parent directory can be, which also normalizes "." and friends.
+/** The database must never be one of the daemon's logs, the managed plist, or an ancestor of the log directory: launchd appends stdout and stderr to the logs, install publishes the plist, and creating the log directory would turn a missing database into an unopenable directory. Missing destinations are compared through their nearest existing ancestors, and existing files through the device and inode an open would follow (symlinks included), so a hard link, a symlink, or an equivalently spelled path cannot bypass the check. */
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string): void => {
+	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
+	// normalizes "." and resolves symlinked directories above the missing parts.
 	const resolveDest = (p: string): string => {
-		try { return realpathSync(p); } catch { /* fall through to the parent */ }
-		const parent = dirname(p);
-		try { return join(realpathSync(parent), basename(p)); } catch { return join(parent, basename(p)); }
+		const missing: string[] = [];
+		let cur = p;
+		for (;;) {
+			try {
+				let out = realpathSync(cur);
+				for (let i = missing.length - 1; i >= 0; i--) out = join(out, missing[i]!);
+				return out;
+			} catch { /* keep walking up */ }
+			const parent = dirname(cur);
+			if (parent === cur) return join(p); // no resolvable ancestor: a lexical normalization is all there is
+			missing.push(basename(cur));
+			cur = parent;
+		}
 	};
 	const dbReal = resolveDest(db);
 	const dbTarget = (() => { try { return statSync(db); } catch { return undefined; } })(); // what the daemon would open
-	for (const name of ["daemon.out.log", "daemon.err.log"]) {
-		const log = `${logDir}/${name}`; // the same textual suffix renderPlist publishes, so the check matches the plist
-		if (dbReal === resolveDest(log)) throw new Error(`db_overlaps_log:${name}`);
-		// lstat would compare the symlink itself; launchd's append open follows it, so compare the entries the opens reach.
-		const logTarget = (() => { try { return statSync(log); } catch { return undefined; } })();
-		if (dbTarget !== undefined && logTarget !== undefined && dbTarget.dev === logTarget.dev && dbTarget.ino === logTarget.ino) throw new Error(`db_overlaps_log:${name}`);
+	const dests: [tag: string, path: string][] = [["log:daemon.out.log", `${logDir}/daemon.out.log`], ["log:daemon.err.log", `${logDir}/daemon.err.log`]]; // the same textual suffixes renderPlist publishes, so the check matches the plist
+	if (plistDest !== undefined) dests.push(["plist", plistDest]); // install publishes the plist: the database must not be that file
+	for (const [tag, dest] of dests) {
+		if (dbReal === resolveDest(dest)) throw new Error(`db_overlaps_${tag}`);
+		// lstat would compare the symlink itself; the daemon's and launchd's opens follow it, so compare the entries the opens reach.
+		const target = (() => { try { return statSync(dest); } catch { return undefined; } })();
+		if (dbTarget !== undefined && target !== undefined && dbTarget.dev === target.dev && dbTarget.ino === target.ino) throw new Error(`db_overlaps_${tag}`);
 	}
+	// The log directory must not be the database path or below it: creating it would make the database a directory.
+	const logDirReal = resolveDest(logDir);
+	if (logDirReal === dbReal || logDirReal.startsWith(`${dbReal}/`)) throw new Error("db_overlaps_log_dir");
 };
 
 export function renderPlist(input: LaunchdOptions): string {
@@ -1024,7 +1039,7 @@ export async function main(argv: string[]) {
 		return withApplyLock(lockPath(), async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
-			assertDbSeparateFromLogs(o.db, o.logDir); // under the apply lock, before any log is created or the plist is published
+			assertDbSeparateFromLogs(o.db, o.logDir, target); // under the apply lock, before any file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			checkLogFiles(o.logDir);
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });

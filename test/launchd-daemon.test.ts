@@ -2262,5 +2262,24 @@ test("the database is never one of the daemon's logs", () => {
 		mkdirSync(d2);
 		expect(() => assertDbSeparateFromLogs(`${d2}/daemon.out.log`, `${d2}/.`)).toThrow("db_overlaps_log:daemon.out.log");
 		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/.`)).not.toThrow(); // a distinct missing database stays valid
+		// The managed plist is a destination too: the database must never be the file install publishes.
+		expect(() => assertDbSeparateFromLogs(`${d2}/x.plist`, d2, `${d2}/x.plist`)).toThrow("db_overlaps_plist");
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, d2, `${d2}/x.plist`)).not.toThrow(); // a separate database and plist are fine
+		// The log directory must not be the database path or below it: creating it would make the database a directory.
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/fleet.db/logs`)).toThrow("db_overlaps_log_dir");
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/fleet.db`)).toThrow("db_overlaps_log_dir");
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/logs`)).not.toThrow(); // a sibling log directory is fine
+		expect(() => assertDbSeparateFromLogs(`${d2}/logs/fleet.db`, `${d2}/logs`)).not.toThrow(); // a database inside the log directory is fine
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database and log destinations are compared through symlinked ancestors with missing leaves", () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dblink-");
+	try {
+		mkdirSync(`${d}/real`);
+		symlinkSync(`${d}/real`, `${d}/alias`); // /alias -> /real, and neither has a "new" subdirectory
+		expect(() => assertDbSeparateFromLogs(`${d}/real/new/daemon.out.log`, `${d}/alias/new`)).toThrow("db_overlaps_log:daemon.out.log");
+		expect(() => assertDbSeparateFromLogs(`${d}/real/new/fleet.sqlite`, `${d}/alias/new`)).not.toThrow(); // a separate missing database stays valid
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
