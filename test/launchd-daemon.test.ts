@@ -1804,3 +1804,19 @@ test("an ACL inspection that fails is not read as no ACL, and install refuses be
 		expect(readFileSync(target, "utf8")).toBe(old);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("a mode tightened while the loaded-service lookup ran is kept by the replacement and by the rollback", async () => {
+	if (process.platform === "win32") return; // mode bits are not enforced on Windows
+	const { home, target } = mkHome("launchd-mode2-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old); chmodSync(target, 0o644);
+		const tighten = async () => { chmodSync(target, 0o600); return { code: 113 }; }; // a chmod changes ctime, not mtime: the identity guard cannot see it
+		expect(await installService(target, plistFor("x"), async () => 0, 501, lstatSync, { printer: tighten, hasAcl: () => false })).toBe(0);
+		expect(statSync(target).mode & 0o777).toBe(0o600);
+		writeFileSync(target, old); chmodSync(target, 0o644);
+		expect(await installService(target, plistFor("x"), async () => 3, 501, lstatSync, { printer: tighten, hasAcl: () => false })).toBe(3);
+		expect(readFileSync(target, "utf8")).toBe(old);
+		expect(statSync(target).mode & 0o777).toBe(0o600);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

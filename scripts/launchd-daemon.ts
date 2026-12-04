@@ -640,8 +640,7 @@ export async function installService(target: string, plist: string, run: Launchc
 		if (state.code === 0) { if (!samePlistPath(state.path, target)) throw new Error("label_loaded_from_another_path"); }
 		else if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) throw new Error(`service_state_unclear:${state.code}`);
 	}
-	const mode = read ? read.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
-	// A rename publishes a new inode, which drops a file-specific ACL: keep the inode when the file has one.
+		// A rename publishes a new inode, which drops a file-specific ACL: keep the inode when the file has one.
 	const inPlace = read !== undefined && (options.hasAcl ?? fileHasAcl)(target);
 	// A first install or an interrupted one must not leave a RunAtLoad plist behind: the handlers are in
 	// place before anything is published, and roll the plist back before the process exits.
@@ -684,7 +683,7 @@ export async function installService(target: string, plist: string, run: Launchc
 					try { writeFileInPlace(target, read.bytes, read); } catch { /* best effort: the original failure is the one reported */ } // a failed in-place write must not leave the proposed plist live
 					throw error;
 				}
-			} else writeFileAtomic(target, plist, mode);
+			} else writeFileAtomic(target, plist, again.mode & 0o777); // the mode of the final snapshot: a chmod made while the printer ran is kept
 		} else {
 			// A first install publishes without replacing: the absence was checked before this write, and a
 			// rename would silently take over a file another tool created in between, ownership unread.
@@ -865,7 +864,8 @@ export async function main(argv: string[]) {
 		const uid = process.getuid!();
 		return withApplyLock(lockPath(), async () => {
 			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
-			if (code === 0 && await legacyRegistration(label, uid, homedir(), launchctlPrint)) console.error(`warning: ${counterpartLabel(label)} is still registered; this command only removed ${label}`);
+			const other = code === 0 ? await legacyRegistration(label, uid, homedir(), launchctlPrint) : undefined;
+			if (other) console.error(`warning: ${other}; this command only removed ${label}`);
 			return code;
 		});
 	}
