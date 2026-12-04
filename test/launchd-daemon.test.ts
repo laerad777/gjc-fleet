@@ -2516,6 +2516,18 @@ test("a missing database under an uncreatable directory is refused", () => {
 	} finally { if (existsSync(`${d}/ro`)) chmodSync(`${d}/ro`, 0o700); rmSync(d, { recursive: true, force: true }); }
 });
 
+test("an upper-cased log spelling through a missing component names the database on a case-insensitive volume", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbcase2-"); // lowercase ancestors, and neither file exists
+	try {
+		const ci = (() => { try { return statSync(d.toUpperCase()).ino === statSync(d).ino; } catch { return false; } })();
+		if (ci) {
+			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).toThrow("db_overlaps_log:daemon.out.log");
+		} else {
+			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).not.toThrow(); // distinct names on a case-sensitive volume stay valid
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("normalization-folded spellings through a missing component still name the database on APFS", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbnorm-");
 	try {

@@ -162,7 +162,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const volumeFoldsCase = (dir: string | undefined): boolean => {
 		if (dir === undefined) return false;
 		const base = basename(dir);
-		const swapped = base.replace(/[a-z]/g, (c) => c.toUpperCase()).replace(/[A-Z]/g, (c) => c.toLowerCase());
+		const swapped = base.replace(/[a-zA-Z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())); // one pass: chained replaces would undo each other and leave an all-lowercase name unchanged
 		if (swapped === base) { const parent = dirname(dir); return parent !== dir && volumeFoldsCase(parent); }
 		try {
 			const a = statSync(dir), b = statSync(join(dirname(dir), swapped));
