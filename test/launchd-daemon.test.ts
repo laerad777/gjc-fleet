@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, checkLogFiles, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, checkLogFiles, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -1857,6 +1857,37 @@ test("uninstall reports an unclear print, keeps the original when another plist 
 			} finally { chmodSync(dir, 0o700); }
 			expect(r3.join(" ")).toContain("could not be removed");
 		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an uninstall whose plist removal fails reports the refusal even when the recovery name cannot be removed either", async () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // needs a directory that denies unlink
+	const { home, dir, target } = mkHome("launchd-rmfail-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// The backup link is made while the directory is writable; removing the plist then makes it read-only first, so both the removal and the backup cleanup fail.
+		const remove = (p: string) => { chmodSync(dir, 0o500); rmSync(p, { force: true }); };
+		let code: number | undefined;
+		try { code = await uninstallService("x", 501, async () => 0, remove, home, (r) => reasons.push(r)); } finally { chmodSync(dir, 0o700); }
+		expect(code).toBe(1);
+		const msg = reasons.join(" ");
+		expect(msg).toContain("could not be removed, so the service was not stopped");
+		expect(msg).toContain("recovery copy");
+		expect(msg).toContain("delete it by hand");
+		expect(msg).not.toContain("uninstall finished");
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // the plist is untouched
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the counterpart warning survives a failed advisory check", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-cw-");
+	try {
+		// The advisory lookup rejects: the warning says the other label's state is unknown instead of failing the uninstall.
+		expect(await counterpartWarning(DEFAULT_LABEL, 501, home, async () => { throw new Error("spawn failed"); })).toContain(LEGACY_LABEL);
+		expect(await counterpartWarning(DEFAULT_LABEL, 501, home, async () => { throw new Error("spawn failed"); })).toContain("could not be checked");
+		// No counterpart for an unrelated label, and a clean check warns about nothing.
+		expect(await counterpartWarning("com.example.other", 501, home, async () => { throw new Error("must not be called"); })).toBeUndefined();
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 

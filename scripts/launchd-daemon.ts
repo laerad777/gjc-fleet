@@ -609,6 +609,16 @@ export async function legacyRegistration(label: string, uid: number, home: strin
 	return undefined;
 }
 
+/** Advisory only: after one label is uninstalled, warn when the other is still registered. A failed check must not change the uninstall's outcome, so it becomes a warning of its own. */
+export async function counterpartWarning(label: string, uid: number, home: string, printer: Printer): Promise<string | undefined> {
+	const other = counterpartLabel(label);
+	if (other === undefined) return undefined;
+	try {
+		const reason = await legacyRegistration(label, uid, home, printer);
+		return reason ? `${reason}; this command only removed ${label}` : undefined;
+	} catch { return `the state of ${other} could not be checked`; }
+}
+
 export type InstallOptions = {
 	printer?: Printer; // loaded-service lookup; without it the live registration is not consulted
 	hasAcl?: (path: string) => boolean;
@@ -811,7 +821,13 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	});
 	try {
 		if (now !== undefined) {
-			try { remove(target); } catch { if (backup) rmSync(backup, { force: true }); refused("the plist could not be removed, so the service was not stopped"); return 1; } // delete permission proven (or refused) before anything stops
+			try { remove(target); } catch {
+				// Report the refusal first: a recovery-name cleanup that also fails must not swallow it or let the finally block report a finished uninstall.
+				refused("the plist could not be removed, so the service was not stopped");
+				keepBackup = true;
+				if (backup) { try { rmSync(backup, { force: true }); } catch { refused(`the recovery copy ${backup} could not be removed; delete it by hand`); } }
+				return 1;
+			} // delete permission proven (or refused) before anything stops
 		}
 		if (printed === 0) {
 			let code: number;
@@ -901,8 +917,7 @@ export async function main(argv: string[]) {
 		const uid = process.getuid!();
 		return withApplyLock(lockPath(), async () => {
 			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
-			const other = code === 0 ? await legacyRegistration(label, uid, homedir(), launchctlPrint) : undefined;
-			if (other) console.error(`warning: ${other}; this command only removed ${label}`);
+			if (code === 0) { const warning = await counterpartWarning(label, uid, homedir(), launchctlPrint); if (warning) console.error(`warning: ${warning}`); }
 			return code;
 		});
 	}
