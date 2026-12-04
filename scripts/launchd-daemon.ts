@@ -842,22 +842,21 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	const putBack = (): "restored" | "retained" | "none" => {
 		if (now === undefined || backup === undefined) return "none";
 		// The recovery name must still be the verified inode with the verified bytes: a writer holding it open could
-		// have changed the contents, and another tool could have replaced the name, since verification.
-		try {
-			const st = lstatSync(backup!);
-			if (st.dev !== now.dev || st.ino !== now.ino) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while the service was being stopped); the replacement is at ${backup}`; return "retained"; }
-			if (st.size !== now.size || !readFileSync(backup!).equals(now.bytes)) { keepBackup = true; keptWhy = ` (its contents changed while the service was being stopped); the original is kept at ${backup}`; return "retained"; }
-		} catch { keepBackup = true; keptWhy = ` (the recovery copy could not be verified); the recovery copy is kept at ${backup}`; return "retained"; } // never restore bytes that could not be verified
+		// have changed the contents, and another tool could have replaced the name, since verification. One descriptor
+		// (O_NONBLOCK, fstat before read) supplies identity and bytes, so a replacement cannot split the two checks
+		// or turn the read into a blocking open of a non-regular file.
+		let snap: FileSnapshot;
+		try { snap = readRegularFileWithMode(backup!); } catch { keepBackup = true; keptWhy = ` (the recovery copy could not be verified); the recovery copy is kept at ${backup}`; return "retained"; } // never restore bytes that could not be verified
+		if (snap.dev !== now.dev || snap.ino !== now.ino) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while the service was being stopped); the replacement is at ${backup}`; return "retained"; }
+		if (snap.size !== now.size || !snap.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (its contents changed while the service was being stopped); the original is kept at ${backup}`; return "retained"; }
 		try { linkSync(backup!, target); } catch (error) {
-			// EEXIST means the destination is occupied, not that the original is back: only the verified inode counts as restored.
-			let same = false;
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { const t = lstatSync(target); same = t.dev === now.dev && t.ino === now.ino; } catch { same = false; } }
-			if (same) {
-				// A writer that relinked the original inode and then edited it changes the bytes under both names, so
-				// identity alone is not a restore: the live bytes must still be the verified ones (same check as after a successful link).
-				let ok = false;
-				try { ok = lstatSync(target).size === now.size && readFileSync(target).equals(now.bytes); } catch { ok = false; }
-				if (!ok) { keepBackup = true; keptWhy = ` (the live plist no longer has the verified bytes); ${backup} names the same inode and was left in place`; return "retained"; }
+			// EEXIST means the destination is occupied, not that the original is back: only the verified inode counts as
+			// restored, and a writer that relinked the original inode and then edited it changes the bytes under both
+			// names, so the live bytes must still be the verified ones (same snapshot check as after a successful link).
+			let live: FileSnapshot | undefined;
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { live = readRegularFileWithMode(target); } catch { live = undefined; } }
+			if (live !== undefined && live.dev === now.dev && live.ino === now.ino) {
+				if (live.size !== now.size || !live.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (the live plist no longer has the verified bytes); ${backup} names the same inode and was left in place`; return "retained"; }
 				return "restored";
 			}
 			keepBackup = true; // never delete the only copy of the original
@@ -866,8 +865,8 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
 		try {
-			const st2 = lstatSync(target);
-			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !readFileSync(target).equals(now.bytes)) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while it was being restored); the plist at ${target} was not verified`; return "retained"; }
+			const st2 = readRegularFileWithMode(target);
+			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !st2.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while it was being restored); the plist at ${target} was not verified`; return "retained"; }
 		} catch { keepBackup = true; keptWhy = ` (the restore could not be verified); the plist at ${target} may not be the original`; return "retained"; }
 		return "restored";
 	};
@@ -875,15 +874,16 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	// pending (the shared apply lock does not cover that writer), and a replacement is left in place and named.
 	const removeBackup = () => {
 		if (backup === undefined || now === undefined || keepBackup) return;
-		try {
-			const st = lstatSync(backup);
-			if (st.dev !== now.dev || st.ino !== now.ino) { keepBackup = true; refused(`the recovery copy ${backup} was replaced; the replacement was left in place`); return; }
-			// A freed inode can be reused by a replacement, so identity alone is not enough: the bytes must still be the verified ones.
-			if (st.size !== now.size || !readFileSync(backup).equals(now.bytes)) { keepBackup = true; refused(`the recovery copy ${backup} changed while the service was being stopped; it was left in place`); return; }
-		} catch (error) {
+		// One descriptor supplies identity and bytes (O_NONBLOCK, fstat before read): a replacement cannot split the
+		// two checks or turn the read into a blocking open of a non-regular file.
+		let snap: FileSnapshot;
+		try { snap = readRegularFileWithMode(backup); } catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // already gone
 			keepBackup = true; refused(`the recovery copy ${backup} could not be verified or removed; delete it by hand`); return;
 		}
+		if (snap.dev !== now.dev || snap.ino !== now.ino) { keepBackup = true; refused(`the recovery copy ${backup} was replaced; the replacement was left in place`); return; }
+		// A freed inode can be reused by a replacement, so identity alone is not enough: the bytes must still be the verified ones.
+		if (snap.size !== now.size || !snap.bytes.equals(now.bytes)) { keepBackup = true; refused(`the recovery copy ${backup} changed while the service was being stopped; it was left in place`); return; }
 		try { rmSync(backup, { force: true }); } catch { keepBackup = true; refused(`the recovery copy ${backup} could not be removed; delete it by hand`); }
 	};
 	// An interrupt between removing the plist and the end of the stop must leave a recoverable state: the plist is put back

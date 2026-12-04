@@ -1589,12 +1589,12 @@ test("uninstall proves delete permission by removing first, never by a W_OK pref
 		expect(readFileSync(target, "utf8")).toBe(good);
 		// A failed bootout puts the plist back: same bytes, same mode.
 		chmodSync(target, 0o600);
-		const e3: number[] = [];
+		const e3: string[] = [];
 		const run3 = async (...a: string[]) => (a[0] === "bootout" ? 7 : 0);
-		expect(await uninstallService("x", 501, run3, (p) => rmSync(p, { force: true }), home)).toBe(7);
+		expect(await uninstallService("x", 501, run3, (p) => rmSync(p, { force: true }), home, (r) => e3.push(r))).toBe(7);
 		expect(readFileSync(target, "utf8")).toBe(good);
 		if (process.platform !== "win32") expect(statSync(target).mode & 0o777).toBe(0o600);
-		expect(e3).toEqual([]);
+		expect(e3).toEqual([]); // a clean restore emits no recovery warning
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -2185,5 +2185,30 @@ test("a successful stop leaves a replaced recovery copy in place and names it", 
 		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe("someone else"); // the replacement was not deleted by pathname
 		expect(reasons.join(" ")).toContain("left in place"); // "was replaced" or "changed while the service was being stopped" (a freed inode can be reused)
 		expect(reasons.join(" ")).toContain(join(dir, kept[0]!)); // the warning names the retained recovery entry
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a non-regular replacement of the recovery copy is never read or restored; it is kept and named", async () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const { home, dir, target } = mkHome("launchd-fifo-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		let keptName: string | undefined;
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				keptName = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				rmSync(join(dir, keptName!), { force: true });
+				symlinkSync("/etc/hostname", join(dir, keptName!)); // a non-regular replacement (a FIFO would block a plain read)
+				return 7;
+			}
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r));
+		expect(code).toBe(7);
+		expect(existsSync(target)).toBe(false); // unverified bytes are never restored
+		expect(readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-")).length).toBe(1); // the replacement is kept
+		expect(reasons.join(" ")).toContain("could not be verified"); // O_NOFOLLOW refuses the symlink before any read
+		expect(reasons.join(" ")).toContain("kept at");
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
