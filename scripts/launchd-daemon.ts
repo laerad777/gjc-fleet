@@ -3,13 +3,16 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string }
 export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
+/** The label the merge-base guide (docs/daemon.md) uses for the same daemon: a second registration would retry against the first one's owner lease. */
+export const LEGACY_LABEL = "dev.gjc.fleet-daemon";
 
 const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -499,10 +502,11 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
  * already exists, so a target created between the absence check and the write is never clobbered - the
  * race a plain rename would lose. Used for a first install only; replacements go through rename.
  */
-function writeFileAtomicNoClobber(target: string, content: string): void {
+function writeFileAtomicNoClobber(target: string, content: string | Buffer, mode?: number): void {
 	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
 	try {
-		writeFileSync(temp, content, { mode: 0o644, flag: "wx" });
+		writeFileSync(temp, content, { mode: mode ?? 0o644, flag: "wx" });
+		if (mode !== undefined) chmodSync(temp, mode);
 		linkSync(temp, target);
 	} catch (error) {
 		rmSync(temp, { force: true });
@@ -536,11 +540,79 @@ const readRegularFileWithMode = (target: string): FileSnapshot => {
 };
 const readRegularFile = (target: string): Buffer => readRegularFileWithMode(target).bytes;
 
+/** What `launchctl print gui/UID/LABEL` says: its exit code and, when the service is loaded, the plist path it was bootstrapped from. */
+export type ServiceState = { code: number; path?: string };
+export type Printer = (domain: string) => Promise<ServiceState>;
+/** The service-level `path = ...` line is the first one in the dump; nested ones (endpoints and the like) come later. */
+export const loadedServicePath = (stdout: string): string | undefined => /^\s+path = (.+)$/m.exec(stdout)?.[1]?.trim();
+const samePlistPath = (loaded: string | undefined, target: string): boolean => {
+	if (loaded === undefined) return false;
+	if (loaded === target) return true;
+	try { return loaded === join(realpathSync(dirname(target)), basename(target)); } catch { return false; } // a symlinked LaunchAgents parent stays allowed
+};
+
+/** True when the file carries a macOS ACL: `ls -le` lists its entries as numbered lines. Always false elsewhere, where the ACL model differs. */
+export function fileHasAcl(path: string): boolean {
+	if (process.platform !== "darwin") return false;
+	const r = spawnSync("/bin/ls", ["-lde", path], { encoding: "utf8" });
+	return r.status === 0 && /^\s+\d+: /m.test(r.stdout);
+}
+
+/** Overwrites an existing file in place so its inode, mode and ACL stay: only used when a rename would drop an ACL. The inode must still be the one that was read. */
+function writeFileInPlace(target: string, content: string | Buffer, expect: { dev: number; ino: number }): void {
+	const bytes = typeof content === "string" ? Buffer.from(content) : content;
+	const fd = openSync(target, constants.O_WRONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+	try {
+		const st = fstatSync(fd);
+		if (!st.isFile() || st.dev !== expect.dev || st.ino !== expect.ino) throw new Error("target_changed_during_install");
+		writeSync(fd, bytes, 0, bytes.length, 0);
+		ftruncateSync(fd, bytes.length);
+		fsyncSync(fd);
+	} finally { closeSync(fd); }
+}
+
+/** One apply at a time per label: a directory is created atomically, and a lock whose process is gone is taken over. */
+export async function withApplyLock<T>(lockDir: string, fn: () => Promise<T>): Promise<T> {
+	mkdirSync(dirname(lockDir), { recursive: true });
+	for (let attempt = 0; ; attempt++) {
+		try { mkdirSync(lockDir); break; } catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			let alive = true;
+			try { process.kill(Number(readFileSync(join(lockDir, "pid"), "utf8")), 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === "EPERM"; }
+			if (alive || attempt > 0) throw new Error("apply_in_progress");
+			rmSync(lockDir, { recursive: true, force: true }); // stale: its process is gone
+		}
+	}
+	try {
+		writeFileSync(join(lockDir, "pid"), String(process.pid));
+		return await fn();
+	} finally { rmSync(lockDir, { recursive: true, force: true }); }
+}
+
+/** A default-label install must not add a second registration of the daemon the guide names dev.gjc.fleet-daemon: it would retry against the first one's owner lease. Returns the reason to refuse, if any. */
+export async function legacyRegistration(label: string, uid: number, home: string, printer: Printer): Promise<string | undefined> {
+	if (label !== DEFAULT_LABEL) return undefined; // an explicit --label is a deliberate choice
+	try { lstatSync(plistPath(LEGACY_LABEL, home)); return `${LEGACY_LABEL} has a plist in LaunchAgents`; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return `${LEGACY_LABEL} plist could not be inspected`; }
+	const state = await printer(`gui/${uid}/${LEGACY_LABEL}`);
+	if (state.code === 0) return `${LEGACY_LABEL} is loaded`;
+	if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) return `${LEGACY_LABEL} state is unclear (launchctl print exited ${state.code})`;
+	return undefined;
+}
+
+export type InstallOptions = {
+	printer?: Printer; // loaded-service lookup; without it the live registration is not consulted
+	hasAcl?: (path: string) => boolean;
+	signals?: { on(name: string, handler: () => void): unknown; off(name: string, handler: () => void): unknown };
+	exit?: (code: number) => void;
+	report?: (message: string) => void;
+};
+const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const;
+
 /**
  * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
  * content when one existed, otherwise removed, so a reported failure leaves nothing for launchd to start at login.
  */
-export async function installService(target: string, plist: string, run: Launchctl, uid: number, inspect: typeof lstatSync = lstatSync): Promise<number> {
+export async function installService(target: string, plist: string, run: Launchctl, uid: number, inspect: typeof lstatSync = lstatSync, options: InstallOptions = {}): Promise<number> {
 	mkdirSync(dirname(target), { recursive: true });
 	let stat: ReturnType<typeof lstatSync> | undefined;
 	try {
@@ -559,42 +631,84 @@ export async function installService(target: string, plist: string, run: Launchc
 	const read = stat ? readRegularFileWithMode(target) : undefined;
 	const previous = read?.bytes;
 	if (previous !== undefined && topLevelLabel(previous) !== proposed) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
+	// A job already loaded under this label from another path belongs to someone else: never replace its configuration.
+	if (options.printer) {
+		const state = await options.printer(`gui/${uid}/${proposed}`);
+		if (state.code === 0) { if (!samePlistPath(state.path, target)) throw new Error("label_loaded_from_another_path"); }
+		else if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) throw new Error(`service_state_unclear:${state.code}`);
+	}
 	const mode = read ? read.mode & 0o777 : undefined; // keep an existing file's mode instead of widening it to 0644
-	// A first install publishes without replacing: the absence was checked before this write, and a
-	// rename would silently take over a file another tool created in between, ownership unread.
-	if (stat) writeFileAtomic(target, plist, mode);
-	else writeFileAtomicNoClobber(target, plist);
-	const restore = () => {
+	// A rename publishes a new inode, which drops a file-specific ACL: keep the inode when the file has one.
+	const inPlace = read !== undefined && (options.hasAcl ?? fileHasAcl)(target);
+	// A first install or an interrupted one must not leave a RunAtLoad plist behind: the handlers are in
+	// place before anything is published, and roll the plist back before the process exits.
+	const sigs = Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[];
+	const signals = options.signals ?? process;
+	const restore = (): "restored" | "removed" | "skipped" => {
 		let current: FileSnapshot | undefined;
 		try {
 			current = existsSync(target) ? readRegularFileWithMode(target) : undefined;
 		} catch {
-			return; // cannot confirm what is there now: leave it alone
+			return "skipped"; // cannot confirm what is there now: leave it alone
 		}
-		if (!current?.bytes.equals(Buffer.from(plist))) return; // another install changed or removed it: leave it alone
-		if (previous) writeFileAtomic(target, previous, current.mode & 0o777); // restore the previous bytes; the mode is whatever the published file has now, so a later chmod is not reverted
-		else rmSync(target, { force: true });
+		if (!current?.bytes.equals(Buffer.from(plist))) return "skipped"; // another install changed or removed it: leave it alone
+		if (previous) {
+			if (inPlace) writeFileInPlace(target, previous, current); // same inode: the ACL and the current mode stay
+			else writeFileAtomic(target, previous, current.mode & 0o777); // restore the previous bytes; the mode is whatever the published file has now, so a later chmod is not reverted
+			return "restored";
+		}
+		rmSync(target, { force: true });
+		return "removed";
 	};
-	let code: number;
+	const handlers = sigs.map((name) => {
+		const handler = () => {
+			let outcome: string;
+			try { outcome = restore(); } catch { outcome = "failed"; }
+			options.report?.(`interrupted by ${name}: rollback ${outcome}`);
+			(options.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
+		};
+		signals.on(name, handler);
+		return [name, handler] as const;
+	});
 	try {
-		code = await run("bootstrap", `gui/${uid}`, target);
-	} catch (error) {
-		restore();
-		throw error;
+		if (read) {
+			// Re-read right before replacing: a plist swapped since the first read is not ours to overwrite.
+			let again: FileSnapshot;
+			try { again = readRegularFileWithMode(target); } catch { throw new Error("target_changed_during_install"); }
+			if (again.dev !== read.dev || again.ino !== read.ino || again.mtimeMs !== read.mtimeMs || again.size !== read.size || !again.bytes.equals(read.bytes)) throw new Error("target_changed_during_install");
+			if (inPlace) writeFileInPlace(target, plist, read);
+			else writeFileAtomic(target, plist, mode);
+		} else {
+			// A first install publishes without replacing: the absence was checked before this write, and a
+			// rename would silently take over a file another tool created in between, ownership unread.
+			writeFileAtomicNoClobber(target, plist);
+		}
+		let code: number;
+		try {
+			code = await run("bootstrap", `gui/${uid}`, target);
+		} catch (error) {
+			restore();
+			throw error;
+		}
+		if (code !== 0 && restore() === "skipped") options.report?.("bootstrap failed and the plist changed after it was published, so it was left in place");
+		return code;
+	} finally {
+		for (const [name, handler] of handlers) signals.off(name, handler);
 	}
-	if (code !== 0) restore();
-	return code;
 }
 
 export type Launchctl = (...args: string[]) => Promise<number>;
 /** `launchctl print` exits 113 when the service is not in the domain: confirmed absence, not a query error. */
 export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
 /**
- * Stops the service, then removes its plist. The plist is removed only when the service is confirmed stopped
- * or confirmed absent: a failed `bootout` keeps it, and a `print` failure that is not confirmed absence keeps
- * it too and returns the failure code, so an unclear state is never reported as removed.
+ * Removes the verified plist first, then stops the service. Removing first proves the delete permission
+ * before anything is stopped (a directory ACL can allow delete yet deny adding files, so W_OK says
+ * nothing) and means an interruption leaves a running job that is no longer eligible at the next login,
+ * never the reverse. A failed `bootout` puts the plist back. A `print` failure that is not confirmed absence
+ * keeps everything and returns the failure code, so an unclear state is never reported as removed. A service
+ * loaded from another path is never stopped or removed.
  */
-export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir(), refused: (reason: string) => void = () => {}): Promise<number> {
+export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir(), refused: (reason: string) => void = () => {}, printer?: Printer): Promise<number> {
 	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
 	const target = plistPath(label, home);
 	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML
@@ -610,16 +724,11 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		else { refused("the plist is unreadable or not a regular file"); return 1; } // keep the service and the file, report the refusal
 	}
 	if (checked !== undefined && topLevelLabel(checked.bytes) !== label) { refused(`the plist does not carry the Label ${label} as a well-formed top-level key`); return 1; } // mismatched Label: keep the plist, report the refusal
-	// Removal needs write and search access to the parent directory. Check that before stopping the service,
-	// so a plist we cannot remove never leaves a stopped service that reloads at the next login.
-	if (checked !== undefined) {
-		try { accessSync(dirname(target), constants.W_OK | constants.X_OK); } catch { refused("the LaunchAgents directory is not writable, so the plist could not be removed"); return 1; }
-	}
 	const domain = `gui/${uid}/${label}`;
-	const printed = await run("print", domain);
+	const state = printer ? await printer(domain) : { code: await run("print", domain) };
+	const printed = state.code;
 	if (printed === 0) {
-		const code = await run("bootout", domain);
-		if (code !== 0) return code;
+		if (printer && !samePlistPath(state.path, target)) { refused("the service is loaded from another path, so it was not stopped and the plist was not touched"); return 1; }
 	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
 		return printed; // state unclear: keep the plist, report the failure
 	}
@@ -628,18 +737,28 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		now = readRegularFileWithMode(target);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") now = undefined;
-		else { refused("the plist could not be re-checked after the service was stopped"); return 1; } // leave it alone
+		else { refused("the plist could not be re-checked after the service was queried"); return 1; } // leave it alone
 	}
 	if (checked === undefined) {
 		// Absent at both checks: there is nothing to remove, and a plist published after the last check was
 		// never verified, so it is never deleted here.
 		if (now !== undefined) { refused("a plist appeared while the service was queried and was never checked"); return 1; }
-		return 0; // a plist that appeared while the service was queried is left alone
+		if (printed === 0) { const code = await run("bootout", domain); if (code !== 0) return code; } // loaded from this very path, plist already gone: stop it
+		return 0;
 	}
-	if (now === undefined) return 0; // already gone: nothing left to remove
-	// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
-	if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size || !now.bytes.equals(checked.bytes)) { refused("the plist was replaced while the service was queried; the replacement was left in place"); return 1; } // leave its replacement
-	remove(target);
+	if (now !== undefined) {
+		// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
+		if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size || !now.bytes.equals(checked.bytes)) { refused("the plist was replaced while the service was queried; the replacement was left in place"); return 1; } // leave its replacement
+		try { remove(target); } catch { refused("the plist could not be removed, so the service was not stopped"); return 1; } // delete permission proven (or refused) before anything stops
+	}
+	if (printed === 0) {
+		const code = await run("bootout", domain);
+		if (code !== 0) {
+			// The service is still running: put the plist back so the state is as it was, and report the failure.
+			if (now !== undefined) { try { writeFileAtomicNoClobber(target, checked.bytes, checked.mode & 0o777); } catch { refused("bootout failed and the plist could not be restored"); } }
+			return code;
+		}
+	}
 	return 0;
 }
 
@@ -665,10 +784,19 @@ export function isExecutableFile(p: string): boolean {
 
 async function launchctl(...args: string[]): Promise<number> {
 	// Absolute path: a PATH-resolved wrapper must not decide whether a job is still registered.
-	// `print` dumps service state, including `launchctl setenv` values: keep it out of the terminal and logs
-	const proc = Bun.spawn(["/bin/launchctl", ...args], { stdout: args[0] === "print" ? "ignore" : "inherit", stderr: "inherit" });
+	// `print` dumps service state, including `launchctl setenv` values: use `launchctlPrint`, which never shows it.
+	const proc = Bun.spawn(["/bin/launchctl", ...args], { stdout: "inherit", stderr: "inherit" });
 	return proc.exited;
 }
+
+/** `launchctl print`: its output stays in memory and only the loaded plist path is read from it; nothing is echoed to the terminal or logs. */
+const launchctlPrint: Printer = async (domain) => {
+	const proc = Bun.spawn(["/bin/launchctl", "print", domain], { stdout: "pipe", stderr: "ignore" });
+	const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+	return { code, path: code === 0 ? loadedServicePath(stdout) : undefined };
+};
+
+const lockPath = (label: string) => join(homedir(), "Library/Application Support/gjc-fleet", `launchd-${logDirName(label)}.lock`);
 
 export async function main(argv: string[]) {
 	const [command, ...rest] = argv;
@@ -689,15 +817,25 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
-		mkdirSync(o.logDir, { recursive: true });
-		checkLogFiles(o.logDir);
-		return installService(target, plist, launchctl, process.getuid!());
+		const uid = process.getuid!();
+		return withApplyLock(lockPath(label), async () => {
+			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
+			if (legacy) throw new Error(`legacy_label_registered: ${legacy}; uninstall it (--label ${LEGACY_LABEL}) or install with --label ${LEGACY_LABEL}`);
+			mkdirSync(o.logDir, { recursive: true });
+			checkLogFiles(o.logDir);
+			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
+		});
 	}
 	if (command === "uninstall") {
 		console.log(`${apply ? "uninstall" : "dry run"}: launchctl bootout gui/$UID/${label}, remove ${target}`);
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
-		return uninstallService(label, process.getuid!(), launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`));
+		const uid = process.getuid!();
+		return withApplyLock(lockPath(label), async () => {
+			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
+			if (code === 0 && label === DEFAULT_LABEL && await legacyRegistration(label, uid, homedir(), launchctlPrint)) console.error(`warning: ${LEGACY_LABEL} is still registered; this command only removed ${label}`);
+			return code;
+		});
 	}
 	throw new Error("usage: launchd-daemon.ts render|install|uninstall ...");
 }
