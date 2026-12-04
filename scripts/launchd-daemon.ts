@@ -587,8 +587,12 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 	if (made) chmodSync(dir, 0o700);
 	const { dlopen } = await import("bun:ffi");
 	const lib = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { flock: { args: ["int", "int"], returns: "int" } });
-	const fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT, 0o600);
+	// Never follow a symlink: chmodding through one could narrow the mode of an unrelated file the operator can open.
+	let fd: number;
+	try { fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600); }
+	catch (error) { throw (error as NodeJS.ErrnoException).code === "ELOOP" ? new Error("apply_lock_is_symlink") : error; }
 	try {
+		if (!fstatSync(fd).isFile()) throw new Error("apply_lock_not_regular");
 		fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
 		const LOCK_EX = 2, LOCK_NB = 4;
 		if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
@@ -793,6 +797,9 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	let keptWhy = ""; // why the original could not be put back, for the caller that reports it
 	const putBack = (): "restored" | "retained" | "none" => {
 		if (now === undefined) return "none";
+		// The recovery name shares the plist's inode, so a writer holding it open could have changed the contents since
+		// verification: never silently put back bytes that were not verified.
+		try { if (lstatSync(backup!).size !== now.size || !readFileSync(backup!).equals(now.bytes)) { keepBackup = true; keptWhy = " (its contents changed while the service was being stopped)"; return "retained"; } } catch { /* an unreadable recovery name succeeds or fails at the link below */ }
 		try { linkSync(backup!, target); return "restored"; } catch (error) {
 			// EEXIST means the destination is occupied, not that the original is back: only the very same file counts as restored.
 			let same = false;
@@ -839,7 +846,8 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		for (const [name, handler] of handlers) signals.off(name, handler);
 		if (backup && !keepBackup) {
 			// A cleanup failure is reported on its own and never replaces the outcome of the stop (its status or error).
-			try { rmSync(backup, { force: true }); } catch { refused(`the uninstall finished but the recovery copy ${backup} could not be removed; delete it by hand`); }
+			// No completion claim here: on a failed stop the plist is back and the command returns the stop's status.
+			try { rmSync(backup, { force: true }); } catch { refused(`the recovery copy ${backup} could not be removed; delete it by hand`); }
 		}
 	}
 }

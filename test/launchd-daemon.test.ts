@@ -1880,6 +1880,47 @@ test("an uninstall whose plist removal fails reports the refusal even when the r
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("the apply lock refuses a symlink and leaves its target's mode alone", async () => {
+	if (process.platform === "win32") return;
+	const d = mkdtempSync(tmpdir() + "/launchd-locksym-");
+	try {
+		const real = join(d, "real.txt");
+		writeFileSync(real, "keep");
+		chmodSync(real, 0o644);
+		const lock = join(d, "x.lock");
+		symlinkSync(real, lock);
+		await expect(withApplyLock(lock, async () => "no")).rejects.toThrow("apply_lock_is_symlink");
+		expect(statSync(real).mode & 0o777).toBe(0o644); // never chmodded through the link
+		expect(readFileSync(real, "utf8")).toBe("keep");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a plist whose contents change during the stop is not put back; the changed file is kept and named", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-edit-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// An editor that still has the plist open saves new contents (through the recovery name's shared inode) while bootout runs; the stop then fails.
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				writeFileSync(join(dir, kept!), plistFor("x", "\t<key>N</key><integer>5</integer>\n"));
+				return 7;
+			}
+			return 0;
+		};
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r))).toBe(7);
+		expect(existsSync(target)).toBe(false); // unverified bytes are never put back
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		expect(readFileSync(join(dir, kept[0]!), "utf8")).toContain("<integer>5</integer>"); // the editor's file is retained, not lost
+		const msg = reasons.join(" ");
+		expect(msg).toContain("contents changed");
+		expect(msg).toContain("kept at");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("the counterpart warning survives a failed advisory check", async () => {
 	const home = mkdtempSync(tmpdir() + "/launchd-cw-");
 	try {
