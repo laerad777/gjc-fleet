@@ -2316,6 +2316,20 @@ test("a writerless FIFO log reaches the regular-file refusal without being opene
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a writerless FIFO named by --log-dir is refused without being opened", () => {
+	if (process.platform === "win32") return; // no FIFOs on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-fifodir-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		const fifo = `${d}/pipe`;
+		if (spawnSync("mkfifo", [fifo]).status !== 0) return; // no mkfifo on this host: nothing to exercise
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, fifo)).not.toThrow(); // resolved without opening the FIFO
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${fifo}/sub`)).not.toThrow(); // a FIFO ancestor of the log files too
+		expect(() => ensureDirWritable(fifo)).toThrow("dir_not_directory"); // the directory setup refuses it
+		expect(() => ensureDirWritable(`${fifo}/sub`)).toThrow("dir_not_directory"); // and a FIFO above a missing part
+	} finally { rmSync(d, { recursive: true, force: true }); }
+}, 5000); // a blocking open reaching the FIFO would hang on macOS Bun 1.3.x: fail instead of hanging
+
 test("directory setup repairs permissions even when the umask strips every bit", () => {
 	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
 	const d = mkdtempSync(tmpdir() + "/launchd-umask0-");

@@ -89,18 +89,21 @@ export function checkLogFiles(logDir: string): void {
 /** The database must never be one of the daemon's logs, the managed plist, the plist's directory (or a missing ancestor of it), or an ancestor of the log directory, and the log directory must never be the plist path or below it: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, and creating any of those directories at the database path or the plist path would strand the daemon or every later install. Missing destinations are compared through their nearest existing ancestors, and existing files through the device and inode an open would follow (symlinks included), so a hard link, a symlink, or an equivalently spelled path cannot bypass the check. */
 export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
-	// normalizes "." and resolves symlinked directories above the missing parts. An existing leaf that is
-	// not a directory is resolved through its directory rather than realpathed itself: on macOS Bun 1.3.x
-	// implements realpathSync as open(O_RDONLY) + F_GETPATH without O_NONBLOCK (Bun 1.4.4 asks getattrlist
-	// instead), so realpathing a writerless FIFO leaf here would block while the apply lock is held, before
-	// checkLogFiles could refuse it. A symlink leaf's target is still compared, through dev/ino in statSync.
+	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
+	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
+	// parts: on macOS Bun 1.3.x implements realpathSync as open(O_RDONLY) + F_GETPATH without O_NONBLOCK
+	// (Bun 1.4.4 asks getattrlist instead), so realpathing a writerless FIFO named by --log-dir or sitting
+	// above the log files would block while the apply lock is held, before the FIFO could be refused. Such
+	// a component cannot contain the remaining parts anyway; its resolution is its directory's resolution
+	// plus its name. statSync follows symlinks (a symlink to a directory still resolves through realpath)
+	// and only reads metadata, so it never blocks; a symlinked file's target is compared through dev/ino.
 	const resolveDest = (p: string): string => {
 		const missing: string[] = [];
 		let cur = p;
 		for (;;) {
 			try {
-				if (missing.length === 0 && !lstatSync(cur).isDirectory()) {
-					// Never open a non-directory leaf: its resolution is its directory's resolution plus its name.
+				if (!statSync(cur).isDirectory()) {
+					// Never open a non-directory component: its resolution is its directory's resolution plus its name.
 					missing.push(basename(cur));
 					cur = dirname(cur);
 					continue;
@@ -626,7 +629,9 @@ export const loadedServicePath = (stdout: string): string | undefined => /^\s+pa
 const samePlistPath = (loaded: string | undefined, target: string): boolean => {
 	if (loaded === undefined) return false;
 	if (loaded === target) return true;
-	try { return loaded === join(realpathSync(dirname(target)), basename(target)); } catch { return false; } // a symlinked LaunchAgents parent stays allowed
+	// A symlinked LaunchAgents parent stays allowed, but the parent is realpathed only when it resolves to
+	// a directory: realpathSync would open anything else, and a FIFO would block the open on macOS Bun 1.3.x.
+	try { return loaded === join(statSync(dirname(target)).isDirectory() ? realpathSync(dirname(target)) : dirname(target), basename(target)); } catch { return false; }
 };
 
 /** True when the file carries a macOS ACL: `ls -le` lists its entries as numbered lines. Always false elsewhere, where the ACL model differs. A failed inspection throws: an unknown ACL state is not "no ACL", because a rename would then drop one silently. */
@@ -659,9 +664,14 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
 export function ensureDirWritable(dir: string, leafMode = 0o755, hooks?: { afterMkdir?: (path: string) => void }): void {
 	const missing: string[] = [];
 	for (let d = dir; ;) {
-		let exists = true;
-		try { statSync(d); } catch { exists = false; }
-		if (exists) break;
+		let st: ReturnType<typeof statSync> | undefined;
+		try { st = statSync(d); } catch { st = undefined; }
+		if (st !== undefined) {
+			// An existing entry that is not a directory cannot accept the entries below it: refuse it here
+			// instead of failing the mkdir (or, worse, opening it) later. statSync only reads metadata.
+			if (!st.isDirectory()) throw new Error(`dir_not_directory:${d}`);
+			break;
+		}
 		missing.unshift(d);
 		const parent = dirname(d);
 		if (parent === d) break;
