@@ -2407,8 +2407,12 @@ test("log setup never creates a database file's path as a directory through a '.
 	const d = mkdtempSync(tmpdir() + "/launchd-dbdotdot-");
 	try {
 		// fleet.db is missing; the log directory spelling walks up through it, and the planned mkdir would create it.
-		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
-		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-wal/../logs`)).toThrow("db_overlaps_log_dir"); // the WAL path too
+		// POSIX resolves ".." per component, so the walk passes through the missing file path; Windows folds ".."
+		// lexically, so the same spelling creates only the folded directory and never the database path.
+		if (process.platform !== "win32") {
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-wal/../logs`)).toThrow("db_overlaps_log_dir"); // the WAL path too
+		}
 		mkdirSync(`${d}/sub`);
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/sub/../logs`)).not.toThrow(); // ".." through an existing directory is fine
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`)).not.toThrow(); // an ordinary spelling is fine
