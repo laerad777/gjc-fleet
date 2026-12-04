@@ -2249,5 +2249,18 @@ test("the database is never one of the daemon's logs", () => {
 		}
 		expect(() => assertDbSeparateFromLogs(`${d}/other.db`, d)).not.toThrow(); // a separate database is fine
 		expect(() => assertDbSeparateFromLogs(`${d}/state/fleet.db`, d)).not.toThrow(); // a missing database can still be created
+		// A log symlinked to a hard link of the database: the text differs and lstat sees the symlink, but the open reaches the store.
+		writeFileSync(`${d}/fleet.sqlite`, "");
+		linkSync(`${d}/fleet.sqlite`, `${d}/store-alias`);
+		rmSync(`${d}/daemon.err.log`);
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(`${d}/store-alias`, `${d}/daemon.err.log`);
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.sqlite`, d)).toThrow("db_overlaps_log:daemon.err.log");
+		}
+		// Both files missing and the directories spelled differently: the resolved parents still meet.
+		const d2 = `${d}/sub`;
+		mkdirSync(d2);
+		expect(() => assertDbSeparateFromLogs(`${d2}/daemon.out.log`, `${d2}/.`)).toThrow("db_overlaps_log:daemon.out.log");
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/.`)).not.toThrow(); // a distinct missing database stays valid
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
