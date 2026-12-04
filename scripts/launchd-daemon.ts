@@ -653,8 +653,12 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 			// Set the mode through a descriptor, not the pathname: where another principal can rename entries in a
 			// configured parent, a swapped-in entry must not redirect the change (chmodSync follows symlinks).
 			// O_NOFOLLOW refuses a swapped-in symlink; the fchmod lands on the directory this call opened.
-			const fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
-			try { fchmodSync(fd, p === dir ? leafMode : 0o755); } finally { closeSync(fd); }
+			// Windows has no fchmod on directories (and its symlink creation needs privileges), so it keeps the pathname call.
+			if (process.platform === "win32") chmodSync(p, p === dir ? leafMode : 0o755);
+			else {
+				const fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
+				try { fchmodSync(fd, p === dir ? leafMode : 0o755); } finally { closeSync(fd); }
+			}
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
 	}
 }
