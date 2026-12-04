@@ -162,7 +162,9 @@ const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/
 
 // XML whitespace is only space, tab, CR and LF. String.trim() and \s also remove U+00A0, U+FEFF and
 // other Unicode spaces that are not legal between XML tokens, so the scanner never relies on them.
-const PI_SEPARATED = /^<\?[A-Za-z_][\w.-]*(?:[ \t\r\n]|\?>)/;
+// XML 1.0 (fifth edition) Name grammar for a processing-instruction target, which may be non-ASCII; Apple's reader skips a PI through "?>" without checking the target. The target must be followed by whitespace or "?>".
+const PI_TARGET = /<\?([:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}][:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}.0-9\u00B7\u0300-\u036F\u203F\u2040-]*)(?=[ \t\r\n]|\?>)/uy;
+const piTarget = (text: string, at: number): string | undefined => { PI_TARGET.lastIndex = at; return PI_TARGET.exec(text)?.[1]; };
 const DOCTYPE_DECL = (() => {
 	const w = "[ \\t\\r\\n]", lit = `(?:"[^">\\[]*"|'[^'>\\[]*')`, pub = `(?:"[ \\r\\na-zA-Z0-9\\-'()+,./:=?;!*#@$_%]*"|'[ \\r\\na-zA-Z0-9\\-()+,./:=?;!*#@$_%]*')`;
 	return new RegExp(`^<!DOCTYPE${w}+[A-Za-z_:][\\w.:-]*(?:${w}+(?:SYSTEM${w}+${lit}|PUBLIC${w}+${pub}${w}+${lit}))?${w}*(?:\\[\\]${w}*)?>$`);
@@ -268,9 +270,8 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			// "<?xml"; the reserved "xml" target in any other case or position is malformed, not a
 			// skipped PI. The comparison is the complete target name: xml-stylesheet and friends are
 			// ordinary processing instructions a parser accepts anywhere.
-			const target = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(lt, lt + 72))?.[1];
-			if (target === undefined) return undefined; // a PI without a target name is not XML
-			if (!PI_SEPARATED.test(text.slice(lt, lt + 72))) return undefined; // the target must be followed by whitespace or "?>"
+			const target = piTarget(text, lt); // a PI needs a well-formed target name followed by whitespace or "?>"
+			if (target === undefined) return undefined;
 			if (target.toLowerCase() === "xml" && (lt !== 0 || target !== "xml")) return undefined;
 			const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined;
 			// The declaration must follow the XML grammar: mandatory version, then optional encoding
@@ -295,7 +296,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 			while (j < text.length) {
 				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0 || text.slice(j + 4, e).includes("--") || text.slice(j + 4, e).endsWith("-")) return undefined; j = e + 3; continue; }
 				if (text.startsWith("<![CDATA[", j)) { const e = text.indexOf("]]>", j + 9); if (e < 0) return undefined; j = e + 3; continue; }
-				if (text.startsWith("<?", j)) { const t2 = /^<\?([A-Za-z_][\w.-]*)/.exec(text.slice(j, j + 72))?.[1]; if (t2 === undefined || t2.toLowerCase() === "xml" || !PI_SEPARATED.test(text.slice(j, j + 72))) return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
+				if (text.startsWith("<?", j)) { const t2 = piTarget(text, j); if (t2 === undefined || t2.toLowerCase() === "xml") return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
 				const c = text[j]!;
 				if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
 				if (c === "[") { if (brackets === 0 && subsetStart < 0) subsetStart = j; brackets++; }

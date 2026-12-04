@@ -274,6 +274,20 @@ test("install and uninstall reject a Label hidden inside a processing instructio
 		writeFileSync(target, decl + `\n<?xml-stylesheet href="a"?>\n` + bodyFor("x") + `<?xml-stylesheet href="b"?>\n`);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
+		// XML Name targets may be non-ASCII or long; Apple's reader skips any PI through "?>".
+		for (const pi of ["<?r\u00E9vision note?>", "<?\u7248\u672C?>", `<?${"a".repeat(100)} x?>`, "<?a:b.c-d\u00B7e x?>"]) {
+			writeFileSync(target, decl + `\n${pi}\n` + bodyFor("x") + `${pi}\n`);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+			expect(existsSync(target)).toBe(false);
+		}
+		// Malformed targets stay refused: no name, an invalid start character, no separator, or the reserved xml target.
+		for (const pi of ["<?probe=value?>", "<?1a x?>", "<?-a x?>", "<? x?>", "<?r\u00E9vision", "<?xml x?>", "<?XmL x?>"]) {
+			writeFileSync(target, decl + `\n${pi}\n` + bodyFor("x"));
+			const refusals: string[] = [];
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home, (r) => refusals.push(r))).toBe(1);
+			expect(existsSync(target)).toBe(true);
+			expect(refusals.length).toBe(1);
+		}
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 // File mode bits are not enforced on Windows; the repo gates permission tests the same way.
@@ -1096,7 +1110,7 @@ test("db directory spellings, uppercase hex prefix, referenced dates, uninstall 
 		}
 	} finally { rmSync(home, { recursive: true, force: true }); }
 	for (const flag of ["--bun", "--repo", "--db", "--log-dir"]) {
-		await expect(main(["uninstall", flag, "/srv/other", "--apply"])).rejects.toThrow(`uninstall_does_not_accept:${flag}`);
+		await expect(main(["uninstall", flag, "/srv/other"])).rejects.toThrow(`uninstall_does_not_accept:${flag}`);
 	}
 	expect(await main(["uninstall", "--label", "x"])).toBe(0); // dry run with only --label stays valid
 });
