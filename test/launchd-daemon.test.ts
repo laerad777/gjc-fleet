@@ -47,6 +47,7 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 		}
 		expect(existsSync(join(home, "Library/LaunchAgents"))).toBe(false); // the plist directory, not just "Library": the runtime may create its own caches under HOME
 		if (process.platform !== "win32") expect(existsSync(logDir)).toBe(false); // a dry run must not create the log directory either; on Windows logDir is the drive-root-relative "/l", which can exist for other reasons
+		expect(existsSync(applyLockPath(home))).toBe(false); // a dry run takes no apply lock
 		expect(plistPath("x", home)).toBe(join(home, "Library/LaunchAgents/x.plist"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -1856,5 +1857,63 @@ test("uninstall reports an unclear print, keeps the original when another plist 
 			} finally { chmodSync(dir, 0o700); }
 			expect(r3.join(" ")).toContain("could not be removed");
 		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the apply lock file stays reopenable after a restrictive umask", async () => {
+	if (process.platform === "win32") return; // POSIX modes and flock(2)
+	const d = mkdtempSync(tmpdir() + "/launchd-umask-");
+	const old = process.umask(0o277); // would create the file as 0400
+	try {
+		const lock = join(d, "x.lock");
+		await withApplyLock(lock, async () => "first");
+		process.umask(old);
+		expect(statSync(lock).mode & 0o777).toBe(0o600);
+		expect(await withApplyLock(lock, async () => "second")).toBe("second");
+	} finally { process.umask(old); rmSync(d, { recursive: true, force: true }); }
+});
+
+test("rollback follows the ACL state of the inode that is there now", async () => {
+	if (process.platform === "win32") return;
+	const { home, target } = mkHome("launchd-aclnow-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old);
+		// No ACL at publish time; an administrator adds one while bootstrap is pending: the rollback keeps that inode.
+		let acl = false;
+		let published = 0;
+		const hasAcl = () => acl;
+		const run = async () => { published = statSync(target).ino; acl = true; return 4; };
+		expect(await installService(target, plistFor("x"), run, 501, lstatSync, { hasAcl })).toBe(4);
+		expect(readFileSync(target, "utf8")).toBe(old);
+		expect(statSync(target).ino).toBe(published);
+		// An ACL state that cannot be read at rollback leaves the published inode untouched and says so.
+		writeFileSync(target, old);
+		let fail = false;
+		const reports: string[] = [];
+		const next = plistFor("x", "\t<key>N</key><integer>3</integer>\n");
+		const code = await installService(target, next, async () => { fail = true; return 4; }, 501, lstatSync, { hasAcl: () => { if (fail) throw new Error("acl_inspection_failed"); return false; }, report: (m) => reports.push(m) });
+		expect(code).toBe(4);
+		expect(readFileSync(target, "utf8")).toBe(next);
+		expect(reports.length).toBe(1);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an interrupted uninstall puts the plist back and says the stop may have happened", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-uisig-");
+	try {
+		const good = plistFor("x");
+		writeFileSync(target, good);
+		const ino = statSync(target).ino;
+		const signals = new EventEmitter();
+		const exits: number[] = [];
+		const reasons: string[] = [];
+		await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") signals.emit("SIGTERM"); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, { signals, exit: (c) => { exits.push(c); } });
+		expect(exits).toEqual([143]);
+		expect(statSync(target).ino).toBe(ino); // the same file is back
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+		expect(reasons.join(" ")).toContain("may or may not have been stopped");
+		expect(signals.listenerCount("SIGTERM")).toBe(0);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

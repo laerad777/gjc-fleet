@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -583,6 +583,7 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 	const lib = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { flock: { args: ["int", "int"], returns: "int" } });
 	const fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT, 0o600);
 	try {
+		fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
 		const LOCK_EX = 2, LOCK_NB = 4;
 		if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
 		return await fn();
@@ -641,7 +642,8 @@ export async function installService(target: string, plist: string, run: Launchc
 		else if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) throw new Error(`service_state_unclear:${state.code}`);
 	}
 		// A rename publishes a new inode, which drops a file-specific ACL: keep the inode when the file has one.
-	const inPlace = read !== undefined && (options.hasAcl ?? fileHasAcl)(target);
+	const hasAclFn = options.hasAcl ?? fileHasAcl;
+	const inPlace = read !== undefined && hasAclFn(target);
 	// A first install or an interrupted one must not leave a RunAtLoad plist behind: the handlers are in
 	// place before anything is published, and roll the plist back before the process exits.
 	const sigs = Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[];
@@ -655,7 +657,10 @@ export async function installService(target: string, plist: string, run: Launchc
 		}
 		if (!current?.bytes.equals(Buffer.from(plist))) return "skipped"; // another install changed or removed it: leave it alone
 		if (previous) {
-			if (inPlace) writeFileInPlace(target, previous, current); // same inode: the ACL and the current mode stay
+			// The method follows the ACL of the inode that is there now: one added while bootstrap was pending counts. An ACL state that cannot be read leaves the inode alone.
+			let aclNow: boolean;
+			try { aclNow = hasAclFn(target); } catch { return "skipped"; }
+			if (aclNow) writeFileInPlace(target, previous, current); // same inode: the ACL and the current mode stay
 			else writeFileAtomic(target, previous, current.mode & 0o777); // restore the previous bytes; the mode is whatever the published file has now, so a later chmod is not reverted
 			return "restored";
 		}
@@ -714,7 +719,7 @@ export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
  * keeps everything and returns the failure code, so an unclear state is never reported as removed. A service
  * loaded from another path is never stopped or removed.
  */
-export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir(), refused: (reason: string) => void = () => {}, printer?: Printer): Promise<number> {
+export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir(), refused: (reason: string) => void = () => {}, printer?: Printer, interrupt: { signals?: InstallOptions["signals"]; exit?: (code: number) => void } = {}): Promise<number> {
 	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
 	const target = plistPath(label, home);
 	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML
@@ -768,9 +773,6 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		refused("the directory does not allow keeping a recovery copy of the plist, so the service was not stopped and the plist was not removed");
 		return 1;
 	}
-	if (now !== undefined) {
-		try { remove(target); } catch { if (backup) rmSync(backup, { force: true }); refused("the plist could not be removed, so the service was not stopped"); return 1; } // delete permission proven (or refused) before anything stops
-	}
 	let keepBackup = false;
 	const putBack = () => {
 		if (now === undefined) return;
@@ -783,7 +785,24 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			refused(`the service could not be stopped and the plist could not be restored${(error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : ""}; the original is kept at ${backup}`);
 		}
 	};
+	// An interrupt between removing the plist and the end of the stop must leave a recoverable state: the plist is put back
+	// (or its recovery copy is kept and named), and the message says the stop may already have happened.
+	const sigs = Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[];
+	const signals = interrupt.signals ?? process;
+	const handlers = now === undefined ? [] : sigs.map((name) => {
+		const handler = () => {
+			putBack();
+			if (backup && !keepBackup) { try { rmSync(backup, { force: true }); } catch { /* reported by the next run's leftover scan is not needed: the plist is back */ } }
+			refused(`interrupted by ${name}: the plist was put back; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
+			(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
+		};
+		signals.on(name, handler);
+		return [name, handler] as const;
+	});
 	try {
+		if (now !== undefined) {
+			try { remove(target); } catch { if (backup) rmSync(backup, { force: true }); refused("the plist could not be removed, so the service was not stopped"); return 1; } // delete permission proven (or refused) before anything stops
+		}
 		if (printed === 0) {
 			let code: number;
 			try { code = await run("bootout", domain); } catch (error) { putBack(); throw error; } // a stop that never ran leaves the service as it was
@@ -791,6 +810,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		return 0;
 	} finally {
+		for (const [name, handler] of handlers) signals.off(name, handler);
 		if (backup && !keepBackup) {
 			// A cleanup failure is reported on its own and never replaces the outcome of the stop (its status or error).
 			try { rmSync(backup, { force: true }); } catch { refused(`the uninstall finished but the recovery copy ${backup} could not be removed; delete it by hand`); }
