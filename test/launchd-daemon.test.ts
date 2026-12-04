@@ -2303,32 +2303,131 @@ test("the database is never a directory install creates, and the log directory i
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("a writerless FIFO log reaches the regular-file refusal without being opened by the overlap check", () => {
-	if (process.platform === "win32") return; // no FIFOs on Windows
+test.skipIf(process.platform === "win32")("a writerless FIFO log reaches the regular-file refusal without being opened by the overlap check", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbfifo-");
 	try {
 		writeFileSync(`${d}/fleet.db`, "");
 		writeFileSync(`${d}/daemon.out.log`, "");
-		const mkfifo = spawnSync("mkfifo", [`${d}/daemon.err.log`]); // a writerless FIFO: opening it read-only blocks forever
-		if (mkfifo.status !== 0) return; // no mkfifo on this host: nothing to exercise
-		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d)).not.toThrow(); // the overlap check resolves the FIFO without opening it
-		expect(() => checkLogFiles(d)).toThrow("log_path_not_regular_file:daemon.err.log"); // the preflight then refuses it
+		const made = Bun.spawnSync(["mkfifo", `${d}/daemon.err.log`]); // a writerless FIFO: opening it read-only blocks forever
+		if (made.exitCode !== 0) throw new Error(`mkfifo failed (${made.exitCode}): ${made.stderr}`);
+		// A blocking-open regression would freeze this runner thread, so the probes run in a child with a
+		// parent-side watchdog, like the uninstall FIFO probe above.
+		const probe = `import { assertDbSeparateFromLogs, checkLogFiles } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const d = ${JSON.stringify(d)};
+let overlap = "pass", logs = "pass";
+try { assertDbSeparateFromLogs(d + "/fleet.db", d); } catch (e) { overlap = String(e); }
+try { checkLogFiles(d); } catch (e) { logs = String(e); }
+console.log(JSON.stringify({ overlap, logs }));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let out = "";
+		try {
+			out = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("preflight blocked on a writerless FIFO log");
+		const r = JSON.parse(out);
+		expect(r.overlap).toBe("pass"); // the overlap check resolves the FIFO without opening it
+		expect(r.logs).toContain("log_path_not_regular_file:daemon.err.log"); // the preflight then refuses it
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("a writerless FIFO named by --log-dir is refused without being opened", () => {
-	if (process.platform === "win32") return; // no FIFOs on Windows
+test.skipIf(process.platform === "win32")("a writerless FIFO named by --log-dir is refused without being opened", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-fifodir-");
 	try {
 		writeFileSync(`${d}/fleet.db`, "");
 		const fifo = `${d}/pipe`;
-		if (spawnSync("mkfifo", [fifo]).status !== 0) return; // no mkfifo on this host: nothing to exercise
-		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, fifo)).not.toThrow(); // resolved without opening the FIFO
-		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${fifo}/sub`)).not.toThrow(); // a FIFO ancestor of the log files too
-		expect(() => ensureDirWritable(fifo)).toThrow("dir_not_directory"); // the directory setup refuses it
-		expect(() => ensureDirWritable(`${fifo}/sub`)).toThrow("dir_not_directory"); // and a FIFO above a missing part
+		const made = Bun.spawnSync(["mkfifo", fifo]);
+		if (made.exitCode !== 0) throw new Error(`mkfifo failed (${made.exitCode}): ${made.stderr}`);
+		const probe = `import { assertDbSeparateFromLogs, ensureDirWritable } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const d = ${JSON.stringify(d)}, fifo = ${JSON.stringify(fifo)};
+const out = {};
+for (const [name, fn] of [["leaf", () => assertDbSeparateFromLogs(d + "/fleet.db", fifo)], ["ancestor", () => assertDbSeparateFromLogs(d + "/fleet.db", fifo + "/sub")], ["setupLeaf", () => ensureDirWritable(fifo)], ["setupAncestor", () => ensureDirWritable(fifo + "/sub")]]) {
+\ttry { fn(); out[name] = "pass"; } catch (e) { out[name] = String(e); }
+}
+console.log(JSON.stringify(out));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let out = "";
+		try {
+			out = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("preflight blocked on a writerless FIFO log directory");
+		const r = JSON.parse(out);
+		expect(r.leaf).toBe("pass"); // resolved without opening the FIFO
+		expect(r.ancestor).toBe("pass"); // a FIFO ancestor of the log files too
+		expect(r.setupLeaf).toContain("dir_not_directory"); // the directory setup refuses it
+		expect(r.setupAncestor).toContain("dir_not_directory"); // and a FIFO above a missing part
 	} finally { rmSync(d, { recursive: true, force: true }); }
-}, 5000); // a blocking open reaching the FIFO would hang on macOS Bun 1.3.x: fail instead of hanging
+});
+
+test("the database's WAL and shared-memory files are never one of the daemon's logs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbw-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		writeFileSync(`${d}/fleet.db-wal`, "");
+		linkSync(`${d}/fleet.db-wal`, `${d}/daemon.out.log`);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d)).toThrow("db_overlaps_log:daemon.out.log"); // a hard link to the WAL is the database
+		rmSync(`${d}/daemon.out.log`);
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			writeFileSync(`${d}/fleet.db-shm`, "");
+			symlinkSync(`${d}/fleet.db-shm`, `${d}/daemon.out.log`);
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d)).toThrow("db_overlaps_log:daemon.out.log"); // a symlink to the shm is the database
+			rmSync(`${d}/daemon.out.log`);
+		}
+		writeFileSync(`${d}/daemon.out.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d)).not.toThrow(); // a separate log is fine
+		expect(() => assertDbSeparateFromLogs(`${d}/other.db`, d)).not.toThrow(); // and an unrelated database
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the daemon's logs never reach the managed plist", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logplist-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		writeFileSync(`${d}/x.plist`, plistFor("x"));
+		writeFileSync(`${d}/daemon.err.log`, "");
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(`${d}/x.plist`, `${d}/daemon.out.log`); // the log resolves to the plist
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d, `${d}/x.plist`)).toThrow("log_overlaps_plist:daemon.out.log");
+			rmSync(`${d}/daemon.out.log`);
+		}
+		linkSync(`${d}/x.plist`, `${d}/daemon.out.log`); // a hard link shares the plist's inode
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d, `${d}/x.plist`)).toThrow("log_overlaps_plist:daemon.out.log");
+		rmSync(`${d}/daemon.out.log`);
+		writeFileSync(`${d}/daemon.out.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d, `${d}/x.plist`)).not.toThrow(); // a separate log file stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("log setup never creates a database file's path as a directory through a '..' spelling", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbdotdot-");
+	try {
+		// fleet.db is missing; the log directory spelling walks up through it, and the planned mkdir would create it.
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-wal/../logs`)).toThrow("db_overlaps_log_dir"); // the WAL path too
+		mkdirSync(`${d}/sub`);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/sub/../logs`)).not.toThrow(); // ".." through an existing directory is fine
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`)).not.toThrow(); // an ordinary spelling is fine
+		expect(existsSync(`${d}/fleet.db`)).toBe(false); // the check creates nothing
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database is never the apply lock or a directory its setup creates", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dblock-");
+	try {
+		const lockDir = join(d, "Library", "Application Support", "gjc-fleet"); // missing, like a fresh home
+		const lock = `${lockDir}/launchd-apply.lock`;
+		expect(() => assertDbSeparateFromLogs(lock, `${d}/logs`, undefined, lock)).toThrow("db_overlaps_apply_lock"); // the lock file itself
+		expect(() => assertDbSeparateFromLogs(lockDir, `${d}/logs`, undefined, lock)).toThrow("db_overlaps_lock_dir"); // the directory lock setup creates
+		expect(() => assertDbSeparateFromLogs(join(d, "Library"), `${d}/logs`, undefined, lock)).toThrow("db_overlaps_lock_dir"); // a missing ancestor above it
+		expect(() => assertDbSeparateFromLogs(`${lockDir}/fleet.db`, `${d}/logs`, undefined, lock)).not.toThrow(); // a database file beneath it stays valid
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, undefined, lock)).not.toThrow(); // a separate database is fine
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
 
 test("directory setup repairs permissions even when the umask strips every bit", () => {
 	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
