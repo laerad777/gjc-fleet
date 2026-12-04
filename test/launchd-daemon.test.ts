@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, defaultLogDir, installService, isExecutableFile, isReadableRegularFile, isRegularFile, logDirName, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, checkLogFiles, defaultLogDir, installService, isExecutableFile, isReadableRegularFile, isRegularFile, logDirName, main, plistPath, renderPlist, uninstallService } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -1483,4 +1483,45 @@ test("default log directory names stay within the 255-byte name limit and distin
 	for (const n of names) { expect(Buffer.byteLength(n)).toBeLessThanOrEqual(255); expect(n).toBe(n.toLowerCase()); }
 	expect(new Set(names).size).toBe(labels.length);
 	expect(logDirName("app.A")).toBe("app._a"); // short labels keep the readable form
+});
+
+test("rollback keeps a mode changed after publish, and a first install never replaces a plist that appeared", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-mode-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		const target = join(dir, "x.plist");
+		mkdirSync(dir, { recursive: true });
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old); chmodSync(target, 0o644);
+		if (process.platform !== "win32") {
+			// Another process tightens the published plist during bootstrap; the failed install restores the old bytes but not the old mode.
+			const run = async () => { chmodSync(target, 0o600); return 5; };
+			expect(await installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), run, 501)).toBe(5);
+			expect(readFileSync(target, "utf8")).toBe(old);
+			expect(statSync(target).mode & 0o777).toBe(0o600);
+		}
+		// First install: inspect reports the target absent after another writer published a different plist.
+		rmSync(target);
+		const foreign = plistFor("x", "\t<key>N</key><integer>9</integer>\n");
+		const racing = ((p: string) => { writeFileSync(p, foreign); throw Object.assign(new Error("absent"), { code: "ENOENT" }); }) as unknown as typeof lstatSync;
+		let calls = 0;
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501, racing)).rejects.toThrow("target_appeared_during_install");
+		expect(calls).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(foreign);
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install refuses a log path that is not a regular file before publishing", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logs-");
+	try {
+		checkLogFiles(d); // nothing there yet: launchd creates the files
+		writeFileSync(`${d}/daemon.out.log`, "");
+		checkLogFiles(d);
+		mkdirSync(`${d}/daemon.err.log`);
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_regular_file:daemon.err.log");
+		rmSync(`${d}/daemon.err.log`, { recursive: true }); rmSync(`${d}/daemon.out.log`);
+		mkdirSync(`${d}/daemon.out.log`);
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_regular_file:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
 });

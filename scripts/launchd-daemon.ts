@@ -51,6 +51,15 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
+/** The configured stdout and stderr log paths: an existing one that is not a regular file (a directory, say) would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed; a missing file is created by launchd. */
+export function checkLogFiles(logDir: string): void {
+	for (const name of ["daemon.out.log", "daemon.err.log"]) {
+		let st: ReturnType<typeof statSync> | undefined;
+		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+		if (st && !st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
+	}
+}
+
 export function renderPlist(input: LaunchdOptions): string {
 	const o = validateLaunchdOptions(input);
 	// Suffixes are appended textually, not with join(): normalizing ".." here would make the argv and log
@@ -555,14 +564,14 @@ export async function installService(target: string, plist: string, run: Launchc
 	if (stat) writeFileAtomic(target, plist, mode);
 	else writeFileAtomicNoClobber(target, plist);
 	const restore = () => {
-		let current: Buffer | undefined;
+		let current: FileSnapshot | undefined;
 		try {
-			current = existsSync(target) ? readRegularFile(target) : undefined;
+			current = existsSync(target) ? readRegularFileWithMode(target) : undefined;
 		} catch {
 			return; // cannot confirm what is there now: leave it alone
 		}
-		if (!current?.equals(Buffer.from(plist))) return; // another install changed or removed it: leave it alone
-		if (previous) writeFileAtomic(target, previous, mode); // restore the earlier permissions too, not just the bytes
+		if (!current?.bytes.equals(Buffer.from(plist))) return; // another install changed or removed it: leave it alone
+		if (previous) writeFileAtomic(target, previous, current.mode & 0o777); // restore the previous bytes; the mode is whatever the published file has now, so a later chmod is not reverted
 		else rmSync(target, { force: true });
 	};
 	let code: number;
@@ -680,6 +689,7 @@ export async function main(argv: string[]) {
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
 		mkdirSync(o.logDir, { recursive: true });
+		checkLogFiles(o.logDir);
 		return installService(target, plist, launchctl, process.getuid!());
 	}
 	if (command === "uninstall") {
