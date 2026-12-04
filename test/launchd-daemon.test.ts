@@ -1518,8 +1518,12 @@ test("install refuses a log path that is not a regular file before publishing", 
 	const d = mkdtempSync(tmpdir() + "/launchd-logs-");
 	try {
 		checkLogFiles(d); // nothing there yet: the check creates the files, as launchd would
-		expect(statSync(`${d}/daemon.out.log`).mode & 0o777).toBe(0o600);
-		expect(statSync(`${d}/daemon.err.log`).mode & 0o777).toBe(0o600);
+		expect(statSync(`${d}/daemon.out.log`).isFile()).toBe(true);
+		expect(statSync(`${d}/daemon.err.log`).isFile()).toBe(true);
+		if (process.platform !== "win32") { // Windows synthesizes mode bits from the read-only attribute
+			expect(statSync(`${d}/daemon.out.log`).mode & 0o777).toBe(0o600);
+			expect(statSync(`${d}/daemon.err.log`).mode & 0o777).toBe(0o600);
+		}
 		writeFileSync(`${d}/daemon.out.log`, "");
 		checkLogFiles(d);
 		rmSync(`${d}/daemon.err.log`); mkdirSync(`${d}/daemon.err.log`);
@@ -1544,6 +1548,14 @@ test("install refuses a log path that is not a regular file before publishing", 
 			writeFileSync(`${d}/daemon.out.log`, ""); writeFileSync(`${d}/daemon.err.log`, "");
 			chmodSync(d, 0o500);
 			try { checkLogFiles(d); } finally { chmodSync(d, 0o700); }
+			// Created under a restrictive umask, a new log stays owner-writable and reopenable for append.
+			rmSync(`${d}/daemon.out.log`); rmSync(`${d}/daemon.err.log`);
+			const ou = process.umask(0o277);
+			try { checkLogFiles(d); } finally { process.umask(ou); }
+			expect(statSync(`${d}/daemon.out.log`).mode & 0o777).toBe(0o600);
+			expect(statSync(`${d}/daemon.err.log`).mode & 0o777).toBe(0o600);
+			writeFileSync(`${d}/daemon.out.log`, "x", { flag: "a" });
+			writeFileSync(`${d}/daemon.err.log`, "x", { flag: "a" });
 		}
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -2033,6 +2045,10 @@ test("a publish whose identity cannot be recorded is rolled back and reported", 
 		expect(existsSync(target)).toBe(false); // no live plist is left behind
 		expect(reports.join(" ")).toContain("could not be inspected");
 		expect(reports.join(" ")).toContain("rollback removed");
+		// The rollback runs even with no reporter configured.
+		calls = 0;
+		await expect(installService(target, plistFor("x"), async () => 0, 501, inspect)).rejects.toThrow("io");
+		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 

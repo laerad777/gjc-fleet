@@ -60,9 +60,10 @@ export function checkLogFiles(logDir: string): void {
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 		if (st === undefined) {
-			// launchd opens the log paths with creation enabled: create them now (mode 0600), which proves the
-			// directory lets this user create them, instead of publishing an agent that cannot open its logs.
-			try { closeSync(openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)); }
+			// launchd opens the log paths with creation enabled: create them now (owner read/write even under a
+			// restrictive umask, so launchd can reopen them for append), which proves the directory lets this user
+			// create them, instead of publishing an agent that cannot open its logs.
+			try { const fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); fchmodSync(fd, 0o600); closeSync(fd); }
 			catch { throw new Error(`log_path_not_creatable:${name}`); }
 			continue;
 		}
@@ -742,7 +743,8 @@ export async function installService(target: string, plist: string, run: Launchc
 		try { const pst = inspect(target); published = { dev: pst.dev, ino: pst.ino }; }
 		catch (error) {
 			// The publish succeeded but its identity cannot be recorded: roll back best-effort so no live RunAtLoad plist is left behind.
-			options.report?.(`the published plist could not be inspected; rollback ${runRestore()}`);
+			const outcome = runRestore(); // runs even with no reporter configured
+			options.report?.(`the published plist could not be inspected; rollback ${outcome}`);
 			throw error;
 		}
 		let code: number;
