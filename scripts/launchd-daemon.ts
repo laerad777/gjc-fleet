@@ -819,24 +819,26 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		return 0;
 	}
 	let backup: string | undefined;
-	let recoverable = true;
 	if (now !== undefined) {
 		// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
 		if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size || !now.bytes.equals(checked.bytes)) { refused("the plist was replaced while the service was queried; the replacement was left in place"); return 1; } // leave its replacement
-		// A second name for the same inode keeps the original file with its ACL and mode until the service is stopped.
-		const keep = join(dirname(target), `.${basename(target)}.uninstall-${process.pid}`);
-		try { linkSync(target, keep); backup = keep; } catch { recoverable = false; }
-	}
-	if (now !== undefined && !recoverable) {
-		// Without a recovery copy a failed stop could not be undone (the original and its ACL would be gone), and stopping
-		// first could leave a stopped service whose plist cannot be deleted: so nothing is stopped or removed.
-		refused("the directory does not allow keeping a recovery copy of the plist, so the service was not stopped and the plist was not removed");
-		return 1;
+		if (printed === 0) {
+			// A second name for the same inode keeps the original file with its ACL and mode until the service is stopped.
+			// No stop runs when the service is confirmed absent, so no recovery name is needed there, and a directory
+			// that allows deleting entries but denies adding them must not block removing the plist.
+			const keep = join(dirname(target), `.${basename(target)}.uninstall-${process.pid}`);
+			try { linkSync(target, keep); backup = keep; } catch {
+				// Without a recovery copy a failed stop could not be undone (the original and its ACL would be gone), and stopping
+				// first could leave a stopped service whose plist cannot be deleted: so nothing is stopped or removed.
+				refused("the directory does not allow keeping a recovery copy of the plist, so the service was not stopped and the plist was not removed");
+				return 1;
+			}
+		}
 	}
 	let keepBackup = false;
 	let keptWhy = ""; // the full explanation after "the plist could not be put back", for the caller that reports it
 	const putBack = (): "restored" | "retained" | "none" => {
-		if (now === undefined) return "none";
+		if (now === undefined || backup === undefined) return "none";
 		// The recovery name must still be the verified inode with the verified bytes: a writer holding it open could
 		// have changed the contents, and another tool could have replaced the name, since verification.
 		try {
@@ -860,18 +862,33 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		} catch { keepBackup = true; keptWhy = ` (the restore could not be verified); the plist at ${target} may not be the original`; return "retained"; }
 		return "restored";
 	};
+	// Delete the recovery name only while it is still the verified inode: another tool can replace it while the stop is
+	// pending (the shared apply lock does not cover that writer), and a replacement is left in place and named.
+	const removeBackup = () => {
+		if (backup === undefined || now === undefined || keepBackup) return;
+		try {
+			const st = lstatSync(backup);
+			if (st.dev !== now.dev || st.ino !== now.ino) { keepBackup = true; refused(`the recovery copy ${backup} was replaced; the replacement was left in place`); return; }
+			// A freed inode can be reused by a replacement, so identity alone is not enough: the bytes must still be the verified ones.
+			if (st.size !== now.size || !readFileSync(backup).equals(now.bytes)) { keepBackup = true; refused(`the recovery copy ${backup} changed while the service was being stopped; it was left in place`); return; }
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // already gone
+			keepBackup = true; refused(`the recovery copy ${backup} could not be verified or removed; delete it by hand`); return;
+		}
+		try { rmSync(backup, { force: true }); } catch { keepBackup = true; refused(`the recovery copy ${backup} could not be removed; delete it by hand`); }
+	};
 	// An interrupt between removing the plist and the end of the stop must leave a recoverable state: the plist is put back
-	// (or its recovery copy is kept and named), and the message says the stop may already have happened.
+	// (or its recovery copy is kept and named), and the message says the stop may already have happened. With no stop
+	// coming there is no recovery name, so no handlers are registered.
 	const sigs = Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[];
 	const signals = interrupt.signals ?? process;
-	const handlers = now === undefined ? [] : sigs.map((name) => {
+	const handlers = backup === undefined ? [] : sigs.map((name) => {
 		const handler = () => {
 			const outcome = putBack();
-			let leftover = "";
-			if (backup && !keepBackup) { try { rmSync(backup, { force: true }); } catch { leftover = `; the recovery copy ${backup} could not be removed, delete it by hand`; } } // same naming as the normal cleanup
 			// Say what actually happened to the plist; the stop status is unknown either way.
 			const restored = outcome === "retained" ? `the plist could not be put back${keptWhy}` : "the plist was put back";
-			refused(`interrupted by ${name}: ${restored}${leftover}; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
+			refused(`interrupted by ${name}: ${restored}; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
+			removeBackup(); // a cleanup failure is reported on its own, after the outcome
 			(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
 		};
 		signals.on(name, handler);
@@ -882,8 +899,8 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			try { remove(target); } catch {
 				// Report the refusal first: a recovery-name cleanup that also fails must not swallow it or let the finally block report a finished uninstall.
 				refused("the plist could not be removed, so the service was not stopped");
-				keepBackup = true;
-				if (backup) { try { rmSync(backup, { force: true }); } catch { refused(`the recovery copy ${backup} could not be removed; delete it by hand`); } }
+				removeBackup();
+				keepBackup = true; // no second cleanup attempt from the finally block
 				return 1;
 			} // delete permission proven (or refused) before anything stops
 		}
@@ -895,11 +912,9 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		return 0;
 	} finally {
 		for (const [name, handler] of handlers) signals.off(name, handler);
-		if (backup && !keepBackup) {
-			// A cleanup failure is reported on its own and never replaces the outcome of the stop (its status or error).
-			// No completion claim here: on a failed stop the plist is back and the command returns the stop's status.
-			try { rmSync(backup, { force: true }); } catch { refused(`the recovery copy ${backup} could not be removed; delete it by hand`); }
-		}
+		// A cleanup failure is reported on its own and never replaces the outcome of the stop (its status or error).
+		// No completion claim here: on a failed stop the plist is back and the command returns the stop's status.
+		removeBackup();
 	}
 }
 
@@ -960,6 +975,11 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
+		// An existing --db path that is not a regular file (a directory, say) can never be opened as the store: the daemon
+		// would fail at startup and launchd would keep restarting it. A missing path is fine; the database is created there.
+		let dbStat: ReturnType<typeof lstatSync> | undefined;
+		try { dbStat = lstatSync(o.db); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("db_not_inspectable"); }
+		if (dbStat !== undefined && !dbStat.isFile()) throw new Error("db_not_regular_file");
 		const uid = process.getuid!();
 		return withApplyLock(lockPath(), async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);

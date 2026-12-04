@@ -2144,3 +2144,43 @@ test("an interrupted uninstall that finds another plist in place keeps the origi
 		expect(readFileSync(join(dir, kept!), "utf8")).toBe(plistFor("x")); // the kept copy is the original
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("uninstall of an absent service needs no recovery copy, so an un-linkable recovery name does not block it", async () => {
+	if (process.platform === "win32") return; // recovery-copy naming uses inode semantics
+	const { home, dir, target } = mkHome("launchd-nolink-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const blocker = join(dir, `.x.plist.uninstall-${process.pid}`);
+		writeFileSync(blocker, "occupied"); // a hard link cannot be created at the recovery name
+		const refusals: string[] = [];
+		const code = await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home, (r) => refusals.push(r));
+		expect(code).toBe(0);
+		expect(existsSync(target)).toBe(false); // the verified plist is removed
+		expect(readFileSync(blocker, "utf8")).toBe("occupied"); // the occupying name is left alone
+		expect(refusals).toEqual([]); // no stop runs, so no recovery refusal either
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a successful stop leaves a replaced recovery copy in place and names it", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-recswap-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				rmSync(join(dir, kept!), { force: true });
+				writeFileSync(join(dir, kept!), "someone else"); // another tool replaces the recovery name while the stop is pending
+			}
+			return 0; // the stop succeeds
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r));
+		expect(code).toBe(0);
+		expect(existsSync(target)).toBe(false); // the plist is gone
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe("someone else"); // the replacement was not deleted by pathname
+		expect(reasons.join(" ")).toContain("left in place"); // "was replaced" or "changed while the service was being stopped" (a freed inode can be reused)
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
