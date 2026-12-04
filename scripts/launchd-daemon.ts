@@ -588,13 +588,16 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 	} finally { closeSync(fd); lib.close(); }
 }
 
-/** A default-label install must not add a second registration of the daemon the guide names dev.gjc.fleet-daemon: it would retry against the first one's owner lease. Returns the reason to refuse, if any. */
+/** The other name of the same daemon: the default label and the guide's dev.gjc.fleet-daemon. Installing either while the other is registered would register the daemon twice, which retries against the first one's owner lease, so both registration orders are refused. An unrelated explicit label is a deliberate choice. */
+export const counterpartLabel = (label: string): string | undefined => (label === DEFAULT_LABEL ? LEGACY_LABEL : label === LEGACY_LABEL ? DEFAULT_LABEL : undefined);
+/** Returns the reason to refuse, if any. */
 export async function legacyRegistration(label: string, uid: number, home: string, printer: Printer): Promise<string | undefined> {
-	if (label !== DEFAULT_LABEL) return undefined; // an explicit --label is a deliberate choice
-	try { lstatSync(plistPath(LEGACY_LABEL, home)); return `${LEGACY_LABEL} has a plist in LaunchAgents`; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return `${LEGACY_LABEL} plist could not be inspected`; }
-	const state = await printer(`gui/${uid}/${LEGACY_LABEL}`);
-	if (state.code === 0) return `${LEGACY_LABEL} is loaded`;
-	if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) return `${LEGACY_LABEL} state is unclear (launchctl print exited ${state.code})`;
+	const other = counterpartLabel(label);
+	if (other === undefined) return undefined;
+	try { lstatSync(plistPath(other, home)); return `${other} has a plist in LaunchAgents`; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return `${other} plist could not be inspected`; }
+	const state = await printer(`gui/${uid}/${other}`);
+	if (state.code === 0) return `${other} is loaded`;
+	if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) return `${other} state is unclear (launchctl print exited ${state.code})`;
 	return undefined;
 }
 
@@ -836,7 +839,7 @@ export async function main(argv: string[]) {
 		const uid = process.getuid!();
 		return withApplyLock(lockPath(label), async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
-			if (legacy) throw new Error(`legacy_label_registered: ${legacy}; uninstall it (--label ${LEGACY_LABEL}) or install with --label ${LEGACY_LABEL}`);
+			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
 			mkdirSync(o.logDir, { recursive: true });
 			checkLogFiles(o.logDir);
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
@@ -849,7 +852,7 @@ export async function main(argv: string[]) {
 		const uid = process.getuid!();
 		return withApplyLock(lockPath(label), async () => {
 			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
-			if (code === 0 && label === DEFAULT_LABEL && await legacyRegistration(label, uid, homedir(), launchctlPrint)) console.error(`warning: ${LEGACY_LABEL} is still registered; this command only removed ${label}`);
+			if (code === 0 && await legacyRegistration(label, uid, homedir(), launchctlPrint)) console.error(`warning: ${counterpartLabel(label)} is still registered; this command only removed ${label}`);
 			return code;
 		});
 	}

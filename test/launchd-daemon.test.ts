@@ -1737,8 +1737,14 @@ test("a default-label install is refused while the guide's dev.gjc.fleet-daemon 
 		expect(await legacyRegistration(DEFAULT_LABEL, 501, home, async () => ({ code: 0, path: "/x" }))).toContain(LEGACY_LABEL);
 		expect(await legacyRegistration(DEFAULT_LABEL, 501, home, async () => ({ code: 5 }))).toContain("unclear");
 		expect(await legacyRegistration("com.example.other", 501, home, async () => ({ code: 0 }))).toBeUndefined(); // an explicit label is deliberate
-		expect(await legacyRegistration(LEGACY_LABEL, 501, home, async () => ({ code: 0 }))).toBeUndefined();
 		writeFileSync(plistPath(LEGACY_LABEL, home), plistFor(LEGACY_LABEL));
 		expect(await legacyRegistration(DEFAULT_LABEL, 501, home, absent)).toContain("plist");
+		rmSync(plistPath(LEGACY_LABEL, home));
+		// The reverse order is blocked too: installing the guide's label while the default label is registered.
+		expect(await legacyRegistration(LEGACY_LABEL, 501, home, absent)).toBeUndefined();
+		expect(await legacyRegistration(LEGACY_LABEL, 501, home, async () => ({ code: 0, path: "/x" }))).toContain(DEFAULT_LABEL);
+		expect(await legacyRegistration(LEGACY_LABEL, 501, home, async () => ({ code: 5 }))).toContain("unclear");
+		writeFileSync(plistPath(DEFAULT_LABEL, home), plistFor(DEFAULT_LABEL));
+		expect(await legacyRegistration(LEGACY_LABEL, 501, home, absent)).toContain("plist");
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
