@@ -636,7 +636,7 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
  * to decide ownership, so there is no stale-lock takeover to race.
  */
 /** Creates dir and missing parents one component at a time, giving each directory this invocation creates owner write and search access despite a restrictive umask. Existing directories keep their modes. */
-export function ensureDirWritable(dir: string, leafMode = 0o755): void {
+export function ensureDirWritable(dir: string, leafMode = 0o755, hooks?: { afterMkdir?: (path: string) => void }): void {
 	const missing: string[] = [];
 	for (let d = dir; ;) {
 		let exists = true;
@@ -649,24 +649,18 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 	}
 	for (const p of missing) {
 		try {
-			mkdirSync(p);
-			// Set the mode through a descriptor, not the pathname: where another principal can rename entries in a
-			// configured parent, a swapped-in entry must not redirect the change (chmodSync follows symlinks).
-			// O_NOFOLLOW refuses a swapped-in symlink; the fchmod lands on the directory this call opened.
-			// Windows has no fchmod on directories (and its symlink creation needs privileges), so it keeps the pathname call.
+			// Create the entry with owner access no matter the process umask (0777 would make it mode 0000, and opening
+			// a directory needs owner-read, which would strand the permission repair). The umask change is synchronous
+			// with the mkdir, so no other code observes it. No permission is ever changed through the pathname: the
+			// only mode change is fchmod on the directory this call opened, so a path swapped for a symlink after the
+			// mkdir fails the O_NOFOLLOW open instead of redirecting the change (chmodSync follows symlinks).
+			const oldUmask = process.umask(0o022);
+			try { mkdirSync(p); } finally { process.umask(oldUmask); }
+			hooks?.afterMkdir?.(p); // test seam: exercises the swap window between the mkdir and the mode repair
 			const want = p === dir ? leafMode : 0o755;
-			if (process.platform === "win32") chmodSync(p, want);
+			if (process.platform === "win32") chmodSync(p, want); // no fchmod on directories there, and symlink creation needs privileges
 			else {
-				// Opening a directory needs owner-read, and a umask like 0777 creates the entry with mode 0000, so the
-				// first open can fail EACCES. This call just made the entry, so restore owner access by pathname and
-				// retry; the descriptor fchmod below stays the authoritative, no-follow mode change.
-				let fd: number;
-				try { fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0)); }
-				catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
-					chmodSync(p, 0o700);
-					fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
-				}
+				const fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
 				try { fchmodSync(fd, want); } finally { closeSync(fd); }
 			}
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }

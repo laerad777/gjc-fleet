@@ -2297,3 +2297,21 @@ test("directory setup repairs permissions even when the umask strips every bit",
 		expect(statSync(target).mode & 0o777).toBe(0o700);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test("a path swapped for a symlink during directory setup is never chmodded", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // symlink creation needs privileges on Windows; root bypasses modes
+	const d = mkdtempSync(tmpdir() + "/launchd-swapdir-");
+	try {
+		const victim = join(d, "victim");
+		mkdirSync(victim); chmodSync(victim, 0o755);
+		const sub = join(d, "sub");
+		mkdirSync(sub);
+		const leaf = join(sub, "leaf");
+		const swap = (created: string) => { if (created === leaf) { rmSync(created, { recursive: true }); symlinkSync(victim, created); } };
+		// Under a fully restrictive umask the leaf starts unreadable, which is exactly when a pathname-chmod repair
+		// would follow the swapped-in symlink: the victim's mode must survive.
+		const old = process.umask(0o777);
+		try { expect(() => ensureDirWritable(leaf, 0o700, { afterMkdir: swap })).toThrow(); } finally { process.umask(old); }
+		expect(statSync(victim).mode & 0o777).toBe(0o755); // never touched
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
