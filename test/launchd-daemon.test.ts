@@ -2421,6 +2421,9 @@ test("log setup never creates a database file's path as a directory through a '.
 			mkdirSync(`${d}/target/child`, { recursive: true });
 			symlinkSync(`${d}/target/child`, `${d}/link`);
 			expect(() => assertDbSeparateFromLogs(`${d}/target/fleet.db`, `${d}/link/../fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
+			// But the fold alone must never refuse a spelling whose creation reaches a DIFFERENT directory:
+			// "link/../fleet.db" creates other/fleet.db, which conflicts with nothing beside the link.
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/link/../fleet.db/../logs`)).not.toThrow();
 		}
 		mkdirSync(`${d}/sub`);
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/sub/../logs`)).not.toThrow(); // ".." through an existing directory is fine
@@ -2480,6 +2483,37 @@ test("the database is never below a file that apply creates", () => {
 		expect(() => assertDbSeparateFromLogs(`${d}/lockdir/launchd-apply.lock/fleet.db`, `${d}/logs2`, undefined, `${d}/lockdir/launchd-apply.lock`)).toThrow("db_overlaps_apply_lock");
 		expect(() => assertDbSeparateFromLogs(`${d}/logs/fleet.db`, `${d}/logs`)).not.toThrow(); // a database in the log directory stays valid
 	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a case-folded spelling through a missing component still names the database on a case-insensitive volume", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbcase-");
+	try {
+		writeFileSync(`${d}/DAEMON.OUT.LOG`, "x"); // the database, in upper case
+		// Probe the volume itself: a case-swapped spelling of the directory reaches it only when the volume folds
+		// case (default APFS, Win32). On a case-sensitive volume the two names are distinct files and stay valid.
+		const ci = (() => { try { return statSync(d.toUpperCase()).ino === statSync(d).ino; } catch { return false; } })();
+		if (ci) {
+			// "new" is missing, so no inode can prove the identity; the volume's name rules must decide.
+			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).toThrow("db_overlaps_log:daemon.out.log");
+		} else {
+			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a missing database under an uncreatable directory is refused", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
+	const d = mkdtempSync(tmpdir() + "/launchd-dbperm-");
+	try {
+		writeFileSync(`${d}/afile`, "");
+		expect(() => assertDbFilesUsable(`${d}/afile/fleet.db`)).toThrow("db_dir_not_creatable"); // a file sits where a parent directory must be
+		mkdirSync(`${d}/ro`);
+		chmodSync(`${d}/ro`, 0o500); // searchable, not writable: the store could not create the database here
+		expect(() => assertDbFilesUsable(`${d}/ro/fleet.db`)).toThrow("db_dir_not_writable");
+		chmodSync(`${d}/ro`, 0o700);
+		expect(() => assertDbFilesUsable(`${d}/ro/fleet.db`)).not.toThrow(); // a missing database below a writable parent stays fine
+		expect(existsSync(`${d}/ro/fleet.db`)).toBe(false); // the check creates nothing
+	} finally { if (existsSync(`${d}/ro`)) chmodSync(`${d}/ro`, 0o700); rmSync(d, { recursive: true, force: true }); }
 });
 
 test("the database is never the apply lock or a directory its setup creates", () => {

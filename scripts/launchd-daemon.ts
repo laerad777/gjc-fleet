@@ -145,6 +145,32 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			cur = parent;
 		}
 	};
+	// APFS is case-insensitive by default: spellings that differ only in case name the same entry, and a
+	// spelling through a MISSING component has no inode to prove it (the database at /state/DAEMON.OUT.LOG
+	// against the log /state/new/../daemon.out.log while "new" is missing). Probe the volumes the paths live
+	// on: if a case-swapped spelling of an existing directory's name reaches the same directory, that volume
+	// folds case and every spelling comparison below must fold too. Distinct names on a case-sensitive volume
+	// stay valid.
+	const nearestExistingDir = (p: string): string | undefined => {
+		for (let d = p; ;) {
+			try { if (statSync(d).isDirectory()) return d; } catch { /* keep walking up */ }
+			const parent = dirname(d);
+			if (parent === d) return undefined;
+			d = parent;
+		}
+	};
+	const volumeFoldsCase = (dir: string | undefined): boolean => {
+		if (dir === undefined) return false;
+		const base = basename(dir);
+		const swapped = base.replace(/[a-z]/g, (c) => c.toUpperCase()).replace(/[A-Z]/g, (c) => c.toLowerCase());
+		if (swapped === base) { const parent = dirname(dir); return parent !== dir && volumeFoldsCase(parent); }
+		try {
+			const a = statSync(dir), b = statSync(join(dirname(dir), swapped));
+			return a.dev === b.dev && a.ino === b.ino;
+		} catch { return false; }
+	};
+	const foldsCase = volumeFoldsCase(nearestExistingDir(logDir)) || volumeFoldsCase(nearestExistingDir(db));
+	const norm = (s: string): string => (foldsCase ? s.toLowerCase() : s);
 	const dbReal = resolveDest(db);
 	// The store runs in WAL mode (src/store/core.ts): committed data lives in <db>-wal and its index in
 	// <db>-shm, so the database's identity is all three files. A log that reaches one of them gets daemon
@@ -160,7 +186,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		const destReal = resolveDest(dest);
 		// The destination is a file apply creates: the database must neither be that file nor sit below it.
 		// Creating the file first would make the database's parent unopenable: the store cannot mkdir through a file.
-		if (dbFiles.some((f) => f === destReal || f.startsWith(`${destReal}/`))) throw new Error(`db_overlaps_${tag}`);
+		const destKey = norm(destReal);
+		if (dbFiles.some((f) => { const k = norm(f); return k === destKey || k.startsWith(`${destKey}/`); })) throw new Error(`db_overlaps_${tag}`);
 		// lstat would compare the symlink itself; the daemon's and launchd's opens follow it, so compare the entries the opens reach.
 		const target = (() => { try { return statSync(dest); } catch { return undefined; } })();
 		if (target !== undefined && dbTargets.some((t) => t !== undefined && t.dev === target.dev && t.ino === target.ino)) throw new Error(`db_overlaps_${tag}`);
@@ -173,7 +200,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	}
 	// The log directory must not be a database file's path or below it: creating it would make the file a directory.
 	const logDirReal = resolveDest(logDir);
-	if (dbFiles.some((f) => logDirReal === f || logDirReal.startsWith(`${f}/`))) throw new Error("db_overlaps_log_dir");
+	const logDirKey = norm(logDirReal);
+	if (dbFiles.some((f) => { const k = norm(f); return logDirKey === k || logDirKey.startsWith(`${k}/`); })) throw new Error("db_overlaps_log_dir");
 	// ensureDirWritable creates the missing components of logDir top-down, and a ".." spelling can make one of
 	// them a database file's path (logDir = "/state/fleet.db/../logs" creates /state/fleet.db as a directory).
 	// Compare every planned mkdir destination before any of them is created. A ".." that passes only through
@@ -193,14 +221,21 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			if (parent === d) break;
 			d = parent;
 		}
-		const dbSpellings = new Set([...dbFiles, join(db), `${join(db)}-wal`, `${join(db)}-shm`]);
-		const reaches = (spellings: Set<string>, p: string) => spellings.has(p) || spellings.has(join(p)) || spellings.has(resolveDest(p));
+		const dbSpellings = new Set([...dbFiles, join(db), `${join(db)}-wal`, `${join(db)}-shm`].map(norm));
+		// On POSIX only the kernel-resolved form is what creation reaches: the lexical fold can name a directory
+		// the syscall never touches (a ".." right of a symlink), and refusing that spelling would reject a valid
+		// install. On Windows the Win32 layer folds ".." lexically, so there the folded spelling IS what creation
+		// reaches and all three forms are compared.
+		const reaches = (spellings: Set<string>, p: string) =>
+			process.platform === "win32"
+				? spellings.has(norm(p)) || spellings.has(norm(join(p))) || spellings.has(norm(resolveDest(p)))
+				: spellings.has(norm(resolveDest(p)));
 		for (const p of planned) if (reaches(dbSpellings, p)) throw new Error("db_overlaps_log_dir");
 		if (plistDest !== undefined && plistReal !== undefined) {
 			// A ".." spelling can also route the walk through the managed plist's own path
 			// ("$LaunchAgents/x.plist/../logs"): mkdir would create the plist path as a directory, which every
 			// later install then rejects as target_not_regular_file. Refuse before anything is created.
-			const plistSpellings = new Set([plistReal, join(plistDest)]);
+			const plistSpellings = new Set([plistReal, join(plistDest)].map(norm));
 			for (const p of planned) if (reaches(plistSpellings, p)) throw new Error("log_dir_overlaps_plist");
 		}
 	}
@@ -208,25 +243,48 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// installService creates the plist's directory: no database file's path may be that directory (or a
 		// missing ancestor of it), or install would create the path as a directory the daemon cannot open.
 		const plistDirReal = resolveDest(dirname(plistDest));
-		if (dbFiles.some((f) => plistDirReal === f || plistDirReal.startsWith(`${f}/`))) throw new Error("db_overlaps_plist_dir");
+		const plistDirKey = norm(plistDirReal);
+		if (dbFiles.some((f) => { const k = norm(f); return plistDirKey === k || plistDirKey.startsWith(`${k}/`); })) throw new Error("db_overlaps_plist_dir");
 		// The log directory must not be the plist path or below it: creating it would leave a directory where
 		// installService publishes the plist, which every later install then rejects as target_not_regular_file.
-		if (logDirReal === plistReal || logDirReal.startsWith(`${plistReal}/`)) throw new Error("log_dir_overlaps_plist");
+		if (logDirKey === norm(plistReal) || logDirKey.startsWith(`${norm(plistReal)}/`)) throw new Error("log_dir_overlaps_plist");
 	}
 	if (lockFile !== undefined) {
 		// withApplyLock creates the lock directory before this check runs: no database file's path may be that
 		// directory (or a missing ancestor of it), or lock setup would create the path as a directory.
 		const lockDirReal = resolveDest(dirname(lockFile));
-		if (dbFiles.some((f) => lockDirReal === f || lockDirReal.startsWith(`${f}/`))) throw new Error("db_overlaps_lock_dir");
+		const lockDirKey = norm(lockDirReal);
+		if (dbFiles.some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`); })) throw new Error("db_overlaps_lock_dir");
 	}
 };
 
 /** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused. A missing path is fine; the database is created there. */
 export const assertDbFilesUsable = (db: string): void => {
+	let anyMissing = false;
 	for (const p of [db, `${db}-wal`, `${db}-shm`]) {
 		let st: ReturnType<typeof lstatSync> | undefined;
-		try { st = lstatSync(p); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error("db_not_inspectable"); }
+		try { st = lstatSync(p); } catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") { anyMissing = true; continue; }
+			if (code === "ENOTDIR") { anyMissing = true; break; } // a file sits where a parent directory must be: the ancestor walk below refuses it
+			throw new Error("db_not_inspectable");
+		}
 		if (st !== undefined && (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1)) throw new Error("db_not_regular_file");
+	}
+	if (!anyMissing) return;
+	// The store creates whatever is missing (the database, its sidecars, and missing parents) at open time, so
+	// install over an uncreatable path would register a daemon that fails at startup while launchd restarts it.
+	// The nearest existing ancestor must be a directory the GUI user can search and create in.
+	for (let anc = dirname(db); ;) {
+		let st: ReturnType<typeof statSync>;
+		try { st = statSync(anc); } catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") { const parent = dirname(anc); if (parent === anc) return; anc = parent; continue; }
+			throw new Error("db_not_inspectable");
+		}
+		if (!st.isDirectory()) throw new Error("db_dir_not_creatable"); // a file sits where a parent directory must be
+		try { accessSync(anc, constants.W_OK | constants.X_OK); } catch { throw new Error("db_dir_not_writable"); }
+		return;
 	}
 };
 
@@ -1169,6 +1227,7 @@ export async function main(argv: string[]) {
 			assertDbFilesUsable(o.db); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
+			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			checkLogFiles(o.logDir);
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
