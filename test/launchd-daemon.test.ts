@@ -1992,6 +1992,31 @@ test("a plist whose contents change during the stop is not put back; the changed
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("a byte-identical replacement of the recovery copy is not restored as if it were the original", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-repl-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// Another tool replaces the recovery name with a byte-identical copy (new inode, possibly other mode/ACL) during the stop, which then fails.
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				writeFileSync(join(dir, "r.tmp"), plistFor("x"));
+				renameSync(join(dir, "r.tmp"), join(dir, kept!));
+				return 7;
+			}
+			return 0;
+		};
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r))).toBe(7);
+		expect(existsSync(target)).toBe(false); // the replacement is not restored as if it were the original
+		const msg = reasons.join(" ");
+		expect(msg).toContain("replaced");
+		expect(msg).toContain("the replacement is at");
+		expect(readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-")).length).toBe(1); // the name is left for the operator
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("the counterpart warning survives a failed advisory check", async () => {
 	const home = mkdtempSync(tmpdir() + "/launchd-cw-");
 	try {

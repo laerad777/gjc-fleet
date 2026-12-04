@@ -63,8 +63,14 @@ export function checkLogFiles(logDir: string): void {
 			// launchd opens the log paths with creation enabled: create them now (owner read/write even under a
 			// restrictive umask, so launchd can reopen them for append), which proves the directory lets this user
 			// create them, instead of publishing an agent that cannot open its logs.
-			try { const fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); fchmodSync(fd, 0o600); closeSync(fd); }
-			catch { throw new Error(`log_path_not_creatable:${name}`); }
+			let fd: number | undefined;
+			try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); fchmodSync(fd, 0o600); }
+			catch {
+				// Only the entry this call created may be removed; name it if even that fails.
+				let left = "";
+				if (fd !== undefined) { try { rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; delete it by hand)`; } }
+				throw new Error(`log_path_not_creatable:${name}${left}`);
+			} finally { if (fd !== undefined) closeSync(fd); }
 			continue;
 		}
 		if (!st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
@@ -828,31 +834,30 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		return 1;
 	}
 	let keepBackup = false;
-	let keptWhy = ""; // why the original could not be put back, for the caller that reports it
+	let keptWhy = ""; // the full explanation after "the plist could not be put back", for the caller that reports it
 	const putBack = (): "restored" | "retained" | "none" => {
 		if (now === undefined) return "none";
-		// The recovery name shares the plist's inode, so a writer holding it open could have changed the contents since
-		// verification: never silently put back bytes that were not verified.
-		let verified: { dev: number; ino: number };
+		// The recovery name must still be the verified inode with the verified bytes: a writer holding it open could
+		// have changed the contents, and another tool could have replaced the name, since verification.
 		try {
 			const st = lstatSync(backup!);
-			if (st.size !== now.size || !readFileSync(backup!).equals(now.bytes)) { keepBackup = true; keptWhy = " (its contents changed while the service was being stopped)"; return "retained"; }
-			verified = { dev: st.dev, ino: st.ino };
-		} catch { keepBackup = true; keptWhy = " (the recovery copy could not be verified)"; return "retained"; } // never restore bytes that could not be verified
+			if (st.dev !== now.dev || st.ino !== now.ino) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while the service was being stopped); the replacement is at ${backup}`; return "retained"; }
+			if (st.size !== now.size || !readFileSync(backup!).equals(now.bytes)) { keepBackup = true; keptWhy = ` (its contents changed while the service was being stopped); the original is kept at ${backup}`; return "retained"; }
+		} catch { keepBackup = true; keptWhy = ` (the recovery copy could not be verified); the recovery copy is kept at ${backup}`; return "retained"; } // never restore bytes that could not be verified
 		try { linkSync(backup!, target); } catch (error) {
-			// EEXIST means the destination is occupied, not that the original is back: only the very same file counts as restored.
+			// EEXIST means the destination is occupied, not that the original is back: only the verified inode counts as restored.
 			let same = false;
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { same = lstatSync(target).ino === lstatSync(backup!).ino; } catch { same = false; } }
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { const t = lstatSync(target); same = t.dev === now.dev && t.ino === now.ino; } catch { same = false; } }
 			if (same) return "restored";
 			keepBackup = true; // never delete the only copy of the original
-			keptWhy = (error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : "";
+			keptWhy = `${(error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : ""}; the original is kept at ${backup}`;
 			return "retained";
 		}
 		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
 		try {
 			const st2 = lstatSync(target);
-			if (st2.dev !== verified.dev || st2.ino !== verified.ino || st2.size !== now.size || !readFileSync(target).equals(now.bytes)) { keepBackup = true; keptWhy = " (the recovery copy was replaced while it was being restored)"; return "retained"; }
-		} catch { keepBackup = true; keptWhy = " (the restore could not be verified)"; return "retained"; }
+			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !readFileSync(target).equals(now.bytes)) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while it was being restored); the plist at ${target} was not verified`; return "retained"; }
+		} catch { keepBackup = true; keptWhy = ` (the restore could not be verified); the plist at ${target} may not be the original`; return "retained"; }
 		return "restored";
 	};
 	// An interrupt between removing the plist and the end of the stop must leave a recoverable state: the plist is put back
@@ -865,7 +870,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			let leftover = "";
 			if (backup && !keepBackup) { try { rmSync(backup, { force: true }); } catch { leftover = `; the recovery copy ${backup} could not be removed, delete it by hand`; } } // same naming as the normal cleanup
 			// Say what actually happened to the plist; the stop status is unknown either way.
-			const restored = outcome === "retained" ? `the plist could not be put back${keptWhy}; the original is kept at ${backup}` : "the plist was put back";
+			const restored = outcome === "retained" ? `the plist could not be put back${keptWhy}` : "the plist was put back";
 			refused(`interrupted by ${name}: ${restored}${leftover}; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
 			(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
 		};
@@ -884,8 +889,8 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		if (printed === 0) {
 			let code: number;
-			try { code = await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}; the original is kept at ${backup}`); throw error; } // a stop that never ran leaves the service as it was
-			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}; the original is kept at ${backup}`); return code; } // the service is still running: the plist is back as it was
+			try { code = await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); throw error; } // a stop that never ran leaves the service as it was
+			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); return code; } // the service is still running: the plist is back as it was
 		}
 		return 0;
 	} finally {
