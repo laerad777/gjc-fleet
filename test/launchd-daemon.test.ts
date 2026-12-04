@@ -2455,9 +2455,11 @@ test("install rejects a database layout the store cannot open", () => {
 		mkdirSync(`${d}/fleet.db-wal`);
 		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_not_regular_file"); // a directory sidecar: StoreCore refuses it
 		rmSync(`${d}/fleet.db-wal`, { recursive: true });
-		linkSync(`${d}/fleet.db`, `${d}/fleet.db-shm`);
+		writeFileSync(`${d}/other.db`, "");
+		linkSync(`${d}/other.db`, `${d}/fleet.db-shm`); // a separate source: the main database keeps one link, so only the sidecar's count can refuse
 		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_not_regular_file"); // a hard-linked sidecar (nlink > 1): StoreCore refuses it
 		rmSync(`${d}/fleet.db-shm`);
+		rmSync(`${d}/other.db`);
 		linkSync(`${d}/fleet.db`, `${d}/shared.db`);
 		expect(() => assertDbFilesUsable(`${d}/shared.db`)).toThrow("db_not_regular_file"); // a hard-linked main file: StoreCore refuses it
 		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
@@ -2466,6 +2468,17 @@ test("install rejects a database layout the store cannot open", () => {
 			expect(() => assertDbFilesUsable(`${d}/shared.db`)).toThrow("db_not_regular_file"); // a symlinked main file: StoreCore refuses it
 		}
 		expect(existsSync(`${d}/fleet.db-wal`)).toBe(false); // the check creates nothing
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database is never below a file that apply creates", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbbelow-");
+	try {
+		expect(() => assertDbSeparateFromLogs(`${d}/logs/daemon.out.log/fleet.db`, `${d}/logs`)).toThrow("db_overlaps_log:daemon.out.log");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs/daemon.err.log/fleet.db`, `${d}/logs`)).toThrow("db_overlaps_log:daemon.err.log");
+		expect(() => assertDbSeparateFromLogs(`${d}/LA/x.plist/fleet.db`, `${d}/logs2`, `${d}/LA/x.plist`)).toThrow("db_overlaps_plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/lockdir/launchd-apply.lock/fleet.db`, `${d}/logs2`, undefined, `${d}/lockdir/launchd-apply.lock`)).toThrow("db_overlaps_apply_lock");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs/fleet.db`, `${d}/logs`)).not.toThrow(); // a database in the log directory stays valid
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

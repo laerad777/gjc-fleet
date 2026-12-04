@@ -157,7 +157,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const plistReal = plistDest === undefined ? undefined : resolveDest(plistDest);
 	const plistTarget = plistDest === undefined ? undefined : (() => { try { return statSync(plistDest); } catch { return undefined; } })();
 	for (const [tag, dest] of dests) {
-		if (dbFiles.includes(resolveDest(dest))) throw new Error(`db_overlaps_${tag}`);
+		const destReal = resolveDest(dest);
+		// The destination is a file apply creates: the database must neither be that file nor sit below it.
+		// Creating the file first would make the database's parent unopenable: the store cannot mkdir through a file.
+		if (dbFiles.some((f) => f === destReal || f.startsWith(`${destReal}/`))) throw new Error(`db_overlaps_${tag}`);
 		// lstat would compare the symlink itself; the daemon's and launchd's opens follow it, so compare the entries the opens reach.
 		const target = (() => { try { return statSync(dest); } catch { return undefined; } })();
 		if (target !== undefined && dbTargets.some((t) => t !== undefined && t.dev === target.dev && t.ino === target.ino)) throw new Error(`db_overlaps_${tag}`);
@@ -365,7 +368,7 @@ const validInternalSubset = (sub: string): boolean => {
 };
 // The real reader scans decoded characters (CFString), whose whitespace also covers U+00A0; reported by review, not in the published source.
 const REAL_WS = "[\\x00-\\x20\\x7F\\u00A0\\u2000-\\u200B\\u202F\\u205F\\u3000]";
-const REAL_FINITE = new RegExp(`^${REAL_WS}*[+-]?(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?$`);
+const REAL_FINITE = new RegExp(`^${REAL_WS}*[+-]?(\\d+(?:\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?$`); // the mantissa alternatives never split one digit run two ways, so a long run followed by junk is refused without repartitioning
 /** Apple compares the untouched text with nan/inf spellings; only the numeric fallback skips leading whitespace. */
 const realOk = (v: string): boolean => /^(nan|[+-]?inf(inity)?)$/i.test(v) || REAL_FINITE.test(v);
 const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
@@ -1163,6 +1166,7 @@ export async function main(argv: string[]) {
 		return withApplyLock(lock, async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
+			assertDbFilesUsable(o.db); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			checkLogFiles(o.logDir);
