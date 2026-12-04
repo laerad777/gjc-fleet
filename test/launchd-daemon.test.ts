@@ -1993,6 +1993,20 @@ test("the apply lock file stays reopenable after a restrictive umask", async () 
 	} finally { process.umask(old); rmSync(d, { recursive: true, force: true }); }
 });
 
+test("install creates a missing LaunchAgents directory writable under a restrictive umask", async () => {
+	if (process.platform === "win32") return;
+	const home = mkdtempSync(tmpdir() + "/launchd-la-umask-");
+	mkdirSync(join(home, "Library")); // only Library exists; LaunchAgents is missing
+	const target = join(home, "Library/LaunchAgents/x.plist");
+	const old = process.umask(0o277);
+	try {
+		expect(await installService(target, plistFor("x"), async () => 0, 501)).toBe(0);
+		process.umask(old);
+		expect(statSync(join(home, "Library/LaunchAgents")).mode & 0o777).toBe(0o755);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
+	} finally { process.umask(old); rmSync(home, { recursive: true, force: true }); }
+});
+
 test("a publish whose identity cannot be recorded is rolled back and reported", async () => {
 	if (process.platform === "win32") return;
 	const { home, target } = mkHome("launchd-pst-");

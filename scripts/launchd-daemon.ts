@@ -577,10 +577,8 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
  * callback and released when the descriptor closes, including when the process dies. No owner record is read
  * to decide ownership, so there is no stale-lock takeover to race.
  */
-export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
-	const dir = dirname(lockFile);
-	// Create missing components one at a time: a restrictive umask must not leave a new directory in which its own
-	// child cannot be created. Only directories this invocation creates are chmodded; existing ones keep their modes.
+/** Creates dir and missing parents one component at a time, giving each directory this invocation creates owner write and search access despite a restrictive umask. Existing directories keep their modes. */
+export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 	const missing: string[] = [];
 	for (let d = dir; ;) {
 		let exists = true;
@@ -592,21 +590,27 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 		d = parent;
 	}
 	for (const p of missing) {
-		try { mkdirSync(p); chmodSync(p, p === dir ? 0o700 : 0o755); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+		try { mkdirSync(p); chmodSync(p, p === dir ? leafMode : 0o755); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
 	}
+}
+
+export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
+	ensureDirWritable(dirname(lockFile), 0o700); // the private lock directory, and any new parents it needs
 	const { dlopen } = await import("bun:ffi");
 	const lib = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { flock: { args: ["int", "int"], returns: "int" } });
-	// Never follow a symlink: chmodding through one could narrow the mode of an unrelated file the operator can open.
-	let fd: number;
-	try { fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600); }
-	catch (error) { throw (error as NodeJS.ErrnoException).code === "ELOOP" ? new Error("apply_lock_is_symlink") : error; }
 	try {
-		if (!fstatSync(fd).isFile()) throw new Error("apply_lock_not_regular");
-		fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
-		const LOCK_EX = 2, LOCK_NB = 4;
-		if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
-		return await fn();
-	} finally { closeSync(fd); lib.close(); }
+		// Never follow a symlink: chmodding through one could narrow the mode of an unrelated file the operator can open.
+		let fd: number;
+		try { fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600); }
+		catch (error) { throw (error as NodeJS.ErrnoException).code === "ELOOP" ? new Error("apply_lock_is_symlink") : error; }
+		try {
+			if (!fstatSync(fd).isFile()) throw new Error("apply_lock_not_regular");
+			fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
+			const LOCK_EX = 2, LOCK_NB = 4;
+			if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
+			return await fn();
+		} finally { closeSync(fd); }
+	} finally { lib.close(); } // closed on every path, including a refused (for example symlinked) lock
 }
 
 /** The other name of the same daemon: the default label and the guide's dev.gjc.fleet-daemon. Installing either while the other is registered would register the daemon twice, which retries against the first one's owner lease, so both registration orders are refused. An unrelated explicit label is a deliberate choice. */
@@ -646,7 +650,7 @@ const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const;
  * content when one existed, otherwise removed, so a reported failure leaves nothing for launchd to start at login.
  */
 export async function installService(target: string, plist: string, run: Launchctl, uid: number, inspect: typeof lstatSync = lstatSync, options: InstallOptions = {}): Promise<number> {
-	mkdirSync(dirname(target), { recursive: true });
+	ensureDirWritable(dirname(target)); // a LaunchAgents this invocation creates must accept the staged plist despite a restrictive umask
 	let stat: ReturnType<typeof lstatSync> | undefined;
 	try {
 		stat = inspect(target);
@@ -837,10 +841,11 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	const handlers = now === undefined ? [] : sigs.map((name) => {
 		const handler = () => {
 			const outcome = putBack();
-			if (backup && !keepBackup) { try { rmSync(backup, { force: true }); } catch { /* reported by the next run's leftover scan is not needed: the plist is back */ } }
+			let leftover = "";
+			if (backup && !keepBackup) { try { rmSync(backup, { force: true }); } catch { leftover = `; the recovery copy ${backup} could not be removed, delete it by hand`; } } // same naming as the normal cleanup
 			// Say what actually happened to the plist; the stop status is unknown either way.
 			const restored = outcome === "retained" ? `the plist could not be put back${keptWhy}; the original is kept at ${backup}` : "the plist was put back";
-			refused(`interrupted by ${name}: ${restored}; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
+			refused(`interrupted by ${name}: ${restored}${leftover}; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
 			(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
 		};
 		signals.on(name, handler);
