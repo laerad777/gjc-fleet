@@ -3,7 +3,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbSeparateFromLogs, checkLogFiles, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -2281,5 +2281,19 @@ test("the database and log destinations are compared through symlinked ancestors
 		symlinkSync(`${d}/real`, `${d}/alias`); // /alias -> /real, and neither has a "new" subdirectory
 		expect(() => assertDbSeparateFromLogs(`${d}/real/new/daemon.out.log`, `${d}/alias/new`)).toThrow("db_overlaps_log:daemon.out.log");
 		expect(() => assertDbSeparateFromLogs(`${d}/real/new/fleet.sqlite`, `${d}/alias/new`)).not.toThrow(); // a separate missing database stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("directory setup repairs permissions even when the umask strips every bit", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
+	const d = mkdtempSync(tmpdir() + "/launchd-umask0-");
+	try {
+		const target = join(d, "a", "b");
+		const old = process.umask(0o777); // every new entry starts as mode 0000
+		try { ensureDirWritable(target, 0o700); } finally { process.umask(old); }
+		expect(statSync(target).mode & 0o777).toBe(0o700); // the leaf got its mode despite starting unreadable
+		expect(statSync(join(d, "a")).mode & 0o777).toBe(0o755);
+		ensureDirWritable(target, 0o700); // a retry over existing directories still works
+		expect(statSync(target).mode & 0o777).toBe(0o700);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

@@ -654,10 +654,20 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 			// configured parent, a swapped-in entry must not redirect the change (chmodSync follows symlinks).
 			// O_NOFOLLOW refuses a swapped-in symlink; the fchmod lands on the directory this call opened.
 			// Windows has no fchmod on directories (and its symlink creation needs privileges), so it keeps the pathname call.
-			if (process.platform === "win32") chmodSync(p, p === dir ? leafMode : 0o755);
+			const want = p === dir ? leafMode : 0o755;
+			if (process.platform === "win32") chmodSync(p, want);
 			else {
-				const fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
-				try { fchmodSync(fd, p === dir ? leafMode : 0o755); } finally { closeSync(fd); }
+				// Opening a directory needs owner-read, and a umask like 0777 creates the entry with mode 0000, so the
+				// first open can fail EACCES. This call just made the entry, so restore owner access by pathname and
+				// retry; the descriptor fchmod below stays the authoritative, no-follow mode change.
+				let fd: number;
+				try { fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0)); }
+				catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+					chmodSync(p, 0o700);
+					fd = openSync(p, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
+				}
+				try { fchmodSync(fd, want); } finally { closeSync(fd); }
 			}
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
 	}
