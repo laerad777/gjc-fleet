@@ -1634,6 +1634,43 @@ test.skipIf(process.platform === "win32")("a source file reached through a symli
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a source file below a symlinked directory is protected from log overlap", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-srcdirlink-");
+	try {
+		// A separate checkout that src/store symlinks to.
+		mkdirSync(`${d}/checkout/store`, { recursive: true });
+		writeFileSync(`${d}/checkout/store/core.ts`, "// store module\n");
+		mkdirSync(`${d}/src`);
+		symlinkSync(`${d}/checkout/store`, `${d}/src/store`); // src/store -> checkout/store
+		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.err.log`, "");
+		// A log pointing to a file beneath the symlinked directory.
+		linkSync(`${d}/checkout/store/core.ts`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`);
+		// A separate log stays valid.
+		writeFileSync(`${d}/logs/daemon.out.log`, "");
+		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the SQLite rollback journal path is protected from log overlap", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-journal-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		// A log directory that would create <db>-journal as a directory through a ".." spelling.
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-journal/../logs`)).toThrow("db_overlaps_log_dir");
+		// A log file at the journal path itself.
+		writeFileSync(`${d}/fleet.db-journal`, "");
+		mkdirSync(`${d}/logs`);
+		linkSync(`${d}/fleet.db-journal`, `${d}/logs/daemon.out.log`);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`)).toThrow("db_overlaps_log:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`);
+		// A separate log stays valid.
+		writeFileSync(`${d}/logs/daemon.out.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("install refuses a database below a dangling symlink", () => {
 	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
 	const d = mkdtempSync(tmpdir() + "/launchd-dbdangle-");

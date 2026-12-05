@@ -54,18 +54,28 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
-const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0): boolean => {
+const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Set<string> = new Set()): boolean => {
 	if (depth > 8) return false;
+	// Cycle detection: a symlinked directory can point back into the tree.
+	let dirKey: string;
+	try { const r = realpathSync(dir); dirKey = r; } catch { dirKey = dir; }
+	if (visited.has(dirKey)) return false;
+	visited.add(dirKey);
 	let names: string[];
 	try { names = readdirSync(dir); } catch { return false; }
 	for (const n of names) {
 		let e: ReturnType<typeof lstatSync>;
 		try { e = lstatSync(`${dir}/${n}`); } catch { continue; }
-		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1)) return true; }
+		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1, visited)) return true; }
 		// A symlink's own inode is not the file it reaches: resolve it so a log pointing at the same
 		// underlying file is detected (launchd follows the symlink when it appends).
 		else if (e.isSymbolicLink()) {
-			try { const r = statSync(`${dir}/${n}`); if (r.dev === st.dev && r.ino === st.ino) return true; } catch { /* broken or unreadable: not a match */ }
+			try {
+				const r = statSync(`${dir}/${n}`);
+				if (r.dev === st.dev && r.ino === st.ino) return true;
+				// A symlink to a directory: traverse it so source files beneath are compared.
+				if (r.isDirectory() && sharesInode(`${dir}/${n}`, st, depth + 1, visited)) return true;
+			} catch { /* broken or unreadable: not a match */ }
 		}
 		else if (e.dev === st.dev && e.ino === st.ino) return true;
 	}
@@ -261,9 +271,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// The store runs in WAL mode (src/store/core.ts): committed data lives in <db>-wal and its index in
 	// <db>-shm, so the database's identity is all three files. A log that reaches one of them gets daemon
 	// output appended by launchd, and a corrupt WAL can lose committed transactions.
-	const dbFiles = [dbReal, `${dbReal}-wal`, `${dbReal}-shm`];
+	const dbFiles = [dbReal, `${dbReal}-wal`, `${dbReal}-shm`, `${dbReal}-journal`]; // SQLite's rollback journal when WAL is not active
 	const resultsKey = norm(resolveDest(`${db}.results`)); // ResultStore keeps its content-addressed blobs under <db>.results; appending to one breaks every read of it
-	const dbTargets = [db, `${db}-wal`, `${db}-shm`].map((p) => { try { return statSync(p); } catch { return undefined; } }); // what the daemon would open
+	const dbTargets = [db, `${db}-wal`, `${db}-shm`, `${db}-journal`].map((p) => { try { return statSync(p); } catch { return undefined; } }); // what the daemon would open
 	const dests: [tag: string, path: string][] = [["log:daemon.out.log", `${logDir}/daemon.out.log`], ["log:daemon.err.log", `${logDir}/daemon.err.log`]]; // the same textual suffixes renderPlist publishes, so the check matches the plist
 	if (plistDest !== undefined) dests.push(["plist", plistDest]); // install publishes the plist: the database must not be that file
 	if (lockFile !== undefined) dests.push(["apply_lock", lockFile]); // the apply lock is created before this check runs: the database must not be that file either
@@ -1218,15 +1228,27 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
 		// A mismatch means the link published unchecked bytes: remove them so they cannot load at the next login.
+		// But remove only if the live entry is still the inode we linked: another writer can replace it after linkSync.
+		const cleanupTarget = (reason: string): "retained" => {
+			let live: ReturnType<typeof lstatSync> | undefined;
+			try { live = lstatSync(target); } catch { /* absent: nothing to clean */ }
+			if (live !== undefined && live.dev === now.dev && live.ino === now.ino) {
+				try { rmSync(target, { force: true }); keptWhy = ` ${reason}; the unchecked plist at ${target} was removed`; } catch { keptWhy = ` ${reason}; the unchecked plist at ${target} could not be removed and may still load`; }
+			} else if (live !== undefined) {
+				keptWhy = ` ${reason}; another plist is at ${target} and was left alone`;
+			} else {
+				keptWhy = ` ${reason}; the plist at ${target} is absent`;
+			}
+			keepBackup = true;
+			return "retained";
+		};
 		try {
 			const st2 = readRegularFileWithMode(target);
 			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !st2.bytes.equals(now.bytes)) {
-				try { rmSync(target, { force: true }); } catch { /* leave it rather than hide the failure */ }
-				keepBackup = true; keptWhy = ` (the recovery copy was replaced while it was being restored); the unchecked plist at ${target} was removed`; return "retained";
+				return cleanupTarget("(the recovery copy was replaced while it was being restored)");
 			}
 		} catch {
-			try { rmSync(target, { force: true }); } catch { /* leave it rather than hide the failure */ }
-			keepBackup = true; keptWhy = ` (the restore could not be verified); the unchecked plist at ${target} was removed`; return "retained";
+			return cleanupTarget("(the restore could not be verified)");
 		}
 		return "restored";
 	};
