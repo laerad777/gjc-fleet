@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, sharesInode, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -1650,6 +1650,25 @@ test.skipIf(process.platform === "win32")("a source file below a symlinked direc
 		// A separate log stays valid.
 		writeFileSync(`${d}/logs/daemon.out.log`, "");
 		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a directory reached via a shallow symlink is re-traversed after a depth-limited visit", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-depthvisit-");
+	try {
+		// Deep path: d/a/b/c/d/e/f/g/h/X (X is 9 levels below d/a, so Y is at depth 10 from d/a)
+		const deep = join(d, "a", "b", "c", "d", "e", "f", "g", "h", "X");
+		mkdirSync(join(deep, "Y"), { recursive: true });
+		writeFileSync(join(deep, "Y", "module.ts"), "// deep module\n");
+		const logStat = statSync(join(deep, "Y", "module.ts"));
+		// First traversal: reach X at depth 8 via the deep path. Y would be at depth 9, so it is not
+		// traversed. X is added to visited at depth 8.
+		const visited = new Map<string, number>();
+		expect(sharesInode(join(d, "a"), logStat, 0, visited)).toBe(false); // depth limit hides Y
+		// Second traversal: reach X at depth 0 via a shallow path. Without the fix, X is skipped
+		// (already in visited) and Y/module.ts is never compared. With the fix, X is re-traversed
+		// because the previous visit was at a deeper level.
+		expect(sharesInode(deep, logStat, 0, visited)).toBe(true); // shallow path finds Y/module.ts
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

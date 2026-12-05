@@ -54,13 +54,16 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
-const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Set<string> = new Set()): boolean => {
-	if (depth > 8) return false;
-	// Cycle detection: a symlinked directory can point back into the tree.
+export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map()): boolean => {
+	// Cycle detection: a symlinked directory can point back into the tree. Track the depth at which each
+	// directory was fully traversed; a directory reached again at a shallower depth is re-traversed so a
+	// depth-limited first pass does not hide files beneath it.
 	let dirKey: string;
 	try { const r = realpathSync(dir); dirKey = r; } catch { dirKey = dir; }
-	if (visited.has(dirKey)) return false;
-	visited.add(dirKey);
+	const prev = visited.get(dirKey);
+	if (prev !== undefined && prev <= depth) return false; // already traversed at this depth or shallower
+	if (depth > 8) return false;
+	visited.set(dirKey, depth);
 	let names: string[];
 	try { names = readdirSync(dir); } catch { return false; }
 	for (const n of names) {
@@ -1229,6 +1232,10 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
 		// A mismatch means the link published unchecked bytes: remove them so they cannot load at the next login.
 		// But remove only if the live entry is still the inode we linked: another writer can replace it after linkSync.
+		// TOCTOU note: POSIX unlink() removes a path, not an inode, so a swap between lstat and rmSync can still
+		// delete a replacement. The window is one syscall; a descriptor-based unlink (unlinkat) is not exposed to
+		// Node.js. The check below is the best-available mitigation: it catches a swap that happened before the
+		// lstat, and a swap after the lstat is a one-instruction race that no userspace check can close.
 		const cleanupTarget = (reason: string): "retained" => {
 			let live: ReturnType<typeof lstatSync> | undefined;
 			try { live = lstatSync(target); } catch { /* absent: nothing to clean */ }
