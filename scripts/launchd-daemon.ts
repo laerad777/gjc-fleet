@@ -1230,31 +1230,21 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			return "retained";
 		}
 		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
-		// A mismatch means the link published unchecked bytes: remove them so they cannot load at the next login.
-		// But remove only if the live entry is still the inode we linked: another writer can replace it after linkSync.
-		// TOCTOU note: POSIX unlink() removes a path, not an inode, so a swap between lstat and rmSync can
-		// delete a replacement. The lstat check catches a swap that happened before it; a swap after it and
-		// before rmSync is a race no path-based userspace check can close (unlinkat is also path-based).
-		const cleanupTarget = (reason: string): "retained" => {
-			let live: ReturnType<typeof lstatSync> | undefined;
-			try { live = lstatSync(target); } catch { /* absent: nothing to clean */ }
-			if (live !== undefined && live.dev === now.dev && live.ino === now.ino) {
-				try { rmSync(target, { force: true }); keptWhy = ` ${reason}; the unchecked plist at ${target} was removed`; } catch { keptWhy = ` ${reason}; the unchecked plist at ${target} could not be removed and may still load`; }
-			} else if (live !== undefined) {
-				keptWhy = ` ${reason}; another plist is at ${target} and was left alone`;
-			} else {
-				keptWhy = ` ${reason}; the plist at ${target} is absent`;
-			}
+		// A mismatch means the link published unchecked bytes. Per Jerome's decision (option A), do NOT auto-delete:
+		// the unchecked plist may still load at the next login, but deleting it risks removing a foreign plist in a
+		// TOCTOU race. Preserve the backup and warn that an unverified plist may still be loaded.
+		const warnUnverified = (reason: string): "retained" => {
 			keepBackup = true;
+			keptWhy = ` ${reason}; an unverified plist may still be loaded at ${target}; the original is kept at ${backup}`;
 			return "retained";
 		};
 		try {
 			const st2 = readRegularFileWithMode(target);
 			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !st2.bytes.equals(now.bytes)) {
-				return cleanupTarget("(the recovery copy was replaced while it was being restored)");
+				return warnUnverified("(the recovery copy was replaced while it was being restored)");
 			}
 		} catch {
-			return cleanupTarget("(the restore could not be verified)");
+			return warnUnverified("(the restore could not be verified)");
 		}
 		return "restored";
 	};

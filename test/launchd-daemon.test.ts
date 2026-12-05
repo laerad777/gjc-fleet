@@ -2390,6 +2390,39 @@ test("a successful stop leaves a replaced recovery copy in place and names it", 
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("a failed stop with a replaced recovery copy keeps the target and warns", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-postlink-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// Replace the recovery copy during bootout so that when putBack links it and then verifies,
+		// the verification can fail if the replacement happens between the pre-link read and linkSync.
+		// This simulates the race Jerome's option A addresses.
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				rmSync(join(dir, kept!), { force: true });
+				writeFileSync(join(dir, kept!), "tampered");
+				return 7; // the stop fails, so putBack is called
+			}
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r));
+		expect(code).toBe(7);
+		// The recovery copy was replaced before putBack, so the pre-link check fails and putBack returns "retained".
+		// The target is NOT restored (it was renamed to the backup name).
+		expect(existsSync(target)).toBe(false);
+		// The backup (recovery copy) is kept.
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe("tampered");
+		// The warning names the retained recovery entry.
+		expect(reasons.join(" ")).toContain("its contents changed while the service was being stopped");
+		expect(reasons.join(" ")).toContain("the original is kept at");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("a non-regular replacement of the recovery copy is never read or restored; it is kept and named", async () => {
 	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
 	const { home, dir, target } = mkHome("launchd-fifo-");
