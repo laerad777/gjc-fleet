@@ -2857,6 +2857,161 @@ test("a database that reaches another agent's result store is refused", () => {
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a sibling plist with a whitespace <array > spelling still reserves its result store", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbarrayws-");
+	try {
+		// The sibling's ProgramArguments array uses the whitespace variant <array >: the argument vector is
+		// unchanged, and its --db must still reserve <db>.results against other agents.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const sibDb = `${d}/state/a.db`;
+		mkdirSync(`${d}/state`, { recursive: true });
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array >
+		<string>/usr/local/bin/bun</string>
+		<string>--db</string>
+		<string>${sibDb}</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${d}/logs-a/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		expect(() => assertDbSeparateFromLogs(`${sibDb}.results`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_results:");
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow(); // a separate database stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database on another agent's SQLite sidecar path is refused, in both directions", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsidecar-");
+	try {
+		// Agent A's database at /state/a.db runs in WAL mode: /state/a.db-wal, /state/a.db-shm and
+		// /state/a.db-journal are SQLite's own files. Agent B must not use any of them as its database, and B's
+		// own sidecars must not land on A's main file either.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const sibDb = `${d}/state/a.db`;
+		mkdirSync(`${d}/state`, { recursive: true });
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>--db</string>
+		<string>${sibDb}</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${d}/logs-a/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B's main file on A's WAL, SHM and journal paths.
+		expect(() => assertDbSeparateFromLogs(`${sibDb}-wal`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${sibDb}-shm`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${sibDb}-journal`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		// The reverse direction: A configured at <B's db>-wal would reuse B's database pathname as A's WAL.
+		const plistA2 = `${agents}/com.example.a2.plist`;
+		writeFileSync(plistA2, plistAContent.replace("com.example.a", "com.example.a2").replace(sibDb, `${d}/state/b.db-wal`));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a case-folded spelling of another agent's rotated log is refused on a case-insensitive volume", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbrotdcase-");
+	try {
+		// DAEMON.ERR.LOG.1 names the same rotated file as daemon.err.log.1 on a case-insensitive volume.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const logDirA = `${d}/logs-a`;
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log.1`, ""); // rotated log (A still writes here)
+		writeFileSync(`${logDirA}/daemon.err.log`, ""); // new file at original path
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string>${logDirA}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${logDirA}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// Probe the volume itself: the upper-case spelling reaches the rotated file only when the volume folds
+		// case (default APFS, Win32). On a case-sensitive volume the two names are distinct files and stay valid.
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })();
+		if (ci) {
+			expect(() => assertDbSeparateFromLogs(`${logDirA}/DAEMON.ERR.LOG.1`, `${d}/logs`, plistB)).toThrow("db_overlaps_rotated_log:");
+		} else {
+			expect(() => assertDbSeparateFromLogs(`${logDirA}/DAEMON.ERR.LOG.1`, `${d}/logs`, plistB)).not.toThrow();
+		}
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow(); // a separate database stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a missing result directory under an unwritable database directory is refused", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
+	const d = mkdtempSync(tmpdir() + "/launchd-dbresultsmiss-");
+	try {
+		// The database and all three sidecars already exist, so a preflight that only checks them never reaches
+		// the creation-access walk; with result externalisation enabled the daemon then cannot create
+		// <db>.results at startup.
+		writeFileSync(`${d}/fleet.db`, "");
+		writeFileSync(`${d}/fleet.db-wal`, "");
+		writeFileSync(`${d}/fleet.db-shm`, "");
+		writeFileSync(`${d}/fleet.db-journal`, "");
+		chmodSync(d, 0o500); // searchable, not writable: the store could not create <db>.results here
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_dir_not_writable");
+		chmodSync(d, 0o700);
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow(); // a missing result directory below a writable parent stays fine
+		expect(existsSync(`${d}/fleet.db.results`)).toBe(false); // the check creates nothing
+	} finally { chmodSync(d, 0o700); rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a log directory below another label's absent plist slot is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbslot-");
+	try {
+		// $LaunchAgents/com.other.plist is absent. A log directory at or below it would be created as a
+		// directory, blocking that label's later installation without any concurrent writer.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${agents}/com.other.plist/logs`, plistB)).toThrow("log_dir_overlaps_sibling_plist:com.other.plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${agents}/com.other.plist`, plistB)).toThrow("log_dir_overlaps_sibling_plist:com.other.plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow(); // an ordinary log directory stays valid
+		expect(existsSync(`${agents}/com.other.plist`)).toBe(false); // the check creates nothing
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a writerless FIFO log reaches the regular-file refusal without being opened by the overlap check", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbfifo-");
 	try {

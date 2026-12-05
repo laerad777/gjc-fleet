@@ -348,24 +348,39 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibLogTarget = (() => { try { return statSync(sibLogPath); } catch { return undefined; } })();
 				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
-				// held open by the running sibling. Refuse a database at any such rotated path.
-				const sibLogDir = dirname(sibLogReal);
-				const sibLogBase = basename(sibLogReal);
+				// held open by the running sibling. Refuse a database at any such rotated path. Use norm() for
+				// case-insensitive filesystems: DAEMON.ERR.LOG.1 names the same file as daemon.err.log.1.
+				const sibLogDir = norm(dirname(sibLogReal));
+				const sibLogBase = norm(basename(sibLogReal));
 				for (const dbFile of dbFiles) {
-					const dbDir = dirname(dbFile);
-					const dbBase = basename(dbFile);
+					const dbDir = norm(dirname(dbFile));
+					const dbBase = norm(basename(dbFile));
 					if (dbDir === sibLogDir && dbBase.startsWith(`${sibLogBase}.`)) throw new Error(`db_overlaps_rotated_log:${dbFile}`);
 				}
 			}
-			// Result-store conflict: agent A's database at /state/a.db reserves /state/a.db.results for its
-				// ResultStore. Agent B must not use that path as its own database, or A's first externalised
-				// result fails. Extract the sibling's --db argument from its ProgramArguments.
-				const dbArgMatch = sibContent.match(/<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<string\s*>--db<\/string>\s*<string\s*>([^<]+)<\/string>/);
-				if (dbArgMatch !== null) {
-					const sibDbPath = decodeXml(dbArgMatch[1]);
+			// Result-store and sidecar conflicts: agent A's database at /state/a.db reserves /state/a.db.results
+				// for its ResultStore, and its WAL/SHM/journal sidecars must not be used as another agent's database.
+				// Read --db from the parsed ProgramArguments array: collect its <string> values in order (accepting
+				// <array> and <array >) and take the value right after "--db", like the plist itself encodes it.
+				const argsMatch = sibContent.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
+				const sibArgs = argsMatch === null ? [] : [...argsMatch[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((m) => decodeXml(m[1]));
+				const sibDbIndex = sibArgs.indexOf("--db");
+				if (sibDbIndex >= 0 && sibDbIndex + 1 < sibArgs.length) {
+					const sibDbPath = sibArgs[sibDbIndex + 1]!;
+					const sibDbReal = resolveDest(sibDbPath);
+					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbPath}.results`;
 					const sibResultsReal = resolveDest(sibResultsPath);
 					if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibResultsReal) || k.startsWith(`${norm(sibResultsReal)}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
+					// Sidecar conflict: B's database must not be A's WAL, SHM, or journal (and vice versa).
+					const sibSidecars = [sibDbReal, `${sibDbReal}-wal`, `${sibDbReal}-shm`, `${sibDbReal}-journal`];
+					for (const sibFile of sibSidecars) {
+						const sibKey = norm(sibFile);
+						for (const dbFile of dbFiles) {
+							const dbKey = norm(dbFile);
+							if (dbKey === sibKey) throw new Error(`db_overlaps_sibling_sidecar:${sibFile}`);
+						}
+					}
 				}
 		}
 	}
@@ -411,6 +426,18 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// later install then rejects as target_not_regular_file. Refuse before anything is created.
 			const plistSpellings = new Set([plistReal, join(plistDest)].map(norm));
 			for (const p of planned) if (reaches(plistSpellings, p)) throw new Error("log_dir_overlaps_plist");
+			// The guard above protects only the selected label's slot. A log directory at or below ANOTHER label's
+			// absent plist pathname ("$LaunchAgents/com.other.plist/logs") creates a directory there, blocking that
+			// label's later installation without any concurrent writer. Refuse any planned destination whose first
+			// component below the LaunchAgents directory is a .plist slot other than the managed one.
+			const agentsKey = norm(resolveDest(dirname(plistDest)));
+			const ownSlot = norm(basename(plistDest));
+			for (const p of planned) {
+				const k = norm(resolveDest(p));
+				if (!k.startsWith(`${agentsKey}/`)) continue;
+				const slot = k.slice(agentsKey.length + 1).split("/")[0]!;
+				if (slot !== ownSlot && slot.endsWith(".plist")) throw new Error(`log_dir_overlaps_sibling_plist:${slot}`);
+			}
 		}
 	}
 	if (plistDest !== undefined && plistReal !== undefined) {
@@ -445,6 +472,8 @@ export const assertDbFilesUsable = (db: string): void => {
 	}
 	catch (error) { const msg = (error as Error).message; if (msg === "db_results_not_directory" || msg === "db_results_not_writable") throw error; }
 	let anyMissing = false;
+	// A missing <db>.results directory also needs a writable parent for creation.
+	try { lstatSync(`${db}.results`); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") anyMissing = true; }
 	for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
 		let st: ReturnType<typeof lstatSync> | undefined;
 		try { st = lstatSync(p); } catch (error) {
