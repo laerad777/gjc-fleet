@@ -1,0 +1,3158 @@
+import { expect, test } from "bun:test";
+import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path/posix";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, renderPlist, sharesInode, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+
+const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
+
+// A minimal plist this scanner can read back; extra content distinguishes fixtures sharing a Label.
+const plistFor = (l: string, extra = "") => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n${extra}</dict></plist>\n`;
+
+test("the plist runs `daemon run` for the given database and restarts it", () => {
+	const plist = renderPlist(options);
+	expect(plist).toContain("<string>com.gjc.fleet.daemon</string>");
+	// The exact ordered argument vector, taken from the ProgramArguments array itself.
+	const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)![1]!;
+	expect([...args.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual(["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "daemon", "run"]);
+	expect(plist).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);
+	expect(plist).toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/); // restart after a crash, not a clean stop (docs/daemon.md)
+	expect(plist).toMatch(/<key>ExitTimeOut<\/key>\s*<integer>90<\/integer>/); // above the daemon's default 60 s drain (docs/daemon.md)
+	expect(plist.endsWith("</plist>\n")).toBe(true);
+});
+
+test("paths are escaped and bad values are refused", () => {
+	expect(renderPlist({ ...options, db: "/srv/a&b/<x>.sqlite" })).toContain("/srv/a&amp;b/&lt;x&gt;.sqlite");
+	expect(() => renderPlist({ ...options, repo: "relative" })).toThrow("repo_must_be_absolute_path");
+	expect(() => renderPlist({ ...options, db: "/a\n/b" })).toThrow("db_must_be_absolute_path");
+	expect(() => renderPlist({ ...options, db: "/srv/a\u000B.sqlite" })).toThrow("db_must_be_absolute_path"); // XML 1.0 cannot represent U+000B, even escaped
+	expect(() => renderPlist({ ...options, db: "/srv/a\uFFFF.sqlite" })).toThrow("db_must_be_absolute_path"); // U+FFFE/U+FFFF are likewise forbidden
+	expect(() => renderPlist({ ...options, db: "/srv/a\uFFFE.sqlite" })).toThrow("db_must_be_absolute_path");
+	expect(() => renderPlist({ ...options, label: "bad label" })).toThrow("invalid_label");
+	expect(() => renderPlist({ ...options, bun: "C:\\bun\\bun.exe" })).toThrow("bun_must_be_absolute_path"); // the plist is macOS/POSIX only
+	expect(() => renderPlist({ ...options, repo: "\\\\host\\share\\repo" })).toThrow("repo_must_be_absolute_path");
+});
+
+test("install and uninstall are dry runs by default and write nothing", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-dry-");
+	try {
+		// A POSIX --log-dir is required either way: the default comes from homedir(), which is not a POSIX
+		// path on Windows. On POSIX it lives inside the temporary home so its absence can be asserted.
+		const logDir = process.platform === "win32" ? "/l" : join(home, "logs");
+		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d", "--log-dir", logDir], ["uninstall"]]) {
+			const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+			expect(await proc.exited).toBe(0);
+			expect(await new Response(proc.stdout).text()).toContain("dry run");
+		}
+		expect(existsSync(join(home, "Library/LaunchAgents"))).toBe(false); // the plist directory, not just "Library": the runtime may create its own caches under HOME
+		if (process.platform !== "win32") expect(existsSync(logDir)).toBe(false); // a dry run must not create the log directory either; on Windows logDir is the drive-root-relative "/l", which can exist for other reasons
+		expect(existsSync(applyLockPath(home))).toBe(false); // a dry run takes no apply lock
+		expect(plistPath("x", home)).toBe(join(home, "Library/LaunchAgents/x.plist"));
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a label that would leave LaunchAgents is refused before any path is built", () => {
+	expect(() => plistPath("../Preferences/com.example.other", "/srv/h")).toThrow("invalid_label");
+	expect(() => plistPath("a/b", "/srv/h")).toThrow("invalid_label");
+});
+
+test("uninstall keeps the plist when a loaded service cannot be stopped, and removes it otherwise", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-status-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const run = (loaded: number, bootout: number) => { const calls: string[] = []; return { calls, fn: async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? loaded : bootout; } }; };
+		const remove = (p: string) => rmSync(p, { force: true });
+		writeFileSync(target, plistFor("x"));
+		expect(await uninstallService("x", 501, run(0, 5).fn, remove, home)).toBe(5);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // failed bootout: plist intact
+		expect(await uninstallService("x", 501, run(0, 0).fn, remove, home)).toBe(0);
+		expect(existsSync(target)).toBe(false); // successful bootout: plist removed
+		const absent = run(113, 5); // no plist, no job: no bootout, success
+		expect(await uninstallService("x", 501, absent.fn, remove, home)).toBe(0);
+		expect(absent.calls).toEqual(["print"]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall keeps the plist and fails when the service state is unclear", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-unclear-");
+	try {
+		await expect(uninstallService("../Preferences/com.example.other", 501, async () => 0, () => {}, home)).rejects.toThrow("invalid_label");
+		const kept = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const keptPath = plistPath("x", home);
+		mkdirSync(dirname(keptPath), { recursive: true });
+		writeFileSync(keptPath, kept);
+		for (const printed of [1, 36, 133]) {
+			const calls: string[] = [];
+			const run = async (...a: string[]) => { calls.push(a[0]!); return a[0] === "print" ? printed : 0; };
+			const removed: string[] = [];
+			expect(await uninstallService("x", 501, run, (p) => { removed.push(p); }, home)).toBe(printed);
+			expect(removed).toEqual([]);
+			expect(calls).toEqual(["print"]); // no bootout against a service whose state we could not read
+			expect(readFileSync(keptPath, "utf8")).toBe(kept); // the matching plist survives the inconclusive print
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install refuses a symlink or non-regular target and writes nothing over it", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-symlink-");
+	try {
+		const subdir = join(dir, "LaunchAgents");
+		const target = join(subdir, "x.plist");
+		const real = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const other = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		expect(await installService(target, real, async () => 0, 501)).toBe(0);
+		const link = join(subdir, "link.plist");
+		let linked = false;
+		try {
+			symlinkSync(target, link); linked = true;
+		} catch (error) {
+			// Only Windows without symlink privilege may skip the symlink case; on POSIX a failed fixture is a failed test.
+			const code = (error as NodeJS.ErrnoException).code;
+			if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES")) throw error;
+		}
+		if (linked) {
+			await expect(installService(link, other, async () => 0, 501)).rejects.toThrow("target_is_symlink");
+			expect(lstatSync(link).isSymbolicLink()).toBe(true);
+			expect(readFileSync(link, "utf8")).toBe(real);
+		}
+		const subdirTarget = join(subdir, "dir.plist");
+		expect(await installService(subdirTarget, real, async () => 0, 501)).toBe(0); rmSync(subdirTarget);
+		mkdirSync(subdirTarget);
+		await expect(installService(subdirTarget, other, async () => 0, 501)).rejects.toThrow("target_not_regular_file");
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a failed bootstrap leaves a plist that changed during install alone, and no temp files", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-race-");
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		const oldPlist = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const newPlist = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		expect(await installService(target, oldPlist, async () => 0, 501)).toBe(0);
+		const foreign = async () => { writeFileSync(target, "other"); return 7; };
+		expect(await installService(target, newPlist, foreign, 501)).toBe(7);
+		expect(readFileSync(target, "utf8")).toBe("other"); // another install's plist is not restored over
+		writeFileSync(target, newPlist); // an unreadable leftover ("other") would itself refuse the next install
+		const removedMidInstall = async () => { rmSync(target); return 7; };
+		expect(await installService(target, newPlist, removedMidInstall, 501)).toBe(7);
+		expect(existsSync(target)).toBe(false);
+		expect(readdirSync(join(dir, "LaunchAgents")).filter((f) => f.includes(".tmp-"))).toEqual([]);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a failed bootstrap restores the previous plist, or removes the new one", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-install-");
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		const oldPlist = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const newPlist = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		const newerPlist = plistFor("x", "\t<key>N</key><integer>3</integer>\n");
+		const thrownPlist = plistFor("x", "\t<key>N</key><integer>4</integer>\n");
+		expect(await installService(target, newPlist, async () => 7, 501)).toBe(7);
+		expect(existsSync(target)).toBe(false);
+		expect(await installService(target, oldPlist, async () => 0, 501)).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(oldPlist);
+		expect(await installService(target, newerPlist, async () => 7, 501)).toBe(7);
+		expect(readFileSync(target, "utf8")).toBe(oldPlist);
+		await expect(installService(target, thrownPlist, async () => { throw new Error("spawn_failed"); }, 501)).rejects.toThrow("spawn_failed");
+		expect(readFileSync(target, "utf8")).toBe(oldPlist);
+		rmSync(target);
+		await expect(installService(target, thrownPlist, async () => { throw new Error("spawn_failed"); }, 501)).rejects.toThrow("spawn_failed");
+		expect(existsSync(target)).toBe(false);
+		expect(await installService(target, oldPlist, async () => 0, 501)).toBe(0);
+		expect(await installService(target, newerPlist, async () => 0, 501)).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(newerPlist);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// File mode bits are not enforced on Windows; the repo gates permission tests the same way.
+test.skipIf(process.platform === "win32")("install keeps an existing plist's mode on success and on rollback, under a restrictive umask", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-mode-");
+	const oldUmask = process.umask(0o077);
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		const oldPlist = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const newPlist = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		const newerPlist = plistFor("x", "\t<key>N</key><integer>3</integer>\n");
+		expect(await installService(target, oldPlist, async () => 0, 501)).toBe(0);
+		chmodSync(target, 0o640); // umask 077 narrows a plain 0640 create to 0600, so only the explicit chmod keeps 0640
+		expect(await installService(target, newPlist, async () => 0, 501)).toBe(0); // success: mode preserved, not widened
+		expect(readFileSync(target, "utf8")).toBe(newPlist);
+		expect(statSync(target).mode & 0o777).toBe(0o640);
+		expect(await installService(target, newerPlist, async () => 7, 501)).toBe(7); // rollback: bytes and mode restored
+		expect(readFileSync(target, "utf8")).toBe(newPlist);
+		expect(statSync(target).mode & 0o777).toBe(0o640);
+	} finally {
+		process.umask(oldUmask);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("uninstall refuses to remove a plist whose embedded Label belongs to another service", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-label-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const remove = (p: string) => rmSync(p, { force: true });
+		const recording = (code: number) => { const calls: string[] = []; return { calls, fn: async (...a: string[]) => { calls.push(a[0]!); return code; } }; };
+		const absent = recording(113);
+		writeFileSync(target, plistFor("y"));
+		expect(await uninstallService("x", 501, absent.fn, remove, home)).toBe(1); // mismatched Label: kept
+		expect(absent.calls).toEqual([]); // refused before any service change
+		expect(existsSync(target)).toBe(true);
+		const spoof = recording(0); // service even looks loaded: still no print, no bootout
+		writeFileSync(target, `<?xml version="1.0"?>\n<!-- <key>Label</key><string>x</string> -->\n` + plistFor("y").replace(`<?xml version="1.0"?>`, ""));
+		expect(await uninstallService("x", 501, spoof.fn, remove, home)).toBe(1); // comment-spoofed Label: kept
+		expect(spoof.calls).toEqual([]);
+		expect(existsSync(target)).toBe(true);
+		writeFileSync(target, "not a plist");
+		expect(await uninstallService("x", 501, recording(113).fn, remove, home)).toBe(1); // no readable Label: kept
+		expect(existsSync(target)).toBe(true);
+		writeFileSync(target, plistFor("x"));
+		expect(await uninstallService("x", 501, recording(113).fn, remove, home)).toBe(0); // matching Label, service absent: removed
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// Root (or CAP_DAC_OVERRIDE) bypasses the mode-000 denial, so the unreadable path cannot be exercised there.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("uninstall leaves the service untouched when the plist is unreadable", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-unreadable-");
+	const dir = join(home, "Library/LaunchAgents");
+	mkdirSync(dir, { recursive: true });
+	const target = join(dir, "x.plist");
+	try {
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`);
+		chmodSync(target, 0o000); // exists, but cannot be read
+		const calls: string[] = [];
+		const run = async (...a: string[]) => { calls.push(a[0]!); return 0; }; // service looks loaded: a bootout here would sever it
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(calls).toEqual([]); // refused before any print or bootout
+		expect(existsSync(target)).toBe(true); // file kept
+	} finally { if (existsSync(target)) chmodSync(target, 0o600); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a Label hidden inside a processing instruction or DOCTYPE", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-pi-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const decl = `<?xml version="1.0"?>`;
+		const bodyFor = (l: string) => plistFor(l).slice(decl.length);
+		// Valid XML: the declaration comes first, and the PI body and DOCTYPE internal subset are not
+		// markup, so their tags never enter the token stream. The real top-level Label is y; the
+		// smuggled one says x. A second XML declaration after the root is not valid anywhere but the
+		// start of a document, so a parser rejects the whole file: that reads as no Label too.
+		const spoofs = [
+			decl + `\n<?x <dict><key>Label</key><string>x</string></dict>?>\n` + bodyFor("y"),
+			decl + `\n<!DOCTYPE plist [ <!ENTITY spoof "<dict><key>Label</key><string>x</string></dict>"> ]>\n` + bodyFor("y"),
+			`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\t<key>Label</key>\n\t<string>y</string>\n</dict></plist>\n`,
+			plistFor("x") + decl + `\n`, // a declaration after the root element: malformed, not a skipped PI - matching Label, so accepting the declaration would pass the ownership check
+		];
+		for (const spoofed of spoofs) {
+			writeFileSync(target, spoofed);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+		}
+		// A genuinely top-level Label under the same DOCTYPE envelope still parses as that Label.
+		writeFileSync(target, `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + bodyFor("x"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// And under the same valid PI envelope, so a parser that rejected all PIs would fail this control.
+		writeFileSync(target, decl + `\n<?x some instruction?>\n` + bodyFor("x"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// xml-stylesheet is an ordinary PI target, not the reserved "xml" declaration target: a parser
+		// accepts it in the prolog and after the root, so a matching Label under it must still be read.
+		writeFileSync(target, decl + `\n<?xml-stylesheet href="a"?>\n` + bodyFor("x") + `<?xml-stylesheet href="b"?>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// XML Name targets may be non-ASCII or long; Apple's reader skips any PI through "?>".
+		for (const pi of ["<?r\u00E9vision note?>", "<?\u7248\u672C?>", `<?${"a".repeat(100)} x?>`, "<?a:b.c-d\u00B7e x?>"]) {
+			writeFileSync(target, decl + `\n${pi}\n` + bodyFor("x") + `${pi}\n`);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+			expect(existsSync(target)).toBe(false);
+		}
+		// Malformed targets stay refused: no name, an invalid start character, no separator, or the reserved xml target.
+		for (const pi of ["<?probe=value?>", "<?1a x?>", "<?-a x?>", "<? x?>", "<?r\u00E9vision", "<?xml x?>", "<?XmL x?>"]) {
+			writeFileSync(target, decl + `\n${pi}\n` + bodyFor("x"));
+			const refusals: string[] = [];
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home, (r) => refusals.push(r))).toBe(1);
+			expect(existsSync(target)).toBe(true);
+			expect(refusals.length).toBe(1);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+// File mode bits are not enforced on Windows; the repo gates permission tests the same way.
+// Root (or CAP_DAC_OVERRIDE) bypasses mode-000 denials, so the EACCES path cannot be exercised there.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("install fails instead of replacing when the existing plist cannot be inspected", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-lstat-");
+	try {
+		const subdir = join(dir, "LaunchAgents");
+		const target = join(subdir, "x.plist");
+		expect(await installService(target, plistFor("x"), async () => 0, 501)).toBe(0);
+		chmodSync(subdir, 0o000); // lstat of the child now fails EACCES: not confirmed absence
+		let calls = 0;
+		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => { calls++; return 0; }, 501)).rejects.toMatchObject({ code: "EACCES" });
+		expect(calls).toBe(0); // nothing bootstrapped
+		chmodSync(subdir, 0o700);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // existing config untouched
+	} finally { chmodSync(join(dir, "LaunchAgents"), 0o700); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("install refuses to replace a plist whose embedded Label belongs to another service", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-install-label-");
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		const plistFor = (l: string) => `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>${l}</string>\n</dict></plist>\n`;
+		expect(await installService(target, plistFor("y"), async () => 0, 501)).toBe(0);
+		let calls = 0;
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0); // refused before any write or bootstrap
+		expect(readFileSync(target, "utf8")).toBe(plistFor("y"));
+		expect(await installService(target, plistFor("y"), async () => 0, 501)).toBe(0); // same job: replace allowed
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a plist whose only matching Label is nested in a sub-dictionary", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-nested-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// The spoof: a nested Label=x inside EnvironmentVariables comes first; the real top-level Label is y.
+		const spoofed = `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>Label</key>
+		<string>x</string>
+	</dict>
+	<key>Label</key>
+	<string>y</string>
+</dict></plist>
+`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+		// A nested foreign Label does not block a matching top-level Label.
+		// The nested Label is a different value (z) and the root Label is x, so a parser that wrongly
+		// rejects a foreign nested Label would fail this control.
+		const own = spoofed.replace("<string>x</string>", "<string>z</string>").replace("<string>y</string>", "<string>x</string>");
+		writeFileSync(target, own);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a nested-Label spoof hidden by valid-XML tag whitespace", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-tagws-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Valid XML: <dict > and <dict\t> are the same tag as <dict>. A parser that only recognizes
+		// the bare form loses the nested dict's depth and reads its Label=x as the top-level one.
+		for (const open of ["<dict >", "<dict\t>"]) {
+			const spoofed = `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>EnvironmentVariables</key>
+	${open}
+		<key>Label</key>
+		<string>x</string>
+	</dict>
+	<key>Label</key>
+	<string>y</string>
+</dict></plist>
+`;
+			writeFileSync(target, spoofed);
+			let calls = 0;
+			await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+		}
+		// The same whitespace variants on a genuinely top-level Label still parse as that Label.
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict >\n\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a plist whose only matching Label key is padded", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-padded-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// A real plist parser reads the padded key literally as " Label ", not "Label": this job has no
+		// Label, so the file cannot be confirmed as x's and both commands must refuse.
+		const spoofed = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key> Label </key>\n\t<string>x</string>\n</dict></plist>\n`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // untouched
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a Label hidden in a comment inside the DOCTYPE internal subset", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-dtcomment-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Valid XML: a comment inside the DOCTYPE internal subset is opaque, so its ] and > never close
+		// the declaration and its tags never enter the token stream. The real top-level Label is y.
+		const spoofed = `<!DOCTYPE plist [<!-- ]> <dict><key>Label</key><string>x</string></dict> -->]>\n<plist><dict><key>Label</key><string>y</string></dict></plist>\n`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0); // refused before any write or bootstrap
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a Label from an incomplete or unbalanced plist", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-trunc-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// Each is well-formed enough to contain a Label-shaped fragment but is not a complete plist
+		// document, so its Label cannot confirm ownership and both commands must refuse the file.
+		const malformed = [
+			`<plist><dict><key>Label</key><string>x</string>\n`, // truncated: no closing tags
+			`<plist><dict><key>Label</key><string>x</string></dict></dict></plist>\n`, // extra </dict>
+			`<dict><key>Label</key><string>x</string></dict>\n`, // no <plist> root
+			`<plist><dict><key>Label</key><string>x</string></dict></plist><plist></plist>\n`, // two roots
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject an array-valued Label and an unclosed array", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-array-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// The array's nested string is not the top-level Label's value, and an array closed by the
+		// wrong tag makes the whole document invalid: neither can confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Label</key><array><string>x</string></array></dict></plist>\n`, // array-valued Label
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><array></dict></plist>\n`, // unclosed array in a value position
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// A valid plist with a real string Label next to an unrelated array still parses as that Label.
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>x</string><key>ProgramArguments</key><array><string>/bin/echo</string></array></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a scalar closed by a prefix-matching foreign tag", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-badclose-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// </keyBad> is not </key>: the key element is never closed, so the document is malformed and
+		// its Label-shaped bytes cannot confirm ownership.
+		const spoofed = `<plist><dict><key>Label</keyBad><string>x</string></dict></plist>\n`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0); // refused before any write or bootstrap
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // untouched
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a plist with duplicate top-level Labels", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-duplabel-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Two top-level Labels (x then y): which one launchd honors is parser-dependent, so ownership is
+		// ambiguous and both commands must refuse rather than trust the first one.
+		const spoofed = `<plist><dict><key>Label</key><string>x</string><key>Label</key><string>y</string></dict></plist>\n`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0); // refused before any write or bootstrap
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // untouched
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a duplicate Label spelled with a character reference", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-charref-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// &#76; is L: the second key reads as "Label" to a real parser, so this is a duplicate-Label
+		// document with ambiguous ownership, and both commands must refuse it.
+		const spoofed = `<plist><dict><key>Label</key><string>x</string><key>&#76;abel</key><string>y</string></dict></plist>\n`;
+		writeFileSync(target, spoofed);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0); // refused before any write or bootstrap
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]); // no print, no bootout
+		expect(readFileSync(target, "utf8")).toBe(spoofed); // untouched
+		// Decoding cuts the other way too: a real Label value spelled with a reference is that label.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>&#120;</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// An unknown entity cannot be read, so the file is refused.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>&foo;</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(existsSync(target)).toBe(true);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a dict with broken key/value structure", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-kv-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// None of these is a well-formed plist dict, so the Label-shaped bytes cannot confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Other</key><key>Label</key><string>x</string></dict></plist>\n`, // key where Other's value belongs
+			`<plist><dict><key>Label</key><string>x</string><key>Other</key></dict></plist>\n`, // key with no value
+			`<plist><dict><string>x</string><key>Label</key><string>x</string></dict></plist>\n`, // value where a key belongs
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// A valid dict with several key/value pairs, including container values, still parses.
+		writeFileSync(target, `<plist><dict><key>EnvironmentVariables</key><dict><key>A</key><string>1</string></dict><key>Label</key><string>x</string><key>ProgramArguments</key><array><string>/bin/echo</string></array></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a plist with an unknown entity in any scalar", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-entity-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// The unknown entity is nowhere near the Label, but a real parser cannot read the document,
+		// so its Label cannot confirm ownership.
+		const broken = `<plist><dict><key>Label</key><string>x</string><key>A</key><string>&unknown;</string></dict></plist>\n`;
+		writeFileSync(target, broken);
+		let calls = 0;
+		await expect(installService(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]);
+		expect(readFileSync(target, "utf8")).toBe(broken);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a plist with an unsupported value element", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-bogus-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// <bogus> is valid XML but not a plist value: a real plist parser rejects the document, so its
+		// Label cannot confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><bogus/></dict></plist>\n`,
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><bogus>v</bogus></dict></plist>\n`,
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// The full plist value vocabulary still parses.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>B</key><true/><key>C</key><integer>1</integer><key>D</key><real>1.5</real><key>E</key><date>2026-01-01T00:00:00Z</date><key>F</key><data>aGk=</data></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a plist with stray character data outside its elements", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-straytext-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// Text outside any element (or between a dict's elements) is not well-formed plist content,
+		// so the document cannot confirm ownership.
+		const malformed = [
+			`garbage<plist><dict><key>Label</key><string>x</string></dict></plist>\n`,
+			`<plist><dict>junk<key>Label</key><string>x</string></dict></plist>\n`,
+			`<plist><dict><key>Label</key><string>x</string></dict></plist>tail\n`,
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the rendered plist preserves a repo or log path containing '..'", () => {
+	// join() would collapse ".." and make argv/log paths diverge from the directories launchd resolves.
+	const plist = renderPlist({ ...options, repo: "/srv/alias/..", logDir: "/srv/logs/alias/.." });
+	expect(plist).toContain("<string>/srv/alias/../src/cli.ts</string>");
+	expect(plist).toContain("<string>/srv/alias/..</string>"); // WorkingDirectory: same path the operator gave
+	expect(plist).toContain("<string>/srv/logs/alias/../daemon.out.log</string>");
+	expect(plist).toContain("<string>/srv/logs/alias/../daemon.err.log</string>");
+});
+
+test("install and uninstall reject a tag with malformed attributes", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-badattr-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// A bare word in a tag is not an attribute assignment: malformed XML, so no Label can be trusted.
+		const malformed = [
+			`<plist><dict invalid><key>Label</key><string>x</string></dict></plist>\n`,
+			`<plist version=1.0><dict><key>Label</key><string>x</string></dict></plist>\n`, // unquoted value
+			`<plist><dict><key>Label</key><string>x</string></dict></plist bad>\n`, // attribute on an end tag
+			`<plist><dict a="1" a="2"><key>Label</key><string>x</string></dict></plist>\n`, // duplicate attribute
+			`<plist><dict a="1" b="2" a="3"><key>Label</key><string>x</string></dict></plist>\n`, // duplicate attribute, non-adjacent
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// Valid attribute forms still parse.
+		writeFileSync(target, `<?xml version="1.0" encoding="UTF-8"?>\n<plist  version = "1.0" ><dict><key>Label</key><string>x</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a typed scalar with invalid contents", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-badscalar-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		// Built rather than written out: the privacy scan flags long literal digit strings as IDs.
+		const int64Max = ((1n << 63n) - 1n).toString();
+		const uint64MaxDec = ((1n << 64n) - 1n).toString();
+		const int64MinMagnitude = (1n << 63n).toString();
+		const uint64MaxHex = `0x${((1n << 64n) - 1n).toString(16)}`;
+		const decOverflow = (1n << 64n).toString();
+		const hexOverflow = `0x${(1n << 64n).toString(16)}`;
+		const negUnderflow = ((1n << 63n) + 1n).toString();
+		// Real plist parsers reject these typed values, so the documents cannot confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer></integer></dict></plist>\n`, // empty integer
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>1.5</integer></dict></plist>\n`, // non-integer
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><date>yesterday</date></dict></plist>\n`, // non-date
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>&#49;</integer></dict></plist>\n`, // integer digits are read raw, a reference is not a digit
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><real>+nan</real></dict></plist>\n`, // Apple takes nan only unsigned
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><real>infinityy</real></dict></plist>\n`, // not an Apple infinity spelling
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>${decOverflow}</integer></dict></plist>\n`, // decimal overflow
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>${hexOverflow}</integer></dict></plist>\n`, // hex overflow
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><integer>-${negUnderflow}</integer></dict></plist>\n`, // negative underflow past INT64_MIN
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// Valid typed values still parse: zero, hexadecimal (signed included), and the full Apple range -
+		// positives up to UINT64_MAX (past INT64_MAX Apple stores as 128-bit) and down to INT64_MIN.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string><key>A</key><integer>0</integer><key>H</key><integer>0x12</integer><key>S</key><integer>-0x12</integer><key>M</key><integer>${int64Max}</integer><key>W</key><integer>${uint64MaxDec}</integer><key>L</key><integer>-${int64MinMagnitude}</integer><key>N</key><integer>${uint64MaxHex}</integer><key>B</key><real>-1.5e3</real><key>F</key><real>nan</real><key>G</key><real>-Infinity</real><key>I</key><real>+inf</real><key>C</key><date>2026-01-01T00:00:00Z</date></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a plist with XML-forbidden characters", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-badchar-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`;
+		// Each scalar is unreadable to a real XML 1.0 parser, so the document cannot confirm ownership.
+		const malformed = [
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><string>&#0;</string></dict></plist>\n`, // NUL reference
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><string>&#xD800;</string></dict></plist>\n`, // surrogate reference
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><string>&#xFFFE;</string></dict></plist>\n`, // U+FFFE reference
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><string>a\x01b</string></dict></plist>\n`, // literal control char
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// A legal reference still decodes: &#120; is x.
+		writeFileSync(target, `<plist><dict><key>Label</key><string>&#120;</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install refuses to write a plist it cannot read back, even over an unreadable one", async () => {
+	const dir = mkdtempSync(tmpdir() + "/launchd-proposed-");
+	try {
+		const target = join(dir, "LaunchAgents", "x.plist");
+		// Fresh install: the proposed plist must carry a confirmable Label before anything is written.
+		let calls = 0;
+		await expect(installService(target, "not a plist", async () => { calls++; return 0; }, 501)).rejects.toThrow("proposed_plist_invalid");
+		expect(calls).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// Existing file unreadable AND proposed unreadable: two "no Label" readings are not a match.
+		writeFileSync(target, "garbage");
+		await expect(installService(target, "also garbage", async () => { calls++; return 0; }, 501)).rejects.toThrow("proposed_plist_invalid");
+		expect(calls).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe("garbage"); // untouched
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("install and uninstall read a Label spelled with CDATA, and reject comment markup inside a scalar", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-cdata-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Apple's parser reads CDATA inside <string> as literal text, so this Label is x - and the
+		// CDATA bytes that look like a close tag are content, not structure.
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string><![CDATA[x]]></string>\n\t<key>Note</key><string>a<![CDATA[</string> <b> & raw]]>c</string>\n</dict></plist>\n`);
+		expect(await installService(target, plistFor("x"), async () => 0, 501)).toBe(0); // same owner: replaced
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string><![CDATA[x]]></string>\n</dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0); // matched and removed
+		expect(existsSync(target)).toBe(false);
+		// A comment inside a scalar is not plist string content (Apple rejects it there): fail closed.
+		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x<!-- c --></string>\n</dict></plist>\n`);
+		let calls = 0;
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		const runCalls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(runCalls).toEqual([]);
+		expect(existsSync(target)).toBe(true);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("uninstall refuses a non-regular plist target without blocking on it", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-fifo-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const made = Bun.spawnSync(["mkfifo", target]);
+		expect(made.exitCode).toBe(0);
+		// A plain read of a writerless FIFO blocks forever, and a blocked read would freeze this runner
+		// thread, so the probe runs in a child with a parent-side timeout.
+		const probe = `import { uninstallService } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const calls = []; const code = await uninstallService("x", 501, async (...a) => { calls.push(a[0]); return 113; }, () => {}, ${JSON.stringify(home)});
+console.log(JSON.stringify({ code, calls }));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		// The watchdog fires before Bun's 5 s per-test deadline so a blocking regression reports itself.
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000);
+		let out = "";
+		try {
+			out = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("uninstall blocked on a writerless FIFO plist");
+		expect(JSON.parse(out)).toEqual({ code: 1, calls: [] }); // refused, no print, no bootout
+		expect(lstatSync(target).isFIFO()).toBe(true); // left in place
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall leaves a plist that was replaced or created while the service was queried", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-replaced-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const remove = (p: string) => rmSync(p, { force: true });
+		// Replaced between the Label check and removal: the checked file is gone, its replacement stays.
+		writeFileSync(target, plistFor("x"));
+		const replaced = await uninstallService("x", 501, async () => { writeFileSync(target, plistFor("y")); return 113; }, remove, home);
+		expect(replaced).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("y"));
+		// Absent at the start but present afterwards: a file that was never checked is never removed.
+		rmSync(target);
+		const created = await uninstallService("x", 501, async () => { writeFileSync(target, plistFor("x")); return 113; }, remove, home);
+		expect(created).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
+		// Removed by someone else while queried: nothing left to do, and not an error.
+		rmSync(target);
+		writeFileSync(target, plistFor("x"));
+		const gone = await uninstallService("x", 501, async () => { rmSync(target); return 113; }, remove, home);
+		expect(gone).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// Untouched while queried: removed as before.
+		writeFileSync(target, plistFor("x"));
+		expect(await uninstallService("x", 501, async () => 113, remove, home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall read a Label after one UTF-8 BOM, and reject a DOCTYPE outside the prolog", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-bom-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		// Apple's parser skips one leading UTF-8 BOM; the declaration after it is still first.
+		writeFileSync(target, "\uFEFF" + plistFor("x"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		// A DOCTYPE is prolog-only: inside the root dictionary, or a second one in the prolog, a parser
+		// rejects the document, so both commands must refuse the file - matching Label or not.
+		const malformed = [
+			`<plist><dict><!DOCTYPE plist><key>Label</key><string>x</string></dict></plist>\n`, // DOCTYPE inside the root
+			`<!DOCTYPE plist>\n<!DOCTYPE plist>\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""), // twice in the prolog
+			plistFor("x") + `<!DOCTYPE plist>\n`, // after the root
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]);
+			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
+		}
+		// The generated Apple DOCTYPE in the prolog stays accepted.
+		writeFileSync(target, `<?xml version="1.0"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a bogus prolog declaration, a self-closed end tag and an inherited element name", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-misc-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const body = plistFor("x").replace(`<?xml version="1.0"?>`, "");
+		const malformed = [
+			`<!bogus>\n` + body, // not a DOCTYPE
+			`<?xml?>\n` + body, // declaration without version
+			`<?xml encoding="UTF-8"?>\n` + body, // version is mandatory
+			`<plist><dict><key>Label</key><string>x</string></dict/></plist>\n`, // </dict/>
+			`<plist><dict><key>Label</key><string>x</string><key>A</key><constructor>v</constructor></dict></plist>\n`, // inherited property name
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		writeFileSync(target, `<plist><dict><key>Label</key><string>x</string></dict ></plist>\n`); // whitespace before > stays valid
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject split surrogate references and invalid UTF-8, and compare raw bytes", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-utf8-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const withNote = (note: string) => Buffer.from(plistFor("x", `\t<key>N</key><string>${note}</string>\n`));
+		const malformed = [
+			withNote("&#xD800;&#xDC00;"), // two invalid references that would join into a valid pair
+			Buffer.from(withNote("@").toString("latin1").replace("@", "\xff"), "latin1"), // invalid UTF-8 byte inside a well-formed document
+		];
+		for (const broken of malformed) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]);
+			expect(readFileSync(target).equals(broken)).toBe(true);
+		}
+		writeFileSync(target, withNote("&#x10000; \uFFFD")); // a single valid reference and a literal U+FFFD stay accepted
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		// An in-place edit that keeps size and mtime and only swaps one invalid byte for another must be seen as a change.
+		// The original holds a literal U+FFFD (EF BF BD, valid). The edit swaps those three bytes for a truncated
+		// four-byte sequence (F0 9F 98) that a lossy UTF-8 decode also reads as one U+FFFD: only a raw-byte
+		// comparison sees the difference.
+		const before = withNote("\uFFFD");
+		const after = Buffer.from(before); after.set([0xf0, 0x9f, 0x98], after.indexOf(Buffer.from([0xef, 0xbf, 0xbd])));
+		expect(after.toString("utf8")).toBe(before.toString("utf8")); // same lossy text, different bytes
+		const fixed = new Date("2026-01-01T00:00:00Z"); // mtime pinned so only the bytes can trigger the refusal
+		writeFileSync(target, before); utimesSync(target, fixed, fixed);
+		const meta = (p: string) => { const st = statSync(p); return [st.ino, st.size, st.mtimeMs]; };
+		const metaBefore = meta(target);
+		expect(await uninstallService("x", 501, async () => { writeFileSync(target, after); utimesSync(target, fixed, fixed); expect(meta(target)).toEqual(metaBefore); return 113; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(readFileSync(target).equals(after)).toBe(true);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a control character in a comment, a '..' database path, and paired empty booleans", async () => {
+	expect(() => renderPlist({ ...options, db: "/srv/alias/../fleet.sqlite" })).toThrow("db_must_not_contain_dotdot");
+	expect(renderPlist({ ...options, db: "/srv/a..b/fleet.sqlite" })).toContain("/srv/a..b/fleet.sqlite"); // only a whole segment counts
+	const home = mkdtempSync(tmpdir() + "/launchd-bool-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const bad = [
+			plistFor("x").replace("<dict>", "<!-- \u0001 --><dict>"), // U+0001 inside a comment
+			plistFor("x", "\t<key>R</key><true>yes</true>\n"), // boolean with content
+			plistFor("x", "\t<key>R</key><true> </true>\n"),
+		];
+		for (const broken of bad) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		writeFileSync(target, plistFor("x", "\t<key>R</key><true></true><key>S</key><false></false>\n"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall refuse a declaration naming an encoding other than UTF-8", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-enc-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const body = plistFor("x").replace(`<?xml version="1.0"?>`, "");
+		const broken = `<?xml version="1.0" encoding="X-FLEET-TEST"?>` + body;
+		writeFileSync(target, broken);
+		let calls = 0;
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(broken);
+		for (const ok of [`<?xml version="1.0" encoding="UTF-8"?>`, `<?xml version="1.0" encoding='utf-8'?>`]) {
+			writeFileSync(target, ok + body);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// Inode numbers are not stable identities on Windows filesystems, so the identity check is POSIX-gated.
+test.skipIf(process.platform === "win32")("uninstall leaves a byte-identical plist that replaced the checked file by rename", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-inode-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const fixed = new Date("2026-01-01T00:00:00Z");
+		writeFileSync(target, plistFor("x")); utimesSync(target, fixed, fixed);
+		const inoBefore = statSync(target).ino;
+		const swap = async () => {
+			const next = join(dir, "next.tmp");
+			writeFileSync(next, plistFor("x")); utimesSync(next, fixed, fixed); // same bytes, size and mtime
+			renameSync(next, target); // only the inode differs
+			return 113;
+		};
+		expect(await uninstallService("x", 501, swap, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(existsSync(target)).toBe(true); // the replacement stays
+		expect(statSync(target).ino).not.toBe(inoBefore);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a literal ]]> in scalar text, and a trailing space in an integer", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-text-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const bad = [
+			plistFor("x", "\t<key>N</key><string>a]]>b</string>\n"), // literal ]]> is forbidden in text
+			plistFor("x", "\t<key>N</key><integer>1 </integer>\n"), // Apple rejects whitespace after the digits
+		];
+		for (const broken of bad) {
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		// The escaped spelling and native leading whitespace stay accepted.
+		writeFileSync(target, plistFor("x", "\t<key>N</key><string>a]]&gt;b</string><key>I</key><integer> 7</integer>\n"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("db directory spellings, uppercase hex prefix, referenced dates, uninstall install-only flags and a directory --bun are refused", async () => {
+	expect(() => renderPlist({ ...options, db: "/srv/fleet.sqlite/" })).toThrow("db_must_not_name_a_directory");
+	expect(() => renderPlist({ ...options, db: "/srv/fleet.sqlite/." })).toThrow("db_must_not_name_a_directory");
+	expect(renderPlist({ ...options, db: "/srv/fleet.sqlite" })).toContain("/srv/fleet.sqlite");
+	const home = mkdtempSync(tmpdir() + "/launchd-misc-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		for (const broken of [
+			plistFor("&#X78;"), // XML allows only the lowercase hexadecimal prefix
+			plistFor("x", "\t<key>D</key><date>&#50;026-01-01T00:00:00Z</date>\n"),
+		]) {
+			writeFileSync(target, broken);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		writeFileSync(target, plistFor("&#x78;", "\t<key>D</key><date>2026-01-01T00:00:00Z</date><key>H</key><string>&#x4A;</string>\n"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		// A directory is not an executable file; a plain non-executable file is not either (POSIX, non-root).
+		expect(isExecutableFile(home)).toBe(false);
+		expect(isExecutableFile(join(home, "missing"))).toBe(false);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			const f = join(home, "bun");
+			writeFileSync(f, "#!/bin/sh\n"); chmodSync(f, 0o644);
+			expect(isExecutableFile(f)).toBe(false);
+			chmodSync(f, 0o755);
+			expect(isExecutableFile(f)).toBe(true);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+	for (const flag of ["--bun", "--repo", "--db", "--log-dir"]) {
+		await expect(main(["uninstall", flag, "/srv/other"])).rejects.toThrow(`uninstall_does_not_accept:${flag}`);
+	}
+	expect(await main(["uninstall", "--label", "x"])).toBe(0); // dry run with only --label stays valid
+});
+
+test("install and uninstall reject CDATA outside a scalar and an undefined entity in an attribute", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-cdata-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const bad = [
+			good.replace("</plist>", "</plist><![CDATA[garbage]]>"), // after the root
+			good.replace("<dict>", "<dict><![CDATA[garbage]]>"), // between tags
+			good.replace('<plist version="1.0">', '<plist version="&unknown;">'), // undefined entity
+			good.replace('<plist version="1.0">', '<plist version="&#xD800;">'), // not an XML Char
+			good.replace('<plist version="1.0">', "<plist version='1.0&'>"), // bare ampersand
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		// Legal attribute references and CDATA inside a scalar stay accepted.
+		writeFileSync(target, good.replace('<plist version="1.0">', '<plist version="1&#x2E;0&amp;">').replace("</dict>", "<key>C</key><string><![CDATA[a<b]]></string></dict>"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject an invalid comment and a non-XML space outside tokens", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-ws-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const nbsp = String.fromCharCode(0xa0);
+		const bad = [
+			good.replace("<dict>", "<dict><!--a--b-->"), // "--" inside a comment
+			good.replace("<dict>", "<dict><!--a--->"), // comment ending in "-"
+			good.replace("</plist>", "</plist><!--a--b-->"),
+			good.replace("</plist>\n", `</plist>${nbsp}`), // U+00A0 is not XML whitespace
+			good.replace("<dict>", `<dict>${nbsp}`),
+			good.replace('<plist version="1.0">', `<plist${nbsp}version="1.0">`),
+			good.replace("</dict>", `<key>I</key><integer>${nbsp}1</integer></dict>`),
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		// A five-digit year is a valid plist date (Apple reads the full digit run).
+		writeFileSync(target, plistFor("x", "\t<key>D</key><date>10000-01-01T00:00:00Z</date><key>E</key><date>-0001-01-01T00:00:00Z</date>\n"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+		writeFileSync(target, good);
+		// A valid comment with single hyphens and XML whitespace stays accepted.
+		writeFileSync(target, good.replace("<dict>", "<dict><!-- a-b -->\r\n\t").replace("</plist>\n", "</plist>\r\n \t"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a processing instruction without a separator and a CDATA date", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-pi-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const bad = [
+			good.replace("<dict>", "<dict><?probe=value?>"),
+			good.replace("</plist>", "</plist><?probe=value?>"),
+			good.replace("<plist", '<!DOCTYPE plist [<?probe=value?>]><plist'),
+			good.replace("</dict>", "<key>D</key><date><![CDATA[2026-01-01T00:00:00Z]]></date></dict>"),
+			good.replace("</dict>", "<key>D</key><data><![CDATA[QUJD]]></data></dict>"),
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		// Well-formed processing instructions and a literal date stay accepted; CDATA stays valid in strings.
+		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>B</key><data>QUJD</data><key>R</key><real><![CDATA[1.5]]></real><key>R2</key><real>&#49;.5</real><key>R3</key><real> 2.5</real><key>R4</key><real>nan</real><key>R5</key><real>-inf</real><key>S</key><string><![CDATA[a]]></string></dict>"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install and uninstall reject a malformed DOCTYPE and a malformed processing instruction", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-dt-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const withDoctype = (d: string) => good.replace("<plist", `${d}<plist`);
+		const bad = [
+			withDoctype("<!DOCTYPE >"), // nameless
+			withDoctype("<!DOCTYPE plist junk>"), // text that is not an external ID
+			withDoctype("<!DOCTYPE plist SYSTEM>"), // missing literal
+			withDoctype("<!DOCTYPE plist PUBLIC \"a\">"), // PUBLIC needs both literals
+			withDoctype("<!DOCTYPE plist [] junk>"), // junk after the subset
+			withDoctype("<!DOCTYPE plist ]>"), // unbalanced bracket
+			good.replace("<dict>", "<dict><?pi!?>"), // no separator after the target
+			good.replace("</plist>", "</plist><?pi!?>"),
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		const valid = [
+			withDoctype('<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'),
+			withDoctype("<!DOCTYPE plist>"),
+			withDoctype("<!DOCTYPE plist SYSTEM 'a.dtd' [<!-- c -->]>"),
+			good.replace("<dict>", "<dict><?pi !?>"),
+		];
+		for (const ok of valid) {
+			writeFileSync(target, ok);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+			expect(existsSync(target)).toBe(false);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a surrogate in a path, a padded date, and an unwritable LaunchAgents directory are refused", async () => {
+	const lone = String.fromCharCode(0xd800);
+	expect(() => renderPlist({ ...options, db: `/srv/${lone}/fleet.sqlite` })).toThrow("db_must_be_absolute_path");
+	expect(() => renderPlist({ ...options, repo: `/srv/a${lone}` })).toThrow("repo_must_be_absolute_path");
+	expect(renderPlist({ ...options, repo: "/srv/\u{1F600}" })).toContain("\u{1F600}"); // a valid pair stays accepted
+	const home = mkdtempSync(tmpdir() + "/launchd-pre-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const padded = plistFor("x", "\t<key>D</key><date> 2026-01-01T00:00:00Z</date>\n");
+		writeFileSync(target, padded);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(padded);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			writeFileSync(target, plistFor("x"));
+			chmodSync(dir, 0o500); // searchable, not writable
+			try {
+				const calls: string[] = [];
+				expect(await uninstallService("x", 501, async (...a: string[]) => { calls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+				expect(calls).toEqual(["print"]); // the service is queried but never stopped when the plist cannot be removed
+				expect(existsSync(target)).toBe(true);
+			} finally { chmodSync(dir, 0o700); }
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused; valid subsets stay accepted", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-sub-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		const withDoctype = (d: string) => good.replace("<plist", `${d}<plist`);
+		const bad = [
+			withDoctype("<!DOCTYPE plist [garbage]>"),
+			withDoctype("<!DOCTYPE plist [%missing;]>"), // an undeclared parameter-entity reference is not well-formed
+			withDoctype("<!DOCTYPE plist [<!-- c --> %pe; ]>"),
+			withDoctype("<!DOCTYPE plist [<!BOGUS a>]>"),
+			withDoctype("<!DOCTYPE plist [<!ELEMENT a>]>"), // declarations are refused, not trusted
+			withDoctype("<!DOCTYPE plist [<!ENTITY a 'unterminated>]>"),
+			good.replace("<dict>", '<dict note="a>b">'), // Apple ends the tag at the first ">"
+			good.replace("</dict>", "<key>B</key><true><![CDATA[]]></true></dict>"),
+			good.replace("</dict>", "<key>R</key><real>1.5 </real></dict>"), // trailing whitespace after a real
+			good.replace("</dict>", "<key>R</key><real> nan</real></dict>"), // leading whitespace before a non-finite spelling
+			good.replace("</dict>", "<key>R</key><real> -inf</real></dict>"),
+			good.replace("</dict>", "<key>I</key><integer>  x</integer></dict>"), // whitespace then a nondigit is not an integer
+		];
+		for (const broken of bad) {
+			expect(broken).not.toBe(good);
+			writeFileSync(target, broken);
+			let calls = 0;
+			await expect(installService(target, good, async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		const valid = [
+			withDoctype("<!DOCTYPE plist [<!-- c --><?pi data?> ]>"),
+			good.replace("<dict>", '<dict note="a b">'),
+			good.replace("</dict>", `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003)}-${String.fromCharCode(0x2000)}1</integer></dict>`), // Apple whitespace before and after the sign
+			good.replace("</dict>", `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003, 0x7f)}42</integer></dict>`), // unsigned: one Apple-whitespace run, no sign
+			good.replace("</dict>", "<key>B</key><true></true><key>C</key><false/></dict>"),
+		];
+		for (const ok of valid) {
+			writeFileSync(target, ok);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+			expect(existsSync(target)).toBe(false);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install refuses when inspecting the target fails with EACCES, without publishing", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-insp-");
+	try {
+		const target = join(home, "Library/LaunchAgents/x.plist");
+		mkdirSync(join(home, "Library/LaunchAgents"), { recursive: true });
+		writeFileSync(target, plistFor("x"));
+		const deny = (() => { throw Object.assign(new Error("denied"), { code: "EACCES" }); }) as unknown as typeof lstatSync;
+		let calls = 0;
+		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => { calls++; return 0; }, 501, deny)).rejects.toMatchObject({ code: "EACCES" });
+		expect(calls).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // the directory stays writable, yet nothing was published
+		expect(readdirSync(join(home, "Library/LaunchAgents"))).toEqual(["x.plist"]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a DOCTYPE identifier holding '>' or '[' is refused, and uninstall never removes a plist that appeared after the checks", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-late-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		for (const d of ['<!DOCTYPE plist SYSTEM "a>b.dtd">', '<!DOCTYPE plist SYSTEM "a[b.dtd">', "<!DOCTYPE plist SYSTEM 'a>b.dtd'>"]) {
+			writeFileSync(target, good.replace("<plist", `${d}<plist`));
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(existsSync(target)).toBe(true);
+		}
+		rmSync(target);
+		// Absent at both checks, then a writer publishes a plist: it is neither checked nor removed.
+		let removed = 0;
+		expect(await uninstallService("x", 501, async () => { writeFileSync(target, good); return 113; }, () => { removed++; }, home)).toBe(1);
+		expect(removed).toBe(0);
+		rmSync(target);
+		// Absent throughout: success without calling remove.
+		expect(await uninstallService("x", 501, async () => 113, () => { removed++; }, home)).toBe(0);
+		expect(removed).toBe(0);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an empty <key/> is accepted in key position only, and install keeps the mode of the file it read", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-key-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const good = plistFor("x");
+		writeFileSync(target, good.replace("</dict>", "<key/><string>note</string></dict>"));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		for (const broken of [
+			good.replace("</dict>", "<key/></dict>"), // a key with no value
+			good.replace("</dict>", "<key>A</key><key/></dict>"), // <key/> where a value belongs
+			good.replace("</dict>", "<key>A</key><array><key/></array></dict>"), // not in a dict
+		]) {
+			writeFileSync(target, broken);
+			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(readFileSync(target, "utf8")).toBe(broken);
+		}
+		rmSync(target);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			// The inspected stat claims 0644 (a stale view); the file actually read is 0600. The mode must follow the read.
+			writeFileSync(target, good); chmodSync(target, 0o600);
+			const stale = ((p: string) => { const st = lstatSync(p); return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { mode: (st.mode & ~0o777) | 0o644 }); }) as unknown as typeof lstatSync;
+			expect(await installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => 0, 501, stale)).toBe(0);
+			expect(statSync(target).mode & 0o777).toBe(0o600);
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a finite real may start with Apple whitespace, but nan keeps no leading whitespace", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-real-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		const ideographic = String.fromCharCode(0x3000);
+		writeFileSync(target, plistFor("x", `\t<key>R</key><real>${ideographic}2.5</real>\n`));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		writeFileSync(target, plistFor("x", `\t<key>R</key><real>${String.fromCharCode(0xa0)}2.5</real>\n`)); // the real reader also skips U+00A0
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		writeFileSync(target, plistFor("x", `\t<key>I</key><integer>${String.fromCharCode(0xa0)}2</integer>\n`)); // the integer reader does not
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+		writeFileSync(target, plistFor("x", `\t<key>R</key><real>${ideographic}nan</real>\n`));
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall reports why it refused", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-why-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
+		writeFileSync(target, plistFor("y"));
+		const reasons: string[] = [];
+		const calls: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { calls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r))).toBe(1);
+		expect(reasons).toHaveLength(1);
+		expect(reasons[0]).toContain("Label x");
+		expect(calls).toEqual([]); // no launchctl call on this path
+		expect(readFileSync(target, "utf8")).toBe(plistFor("y"));
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the default log directory is per label", async () => {
+	expect(defaultLogDir("a.one", "/srv/h")).toBe("/srv/h/Library/Logs/gjc-fleet/a.one");
+	expect(defaultLogDir("a.two", "/srv/h")).not.toBe(defaultLogDir("a.one", "/srv/h"));
+	if (process.platform === "win32") return;
+	const home = mkdtempSync(tmpdir() + "/launchd-logs-");
+	try {
+		const render = async (...extra: string[]) => {
+			const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", "render", "--bun", "/b", "--repo", "/r", "--db", "/d", ...extra], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+			expect(await proc.exited).toBe(0);
+			return new Response(proc.stdout).text();
+		};
+		const one = await render("--label", "a.one");
+		const two = await render("--label", "a.two");
+		expect(one).toContain(`${home}/Library/Logs/gjc-fleet/a.one/daemon.out.log`);
+		expect(two).toContain(`${home}/Library/Logs/gjc-fleet/a.two/daemon.err.log`);
+		expect(one).not.toContain("a.two");
+		expect(await render("--label", "a.one", "--log-dir", "/srv/logs")).toContain("/srv/logs/daemon.out.log"); // explicit override unchanged
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("default log directory names never collide on a case-insensitive volume", () => {
+	const labels = ["app.A", "app.a", "app_a", "app.a_", "App.a", "a_A", "a__a", "a_a", "aA", "a.A", "a-A"];
+	const names = labels.map(logDirName);
+	expect(new Set(names.map((n) => n.toLowerCase())).size).toBe(labels.length);
+	expect(names.every((n) => n === n.toLowerCase())).toBe(true);
+	expect(defaultLogDir("app.A", "/srv/h")).not.toBe(defaultLogDir("app.a", "/srv/h"));
+});
+
+test("a directory at src/cli.ts is not an executable CLI", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-cli-");
+	try {
+		mkdirSync(`${d}/src/cli.ts`, { recursive: true });
+		expect(existsSync(`${d}/src/cli.ts`)).toBe(true);
+		expect(isRegularFile(`${d}/src/cli.ts`)).toBe(false);
+		writeFileSync(`${d}/src/real.ts`, "x");
+		expect(isRegularFile(`${d}/src/real.ts`)).toBe(true);
+		expect(isRegularFile(`${d}/src/missing.ts`)).toBe(false);
+		expect(isReadableRegularFile(`${d}/src/real.ts`)).toBe(true);
+		expect(isReadableRegularFile(`${d}/src/cli.ts`)).toBe(false);
+		expect(isReadableRegularFile(`${d}/src/missing.ts`)).toBe(false);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			chmodSync(`${d}/src/real.ts`, 0o000);
+			try { expect(isReadableRegularFile(`${d}/src/real.ts`)).toBe(false); } finally { chmodSync(`${d}/src/real.ts`, 0o644); }
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("default log directory names stay within the 255-byte name limit and distinct", () => {
+	const upper = "A".repeat(128);
+	const nearly = "A".repeat(127) + "B";
+	const labels = [upper, nearly, "A".repeat(100), "A".repeat(100) + "a", "a".repeat(128), "_".repeat(128), "Z".repeat(128), "a".repeat(100)];
+	const names = labels.map(logDirName);
+	for (const n of names) { expect(Buffer.byteLength(n)).toBeLessThanOrEqual(255); expect(n).toBe(n.toLowerCase()); }
+	expect(new Set(names).size).toBe(labels.length);
+	expect(logDirName("app.A")).toBe("app._a"); // short labels keep the readable form
+});
+
+test("rollback keeps a mode changed after publish, and a first install never replaces a plist that appeared", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-mode-");
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		const target = join(dir, "x.plist");
+		mkdirSync(dir, { recursive: true });
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old); chmodSync(target, 0o644);
+		if (process.platform !== "win32") {
+			// Another process tightens the published plist during bootstrap; the failed install restores the old bytes but not the old mode.
+			const run = async () => { chmodSync(target, 0o600); return 5; };
+			expect(await installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), run, 501)).toBe(5);
+			expect(readFileSync(target, "utf8")).toBe(old);
+			expect(statSync(target).mode & 0o777).toBe(0o600);
+		}
+		// First install: inspect reports the target absent after another writer published a different plist.
+		rmSync(target);
+		const foreign = plistFor("x", "\t<key>N</key><integer>9</integer>\n");
+		const racing = ((p: string) => { writeFileSync(p, foreign); throw Object.assign(new Error("absent"), { code: "ENOENT" }); }) as unknown as typeof lstatSync;
+		let calls = 0;
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501, racing)).rejects.toThrow("target_appeared_during_install");
+		expect(calls).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(foreign);
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("install probes appends on logs it creates: an inherited ACL can deny them", () => {
+	if (process.platform !== "darwin") return; // only macOS ACLs split the create and append rights this way
+	const d = mkdtempSync(tmpdir() + "/launchd-logacl-");
+	let user = "";
+	try {
+		// On macOS the fixture must work: a setup failure fails the test instead of passing it without a check.
+		user = spawnSync("id", ["-un"]).stdout.toString().trim();
+		expect(user).not.toBe("");
+		const acl = spawnSync("chmod", ["+a", `${user} deny append,file_inherit`, d]);
+		expect(acl.stderr.toString()).toBe("");
+		expect(acl.status).toBe(0);
+		closeSync(openSync(`${d}/probe`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)); // creating still works
+		expect(() => closeSync(openSync(`${d}/probe`, constants.O_WRONLY | constants.O_APPEND))).toThrow(); // the inherited deny blocks appends
+		rmSync(`${d}/probe`);
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.out.log"); // old code skipped the probe on files it created
+		expect(existsSync(`${d}/daemon.out.log`)).toBe(false); // the log this call created is removed, so a later install is not stuck behind the inherited deny
+	} finally {
+		if (user !== "") spawnSync("chmod", ["-a", `${user} deny append,file_inherit`, d]);
+		rmSync(d, { recursive: true, force: true });
+	}
+});
+
+test("install refuses a log that resolves to the entrypoint the agent runs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logentry-");
+	try {
+		const entry = `${d}/cli.ts`; writeFileSync(entry, "// entrypoint\n");
+		writeFileSync(`${d}/daemon.err.log`, "");
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(entry, `${d}/daemon.out.log`);
+			expect(() => checkLogFiles(d, [entry])).toThrow("log_path_is_entrypoint:daemon.out.log"); // launchd would append the daemon's output over its own source
+			rmSync(`${d}/daemon.out.log`);
+		}
+		writeFileSync(`${d}/daemon.out.log`, "");
+		checkLogFiles(d, [entry]); // a separate regular log stays accepted
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install refuses logs that reach the result store, by path or by hard link", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logres-");
+	try {
+		mkdirSync(`${d}/fleet.db.results`);
+		writeFileSync(`${d}/fleet.db.results/blob`, "x");
+		const logDir = `${d}/logs`; mkdirSync(logDir);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, logDir)).not.toThrow(); // separate logs stay valid
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db.results`)).toThrow("results_overlaps_log:daemon.out.log"); // a log inside the result tree
+		linkSync(`${d}/fleet.db.results/blob`, `${logDir}/daemon.out.log`); writeFileSync(`${logDir}/daemon.err.log`, "");
+		expect(() => checkLogFiles(logDir, [], `${d}/fleet.db.results`)).toThrow("log_path_is_result_blob:daemon.out.log"); // a hard link shares the blob's inode
+		rmSync(`${logDir}/daemon.out.log`); writeFileSync(`${logDir}/daemon.out.log`, "");
+		checkLogFiles(logDir, [], `${d}/fleet.db.results`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("checkLogFiles refuses a log symlinked to the database", () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsymlink-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "x");
+		const logDir = `${d}/logs`; mkdirSync(logDir);
+		symlinkSync(`${d}/fleet.db`, `${logDir}/daemon.out.log`);
+		writeFileSync(`${logDir}/daemon.err.log`, "");
+		expect(() => checkLogFiles(logDir, [], undefined, [], `${d}/fleet.db`)).toThrow("log_path_is_database:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("checkLogFiles refuses a log hard-linked to the database", () => {
+	if (process.platform === "win32") return; // hard link creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbhardlink-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "x");
+		const logDir = `${d}/logs`; mkdirSync(logDir);
+		linkSync(`${d}/fleet.db`, `${logDir}/daemon.out.log`);
+		writeFileSync(`${logDir}/daemon.err.log`, "");
+		expect(() => checkLogFiles(logDir, [], undefined, [], `${d}/fleet.db`)).toThrow("log_path_is_database:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+test("checkLogFiles refuses a log when a database file cannot be inspected", () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbeacces-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "x");
+		const logDir = `${d}/logs`; mkdirSync(logDir);
+		writeFileSync(`${logDir}/daemon.out.log`, "");
+		writeFileSync(`${logDir}/daemon.err.log`, "");
+		// Create a symlink loop for the WAL file: statSync fails with ELOOP
+		symlinkSync(`${d}/fleet.db-wal`, `${d}/fleet.db-wal`);
+		expect(() => checkLogFiles(logDir, [], undefined, [], `${d}/fleet.db`)).toThrow("db_not_inspectable");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+
+test("install refuses a log directory that would create directories inside the result store", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logplan-");
+	try {
+		mkdirSync(`${d}/fleet.db.results`);
+		// POSIX mkdir resolves ".." per component, so it creates the empty digest directory on the way; the Win32 layer folds ".." lexically first and never creates it.
+		if (process.platform !== "win32") expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db.results/abc/../../logs`)).toThrow("log_dir_overlaps_results");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs/sub`)).not.toThrow(); // ordinary sibling log directories stay valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a pre-existing log that fails the append probe is never removed", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // needs mode bits that bind
+	const d = mkdtempSync(tmpdir() + "/launchd-logclean-");
+	try {
+		writeFileSync(`${d}/daemon.err.log`, ""); chmodSync(`${d}/daemon.err.log`, 0o444); // pre-existing and unwritable
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.err.log");
+		expect(existsSync(`${d}/daemon.err.log`)).toBe(true); // never removed
+		expect(existsSync(`${d}/daemon.out.log`)).toBe(true); // out was created and passed its probe
+	} finally { try { chmodSync(`${d}/daemon.err.log`, 0o600); } catch { /* gone */ } rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install refuses logs inside the source tree and a result path that is not a directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-srctree-");
+	try {
+		mkdirSync(`${d}/src/logs`, { recursive: true }); mkdirSync(`${d}/logs`);
+		expect(() => checkLogFiles(`${d}/src/logs`, [], undefined, [`${d}/src`])).toThrow("log_dir_in_source_tree"); // next to the files Bun loads
+		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]); // logs elsewhere in the checkout stay valid
+		writeFileSync(`${d}/src/daemon.ts`, "// source\n"); rmSync(`${d}/logs/daemon.out.log`); writeFileSync(`${d}/logs/daemon.err.log`, "");
+		linkSync(`${d}/src/daemon.ts`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log"); // a hard link to any file Bun loads
+		rmSync(`${d}/logs/daemon.out.log`);
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(`${d}/src/daemon.ts`, `${d}/logs/daemon.out.log`);
+			expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log"); // and a symlink to it
+			rmSync(`${d}/logs/daemon.out.log`);
+		}
+		rmSync(`${d}/logs/daemon.err.log`);
+		writeFileSync(`${d}/fleet.db.results`, "");
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_results_not_directory"); // ResultStore refuses a non-directory
+		rmSync(`${d}/fleet.db.results`); mkdirSync(`${d}/fleet.db.results`);
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow(); // a plain directory stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a source file reached through a symlink is protected from log overlap", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-srclink-");
+	try {
+		// A module outside src that a source file symlinks to.
+		mkdirSync(`${d}/lib`); writeFileSync(`${d}/lib/worker.js`, "// module\n");
+		mkdirSync(`${d}/src`); symlinkSync(`${d}/lib/worker.js`, `${d}/src/worker.ts`);
+		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.err.log`, "");
+		// A log pointing to the same underlying module: sharesInode must follow the source symlink.
+		linkSync(`${d}/lib/worker.js`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`);
+		// A symlink to the module is also detected.
+		symlinkSync(`${d}/lib/worker.js`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`);
+		// A separate log stays valid.
+		writeFileSync(`${d}/logs/daemon.out.log`, "");
+		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a source file below a symlinked directory is protected from log overlap", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-srcdirlink-");
+	try {
+		// A separate checkout that src/store symlinks to.
+		mkdirSync(`${d}/checkout/store`, { recursive: true });
+		writeFileSync(`${d}/checkout/store/core.ts`, "// store module\n");
+		mkdirSync(`${d}/src`);
+		symlinkSync(`${d}/checkout/store`, `${d}/src/store`); // src/store -> checkout/store
+		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.err.log`, "");
+		// A log pointing to a file beneath the symlinked directory.
+		linkSync(`${d}/checkout/store/core.ts`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`);
+		// A separate log stays valid.
+		writeFileSync(`${d}/logs/daemon.out.log`, "");
+		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a directory reached via a shallow symlink is re-traversed after a depth-limited visit", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-depthvisit-");
+	try {
+		// Deep path: d/a/b/c/d/e/f/g/X (X is 8 levels below d/a, so Y is at depth 9 from d/a)
+		const deep = join(d, "a", "b", "c", "d", "e", "f", "g", "X");
+		mkdirSync(join(deep, "Y"), { recursive: true });
+		writeFileSync(join(deep, "Y", "module.ts"), "// deep module\n");
+		mkdirSync(`${d}/src`);
+		// Two symlinks in one source tree. Inject a readdirSync that returns deep before shallow,
+		// so the deep path is traversed first: X is reached at depth 8, Y would be at depth 9 (beyond
+		// the limit), and X is added to visited at depth 8. The shallow link then reaches X at depth 1;
+		// without the fix, X is skipped (already in visited) and Y/module.ts is never compared.
+		symlinkSync(join(d, "a"), `${d}/src/deep`); // src/deep -> d/a, so X is at depth 8 from src
+		symlinkSync(deep, `${d}/src/shallow`); // src/shallow -> X directly
+		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.err.log`, "");
+		linkSync(join(deep, "Y", "module.ts"), `${d}/logs/daemon.out.log`);
+		// Inject a readdirSync that returns deep before shallow for the src directory
+		const testHooks = {
+			readdirSync: (path: string) => {
+				if (path === `${d}/src`) return ["deep", "shallow"];
+				return readdirSync(path);
+			},
+		} as { readdirSync: typeof readdirSync };
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`], undefined, testHooks)).toThrow("log_path_is_entrypoint:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the SQLite rollback journal path is protected from log overlap", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-journal-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		// A log directory that would create <db>-journal as a directory through a ".." spelling.
+		// On Windows the Win32 layer folds ".." lexically, so the journal path is never created as a directory.
+		if (process.platform !== "win32") {
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-journal/../logs`)).toThrow("db_overlaps_log_dir");
+		}
+		// A log file at the journal path itself.
+		writeFileSync(`${d}/fleet.db-journal`, "");
+		mkdirSync(`${d}/logs`);
+		linkSync(`${d}/fleet.db-journal`, `${d}/logs/daemon.out.log`);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`)).toThrow("db_overlaps_log:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`);
+		// A separate log stays valid.
+		writeFileSync(`${d}/logs/daemon.out.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install refuses a database below a dangling symlink", () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbdangle-");
+	try {
+		symlinkSync(`${d}/missing`, `${d}/current`);
+		expect(() => assertDbFilesUsable(`${d}/current/fleet.db`)).toThrow("db_dir_not_creatable");
+		mkdirSync(`${d}/real`); symlinkSync(`${d}/real`, `${d}/live`);
+		expect(() => assertDbFilesUsable(`${d}/live/fleet.db`)).not.toThrow(); // a symlink to an existing directory stays valid
+		expect(() => assertDbFilesUsable(`${d}/plain/missing/fleet.db`)).not.toThrow(); // ordinary missing directories stay valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install refuses a log path that is not a regular file before publishing", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logs-");
+	try {
+		checkLogFiles(d); // nothing there yet: the check creates the files, as launchd would
+		expect(statSync(`${d}/daemon.out.log`).isFile()).toBe(true);
+		expect(statSync(`${d}/daemon.err.log`).isFile()).toBe(true);
+		if (process.platform !== "win32") { // Windows synthesizes mode bits from the read-only attribute
+			expect(statSync(`${d}/daemon.out.log`).mode & 0o777).toBe(0o600);
+			expect(statSync(`${d}/daemon.err.log`).mode & 0o777).toBe(0o600);
+		}
+		writeFileSync(`${d}/daemon.out.log`, "");
+		checkLogFiles(d);
+		rmSync(`${d}/daemon.err.log`); mkdirSync(`${d}/daemon.err.log`);
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_regular_file:daemon.err.log");
+		rmSync(`${d}/daemon.err.log`, { recursive: true }); rmSync(`${d}/daemon.out.log`);
+		mkdirSync(`${d}/daemon.out.log`);
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_regular_file:daemon.out.log");
+		rmSync(`${d}/daemon.out.log`, { recursive: true, force: true });
+		// Windows ignores mode bits and root bypasses them, so the read-only case runs on POSIX non-root only.
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			writeFileSync(`${d}/daemon.err.log`, ""); chmodSync(`${d}/daemon.err.log`, 0o444);
+			expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.err.log");
+			chmodSync(`${d}/daemon.err.log`, 0o644);
+			writeFileSync(`${d}/daemon.out.log`, ""); chmodSync(`${d}/daemon.out.log`, 0o444);
+			expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.out.log");
+			chmodSync(`${d}/daemon.out.log`, 0o644);
+			checkLogFiles(d);
+			// A directory that allows no new entries fails for missing logs but still accepts existing writable ones.
+			rmSync(`${d}/daemon.out.log`); rmSync(`${d}/daemon.err.log`);
+			chmodSync(d, 0o500);
+			try { expect(() => checkLogFiles(d)).toThrow("log_path_not_creatable:daemon.out.log"); } finally { chmodSync(d, 0o700); }
+			writeFileSync(`${d}/daemon.out.log`, ""); writeFileSync(`${d}/daemon.err.log`, "");
+			chmodSync(d, 0o500);
+			try { checkLogFiles(d); } finally { chmodSync(d, 0o700); }
+			// Created under a restrictive umask, a new log stays owner-writable and reopenable for append.
+			rmSync(`${d}/daemon.out.log`); rmSync(`${d}/daemon.err.log`);
+			const ou = process.umask(0o277);
+			try { checkLogFiles(d); } finally { process.umask(ou); }
+			expect(statSync(`${d}/daemon.out.log`).mode & 0o777).toBe(0o600);
+			expect(statSync(`${d}/daemon.err.log`).mode & 0o777).toBe(0o600);
+			writeFileSync(`${d}/daemon.out.log`, "x", { flag: "a" });
+			writeFileSync(`${d}/daemon.err.log`, "x", { flag: "a" });
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// ---- #82 maintainer decisions: ACL, same-label ownership, install atomicity, legacy label ----
+const mkHome = (prefix: string) => {
+	const home = mkdtempSync(tmpdir() + `/${prefix}`);
+	const dir = join(home, "Library/LaunchAgents");
+	mkdirSync(dir, { recursive: true });
+	return { home, dir, target: join(dir, "x.plist") };
+};
+const printer = (code: number, path?: string) => async () => ({ code, path });
+
+test("uninstall proves delete permission by removing first, never by a W_OK preflight, and restores the plist when bootout fails", async () => {
+	const { home, dir, target } = mkHome("launchd-del-");
+	try {
+		const good = plistFor("x");
+		writeFileSync(target, good); chmodSync(target, 0o600);
+		// The plist is removed before the service is stopped (no W_OK preflight stands in for delete permission).
+		const events: string[] = [];
+		const run = async (...a: string[]) => { events.push(a[0]!); return 0; };
+		expect(await uninstallService("x", 501, run, (p) => { events.push("remove"); rmSync(p, { force: true }); }, home)).toBe(0);
+		expect(events).toEqual(["print", "remove", "bootout"]); // removed before the service is stopped
+		// A failed removal never stops the service.
+		writeFileSync(target, good);
+		const e2: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { e2.push(a[0]!); return 0; }, () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); }, home, (r) => e2.push("refused")) ).toBe(1);
+		expect(e2).toEqual(["print", "refused"]);
+		expect(readFileSync(target, "utf8")).toBe(good);
+		// A failed bootout puts the plist back: same bytes, same mode.
+		chmodSync(target, 0o600);
+		const e3: string[] = [];
+		const run3 = async (...a: string[]) => (a[0] === "bootout" ? 7 : 0);
+		expect(await uninstallService("x", 501, run3, (p) => rmSync(p, { force: true }), home, (r) => e3.push(r))).toBe(7);
+		expect(readFileSync(target, "utf8")).toBe(good);
+		if (process.platform !== "win32") expect(statSync(target).mode & 0o777).toBe(0o600);
+		expect(e3).toEqual([]); // a clean restore emits no recovery warning
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a service loaded from another path is never stopped, replaced or removed", async () => {
+	const { home, dir, target } = mkHome("launchd-own-");
+	try {
+		const good = plistFor("x");
+		const other = "/srv/other-home/Library/LaunchAgents/x.plist";
+		// uninstall: plist present, loaded from elsewhere
+		writeFileSync(target, good);
+		let calls: string[] = [];
+		const run = async (...a: string[]) => { calls.push(a[0]!); return 0; };
+		const reasons: string[] = [];
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer(0, other))).toBe(1);
+		expect(calls).toEqual([]); expect(readFileSync(target, "utf8")).toBe(good); expect(reasons.length).toBe(1);
+		// uninstall: plist absent, still loaded from elsewhere: must not be stopped
+		rmSync(target);
+		expect(await uninstallService("x", 501, run, () => {}, home, (r) => reasons.push(r), printer(0, other))).toBe(1);
+		expect(calls).toEqual([]);
+		// loaded but no path in the dump: unclear, refuse
+		expect(await uninstallService("x", 501, run, () => {}, home, (r) => reasons.push(r), printer(0, undefined))).toBe(1);
+		expect(calls).toEqual([]);
+		// plist absent but loaded from this very path: stopped
+		expect(await uninstallService("x", 501, run, () => {}, home, () => {}, printer(0, target))).toBe(0);
+		expect(calls).toEqual(["bootout"]);
+		// install: loaded from another path refuses before publishing; from this path proceeds; unclear refuses
+		calls = [];
+		await expect(installService(target, good, run, 501, lstatSync, { printer: printer(0, other) })).rejects.toThrow("label_loaded_from_another_path");
+		await expect(installService(target, good, run, 501, lstatSync, { printer: printer(0, undefined) })).rejects.toThrow("label_loaded_from_another_path");
+		await expect(installService(target, good, run, 501, lstatSync, { printer: printer(5) })).rejects.toThrow("service_state_unclear:5");
+		expect(existsSync(target)).toBe(false); expect(calls).toEqual([]);
+		expect(await installService(target, good, run, 501, lstatSync, { printer: printer(0, target) })).toBe(0);
+		expect(calls).toEqual(["bootstrap"]);
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the loaded plist path comes from the service-level path line of launchctl print", () => {
+	const dump = "gui/501/x = {\n\tactive count = 1\n\tpath = /srv/a b/Library/LaunchAgents/x.plist\n\ttype = LaunchAgent\n\tendpoints = {\n\t\tpath = /nested\n\t}\n}\n";
+	expect(loadedServicePath(dump)).toBe("/srv/a b/Library/LaunchAgents/x.plist");
+	expect(loadedServicePath("gui/501/x = {\n\tstate = running\n}\n")).toBeUndefined();
+});
+
+test("an ACL-bearing plist with another hard link is never rewritten in place", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-aclink-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old);
+		linkSync(target, join(dir, "x.plist.bak")); // a hard-linked backup: an in-place write would change it too
+		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => 0, 501, lstatSync, { hasAcl: () => true })).rejects.toThrow("target_has_other_links");
+		expect(readFileSync(join(dir, "x.plist.bak"), "utf8")).toBe(old); // the backup still holds the previous plist
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("replacing a plist that has an ACL keeps its inode, and a failed bootstrap restores it in place", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, target } = mkHome("launchd-acl-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const next = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		writeFileSync(target, old); chmodSync(target, 0o640);
+		const ino = statSync(target).ino;
+		expect(await installService(target, next, async () => 0, 501, lstatSync, { hasAcl: () => true })).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(next);
+		expect(statSync(target).ino).toBe(ino); // same inode: the file-specific ACL stays
+		expect(statSync(target).mode & 0o777).toBe(0o640);
+		writeFileSync(target, old);
+		const ino2 = statSync(target).ino;
+		expect(await installService(target, next, async () => 9, 501, lstatSync, { hasAcl: () => true })).toBe(9);
+		expect(readFileSync(target, "utf8")).toBe(old);
+		expect(statSync(target).ino).toBe(ino2); // the rollback keeps it too
+		// Without an ACL the replacement is the usual atomic rename (new inode), which is what an ACL-less file wants.
+		expect(await installService(target, next, async () => 0, 501, lstatSync, { hasAcl: () => false })).toBe(0);
+		expect(statSync(target).ino).not.toBe(ino2);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an interrupt between publish and bootstrap rolls the plist back before exiting", async () => {
+	const { home, target } = mkHome("launchd-sig-");
+	try {
+		const next = plistFor("x", "\t<key>N</key><integer>2</integer>\n");
+		const reports: string[] = [];
+		// first install: the plist must not stay behind
+		let signals = new EventEmitter();
+		const exits: number[] = [];
+		const opts = () => ({ signals, exit: (c: number) => { exits.push(c); }, report: (m: string) => reports.push(m) });
+		const hang = () => { signals.emit("SIGINT"); return Promise.resolve(0); };
+		await installService(target, next, hang, 501, lstatSync, opts());
+		expect(exits).toEqual([130]);
+		expect(existsSync(target)).toBe(false);
+		expect(reports[0]).toContain("SIGINT");
+		expect(signals.listenerCount("SIGINT") + signals.listenerCount("SIGTERM") + signals.listenerCount("SIGHUP")).toBe(0); // handlers removed afterwards
+		// replacement: the previous plist comes back
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old);
+		signals = new EventEmitter(); exits.length = 0;
+		await installService(target, next, () => { signals.emit("SIGTERM"); return Promise.resolve(0); }, 501, lstatSync, opts());
+		expect(exits).toEqual([143]);
+		expect(readFileSync(target, "utf8")).toBe(old);
+		// The rollback runs even when no reporter is configured.
+		rmSync(target);
+		signals = new EventEmitter(); exits.length = 0;
+		await installService(target, next, () => { signals.emit("SIGHUP"); return Promise.resolve(0); }, 501, lstatSync, { signals, exit: (c) => { exits.push(c); } });
+		expect(exits).toEqual([129]);
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a plist swapped after it was read is never overwritten, and a skipped rollback is reported", async () => {
+	if (process.platform === "win32") return; // rename-over-open semantics differ
+	const { home, dir, target } = mkHome("launchd-swap-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		const foreign = plistFor("x", "\t<key>N</key><integer>9</integer>\n");
+		writeFileSync(target, old);
+		let ran = 0;
+		const swap = async () => { writeFileSync(join(dir, "swap.tmp"), foreign); renameSync(join(dir, "swap.tmp"), target); return { code: 113 }; };
+		await expect(installService(target, plistFor("x"), async () => { ran++; return 0; }, 501, lstatSync, { printer: swap })).rejects.toThrow("target_changed_during_install");
+		expect(ran).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(foreign);
+		// Bootstrap fails after another writer changed the published file: the rollback is skipped and says so.
+		writeFileSync(target, old);
+		const reports: string[] = [];
+		const code = await installService(target, plistFor("x"), async () => { writeFileSync(target, foreign); return 4; }, 501, lstatSync, { report: (m) => reports.push(m) });
+		expect(code).toBe(4);
+		expect(readFileSync(target, "utf8")).toBe(foreign);
+		expect(reports.length).toBe(1);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a byte-identical replacement of the published plist is not rolled back, and a rejected bootstrap still reports a skipped rollback", async () => {
+	if (process.platform === "win32") return; // rename-over-open semantics differ
+	const { home, dir, target } = mkHome("launchd-ident-");
+	try {
+		const proposed = plistFor("x");
+		// A configuration manager replaces the published plist with a byte-identical copy (new inode) while bootstrap is pending.
+		const reports: string[] = [];
+		const code = await installService(target, proposed, async () => { writeFileSync(join(dir, "c.tmp"), proposed); renameSync(join(dir, "c.tmp"), target); return 4; }, 501, lstatSync, { report: (m) => reports.push(m) });
+		expect(code).toBe(4);
+		expect(readFileSync(target, "utf8")).toBe(proposed); // the replacement is left alone
+		expect(reports.join(" ")).toContain("changed after it was published");
+		// The same skip is reported when bootstrap rejects: the original error propagates and the rollback outcome is still reported.
+		const r2: string[] = [];
+		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => { writeFileSync(target, plistFor("z")); throw new Error("spawn failed"); }, 501, lstatSync, { report: (m) => r2.push(m) })).rejects.toThrow("spawn failed");
+		expect(r2.join(" ")).toContain("bootstrap failed; rollback skipped");
+		expect(readFileSync(target, "utf8")).toBe(plistFor("z"));
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a recovery copy that cannot be verified is not restored; it is kept and named", async () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // needs an unreadable file
+	const { home, dir, target } = mkHome("launchd-nover-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		let keptName: string | undefined;
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				keptName = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				chmodSync(join(dir, keptName!), 0o000); // the recovery copy becomes unreadable during the stop
+				return 7;
+			}
+			return 0;
+		};
+		let code: number | undefined;
+		try { code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r)); } finally { if (keptName) chmodSync(join(dir, keptName), 0o600); }
+		expect(code).toBe(7);
+		expect(existsSync(target)).toBe(false); // unverified bytes are never restored
+		expect(readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-")).length).toBe(1);
+		expect(reasons.join(" ")).toContain("could not be verified");
+		expect(reasons.join(" ")).toContain("kept at");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("only one apply runs per label: the lock is held by the OS and released on every exit", async () => {
+	if (process.platform === "win32") return; // flock(2) is POSIX; install and uninstall are macOS-only
+	const d = mkdtempSync(tmpdir() + "/launchd-lock-");
+	try {
+		const lock = join(d, "locks", "x.lock");
+		let inner = "";
+		const result = await withApplyLock(lock, async () => {
+			await expect(withApplyLock(lock, async () => "second")).rejects.toThrow("apply_in_progress");
+			inner = "ran"; return 7;
+		});
+		expect(result).toBe(7); expect(inner).toBe("ran");
+		await expect(withApplyLock(lock, async () => { throw new Error("boom"); })).rejects.toThrow("boom");
+		expect(await withApplyLock(lock, async () => "free again")).toBe("free again"); // released on success and on failure
+		// A lock file left behind by a dead process (stale pid text inside) is no lock at all: ownership is the OS lock, not file contents.
+		writeFileSync(lock, "2147483646");
+		expect(await withApplyLock(lock, async () => "took over")).toBe("took over");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("uninstall keeps the original file until the stop succeeds, and restores it when the stop fails or never runs", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-keep-");
+	try {
+		const good = plistFor("x");
+		writeFileSync(target, good); chmodSync(target, 0o640);
+		const ino = statSync(target).ino;
+		// stop fails: the same inode (so its ACL) is back, and no recovery name is left
+		expect(await uninstallService("x", 501, async (...a: string[]) => (a[0] === "bootout" ? 7 : 0), (p) => rmSync(p, { force: true }), home)).toBe(7);
+		expect(statSync(target).ino).toBe(ino);
+		expect(statSync(target).mode & 0o777).toBe(0o640);
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+		// stop never runs (the command rejects): restored, the original error surfaces
+		await expect(uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") throw new Error("spawn failed"); return 0; }, (p) => rmSync(p, { force: true }), home)).rejects.toThrow("spawn failed");
+		expect(statSync(target).ino).toBe(ino);
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+		// stop succeeds: the plist stays removed and the recovery name is gone
+		expect(await uninstallService("x", 501, async () => 0, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(readdirSync(dir)).toEqual([]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a default-label install is refused while the guide's dev.gjc.fleet-daemon is registered", async () => {
+	const { home } = mkHome("launchd-legacy-");
+	try {
+		const absent = async () => ({ code: 113 });
+		expect(await legacyRegistration(DEFAULT_LABEL, 501, home, absent)).toBeUndefined();
+		expect(await legacyRegistration(DEFAULT_LABEL, 501, home, async () => ({ code: 0, path: "/x" }))).toContain(LEGACY_LABEL);
+		expect(await legacyRegistration(DEFAULT_LABEL, 501, home, async () => ({ code: 5 }))).toContain("unclear");
+		expect(await legacyRegistration("com.example.other", 501, home, async () => ({ code: 0 }))).toBeUndefined(); // an explicit label is deliberate
+		writeFileSync(plistPath(LEGACY_LABEL, home), plistFor(LEGACY_LABEL));
+		expect(await legacyRegistration(DEFAULT_LABEL, 501, home, absent)).toContain("plist");
+		rmSync(plistPath(LEGACY_LABEL, home));
+		// The reverse order is blocked too: installing the guide's label while the default label is registered.
+		expect(await legacyRegistration(LEGACY_LABEL, 501, home, absent)).toBeUndefined();
+		expect(await legacyRegistration(LEGACY_LABEL, 501, home, async () => ({ code: 0, path: "/x" }))).toContain(DEFAULT_LABEL);
+		expect(await legacyRegistration(LEGACY_LABEL, 501, home, async () => ({ code: 5 }))).toContain("unclear");
+		writeFileSync(plistPath(DEFAULT_LABEL, home), plistFor(DEFAULT_LABEL));
+		expect(await legacyRegistration(LEGACY_LABEL, 501, home, absent)).toContain("plist");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the default label and dev.gjc.fleet-daemon applies share one lock, so their absence checks cannot interleave", async () => {
+	if (process.platform === "win32") return; // flock(2) is POSIX
+	const home = mkdtempSync(tmpdir() + "/launchd-pair-");
+	try {
+		// Both labels' applies take applyLockPath(): there is no per-label lock to hold apart.
+		await withApplyLock(applyLockPath(home), async () => {
+			await expect(withApplyLock(applyLockPath(home), async () => "other label")).rejects.toThrow("apply_in_progress");
+		});
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall refuses when no recovery copy can be kept, and a failed restore keeps the recovery copy", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-norec-");
+	try {
+		const good = plistFor("x");
+		writeFileSync(target, good);
+		// A name already in use makes the second hard link impossible, like a directory that denies adding entries.
+		const blocker = join(dir, `.x.plist.uninstall-${process.pid}`);
+		writeFileSync(blocker, "occupied");
+		const events: string[] = [];
+		const reasons: string[] = [];
+		expect(await uninstallService("x", 501, async (...a: string[]) => { events.push(a[0]!); return 0; }, () => { events.push("remove"); }, home, (r) => reasons.push(r))).toBe(1);
+		expect(events).toEqual(["print"]); // neither removed nor stopped: the original could not be restored if the stop failed
+		expect(readFileSync(target, "utf8")).toBe(good);
+		expect(reasons.length).toBe(1);
+		rmSync(blocker);
+		if (process.getuid?.() !== 0) {
+			// The restore link fails (directory not writable at that moment): the only copy of the original must stay.
+			const rs: string[] = [];
+			const run = async (...a: string[]) => { if (a[0] === "bootout") { chmodSync(dir, 0o500); return 7; } return 0; };
+			try {
+				expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => rs.push(r))).toBe(7);
+			} finally { chmodSync(dir, 0o700); }
+			const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+			expect(kept.length).toBe(1);
+			expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe(good);
+			expect(rs.join(" ")).toContain("kept at");
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an ACL inspection that fails is not read as no ACL, and install refuses before replacing", async () => {
+	const ls = (status: number, stdout = "") => (() => ({ status, stdout, error: undefined })) as unknown as typeof import("node:child_process").spawnSync;
+	expect(fileHasAcl("/x", ls(0, "-rw-r--r--  1 u  s  9 Jan  1 00:00 /x\n"), "darwin")).toBe(false);
+	expect(fileHasAcl("/x", ls(0, "-rw-r--r--+ 1 u  s  9 Jan  1 00:00 /x\n 0: user:a allow read\n"), "darwin")).toBe(true);
+	expect(() => fileHasAcl("/x", ls(1), "darwin")).toThrow("acl_inspection_failed");
+	expect(() => fileHasAcl("/x", (() => ({ status: null, error: new Error("spawn") })) as unknown as typeof import("node:child_process").spawnSync, "darwin")).toThrow("acl_inspection_failed");
+	expect(fileHasAcl("/x", ls(1), "linux")).toBe(false); // other hosts have no macOS ACLs to lose
+	const { home, target } = mkHome("launchd-aclfail-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old);
+		let ran = 0;
+		await expect(installService(target, plistFor("x"), async () => { ran++; return 0; }, 501, lstatSync, { hasAcl: () => { throw new Error("acl_inspection_failed"); } })).rejects.toThrow("acl_inspection_failed");
+		expect(ran).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(old);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a mode tightened while the loaded-service lookup ran is kept by the replacement and by the rollback", async () => {
+	if (process.platform === "win32") return; // mode bits are not enforced on Windows
+	const { home, target } = mkHome("launchd-mode2-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old); chmodSync(target, 0o644);
+		const tighten = async () => { chmodSync(target, 0o600); return { code: 113 }; }; // a chmod changes ctime, not mtime: the identity guard cannot see it
+		expect(await installService(target, plistFor("x"), async () => 0, 501, lstatSync, { printer: tighten, hasAcl: () => false })).toBe(0);
+		expect(statSync(target).mode & 0o777).toBe(0o600);
+		writeFileSync(target, old); chmodSync(target, 0o644);
+		expect(await installService(target, plistFor("x"), async () => 3, 501, lstatSync, { printer: tighten, hasAcl: () => false })).toBe(3);
+		expect(readFileSync(target, "utf8")).toBe(old);
+		expect(statSync(target).mode & 0o777).toBe(0o600);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall reports an unclear print, keeps the original when another plist took its place, and reports a cleanup failure on its own", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-edge-");
+	try {
+		const good = plistFor("x");
+		const foreign = plistFor("x", "\t<key>N</key><integer>9</integer>\n");
+		writeFileSync(target, good);
+		const reasons: string[] = [];
+		expect(await uninstallService("x", 501, async () => 5, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r))).toBe(5);
+		expect(reasons.length).toBe(1); expect(reasons[0]).toContain("5");
+		expect(readFileSync(target, "utf8")).toBe(good);
+		// Another writer publishes a different plist while the stop is pending, and the stop fails: that plist stays, the original's recovery name stays too.
+		const rs: string[] = [];
+		const run = async (...a: string[]) => { if (a[0] === "bootout") { writeFileSync(target, foreign); return 7; } return 0; };
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => rs.push(r))).toBe(7);
+		expect(readFileSync(target, "utf8")).toBe(foreign);
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe(good);
+		expect(rs.join(" ")).toContain("kept at");
+		// Same when the stop rejects: the original error surfaces and the original is still kept.
+		rmSync(join(dir, kept[0]!));
+		writeFileSync(target, good);
+		await expect(uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") { writeFileSync(target, foreign); throw new Error("spawn failed"); } return 0; }, (p) => rmSync(p, { force: true }), home)).rejects.toThrow("spawn failed");
+		expect(readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-")).length).toBe(1);
+		for (const n of readdirSync(dir)) rmSync(join(dir, n));
+		// The stop succeeds but the recovery name cannot be removed (directory made read-only meanwhile): uninstall still reports success, plus the leftover.
+		if (process.getuid?.() !== 0) {
+			writeFileSync(target, good);
+			const r3: string[] = [];
+			try {
+				expect(await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") chmodSync(dir, 0o500); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => r3.push(r))).toBe(0);
+			} finally { chmodSync(dir, 0o700); }
+			expect(r3.join(" ")).toContain("could not be removed");
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an uninstall whose plist removal fails reports the refusal even when the recovery name cannot be removed either", async () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // needs a directory that denies unlink
+	const { home, dir, target } = mkHome("launchd-rmfail-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// The backup link is made while the directory is writable; removing the plist then makes it read-only first, so both the removal and the backup cleanup fail.
+		const remove = (p: string) => { chmodSync(dir, 0o500); rmSync(p, { force: true }); };
+		let code: number | undefined;
+		try { code = await uninstallService("x", 501, async () => 0, remove, home, (r) => reasons.push(r)); } finally { chmodSync(dir, 0o700); }
+		expect(code).toBe(1);
+		const msg = reasons.join(" ");
+		expect(msg).toContain("could not be removed, so the service was not stopped");
+		expect(msg).toContain("recovery copy");
+		expect(msg).toContain("delete it by hand");
+		expect(msg).not.toContain("uninstall finished");
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // the plist is untouched
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the apply lock refuses a symlink and leaves its target's mode alone", async () => {
+	if (process.platform === "win32") return;
+	const d = mkdtempSync(tmpdir() + "/launchd-locksym-");
+	try {
+		const real = join(d, "real.txt");
+		writeFileSync(real, "keep");
+		chmodSync(real, 0o644);
+		const lock = join(d, "x.lock");
+		symlinkSync(real, lock);
+		await expect(withApplyLock(lock, async () => "no")).rejects.toThrow("apply_lock_is_symlink");
+		expect(statSync(real).mode & 0o777).toBe(0o644); // never chmodded through the link
+		expect(readFileSync(real, "utf8")).toBe("keep");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a plist whose contents change during the stop is not put back; the changed file is kept and named", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-edit-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// An editor that still has the plist open saves new contents (through the recovery name's shared inode) while bootout runs; the stop then fails.
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				writeFileSync(join(dir, kept!), plistFor("x", "\t<key>N</key><integer>5</integer>\n"));
+				return 7;
+			}
+			return 0;
+		};
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r))).toBe(7);
+		expect(existsSync(target)).toBe(false); // unverified bytes are never put back
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		expect(readFileSync(join(dir, kept[0]!), "utf8")).toContain("<integer>5</integer>"); // the editor's file is retained, not lost
+		const msg = reasons.join(" ");
+		expect(msg).toContain("contents changed");
+		expect(msg).toContain("kept at");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a byte-identical replacement of the recovery copy is not restored as if it were the original", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-repl-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// Another tool replaces the recovery name with a byte-identical copy (new inode, possibly other mode/ACL) during the stop, which then fails.
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				writeFileSync(join(dir, "r.tmp"), plistFor("x"));
+				renameSync(join(dir, "r.tmp"), join(dir, kept!));
+				return 7;
+			}
+			return 0;
+		};
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r))).toBe(7);
+		expect(existsSync(target)).toBe(false); // the replacement is not restored as if it were the original
+		const msg = reasons.join(" ");
+		expect(msg).toContain("replaced");
+		expect(msg).toContain("the replacement is at");
+		expect(readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-")).length).toBe(1); // the name is left for the operator
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the counterpart warning survives a failed advisory check", async () => {
+	const home = mkdtempSync(tmpdir() + "/launchd-cw-");
+	try {
+		// The advisory lookup rejects: the warning says the other label's state is unknown instead of failing the uninstall.
+		expect(await counterpartWarning(DEFAULT_LABEL, 501, home, async () => { throw new Error("spawn failed"); })).toContain(LEGACY_LABEL);
+		expect(await counterpartWarning(DEFAULT_LABEL, 501, home, async () => { throw new Error("spawn failed"); })).toContain("could not be checked");
+		// No counterpart for an unrelated label, and a clean check warns about nothing.
+		expect(await counterpartWarning("com.example.other", 501, home, async () => { throw new Error("must not be called"); })).toBeUndefined();
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the apply lock file stays reopenable after a restrictive umask", async () => {
+	if (process.platform === "win32") return; // POSIX modes and flock(2)
+	const d = mkdtempSync(tmpdir() + "/launchd-umask-");
+	const old = process.umask(0o277); // would create the file as 0400 and a new directory as 0500
+	try {
+		const mid = join(d, "mid"); // two missing components: each new directory must allow creating its own child
+		const sub = join(mid, "priv");
+		const lock = join(sub, "x.lock");
+		await withApplyLock(lock, async () => "first");
+		process.umask(old);
+		expect(statSync(mid).mode & 0o777).toBe(0o755);
+		expect(statSync(sub).mode & 0o777).toBe(0o700);
+		expect(statSync(lock).mode & 0o777).toBe(0o600);
+		expect(await withApplyLock(lock, async () => "second")).toBe("second");
+	} finally { process.umask(old); rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install creates a missing LaunchAgents directory writable under a restrictive umask", async () => {
+	if (process.platform === "win32") return;
+	const home = mkdtempSync(tmpdir() + "/launchd-la-umask-");
+	mkdirSync(join(home, "Library")); // only Library exists; LaunchAgents is missing
+	const target = join(home, "Library/LaunchAgents/x.plist");
+	const old = process.umask(0o277);
+	try {
+		expect(await installService(target, plistFor("x"), async () => 0, 501)).toBe(0);
+		process.umask(old);
+		expect(statSync(join(home, "Library/LaunchAgents")).mode & 0o777).toBe(0o755);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
+	} finally { process.umask(old); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a publish whose identity cannot be recorded is rolled back and reported", async () => {
+	if (process.platform === "win32") return;
+	const { home, target } = mkHome("launchd-pst-");
+	try {
+		let calls = 0;
+		const inspect = ((p: string) => { calls++; if (calls === 2) { const e = new Error("io") as NodeJS.ErrnoException; e.code = "EIO"; throw e; } return lstatSync(p); }) as typeof lstatSync;
+		const reports: string[] = [];
+		await expect(installService(target, plistFor("x"), async () => 0, 501, inspect, { report: (m) => reports.push(m) })).rejects.toThrow("io");
+		expect(existsSync(target)).toBe(false); // no live plist is left behind
+		expect(reports.join(" ")).toContain("could not be inspected");
+		expect(reports.join(" ")).toContain("rollback removed");
+		// The rollback runs even with no reporter configured.
+		calls = 0;
+		await expect(installService(target, plistFor("x"), async () => 0, 501, inspect)).rejects.toThrow("io");
+		expect(existsSync(target)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("rollback follows the ACL state of the inode that is there now", async () => {
+	if (process.platform === "win32") return;
+	const { home, target } = mkHome("launchd-aclnow-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old);
+		// No ACL at publish time; an administrator adds one while bootstrap is pending: the rollback keeps that inode.
+		let acl = false;
+		let published = 0;
+		const hasAcl = () => acl;
+		const run = async () => { published = statSync(target).ino; acl = true; return 4; };
+		expect(await installService(target, plistFor("x"), run, 501, lstatSync, { hasAcl })).toBe(4);
+		expect(readFileSync(target, "utf8")).toBe(old);
+		expect(statSync(target).ino).toBe(published);
+		// An ACL state that cannot be read at rollback leaves the published inode untouched and says so.
+		writeFileSync(target, old);
+		let fail = false;
+		const reports: string[] = [];
+		const next = plistFor("x", "\t<key>N</key><integer>3</integer>\n");
+		const code = await installService(target, next, async () => { fail = true; return 4; }, 501, lstatSync, { hasAcl: () => { if (fail) throw new Error("acl_inspection_failed"); return false; }, report: (m) => reports.push(m) });
+		expect(code).toBe(4);
+		expect(readFileSync(target, "utf8")).toBe(next);
+		expect(reports.length).toBe(1);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an interrupted uninstall puts the plist back and says the stop may have happened", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-uisig-");
+	try {
+		const good = plistFor("x");
+		writeFileSync(target, good);
+		const ino = statSync(target).ino;
+		const signals = new EventEmitter();
+		const exits: number[] = [];
+		const reasons: string[] = [];
+		await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") signals.emit("SIGTERM"); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, { signals, exit: (c) => { exits.push(c); } });
+		expect(exits).toEqual([143]);
+		expect(statSync(target).ino).toBe(ino); // the same file is back
+		expect(readdirSync(dir)).toEqual(["x.plist"]);
+		expect(reasons.join(" ")).toContain("may or may not have been stopped");
+		expect(signals.listenerCount("SIGTERM")).toBe(0);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an interrupted uninstall that finds another plist in place keeps the original and says so", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-uisig2-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const signals = new EventEmitter();
+		const exits: number[] = [];
+		const reasons: string[] = [];
+		// Another writer publishes a plist while bootout runs, then the interrupt lands: the original cannot be put back.
+		await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") { writeFileSync(target, plistFor("y")); signals.emit("SIGHUP"); } return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, { signals, exit: (c) => { exits.push(c); } });
+		expect(exits).toEqual([129]);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("y")); // the interloper is left alone
+		const msg = reasons.join(" ");
+		expect(msg).toContain("could not be put back");
+		expect(msg).toContain("another plist is in its place");
+		expect(msg).toContain("kept at");
+		expect(msg).toContain("may or may not have been stopped");
+		const kept = readdirSync(dir).find((f) => f.startsWith(".x.plist.uninstall-"));
+		expect(kept).toBeDefined();
+		expect(readFileSync(join(dir, kept!), "utf8")).toBe(plistFor("x")); // the kept copy is the original
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall of an absent service needs no recovery copy, so an un-linkable recovery name does not block it", async () => {
+	if (process.platform === "win32") return; // recovery-copy naming uses inode semantics
+	const { home, dir, target } = mkHome("launchd-nolink-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const blocker = join(dir, `.x.plist.uninstall-${process.pid}`);
+		writeFileSync(blocker, "occupied"); // a hard link cannot be created at the recovery name
+		const refusals: string[] = [];
+		const code = await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home, (r) => refusals.push(r));
+		expect(code).toBe(0);
+		expect(existsSync(target)).toBe(false); // the verified plist is removed
+		expect(readFileSync(blocker, "utf8")).toBe("occupied"); // the occupying name is left alone
+		expect(refusals).toEqual([]); // no stop runs, so no recovery refusal either
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a successful stop leaves a replaced recovery copy in place and names it", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-recswap-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				rmSync(join(dir, kept!), { force: true });
+				writeFileSync(join(dir, kept!), "someone else"); // another tool replaces the recovery name while the stop is pending
+			}
+			return 0; // the stop succeeds
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r));
+		expect(code).toBe(0);
+		expect(existsSync(target)).toBe(false); // the plist is gone
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe("someone else"); // the replacement was not deleted by pathname
+		expect(reasons.join(" ")).toContain("left in place"); // "was replaced" or "changed while the service was being stopped" (a freed inode can be reused)
+		expect(reasons.join(" ")).toContain(join(dir, kept[0]!)); // the warning names the retained recovery entry
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a failed stop with a replaced recovery copy keeps the target and warns", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-postlink-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// Replace the recovery copy during bootout so that when putBack links it and then verifies,
+		// the verification can fail if the replacement happens between the pre-link read and linkSync.
+		// This simulates the race Jerome's option A addresses.
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				rmSync(join(dir, kept!), { force: true });
+				writeFileSync(join(dir, kept!), "tampered");
+				return 7; // the stop fails, so putBack is called
+			}
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r));
+		expect(code).toBe(7);
+		// The recovery copy was replaced before putBack, so the pre-link check fails and putBack returns "retained".
+		// The target is NOT restored (it was renamed to the backup name).
+		expect(existsSync(target)).toBe(false);
+		// The backup (recovery copy) is kept.
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe("tampered");
+		// The warning names the retained recovery entry.
+		expect(reasons.join(" ")).toMatch(/(its contents changed|the recovery copy was replaced) while the service was being stopped/);
+		expect(reasons.join(" ")).toMatch(/(the original is kept at|the replacement is at)/);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a failed stop with a post-link verification mismatch keeps the target and warns to verify the recovery copy", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-postlink-mm-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// Inject a readFile that returns mismatched bytes on the post-link check, forcing warnUnverified.
+		let callCount = 0;
+		const testHooks = {
+			readRegularFileWithMode: (path: string) => {
+				callCount++;
+				// The first call is the pre-link check on backup. Return the real content.
+				// The second call is the post-link check on target. Return mismatched bytes.
+				if (callCount === 2) {
+					const real = readFileSync(path);
+					const realStat = statSync(path);
+					// Change exactly one byte, preserving the real dev, ino, and size.
+					const bytes = Buffer.from(real);
+					bytes[0] = bytes[0] ^ 0xFF;
+					return { dev: realStat.dev, ino: realStat.ino, size: realStat.size, bytes, mode: 0o644, mtimeMs: Date.now() };
+				}
+				// For other calls, use the real implementation
+				return readRegularFileWithMode(path);
+			},
+		};
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") return 7; // the stop fails, so putBack is called
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, {}, testHooks);
+		expect(code).toBe(7);
+		// The post-link check failed, so putBack returned "retained" without deleting target.
+		expect(existsSync(target)).toBe(true);
+		// The backup (recovery copy) is kept.
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		// The warning says to verify the recovery copy before using it.
+		expect(reasons.join(" ")).toContain("an unverified plist may still be loaded");
+		expect(reasons.join(" ")).toContain("verify the recovery copy");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a failed stop with a post-link read failure keeps the target and warns to verify the recovery copy", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-postlink-rf-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// Inject a readFile that throws on the post-link check, forcing warnUnverified.
+		let callCount = 0;
+		const testHooks = {
+			readRegularFileWithMode: (path: string) => {
+				callCount++;
+				// The first call is the pre-link check on backup. Return the real content.
+				// The second call is the post-link check on target. Throw an error.
+				if (callCount === 2) throw new Error("simulated read failure");
+				return readRegularFileWithMode(path);
+			},
+		};
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") return 7; // the stop fails, so putBack is called
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, {}, testHooks);
+		expect(code).toBe(7);
+		// The post-link check failed (read error), so putBack returned "retained" without deleting target.
+		expect(existsSync(target)).toBe(true);
+		// The backup (recovery copy) is kept.
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		// The warning says to verify the recovery copy before using it.
+		expect(reasons.join(" ")).toContain("an unverified plist may still be loaded");
+		expect(reasons.join(" ")).toContain("verify the recovery copy");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a non-regular replacement of the recovery copy is never read or restored; it is kept and named", async () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const { home, dir, target } = mkHome("launchd-fifo-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		let keptName: string | undefined;
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				keptName = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				rmSync(join(dir, keptName!), { force: true });
+				symlinkSync("/etc/hostname", join(dir, keptName!)); // a non-regular replacement (a FIFO would block a plain read)
+				return 7;
+			}
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r));
+		expect(code).toBe(7);
+		expect(existsSync(target)).toBe(false); // unverified bytes are never restored
+		expect(readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-")).length).toBe(1); // the replacement is kept
+		expect(reasons.join(" ")).toContain("could not be verified"); // O_NOFOLLOW refuses the symlink before any read
+		expect(reasons.join(" ")).toContain("kept at");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a recovery copy deleted during the stop is reported missing, not kept", async () => {
+	if (process.platform === "win32") return; // recovery-copy naming uses inode semantics
+	const { home, dir, target } = mkHome("launchd-nobk-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") {
+				const kept = readdirSync(dir).find((n) => n.startsWith(".x.plist.uninstall-"));
+				rmSync(join(dir, kept!), { force: true }); // another process removes the recovery entry while the stop is pending
+				return 7;
+			}
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r));
+		expect(code).toBe(7);
+		expect(existsSync(target)).toBe(false); // nothing was restored
+		expect(reasons.join(" ")).toContain("recovery copy is missing");
+		expect(reasons.join(" ")).not.toContain("kept at"); // the message never points at a path that holds nothing
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("the database is never one of the daemon's logs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dblog-");
+	try {
+		writeFileSync(`${d}/daemon.out.log`, "");
+		writeFileSync(`${d}/daemon.err.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/daemon.out.log`, d)).toThrow("db_overlaps_log:daemon.out.log"); // the same path
+		linkSync(`${d}/daemon.out.log`, `${d}/linked.db`);
+		expect(() => assertDbSeparateFromLogs(`${d}/linked.db`, d)).toThrow("db_overlaps_log:daemon.out.log"); // a hard link is the same file
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(`${d}/daemon.err.log`, `${d}/aliased.db`);
+			expect(() => assertDbSeparateFromLogs(`${d}/aliased.db`, d)).toThrow("db_overlaps_log:daemon.err.log"); // a symlink resolves to the log
+		}
+		expect(() => assertDbSeparateFromLogs(`${d}/other.db`, d)).not.toThrow(); // a separate database is fine
+		expect(() => assertDbSeparateFromLogs(`${d}/state/fleet.db`, d)).not.toThrow(); // a missing database can still be created
+		// A log symlinked to a hard link of the database: the text differs and lstat sees the symlink, but the open reaches the store.
+		writeFileSync(`${d}/fleet.sqlite`, "");
+		linkSync(`${d}/fleet.sqlite`, `${d}/store-alias`);
+		rmSync(`${d}/daemon.err.log`);
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(`${d}/store-alias`, `${d}/daemon.err.log`);
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.sqlite`, d)).toThrow("db_overlaps_log:daemon.err.log");
+		}
+		// Both files missing and the directories spelled differently: the resolved parents still meet.
+		const d2 = `${d}/sub`;
+		mkdirSync(d2);
+		expect(() => assertDbSeparateFromLogs(`${d2}/daemon.out.log`, `${d2}/.`)).toThrow("db_overlaps_log:daemon.out.log");
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/.`)).not.toThrow(); // a distinct missing database stays valid
+		// The managed plist is a destination too: the database must never be the file install publishes.
+		expect(() => assertDbSeparateFromLogs(`${d2}/x.plist`, d2, `${d2}/x.plist`)).toThrow("db_overlaps_plist");
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, d2, `${d2}/x.plist`)).not.toThrow(); // a separate database and plist are fine
+		// The log directory must not be the database path or below it: creating it would make the database a directory.
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/fleet.db/logs`)).toThrow("db_overlaps_log_dir");
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/fleet.db`)).toThrow("db_overlaps_log_dir");
+		expect(() => assertDbSeparateFromLogs(`${d2}/fleet.db`, `${d2}/logs`)).not.toThrow(); // a sibling log directory is fine
+		expect(() => assertDbSeparateFromLogs(`${d2}/logs/fleet.db`, `${d2}/logs`)).not.toThrow(); // a database inside the log directory is fine
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database and log destinations are compared through symlinked ancestors with missing leaves", () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dblink-");
+	try {
+		mkdirSync(`${d}/real`);
+		symlinkSync(`${d}/real`, `${d}/alias`); // /alias -> /real, and neither has a "new" subdirectory
+		expect(() => assertDbSeparateFromLogs(`${d}/real/new/daemon.out.log`, `${d}/alias/new`)).toThrow("db_overlaps_log:daemon.out.log");
+		expect(() => assertDbSeparateFromLogs(`${d}/real/new/fleet.sqlite`, `${d}/alias/new`)).not.toThrow(); // a separate missing database stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database is never a directory install creates, and the log directory is never the plist path", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbpdir-");
+	try {
+		// A fresh home has no LaunchAgents directory: install creates it, so the database must not be that path.
+		const agents = join(d, "Library", "LaunchAgents");
+		const plist = `${agents}/com.example.plist`;
+		expect(() => assertDbSeparateFromLogs(agents, `${d}/logs`, plist)).toThrow("db_overlaps_plist_dir"); // the database path would be created as a directory
+		expect(() => assertDbSeparateFromLogs(join(d, "Library"), `${d}/logs`, plist)).toThrow("db_overlaps_plist_dir"); // a missing ancestor above the plist directory too
+		expect(() => assertDbSeparateFromLogs(`${agents}/fleet.db`, `${d}/logs`, plist)).not.toThrow(); // a missing database file beneath it stays valid
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plist)).not.toThrow(); // a separate database is fine
+		// The log directory must not be the managed plist path or below it: creating it would strand every later install.
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, plist, plist)).toThrow("log_dir_overlaps_plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${plist}/logs`, plist)).toThrow("log_dir_overlaps_plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, agents, plist)).not.toThrow(); // logs next to the plist stay valid
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plist)).not.toThrow(); // a sibling log directory is fine
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a log that reaches another agent's plist is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibplist-");
+	try {
+		// Two agents in the same LaunchAgents directory: A (existing) and B (being installed).
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistA, plistFor("com.example.a"));
+		writeFileSync(`${d}/fleet.db`, "");
+		// B's log directory with a log that resolves to A's plist.
+		const logs = `${d}/logs`;
+		mkdirSync(logs);
+		linkSync(plistA, `${logs}/daemon.out.log`); // hard link: same inode
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, logs, plistB)).toThrow("log_overlaps_plist:daemon.out.log");
+		rmSync(`${logs}/daemon.out.log`);
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(plistA, `${logs}/daemon.out.log`);
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, logs, plistB)).toThrow("log_overlaps_plist:daemon.out.log");
+			rmSync(`${logs}/daemon.out.log`);
+		}
+		// A separate regular log for B stays valid.
+		writeFileSync(`${logs}/daemon.out.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, logs, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database that reaches another agent's log is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsiblog-");
+	try {
+		// Two agents in the same LaunchAgents directory: A (existing) and B (being installed).
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		// Agent A's plist with a log path containing an XML entity (& stored as &amp;).
+		const logDirA = `${d}/a&b`; // real path contains &
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log`, "");
+		const escapedLogDir = logDirA.replace(/&/g, "&amp;");
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string>${escapedLogDir}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${escapedLogDir}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's log file as its database.
+		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log`, `${d}/logs`, plistB)).toThrow("db_overlaps_log:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database that reaches another agent's log with literal &lt; is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsiblt-");
+	try {
+		// Agent A uses a directory named with a literal ampersand followed by "lt;": old&lt;logs
+		// renderPlist encodes & as &amp;, so the plist stores old&amp;lt;logs
+		// Decoding must produce old&lt;logs (the original), not old<logs (double-decoded).
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const logDirA = `${d}/old&lt;logs`; // literal path contains &lt;
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log`, "");
+		// Encode & as &amp; for the plist (what renderPlist does).
+		const encodedLogDir = logDirA.replace(/&/g, "&amp;");
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string>${encodedLogDir}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${encodedLogDir}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's log file as its database.
+		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log`, `${d}/logs`, plistB)).toThrow("db_overlaps_log:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database that reaches another agent's log with whitespace in string tag is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsibws-");
+	try {
+		// Agent A's plist uses <string > (whitespace before closing bracket), which is valid XML.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const logDirA = `${d}/logs-a`;
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log`, "");
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string >${logDirA}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string >${logDirA}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's log file as its database.
+		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log`, `${d}/logs`, plistB)).toThrow("db_overlaps_log:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database that reaches another agent's rotated log is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbrotd-");
+	try {
+		// Agent A's log was rotated: daemon.err.log renamed to daemon.err.log.1, new file at daemon.err.log.
+		// The running A still writes to daemon.err.log.1. B tries to use that rotated file as its database.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const logDirA = `${d}/logs-a`;
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log.1`, ""); // rotated log (A still writes here)
+		writeFileSync(`${logDirA}/daemon.err.log`, ""); // new file at original path
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string>${logDirA}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${logDirA}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's rotated log file as its database.
+		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log.1`, `${d}/logs`, plistB)).toThrow("db_overlaps_rotated_log:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database that reaches another agent's result store is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbresults-");
+	try {
+		// Agent A's database at /state/a.db reserves /state/a.db.results for its ResultStore.
+		// Agent B must not use that path as its own database.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const sibDb = `${d}/state/a.db`;
+		mkdirSync(`${d}/state`, { recursive: true });
+		// A's plist with --db pointing to its database.
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>--db</string>
+		<string>${sibDb}</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${d}/logs-a/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's result store path as its database.
+		expect(() => assertDbSeparateFromLogs(`${sibDb}.results`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_results:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a writerless FIFO log reaches the regular-file refusal without being opened by the overlap check", async () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbfifo-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		writeFileSync(`${d}/daemon.out.log`, "");
+		const made = Bun.spawnSync(["mkfifo", `${d}/daemon.err.log`]); // a writerless FIFO: opening it read-only blocks forever
+		if (made.exitCode !== 0) throw new Error(`mkfifo failed (${made.exitCode}): ${made.stderr}`);
+		// A blocking-open regression would freeze this runner thread, so the probes run in a child with a
+		// parent-side watchdog, like the uninstall FIFO probe above.
+		const probe = `import { assertDbSeparateFromLogs, checkLogFiles } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const d = ${JSON.stringify(d)};
+let overlap = "pass", logs = "pass";
+try { assertDbSeparateFromLogs(d + "/fleet.db", d); } catch (e) { overlap = String(e); }
+try { checkLogFiles(d); } catch (e) { logs = String(e); }
+console.log(JSON.stringify({ overlap, logs }));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let out = "";
+		try {
+			out = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("preflight blocked on a writerless FIFO log");
+		const r = JSON.parse(out);
+		expect(r.overlap).toBe("pass"); // the overlap check resolves the FIFO without opening it
+		expect(r.logs).toContain("log_path_not_regular_file:daemon.err.log"); // the preflight then refuses it
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a writerless FIFO named by --log-dir is refused without being opened", async () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-fifodir-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		const fifo = `${d}/pipe`;
+		const made = Bun.spawnSync(["mkfifo", fifo]);
+		if (made.exitCode !== 0) throw new Error(`mkfifo failed (${made.exitCode}): ${made.stderr}`);
+		const probe = `import { assertDbSeparateFromLogs, ensureDirWritable } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const d = ${JSON.stringify(d)}, fifo = ${JSON.stringify(fifo)};
+const out = {};
+for (const [name, fn] of [["leaf", () => assertDbSeparateFromLogs(d + "/fleet.db", fifo)], ["ancestor", () => assertDbSeparateFromLogs(d + "/fleet.db", fifo + "/sub")], ["setupLeaf", () => ensureDirWritable(fifo)], ["setupAncestor", () => ensureDirWritable(fifo + "/sub")]]) {
+\ttry { fn(); out[name] = "pass"; } catch (e) { out[name] = String(e); }
+}
+console.log(JSON.stringify(out));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let out = "";
+		try {
+			out = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("preflight blocked on a writerless FIFO log directory");
+		const r = JSON.parse(out);
+		expect(r.leaf).toBe("pass"); // resolved without opening the FIFO
+		expect(r.ancestor).toBe("pass"); // a FIFO ancestor of the log files too
+		expect(r.setupLeaf).toContain("dir_not_directory"); // the directory setup refuses it
+		expect(r.setupAncestor).toContain("dir_not_directory"); // and a FIFO above a missing part
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database's WAL and shared-memory files are never one of the daemon's logs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbw-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		writeFileSync(`${d}/fleet.db-wal`, "");
+		linkSync(`${d}/fleet.db-wal`, `${d}/daemon.out.log`);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d)).toThrow("db_overlaps_log:daemon.out.log"); // a hard link to the WAL is the database
+		rmSync(`${d}/daemon.out.log`);
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			writeFileSync(`${d}/fleet.db-shm`, "");
+			symlinkSync(`${d}/fleet.db-shm`, `${d}/daemon.out.log`);
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d)).toThrow("db_overlaps_log:daemon.out.log"); // a symlink to the shm is the database
+			rmSync(`${d}/daemon.out.log`);
+		}
+		writeFileSync(`${d}/daemon.out.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d)).not.toThrow(); // a separate log is fine
+		expect(() => assertDbSeparateFromLogs(`${d}/other.db`, d)).not.toThrow(); // and an unrelated database
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the daemon's logs never reach the managed plist", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logplist-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		writeFileSync(`${d}/x.plist`, plistFor("x"));
+		writeFileSync(`${d}/daemon.err.log`, "");
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(`${d}/x.plist`, `${d}/daemon.out.log`); // the log resolves to the plist
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d, `${d}/x.plist`)).toThrow("log_overlaps_plist:daemon.out.log");
+			rmSync(`${d}/daemon.out.log`);
+		}
+		linkSync(`${d}/x.plist`, `${d}/daemon.out.log`); // a hard link shares the plist's inode
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d, `${d}/x.plist`)).toThrow("log_overlaps_plist:daemon.out.log");
+		rmSync(`${d}/daemon.out.log`);
+		writeFileSync(`${d}/daemon.out.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, d, `${d}/x.plist`)).not.toThrow(); // a separate log file stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("log setup never creates a database file's path as a directory through a '..' spelling", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbdotdot-");
+	try {
+		// fleet.db is missing; the log directory spelling walks up through it, and the planned mkdir would create it.
+		// POSIX resolves ".." per component, so the walk passes through the missing file path; Windows folds ".."
+		// lexically, so the same spelling creates only the folded directory and never the database path.
+		if (process.platform !== "win32") {
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-wal/../logs`)).toThrow("db_overlaps_log_dir"); // the WAL path too
+			// A symlinked ancestor (like macOS's /var -> /private/var) must not hide the match behind a spelling difference.
+			mkdirSync(`${d}/real`);
+			symlinkSync(`${d}/real`, `${d}/alias`);
+			expect(() => assertDbSeparateFromLogs(`${d}/alias/fleet.db`, `${d}/alias/fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
+			// A ".." right of a symlinked component backs out of the symlink's target, not its name: mkdir on
+			// "alias/../fleet.db" creates real/fleet.db. The lexical fold alone would compare "fleet.db" beside the alias.
+			mkdirSync(`${d}/target/child`, { recursive: true });
+			symlinkSync(`${d}/target/child`, `${d}/link`);
+			expect(() => assertDbSeparateFromLogs(`${d}/target/fleet.db`, `${d}/link/../fleet.db/../logs`)).toThrow("db_overlaps_log_dir");
+			// But the fold alone must never refuse a spelling whose creation reaches a DIFFERENT directory:
+			// "link/../fleet.db" creates other/fleet.db, which conflicts with nothing beside the link.
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/link/../fleet.db/../logs`)).not.toThrow();
+		}
+		mkdirSync(`${d}/sub`);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/sub/../logs`)).not.toThrow(); // ".." through an existing directory is fine
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`)).not.toThrow(); // an ordinary spelling is fine
+		expect(existsSync(`${d}/fleet.db`)).toBe(false); // the check creates nothing
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("log setup never creates the managed plist's path as a directory through a '..' spelling", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-plistdotdot-");
+	try {
+		mkdirSync(`${d}/LA`); // LaunchAgents exists, the plist does not
+		const plist = `${d}/LA/x.plist`;
+		// POSIX resolves ".." per component, so the planned-mkdir walk passes through the missing plist path and
+		// mkdir would create it as a directory; every later install then rejects it. Windows folds ".." lexically
+		// and creates only the folded directory, so the harmful creation is POSIX-only.
+		if (process.platform !== "win32") {
+			expect(() => assertDbSeparateFromLogs(`${d}/db/fleet.db`, `${d}/LA/x.plist/../logs`, plist)).toThrow("log_dir_overlaps_plist");
+		}
+		expect(() => assertDbSeparateFromLogs(`${d}/db/fleet.db`, `${d}/LA/logs`, plist)).not.toThrow(); // an ordinary sibling log directory stays valid
+		expect(existsSync(plist)).toBe(false); // the check creates nothing
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+
+test("install refuses an existing database the daemon cannot write", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbusable-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow();
+		if (process.platform !== "win32" && process.getuid?.() !== 0) { // Windows ignores mode bits; root bypasses them
+			chmodSync(`${d}/fleet.db`, 0o444);
+			expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_not_writable"); // StoreCore opens the database read-write at startup
+			chmodSync(`${d}/fleet.db`, 0o600);
+			expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow();
+		}
+	} finally { try { chmodSync(`${d}/fleet.db`, 0o600); } catch { /* already gone */ } rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install rejects a database layout the store cannot open", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dblayout-");
+	try {
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow(); // all three missing: the store creates them
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow(); // a regular unshared file is fine
+		mkdirSync(`${d}/fleet.db-wal`);
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_not_regular_file"); // a directory sidecar: StoreCore refuses it
+		rmSync(`${d}/fleet.db-wal`, { recursive: true });
+		writeFileSync(`${d}/other.db`, "");
+		linkSync(`${d}/other.db`, `${d}/fleet.db-shm`); // a separate source: the main database keeps one link, so only the sidecar's count can refuse
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_not_regular_file"); // a hard-linked sidecar (nlink > 1): StoreCore refuses it
+		rmSync(`${d}/fleet.db-shm`);
+		rmSync(`${d}/other.db`);
+		linkSync(`${d}/fleet.db`, `${d}/shared.db`);
+		expect(() => assertDbFilesUsable(`${d}/shared.db`)).toThrow("db_not_regular_file"); // a hard-linked main file: StoreCore refuses it
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			rmSync(`${d}/shared.db`);
+			symlinkSync(`${d}/fleet.db`, `${d}/shared.db`);
+			expect(() => assertDbFilesUsable(`${d}/shared.db`)).toThrow("db_not_regular_file"); // a symlinked main file: StoreCore refuses it
+		}
+		expect(existsSync(`${d}/fleet.db-wal`)).toBe(false); // the check creates nothing
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database is never below a file that apply creates", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbbelow-");
+	try {
+		expect(() => assertDbSeparateFromLogs(`${d}/logs/daemon.out.log/fleet.db`, `${d}/logs`)).toThrow("db_overlaps_log:daemon.out.log");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs/daemon.err.log/fleet.db`, `${d}/logs`)).toThrow("db_overlaps_log:daemon.err.log");
+		expect(() => assertDbSeparateFromLogs(`${d}/LA/x.plist/fleet.db`, `${d}/logs2`, `${d}/LA/x.plist`)).toThrow("db_overlaps_plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/lockdir/launchd-apply.lock/fleet.db`, `${d}/logs2`, undefined, `${d}/lockdir/launchd-apply.lock`)).toThrow("db_overlaps_apply_lock");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs/fleet.db`, `${d}/logs`)).not.toThrow(); // a database in the log directory stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a case-folded spelling through a missing component still names the database on a case-insensitive volume", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbcase-");
+	try {
+		writeFileSync(`${d}/DAEMON.OUT.LOG`, "x"); // the database, in upper case
+		// Probe the volume itself: a case-swapped spelling of the directory reaches it only when the volume folds
+		// case (default APFS, Win32). On a case-sensitive volume the two names are distinct files and stay valid.
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })(); // looked up inside the fixture directory, which is what the volume's rule decides
+		if (ci) {
+			// "new" is missing, so no inode can prove the identity; the volume's name rules must decide.
+			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).toThrow("db_overlaps_log:daemon.out.log");
+		} else {
+			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a missing database under an uncreatable directory is refused", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
+	const d = mkdtempSync(tmpdir() + "/launchd-dbperm-");
+	try {
+		writeFileSync(`${d}/afile`, "");
+		expect(() => assertDbFilesUsable(`${d}/afile/fleet.db`)).toThrow("db_dir_not_creatable"); // a file sits where a parent directory must be
+		mkdirSync(`${d}/ro`);
+		chmodSync(`${d}/ro`, 0o500); // searchable, not writable: the store could not create the database here
+		expect(() => assertDbFilesUsable(`${d}/ro/fleet.db`)).toThrow("db_dir_not_writable");
+		chmodSync(`${d}/ro`, 0o700);
+		expect(() => assertDbFilesUsable(`${d}/ro/fleet.db`)).not.toThrow(); // a missing database below a writable parent stays fine
+		expect(existsSync(`${d}/ro/fleet.db`)).toBe(false); // the check creates nothing
+	} finally { if (existsSync(`${d}/ro`)) chmodSync(`${d}/ro`, 0o700); rmSync(d, { recursive: true, force: true }); }
+});
+
+test("an upper-cased log spelling through a missing component names the database on a case-insensitive volume", () => {
+	// mkdtemp's random suffix can contain uppercase, and the probe this regresses against only missed
+	// all-lowercase names: pick a deterministic lowercase name so the old probe misses here every time.
+	const d = join(process.platform === "win32" ? tmpdir() : "/tmp", `launchd-casefold-${process.pid}-${Date.now().toString(36)}`);
+	mkdirSync(d, { recursive: true });
+	try {
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })(); // looked up inside the fixture directory, which is what the volume's rule decides
+		if (ci) {
+			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).toThrow("db_overlaps_log:daemon.out.log");
+		} else {
+			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).not.toThrow(); // distinct names on a case-sensitive volume stay valid
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("normalization-folded spellings through a missing component still name the database on APFS", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbnorm-");
+	try {
+		mkdirSync(`${d}/café`); // present in NFD; the database and "new" are both absent
+		const db = `${d}/café/daemon.out.log`;
+		const logDir = `${d}/new/../café`; // the NFC spelling, through a missing component
+		// APFS and HFS+ compare names normalization-insensitively on every volume; probe the volume too so a
+		// normalization-sensitive volume (Linux ext4) keeps the names distinct and valid.
+		const ni = (() => { try { return statSync(`${d}/café`).ino === statSync(`${d}/café`).ino; } catch { return false; } })();
+		if (process.platform === "darwin" || ni) {
+			expect(() => assertDbSeparateFromLogs(db, logDir)).toThrow("db_overlaps_log:daemon.out.log");
+		} else {
+			expect(() => assertDbSeparateFromLogs(db, logDir)).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the database is never the apply lock or a directory its setup creates", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dblock-");
+	try {
+		const lockDir = join(d, "Library", "Application Support", "gjc-fleet"); // missing, like a fresh home
+		const lock = `${lockDir}/launchd-apply.lock`;
+		expect(() => assertDbSeparateFromLogs(lock, `${d}/logs`, undefined, lock)).toThrow("db_overlaps_apply_lock"); // the lock file itself
+		expect(() => assertDbSeparateFromLogs(lockDir, `${d}/logs`, undefined, lock)).toThrow("db_overlaps_lock_dir"); // the directory lock setup creates
+		expect(() => assertDbSeparateFromLogs(join(d, "Library"), `${d}/logs`, undefined, lock)).toThrow("db_overlaps_lock_dir"); // a missing ancestor above it
+		expect(() => assertDbSeparateFromLogs(`${lockDir}/fleet.db`, `${d}/logs`, undefined, lock)).not.toThrow(); // a database file beneath it stays valid
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, undefined, lock)).not.toThrow(); // a separate database is fine
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("directory setup repairs permissions even when the umask strips every bit", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
+	const d = mkdtempSync(tmpdir() + "/launchd-umask0-");
+	try {
+		const target = join(d, "a", "b");
+		const old = process.umask(0o777); // every new entry starts as mode 0000
+		try { ensureDirWritable(target, 0o700); } finally { process.umask(old); }
+		expect(statSync(target).mode & 0o777).toBe(0o700); // the leaf got its mode despite starting unreadable
+		expect(statSync(join(d, "a")).mode & 0o777).toBe(0o755);
+		ensureDirWritable(target, 0o700); // a retry over existing directories still works
+		expect(statSync(target).mode & 0o777).toBe(0o700);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("an existing directory reached through a symlink is never chmodded", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // symlink creation needs privileges on Windows; root bypasses modes
+	const d = mkdtempSync(tmpdir() + "/launchd-swapdir-");
+	try {
+		const victim = join(d, "victim");
+		mkdirSync(victim); chmodSync(victim, 0o755);
+		symlinkSync(victim, join(d, "leaf"));
+		// The path already resolves to a directory, so setup creates and changes nothing. There is no post-creation
+		// chmod at all (the mode is set atomically by mkdir), so no swapped-in path can ever receive one.
+		ensureDirWritable(join(d, "leaf"), 0o700);
+		expect(statSync(victim).mode & 0o777).toBe(0o755); // never touched
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});

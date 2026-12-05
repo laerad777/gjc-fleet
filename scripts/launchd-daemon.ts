@@ -1,0 +1,1472 @@
+// launchd service for `fleet daemon run` (macOS). Code only: nothing here is applied unless an operator
+// runs `install --apply` on the target host. Default is a dry run that prints the plan and writes nothing.
+//   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
+//   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
+//   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
+import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
+
+export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string }
+export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
+/** The label the merge-base guide (docs/daemon.md) uses for the same daemon: a second registration would retry against the first one's owner lease. */
+export const LEGACY_LABEL = "dev.gjc.fleet-daemon";
+
+const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
+	if (!LABEL.test(o.label)) throw new Error("invalid_label");
+	// The plist is read by launchd on macOS, so only POSIX-absolute paths are usable; a Windows path would install but never run.
+	// Also reject characters XML 1.0 forbids outright (control chars other than tab, and U+FFFE/U+FFFF), which xml() escaping cannot represent.
+	for (const [name, value] of Object.entries({ bun: o.bun, repo: o.repo, db: o.db, logDir: o.logDir }))
+		if (!value || !isAbsolute(value) || /[\0-\x08\x0B\x0C\x0E-\x1F\r\n\uFFFE\uFFFF]/.test(value) || !XML_CHAR.test(value)) throw new Error(`${name}_must_be_absolute_path`);
+	// --db is resolved lexically by the CLI (path.resolve drops ".." without following symlinks), while
+	// repo and log paths reach launchd raw and resolve through symlinks. A ".." segment would therefore
+	// name two different files, so it is refused for the database instead of guessed at.
+	if (o.db.split("/").includes("..")) throw new Error("db_must_not_contain_dotdot");
+	// A trailing slash or a final "." segment names a directory spelling; the CLI's path.resolve drops it and
+	// opens a different path than the plist shows.
+	if (o.db.endsWith("/") || o.db.endsWith("/.")) throw new Error("db_must_not_name_a_directory");
+	return o;
+}
+
+/** Keeps the daemon alive and starts it at login (a user LaunchAgent is not loaded before a GUI login). A second daemon is refused by the daemon's own owner lease. */
+/** Per-label default log directory: one agent per database means two labels must not share daemon.out.log/daemon.err.log. */
+/** Case-insensitive volumes fold app.A and app.a into one directory, so the directory name is all lowercase and injective: "_" becomes "__" and an uppercase letter becomes "_" plus its lowercase form. */
+export const logDirName = (label: string): string => {
+	const name = label.replace(/[A-Z_]/g, (c) => (c === "_" ? "__" : `_${c.toLowerCase()}`));
+	// Escaping can double a 128-character label; a name over 200 bytes becomes a 150-byte prefix, "~" (never produced by the escaping) and a SHA-256 of the label, so it stays under the 255-byte name limit and distinct.
+	return name.length <= 200 ? name : `${name.slice(0, 150)}~${createHash("sha256").update(label).digest("hex").slice(0, 32)}`;
+};
+export const defaultLogDir = (label: string, home = homedir()): string => join(home, "Library/Logs/gjc-fleet", logDirName(label));
+export function isRegularFile(p: string): boolean {
+	try { return statSync(p).isFile(); } catch { return false; }
+}
+
+/** A regular file (symlinks followed) the GUI user can read: Bun must read src/cli.ts to run it. */
+export function isReadableRegularFile(p: string): boolean {
+	try {
+		if (!statSync(p).isFile()) return false;
+		accessSync(p, constants.R_OK);
+		return true;
+	} catch { return false; }
+}
+
+export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map(), readdir: typeof readdirSync = readdirSync): boolean => {
+	// Cycle detection: a symlinked directory can point back into the tree. Track the depth at which each
+	// directory was fully traversed; a directory reached again at a shallower depth is re-traversed so a
+	// depth-limited first pass does not hide files beneath it.
+	let dirKey: string;
+	try { const r = realpathSync(dir); dirKey = r; } catch { dirKey = dir; }
+	const prev = visited.get(dirKey);
+	if (prev !== undefined && prev <= depth) return false; // already traversed at this depth or shallower
+	if (depth > 8) return false;
+	visited.set(dirKey, depth);
+	let names: string[];
+	try { names = readdir(dir); } catch { return false; }
+	for (const n of names) {
+		let e: ReturnType<typeof lstatSync>;
+		try { e = lstatSync(`${dir}/${n}`); } catch { continue; }
+		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir)) return true; }
+		// A symlink's own inode is not the file it reaches: resolve it so a log pointing at the same
+		// underlying file is detected (launchd follows the symlink when it appends).
+		else if (e.isSymbolicLink()) {
+			try {
+				const r = statSync(`${dir}/${n}`);
+				if (r.dev === st.dev && r.ino === st.ino) return true;
+				// A symlink to a directory: traverse it so source files beneath are compared.
+				if (r.isDirectory() && sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir)) return true;
+			} catch { /* broken or unreadable: not a match */ }
+		}
+		else if (e.dev === st.dev && e.ino === st.ino) return true;
+	}
+	return false;
+};
+
+/** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync }): void {
+	const readdir = testHooks?.readdirSync ?? readdirSync;
+	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
+	const treeReals = protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return undefined; } });
+	// A log directory inside the source tree puts the daemon's output next to (or over) the files Bun loads.
+	try { const real = resolveKernel(logDir); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error("log_dir_in_source_tree"); } catch (error) { if ((error as Error).message === "log_dir_in_source_tree") throw error; }
+	const protectedIds = protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
+	for (const name of ["daemon.out.log", "daemon.err.log"]) {
+		let st: ReturnType<typeof statSync> | undefined;
+		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+		let created: { dev: number | bigint; ino: number | bigint } | undefined;
+		if (st === undefined) {
+			// launchd opens the log paths with creation enabled: create them now (owner read/write even under a
+			// restrictive umask, so launchd can reopen them for append), which proves the directory lets this user
+			// create them, instead of publishing an agent that cannot open its logs.
+			let fd: number | undefined;
+			try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); const cs = fstatSync(fd); created = { dev: cs.dev, ino: cs.ino }; fchmodSync(fd, 0o600); } // identity first, so any later cleanup targets only this inode
+			catch {
+				// Only the entry this call created may be removed (by inode, so a replacement is kept); name it if that fails or the identity is unknown.
+				let left = "";
+				if (fd !== undefined) {
+					if (created === undefined) left = ` (${logDir}/${name} could not be verified as the file this call created; delete it by hand)`;
+					else { try { const now = lstatSync(`${logDir}/${name}`); if (now.dev === created.dev && now.ino === created.ino) rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; delete it by hand)`; } }
+				}
+				throw new Error(`log_path_not_creatable:${name}${left}`);
+			} finally { if (fd !== undefined) closeSync(fd); }
+		} else {
+			if (!st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
+			// A log that IS the Bun executable or the entrypoint script (through a symlink) is corrupted by the
+			// daemon's own output on the first run: refuse it before publishing.
+			if (protectedIds.some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			// Compared by inode against the source tree's files, from metadata only: realpath would open the path and
+			// can block on a FIFO swapped in here while the apply lock is held. This also catches a hard link or
+			// a symlink to any file Bun loads (src/daemon.ts, say), not just the entrypoint.
+			if (protectedTrees.some((t) => sharesInode(t, st, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
+			// A hard link to a result blob shares its inode and passes any path comparison: appending to it breaks
+			// the blob's SHA-256 on every read. Only a multiply-linked file can be one, so scan the tree just then.
+			if (resultsDir !== undefined && st.nlink > 1 && sharesInode(resultsDir, st, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
+		}
+		// launchd opens the log with O_APPEND, and an ACL can allow appends while denying writes to existing data,
+		// which accessSync(W_OK) would reject: prove the append open itself, without creating or truncating the file.
+		// This runs on a file this call created too: an inherited ACL can allow the create while denying appends,
+		// and only this open reveals that before publishing. O_NONBLOCK keeps a writerless FIFO swapped in after
+		// the stat above from blocking while the apply lock is held, and the descriptor's fstat re-checks the
+		// regular-file requirement on the file actually opened.
+		let fd: number | undefined;
+		try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_APPEND | constants.O_NONBLOCK); }
+		catch {
+			// Remove only a log this call created, so the next install is not stuck behind an inherited deny; a
+			// pre-existing log is never touched. Name the file when even that removal fails.
+			let left = "";
+			// Unlink only the inode this call created: a directory writer that swapped the entry in between keeps its file.
+			if (created) { try { const now = lstatSync(`${logDir}/${name}`); if (now.dev === created.dev && now.ino === created.ino) rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; fix its ACL or delete it by hand)`; } }
+			throw new Error(`log_path_not_writable:${name}${left}`); // a failed open starts the job with the stream unredirected
+		}
+		// The path was opened a second time above: re-check the identity of the descriptor actually opened, since a
+		// writer can swap the entry between the stat and the open.
+		try {
+			const ofd = fstatSync(fd);
+			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
+			if (protectedIds.some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (protectedTrees.some((t) => sharesInode(t, ofd, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
+			// A swap between the stat and the open can replace the checked entry with a symlink to a result blob;
+			// the blob can have nlink === 1, so check the opened identity whenever it differs from the checked one.
+			const swapped = (st !== undefined && (st.dev !== ofd.dev || st.ino !== ofd.ino)) || (created !== undefined && (created.dev !== ofd.dev || created.ino !== ofd.ino));
+			if (resultsDir !== undefined && (ofd.nlink > 1 || swapped) && sharesInode(resultsDir, ofd, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
+			if (db !== undefined) { for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) { let st: ReturnType<typeof statSync> | undefined; try { st = statSync(p); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT") throw new Error(`db_not_inspectable:${p}`); } if (st !== undefined && st.dev === ofd.dev && st.ino === ofd.ino) throw new Error(`log_path_is_database:${name}`); } }
+		}
+		finally { closeSync(fd); }
+	}
+}
+/** Resolve a path the way the kernel does: lstat each component, splice a symlink's target into the walk, and pop the resolved prefix on "..". Only metadata is read, so no component is ever opened (a writerless FIFO cannot block this walk). */
+const resolveKernel = (p: string): string => {
+	if (!p.startsWith("/")) return join(p); // callers pass absolute paths; a relative one gets a lexical normalization
+	let resolved: string[] = [];
+	let queue = p.split("/").filter((s) => s !== "" && s !== ".");
+	let hops = 0;
+	while (queue.length > 0) {
+		const seg = queue.shift()!;
+		if (seg === "..") { resolved.pop(); continue; }
+		const cur = `/${[...resolved, seg].join("/")}`;
+		let lst: ReturnType<typeof lstatSync>;
+		try { lst = lstatSync(cur); } catch { resolved.push(seg); continue; } // missing or not traversable: append the spelling
+		if (lst.isSymbolicLink() && hops++ < 40) { // the bound only stops a symlink loop, which mkdir would refuse with ELOOP
+			const target = readlinkSync(cur);
+			if (target.startsWith("/")) resolved = [];
+			queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
+			continue;
+		}
+		resolved.push(seg);
+	}
+	return `/${resolved.join("/")}`;
+};
+const resolveDest = (p: string): string => {
+	if (process.platform !== "win32") return resolveKernel(p);
+	const missing: string[] = [];
+	let cur = p;
+	for (;;) {
+		try {
+			if (!statSync(cur).isDirectory()) {
+				// Never open a non-directory component: its resolution is its directory's resolution plus its name.
+				missing.push(basename(cur));
+				cur = dirname(cur);
+				continue;
+			}
+			let out = realpathSync(cur);
+			for (let i = missing.length - 1; i >= 0; i--) out = join(out, missing[i]!);
+			return out;
+		} catch { /* keep walking up */ }
+		const parent = dirname(cur);
+		if (parent === cur) return join(p); // no resolvable ancestor: a lexical normalization is all there is
+		missing.push(basename(cur));
+		cur = parent;
+	}
+};
+
+
+/** The database (including its WAL and shared-memory files: the store runs in WAL mode) must never be one of the daemon's logs, the managed plist, the apply lock file, or a directory install or lock setup creates (or a missing ancestor of one), and the log directory must never be the plist path or below it or reach the managed plist: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, lock setup creates the lock directory and file, and creating any of those at a database path or the plist path would strand the daemon or corrupt its data. Missing destinations are compared through their nearest existing ancestors, existing files through the device and inode an open would follow (symlinks included), and the log directory's planned mkdir destinations through their lexical spelling, so a hard link, a symlink, a ".." spelling, or an equivalently spelled path cannot bypass the check. */
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false): void => {
+	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
+	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
+	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
+	// parts: on macOS Bun 1.3.x implements realpathSync as open(O_RDONLY) + F_GETPATH without O_NONBLOCK
+	// (Bun 1.4.4 asks getattrlist instead), so realpathing a writerless FIFO named by --log-dir or sitting
+	// above the log files would block while the apply lock is held, before the FIFO could be refused. Such
+	// a component cannot contain the remaining parts anyway; its resolution is its directory's resolution
+	// plus its name. statSync follows symlinks (a symlink to a directory still resolves through realpath)
+	// and only reads metadata, so it never blocks; a symlinked file's target is compared through dev/ino.
+	// The kernel resolves a path per component: a ".." right of a symlinked component backs out of the link's
+	// TARGET, not its name (mkdir "link/../x" with link -> /state/real/child creates /state/real/x), while
+	// realpathSync folds ".." lexically against the previous name. Resolve the way the kernel does: lstat each
+	// component, splice a symlink's target into the walk, and pop the resolved prefix on "..". Only metadata is
+	// read, so no component is ever opened (a writerless FIFO cannot block this walk).
+	// APFS is case-insensitive by default: spellings that differ only in case name the same entry, and a
+	// spelling through a MISSING component has no inode to prove it (the database at /state/DAEMON.OUT.LOG
+	// against the log /state/new/../daemon.out.log while "new" is missing). Probe the volumes the paths live
+	// on: if a case-swapped spelling of an existing directory's name reaches the same directory, that volume
+	// folds case and every spelling comparison below must fold too. Distinct names on a case-sensitive volume
+	// stay valid.
+	const nearestExistingDir = (p: string): string | undefined => {
+		for (let d = p; ;) {
+			try { if (statSync(d).isDirectory()) return d; } catch { /* keep walking up */ }
+			const parent = dirname(d);
+			if (parent === d) return undefined;
+			d = parent;
+		}
+	};
+	const volumeFoldsCase = (dir: string | undefined): boolean => {
+		if (dir === undefined) return false;
+		const base = basename(dir);
+		const swapped = base.replace(/[a-zA-Z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())); // one pass: chained replaces would undo each other and leave an all-lowercase name unchanged
+		if (swapped === base) { const parent = dirname(dir); return parent !== dir && volumeFoldsCase(parent); }
+		try {
+			const a = statSync(dir), b = statSync(join(dirname(dir), swapped));
+			return a.dev === b.dev && a.ino === b.ino;
+		} catch { return false; }
+	};
+	// The directory's own name is looked up in its PARENT, which can be another volume (a mount point
+	// sits on the root volume): probe inside the directory itself too, with a case-swapped child
+	// name, so the answer comes from the volume that holds the files. An existing child needs no side effect;
+	// an empty directory gets a short-lived probe file when the user can write there.
+	const swapCase = (n: string): string => n.replace(/[a-zA-Z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+	const sameEntry = (a: string, b: string): boolean => { try { const x = lstatSync(a), y = lstatSync(b); return x.dev === y.dev && x.ino === y.ino; } catch { return false; } };
+	let probeLeft: string | undefined;
+	const dirFoldsCase = (dir: string | undefined): boolean => {
+		if (dir === undefined) return false;
+		try {
+			const child = readdirSync(dir).find((n) => swapCase(n) !== n);
+			if (child !== undefined) return sameEntry(`${dir}/${child}`, `${dir}/${swapCase(child)}`);
+		} catch { return false; }
+		if (!mayProbe) return false; // the pre-lock pass never writes: only the locked passes may create a probe file
+		const probe = `${dir}/.gjc-case-probe`; // a fixed name, so a probe left by an interrupted run is found and removed here
+		// Do not delete an existing file: another program may have created it. Let the exclusive open fail instead.
+		let fd: number | undefined;
+		try {
+			fd = openSync(probe, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE`);
+		} catch { return false; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { probeLeft = probe; } } }
+	};
+	const logBase = nearestExistingDir(logDir), dbBase = nearestExistingDir(db);
+	const foldsCase = volumeFoldsCase(logBase) || volumeFoldsCase(dbBase) || dirFoldsCase(logBase) || dirFoldsCase(dbBase);
+	if (probeLeft !== undefined) throw new Error(`case_probe_not_removed: ${probeLeft} could not be removed; delete it by hand`);
+	// APFS (and HFS+) also compare names normalization-insensitively on every volume: NFC and NFD spellings of
+	// one name reach the same entry, and a spelling through a missing component has no inode to prove it
+	// (APFS_INCOMPAT_NORMALIZATION_INSENSITIVE, Apple File System Reference). Fold to NFC on the target
+	// platform; Linux compares bytes, so distinct normalizations stay valid there.
+	const norm = (s: string): string => {
+		let r = process.platform === "darwin" ? s.normalize("NFC") : s;
+		if (foldsCase) r = r.toLowerCase();
+		return r;
+	};
+	const dbReal = resolveDest(db);
+	// The store runs in WAL mode (src/store/core.ts): committed data lives in <db>-wal and its index in
+	// <db>-shm, so the database's identity is all three files. A log that reaches one of them gets daemon
+	// output appended by launchd, and a corrupt WAL can lose committed transactions.
+	const dbFiles = [dbReal, `${dbReal}-wal`, `${dbReal}-shm`, `${dbReal}-journal`]; // SQLite's rollback journal when WAL is not active
+	const resultsKey = norm(resolveDest(`${db}.results`)); // ResultStore keeps its content-addressed blobs under <db>.results; appending to one breaks every read of it
+	const dbTargets = [db, `${db}-wal`, `${db}-shm`, `${db}-journal`].map((p) => { try { return statSync(p); } catch { return undefined; } }); // what the daemon would open
+	const dests: [tag: string, path: string][] = [["log:daemon.out.log", `${logDir}/daemon.out.log`], ["log:daemon.err.log", `${logDir}/daemon.err.log`]]; // the same textual suffixes renderPlist publishes, so the check matches the plist
+	if (plistDest !== undefined) dests.push(["plist", plistDest]); // install publishes the plist: the database must not be that file
+	if (lockFile !== undefined) dests.push(["apply_lock", lockFile]); // the apply lock is created before this check runs: the database must not be that file either
+	const plistReal = plistDest === undefined ? undefined : resolveDest(plistDest);
+	const plistTarget = plistDest === undefined ? undefined : (() => { try { return statSync(plistDest); } catch { return undefined; } })();
+	for (const [tag, dest] of dests) {
+		const destReal = resolveDest(dest);
+		// The destination is a file apply creates: the database must neither be that file nor sit below it.
+		// Creating the file first would make the database's parent unopenable: the store cannot mkdir through a file.
+		const destKey = norm(destReal);
+		if (dbFiles.some((f) => { const k = norm(f); return k === destKey || k.startsWith(`${destKey}/`); })) throw new Error(`db_overlaps_${tag}`);
+		if (tag.startsWith("log:") && (destKey === resultsKey || destKey.startsWith(`${resultsKey}/`))) throw new Error(`results_overlaps_${tag}`);
+		// lstat would compare the symlink itself; the daemon's and launchd's opens follow it, so compare the entries the opens reach.
+		const target = (() => { try { return statSync(dest); } catch { return undefined; } })();
+		if (target !== undefined && dbTargets.some((t) => t !== undefined && t.dev === target.dev && t.ino === target.ino)) throw new Error(`db_overlaps_${tag}`);
+		// launchd appends to the logs: a log that reaches the managed plist corrupts it, and the next install or
+		// uninstall then rejects the appended text. Replacing the plist does not move a symlink's destination.
+		if (tag.startsWith("log:") && plistReal !== undefined) {
+			if (resolveDest(dest) === plistReal) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
+			if (target !== undefined && plistTarget !== undefined && target.dev === plistTarget.dev && target.ino === plistTarget.ino) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
+		}
+		// A log that reaches ANOTHER agent's plist corrupts that agent: launchd appends this agent's output
+		// to it, and the appended text makes the plist unreadable to the helper, so a later uninstall of the
+		// other agent refuses before stopping it. Scan the same LaunchAgents directory for existing plists.
+		if (tag.startsWith("log:") && plistDest !== undefined) {
+			const agentsDir = dirname(plistDest);
+			let siblings: string[] = [];
+			try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
+			for (const sib of siblings) {
+				const sibPath = `${agentsDir}/${sib}`;
+				const sibReal = resolveDest(sibPath);
+				if (resolveDest(dest) === sibReal) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
+				const sibTarget = (() => { try { return statSync(sibPath); } catch { return undefined; } })();
+				if (target !== undefined && sibTarget !== undefined && target.dev === sibTarget.dev && target.ino === sibTarget.ino) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
+			}
+		}
+	}
+	// The reverse direction: the new database must not overlap an existing agent's logs. Agent A's empty,
+	// writable daemon.err.log can be passed as agent B's --db and pass every preflight above; when A later
+	// writes to stderr, launchd appends text to B's SQLite file. Parse each sibling plist for its log paths.
+	if (plistDest !== undefined) {
+		const agentsDir = dirname(plistDest);
+		let siblings: string[] = [];
+		try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
+		for (const sib of siblings) {
+			const sibPath = `${agentsDir}/${sib}`;
+			// Read without blocking on a writerless FIFO; readRegularFileWithMode opens with O_NONBLOCK and
+			// verifies the opened descriptor is a regular file before reading.
+			let sibContent: string;
+			try { sibContent = readRegularFileWithMode(sibPath).bytes.toString("utf8"); } catch { continue; }
+			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
+			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
+			// be decoded LAST so that &amp;lt; becomes &lt; (the original path), not < (double-decoded).
+			const decodeXml = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+			const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
+			const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
+			for (const match of [outMatch, errMatch]) {
+				if (match === null) continue;
+				const sibLogPath = decodeXml(match[1]);
+				const sibLogReal = resolveDest(sibLogPath);
+				if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibLogReal) || k.startsWith(`${norm(sibLogReal)}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
+				const sibLogTarget = (() => { try { return statSync(sibLogPath); } catch { return undefined; } })();
+				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
+				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
+				// held open by the running sibling. Refuse a database at any such rotated path.
+				const sibLogDir = dirname(sibLogReal);
+				const sibLogBase = basename(sibLogReal);
+				for (const dbFile of dbFiles) {
+					const dbDir = dirname(dbFile);
+					const dbBase = basename(dbFile);
+					if (dbDir === sibLogDir && dbBase.startsWith(`${sibLogBase}.`)) throw new Error(`db_overlaps_rotated_log:${dbFile}`);
+				}
+			}
+			// Result-store conflict: agent A's database at /state/a.db reserves /state/a.db.results for its
+				// ResultStore. Agent B must not use that path as its own database, or A's first externalised
+				// result fails. Extract the sibling's --db argument from its ProgramArguments.
+				const dbArgMatch = sibContent.match(/<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<string\s*>--db<\/string>\s*<string\s*>([^<]+)<\/string>/);
+				if (dbArgMatch !== null) {
+					const sibDbPath = decodeXml(dbArgMatch[1]);
+					const sibResultsPath = `${sibDbPath}.results`;
+					const sibResultsReal = resolveDest(sibResultsPath);
+					if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibResultsReal) || k.startsWith(`${norm(sibResultsReal)}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
+				}
+		}
+	}
+	// The log directory must not be a database file's path or below it: creating it would make the file a directory.
+	const logDirReal = resolveDest(logDir);
+	const logDirKey = norm(logDirReal);
+	if (dbFiles.some((f) => { const k = norm(f); return logDirKey === k || logDirKey.startsWith(`${k}/`); })) throw new Error("db_overlaps_log_dir");
+	// ensureDirWritable creates the missing components of logDir top-down, and a ".." spelling can make one of
+	// them a database file's path (logDir = "/state/fleet.db/../logs" creates /state/fleet.db as a directory).
+	// Compare every planned mkdir destination before any of them is created. A ".." that passes only through
+	// existing directories plans no such creation and stays valid.
+	{
+		// mkdir passes each path to the syscall unnormalized, which resolves ".." per component: a ".." right of a
+		// symlinked component backs out of the symlink's TARGET, not its name ("/state/alias/../x" with alias ->
+		// /state/real/child reaches /state/real/x, never /state/x). So keep every planned destination in its raw
+		// spelling and compare it three ways: raw, its lexical fold, and its resolution through existing ancestors.
+		const planned: string[] = [];
+		for (let d = logDir; ;) {
+			let exists = true;
+			try { statSync(d); } catch { exists = false; }
+			if (exists) break;
+			planned.push(d);
+			const parent = dirname(d);
+			if (parent === d) break;
+			d = parent;
+		}
+		const dbSpellings = new Set([...dbFiles, join(db), `${join(db)}-wal`, `${join(db)}-shm`].map(norm));
+		// On POSIX only the kernel-resolved form is what creation reaches: the lexical fold can name a directory
+		// the syscall never touches (a ".." right of a symlink), and refusing that spelling would reject a valid
+		// install. On Windows the Win32 layer folds ".." lexically, so there the folded spelling IS what creation
+		// reaches and all three forms are compared.
+		const reaches = (spellings: Set<string>, p: string) =>
+			process.platform === "win32"
+				? spellings.has(norm(p)) || spellings.has(norm(join(p))) || spellings.has(norm(resolveDest(p)))
+				: spellings.has(norm(resolveDest(p)));
+		for (const p of planned) if (reaches(dbSpellings, p)) throw new Error("db_overlaps_log_dir");
+		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
+		// created empty, and ResultStore.put then skips publishing that digest and fails for good.
+		for (const p of planned) { const k = norm(resolveDest(p)); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error("log_dir_overlaps_results"); }
+		if (plistDest !== undefined && plistReal !== undefined) {
+			// A ".." spelling can also route the walk through the managed plist's own path
+			// ("$LaunchAgents/x.plist/../logs"): mkdir would create the plist path as a directory, which every
+			// later install then rejects as target_not_regular_file. Refuse before anything is created.
+			const plistSpellings = new Set([plistReal, join(plistDest)].map(norm));
+			for (const p of planned) if (reaches(plistSpellings, p)) throw new Error("log_dir_overlaps_plist");
+		}
+	}
+	if (plistDest !== undefined && plistReal !== undefined) {
+		// installService creates the plist's directory: no database file's path may be that directory (or a
+		// missing ancestor of it), or install would create the path as a directory the daemon cannot open.
+		const plistDirReal = resolveDest(dirname(plistDest));
+		const plistDirKey = norm(plistDirReal);
+		if (dbFiles.some((f) => { const k = norm(f); return plistDirKey === k || plistDirKey.startsWith(`${k}/`); })) throw new Error("db_overlaps_plist_dir");
+		// The log directory must not be the plist path or below it: creating it would leave a directory where
+		// installService publishes the plist, which every later install then rejects as target_not_regular_file.
+		if (logDirKey === norm(plistReal) || logDirKey.startsWith(`${norm(plistReal)}/`)) throw new Error("log_dir_overlaps_plist");
+	}
+	if (lockFile !== undefined) {
+		// withApplyLock creates the lock directory before this check runs: no database file's path may be that
+		// directory (or a missing ancestor of it), or lock setup would create the path as a directory.
+		const lockDirReal = resolveDest(dirname(lockFile));
+		const lockDirKey = norm(lockDirReal);
+		if (dbFiles.some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`); })) throw new Error("db_overlaps_lock_dir");
+	}
+};
+
+/** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused, and an existing file the GUI user cannot write or does not own is refused because the store opens it read-write and chmods it at startup. A missing path is fine; the database is created there. */
+export const assertDbFilesUsable = (db: string): void => {
+	// ResultStore refuses a <db>.results that is not a plain directory (src/result-store.ts), and only once results
+	// are enabled and a blob is stored: refuse it now instead of failing after install reported success. Also check
+	// that the GUI user can search the directory and create staging subdirectories (ResultStore.put uses mkdtempSync
+	// inside it): a mode-0500 directory passes lstatSync but fails on first blob store.
+	try {
+		const rs = lstatSync(`${db}.results`);
+		if (rs.isSymbolicLink() || !rs.isDirectory()) throw new Error("db_results_not_directory");
+		try { accessSync(`${db}.results`, constants.R_OK | constants.W_OK | constants.X_OK); } catch { throw new Error("db_results_not_writable"); }
+	}
+	catch (error) { const msg = (error as Error).message; if (msg === "db_results_not_directory" || msg === "db_results_not_writable") throw error; }
+	let anyMissing = false;
+	for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
+		let st: ReturnType<typeof lstatSync> | undefined;
+		try { st = lstatSync(p); } catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") { anyMissing = true; continue; }
+			if (code === "ENOTDIR") { anyMissing = true; break; } // a file sits where a parent directory must be: the ancestor walk below refuses it
+			throw new Error("db_not_inspectable");
+		}
+		if (st !== undefined) {
+			if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) throw new Error("db_not_regular_file");
+			// StoreCore opens the database read-write and chmods it to 0o600 at startup (src/store/core.ts), and
+			// chmod needs ownership: a database the GUI user cannot write, or one owned by another account, would
+			// install into a daemon that fails every start while launchd restarts it.
+			try { accessSync(p, constants.R_OK | constants.W_OK); } catch { throw new Error("db_not_writable"); }
+			const uid = process.getuid?.();
+			if (uid !== undefined && uid !== 0 && st.uid !== uid) throw new Error("db_not_owned");
+		}
+	}
+	if (!anyMissing) return;
+	// The store creates whatever is missing (the database, its sidecars, and missing parents) at open time, so
+	// install over an uncreatable path would register a daemon that fails at startup while launchd restarts it.
+	// The nearest existing ancestor must be a directory the GUI user can search and create in.
+	for (let anc = dirname(db); ;) {
+		let st: ReturnType<typeof statSync>;
+		try { st = statSync(anc); } catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") {
+				// ENOENT also names a dangling symlink: mkdir cannot create through it (EEXIST), so the store fails at startup.
+				if (code === "ENOENT") { try { if (lstatSync(anc).isSymbolicLink()) throw new Error("db_dir_not_creatable"); } catch (e) { if ((e as Error).message === "db_dir_not_creatable") throw e; } }
+				const parent = dirname(anc); if (parent === anc) return; anc = parent; continue;
+			}
+			throw new Error("db_not_inspectable");
+		}
+		if (!st.isDirectory()) throw new Error("db_dir_not_creatable"); // a file sits where a parent directory must be
+		try { accessSync(anc, constants.W_OK | constants.X_OK); } catch { throw new Error("db_dir_not_writable"); }
+		return;
+	}
+};
+
+export function renderPlist(input: LaunchdOptions): string {
+	const o = validateLaunchdOptions(input);
+	// Suffixes are appended textually, not with join(): normalizing ".." here would make the argv and log
+	// paths diverge from the WorkingDirectory and log directory launchd resolves through symlinks.
+	const args = [o.bun, `${o.repo}/src/cli.ts`, "--db", o.db, "daemon", "run"];
+	return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>${xml(o.label)}</string>
+	<key>ProgramArguments</key>
+	<array>
+${args.map((a) => `		<string>${xml(a)}</string>`).join("\n")}
+	</array>
+	<key>WorkingDirectory</key>
+	<string>${xml(o.repo)}</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>ExitTimeOut</key>
+	<integer>90</integer>
+	<key>StandardOutPath</key>
+	<string>${xml(`${o.logDir}/daemon.out.log`)}</string>
+	<key>StandardErrorPath</key>
+	<string>${xml(`${o.logDir}/daemon.err.log`)}</string>
+</dict>
+</plist>
+`;
+}
+
+const LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** The label becomes a file name, so it is checked before any path is built (no `..`, no separators). */
+export const plistPath = (label: string, home = homedir()) => {
+	if (!LABEL.test(label)) throw new Error("invalid_label");
+	return join(home, "Library/LaunchAgents", `${label}.plist`);
+};
+
+/**
+ * Writes via a completed temp file in the same directory, then atomically replaces the target. When `mode`
+ * is given (a replaced file's mode) it is applied exactly: the create mode alone is narrowed by umask.
+ */
+function writeFileAtomic(target: string, content: string | Buffer, mode?: number): void {
+	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+	try {
+		writeFileSync(temp, content, { mode: mode ?? 0o644, flag: "wx" });
+		if (mode !== undefined) chmodSync(temp, mode);
+		renameSync(temp, target);
+	} catch (error) {
+		rmSync(temp, { force: true });
+		throw error;
+	}
+}
+
+/**
+ * The file name is a convention; the top-level Label says which service a plist belongs to. This is a
+ * structural read over the full XML surface, not a regex over the whole file: comments, CDATA sections,
+ * processing instructions and DOCTYPE/entity declarations are skipped whole (quotes and internal subsets
+ * included), and tags are parsed with their attribute and whitespace variants, so no construct can smuggle
+ * a fake Label past the structure tracking. Only a Label key that is a direct child of the root <dict>
+ * counts, and only with a direct <string> value: a string nested in an <array> or sub-<dict> value is not
+ * a Label, and a second top-level Label makes ownership ambiguous - including one spelled with a
+ * character reference, since &#76;abel decodes to Label. The document must also be complete: one
+ * <plist> root with every container closed by its own matching tag.
+ * Anything malformed reads as "no Label", which fails closed: install and uninstall refuse the file.
+ * Keys and values are compared after decoding the predefined entities and numeric character references;
+ * anything else (unknown entities, bad references) fails closed.
+ */
+/**
+ * Decode the XML predefined entities and numeric character references in a scalar's text. Returns
+ * undefined for anything else (unknown entities, malformed references, out-of-range code points): a
+ * parser's reading of those is not knowable here, so the safe reading is no reading at all.
+ */
+/** Value grammar for typed plist scalars (string and key are unconstrained); surrounding whitespace is ignored. */
+const SCALAR_FORMATS: Record<string, RegExp> = {
+	real: /^([+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|nan|[+-]?inf(inity)?)$/i, // Apple also takes nan and (signed) inf/infinity
+	date: /^-?\d+-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/,
+	data: /^[A-Za-z0-9+/= \t\r\n]*$/,
+};
+
+/** Apple's parser takes a sign, then decimal or 0x-hexadecimal digits as an unsigned 64-bit magnitude:
+ * overflow of UINT64_MAX is rejected for both bases, and a negative magnitude past INT64_MIN underflows.
+ * A positive value between INT64_MAX and UINT64_MAX is accepted (Apple stores it as a 128-bit number).
+ */
+// Apple's isWhitespace (CFPropertyList.c) before an integer's sign and between the sign and the digits:
+// bytes below 0x21 and 0x7F, plus the 3-byte spaces U+2000-U+200B, U+202F, U+205F and U+3000.
+const APPLE_WS = "[\\x00-\\x20\\x7F\\u2000-\\u200B\\u202F\\u205F\\u3000]";
+// The sign and the whitespace after it are one optional branch: two adjacent whitespace repetitions could
+// split an unsigned value's whitespace prefix every way before rejecting, which is quadratic on a long prefix.
+const PLIST_INTEGER = new RegExp(`^${APPLE_WS}*(?:([+-])${APPLE_WS}*)?(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$`);
+const isPlistInteger = (v: string): boolean => {
+	const m = PLIST_INTEGER.exec(v);
+	if (!m) return false;
+	try {
+		const n = m[2] !== undefined ? BigInt(`0x${m[2]}`) : BigInt(m[3]!);
+		if (n > 0xffffffffffffffffn) return false; // magnitude beyond 64 bits: overflow in either base
+		return m[1] !== "-" || n <= 1n << 63n; // negative range ends at INT64_MIN
+	} catch {
+		return false;
+	}
+};
+
+/** XML 1.0 Char: #x9 | #xA | #xD | #x20-#xD7FF | #xE000-#xFFFD | #x10000-#x10FFFF. */
+const XML_CHAR = /^[\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
+
+// XML whitespace is only space, tab, CR and LF. String.trim() and \s also remove U+00A0, U+FEFF and
+// other Unicode spaces that are not legal between XML tokens, so the scanner never relies on them.
+// XML 1.0 (fifth edition) Name grammar for a processing-instruction target, which may be non-ASCII; Apple's reader skips a PI through "?>" without checking the target. The target must be followed by whitespace or "?>".
+const PI_TARGET = /<\?([:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}][:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}.0-9\u00B7\u0300-\u036F\u203F\u2040-]*)(?=[ \t\r\n]|\?>)/uy;
+const piTarget = (text: string, at: number): string | undefined => { PI_TARGET.lastIndex = at; return PI_TARGET.exec(text)?.[1]; };
+const DOCTYPE_DECL = (() => {
+	const w = "[ \\t\\r\\n]", lit = `(?:"[^">\\[]*"|'[^'>\\[]*')`, pub = `(?:"[ \\r\\na-zA-Z0-9\\-'()+,./:=?;!*#@$_%]*"|'[ \\r\\na-zA-Z0-9\\-()+,./:=?;!*#@$_%]*')`;
+	return new RegExp(`^<!DOCTYPE${w}+[A-Za-z_:][\\w.:-]*(?:${w}+(?:SYSTEM${w}+${lit}|PUBLIC${w}+${pub}${w}+${lit}))?${w}*(?:\\[\\]${w}*)?>$`);
+})();
+/**
+ * The internal subset may hold only whitespace, comments, processing instructions and parameter-entity
+ * references. Markup declarations (ELEMENT, ATTLIST, ENTITY, NOTATION) would need their own grammar
+ * check, so a subset containing one is refused: a real plist has no internal subset at all.
+ */
+const validInternalSubset = (sub: string): boolean => {
+	let p = 0;
+	while (p < sub.length) {
+		const c = sub[p]!;
+		if (c === " " || c === "\t" || c === "\r" || c === "\n") { p++; continue; }
+		if (sub.startsWith("<!--", p)) { const e = sub.indexOf("-->", p + 4); if (e < 0) return false; p = e + 3; continue; }
+		if (sub.startsWith("<?", p)) { const e = sub.indexOf("?>", p + 2); if (e < 0) return false; p = e + 2; continue; }
+		return false; // declarations and parameter-entity references (declared or not) are not validated here, so they are refused rather than trusted
+	}
+	return true;
+};
+// The real reader scans decoded characters (CFString), whose whitespace also covers U+00A0; reported by review, not in the published source.
+const REAL_WS = "[\\x00-\\x20\\x7F\\u00A0\\u2000-\\u200B\\u202F\\u205F\\u3000]";
+const REAL_FINITE = new RegExp(`^${REAL_WS}*[+-]?(\\d+(?:\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?$`); // the mantissa alternatives never split one digit run two ways, so a long run followed by junk is refused without repartitioning
+/** Apple compares the untouched text with nan/inf spellings; only the numeric fallback skips leading whitespace. */
+const realOk = (v: string): boolean => /^(nan|[+-]?inf(inity)?)$/i.test(v) || REAL_FINITE.test(v);
+const xmlTrimStart = (v: string): string => v.replace(/^[ \t\r\n]+/, "");
+const xmlTrim = (v: string): string => xmlTrimStart(v).replace(/[ \t\r\n]+$/, "");
+
+const decodeEntities = (raw: string): string | undefined => {
+	if (raw.includes("]]>")) return undefined; // XML forbids the literal sequence in text; "]]&gt;" is the legal spelling
+	let out = "", i = 0;
+	while (i < raw.length) {
+		const amp = raw.indexOf("&", i);
+		if (amp < 0) { out += raw.slice(i); break; }
+		const semi = raw.indexOf(";", amp + 1);
+		if (semi < 0) return undefined;
+		const ref = raw.slice(amp + 1, semi);
+		out += raw.slice(i, amp);
+		if (ref === "lt") out += "<";
+		else if (ref === "gt") out += ">";
+		else if (ref === "amp") out += "&";
+		else if (ref === "quot") out += '"';
+		else if (ref === "apos") out += "'";
+		else if (/^#[0-9]+$/.test(ref) || /^#x[0-9a-fA-F]+$/.test(ref)) {
+			let piece: string;
+			try {
+				piece = String.fromCodePoint(ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10));
+			} catch { return undefined; }
+			// Each reference must be a legal XML Char on its own: &#xD800;&#xDC00; would otherwise
+			// join into one valid supplementary character after concatenation.
+			if (!XML_CHAR.test(piece)) return undefined;
+			out += piece;
+		} else return undefined;
+		i = semi + 1;
+	}
+	// Literal or referenced, every character must be legal XML 1.0: controls, surrogates and
+	// U+FFFE/U+FFFF make the document unreadable to a real parser, so fail closed.
+	return XML_CHAR.test(out) ? out : undefined;
+};
+
+const topLevelLabel = (plist: string | Buffer): string | undefined => {
+	// Apple's parser skips one leading UTF-8 BOM; anything else must start the document exactly.
+	// Strict UTF-8: invalid bytes would decode to U+FFFD and pass as ordinary text, so a plist that
+	// is not valid UTF-8 reads as no Label. ignoreBOM keeps the BOM so the strip below sees it.
+	let text: string;
+	try {
+		text = (typeof plist === "string" ? plist : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(plist)).replace(/^\uFEFF/, "");
+	} catch { return undefined; }
+	// Every character of the document, comments and CDATA included, must be a legal XML 1.0 Char:
+	// a control character inside a comment makes the file malformed even though the markup is skipped.
+	if (!XML_CHAR.test(text)) return undefined;
+	// dict, array and plist are containers; every other element is a scalar captured whole. Open and close
+	// tags carry their name so the structure check can require an exact match, not just a balanced count.
+	type Tok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string; raw: string; cdata: boolean };
+	const tokens: Tok[] = [];
+	let firstTag = true; // the document's root element must be <plist>
+	let plistOpens = 0;
+	let doctypeSeen = false;
+	const skipQuoted = (j: number): number => {
+		const q = text[j]!;
+		j++;
+		while (j < text.length && text[j] !== q) j++;
+		return j + 1;
+	};
+	let i = 0;
+	while (i < text.length) {
+		const lt = text.indexOf("<", i);
+		// Character data is only valid inside scalar elements: anywhere else it makes the document
+		// not well-formed XML (or not a plist), so fail closed. Whitespace between tags is fine.
+		if (lt < 0) { if (xmlTrim(text.slice(i)) !== "") return undefined; break; }
+		if (xmlTrim(text.slice(i, lt)) !== "") return undefined;
+		if (text.startsWith("<!--", lt)) {
+			const e = text.indexOf("-->", lt + 4);
+			// XML forbids "--" inside a comment and a comment ending in "-" ("--->").
+			if (e < 0 || text.slice(lt + 4, e).includes("--") || text.slice(lt + 4, e).endsWith("-")) return undefined;
+			i = e + 3; continue;
+		}
+		// A CDATA section is character data: legal only inside a scalar (handled in the scalar reader), never
+		// between tags or after the root, where it makes the document not well-formed.
+		if (text.startsWith("<![CDATA[", lt)) return undefined;
+		if (text.startsWith("<?", lt)) {
+			// The XML declaration is legal only as the very first bytes of the document, spelled exactly
+			// "<?xml"; the reserved "xml" target in any other case or position is malformed, not a
+			// skipped PI. The comparison is the complete target name: xml-stylesheet and friends are
+			// ordinary processing instructions a parser accepts anywhere.
+			const target = piTarget(text, lt); // a PI needs a well-formed target name followed by whitespace or "?>"
+			if (target === undefined) return undefined;
+			if (target.toLowerCase() === "xml" && (lt !== 0 || target !== "xml")) return undefined;
+			const e = text.indexOf("?>", lt + 2); if (e < 0) return undefined;
+			// The declaration must follow the XML grammar: mandatory version, then optional encoding
+			// and standalone in that order. <?xml?> and other shapes are malformed. The bytes were decoded
+			// as UTF-8, so any other declared encoding is one this scanner cannot honor: fail closed.
+			if (target === "xml" && !/^<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(?:"[Uu][Tt][Ff]-8"|'[Uu][Tt][Ff]-8'))?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(?:"(?:yes|no)"|'(?:yes|no)'))?[ \t\r\n]*\?>$/.test(text.slice(lt, e + 2))) return undefined;
+			i = e + 2; continue;
+		}
+		if (text.startsWith("<!", lt)) {
+			// A DOCTYPE is legal only in the prolog, before the root element, at most once; anywhere
+			// else (inside the root dictionary, after the root) a parser rejects the document, so
+			// fail closed instead of discarding it. tokens is still empty only in the prolog:
+			// comments and PIs push nothing, so the first element opens it.
+			if (tokens.length !== 0 || doctypeSeen) return undefined;
+			// Only a real DOCTYPE declaration is skipped; any other <!...> (such as <!bogus>) is malformed.
+			if (!/^<!DOCTYPE[ \t\r\n]/.test(text.slice(lt, lt + 10))) return undefined;
+			doctypeSeen = true;
+			// DOCTYPE or another declaration: skip to the closing '>' at bracket depth zero. Comments, CDATA
+			// sections, processing instructions and quoted strings are opaque units everywhere, including
+			// inside the internal subset: their ']', '>' or tag-shaped bytes never count as structure.
+			let j = lt + 2, brackets = 0, subsetStart = -1, subsetEnd = -1;
+			while (j < text.length) {
+				if (text.startsWith("<!--", j)) { const e = text.indexOf("-->", j + 4); if (e < 0 || text.slice(j + 4, e).includes("--") || text.slice(j + 4, e).endsWith("-")) return undefined; j = e + 3; continue; }
+				if (text.startsWith("<![CDATA[", j)) { const e = text.indexOf("]]>", j + 9); if (e < 0) return undefined; j = e + 3; continue; }
+				if (text.startsWith("<?", j)) { const t2 = piTarget(text, j); if (t2 === undefined || t2.toLowerCase() === "xml") return undefined; const e = text.indexOf("?>", j + 2); if (e < 0) return undefined; j = e + 2; continue; }
+				const c = text[j]!;
+				if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
+				if (c === "[") { if (brackets === 0 && subsetStart < 0) subsetStart = j; brackets++; }
+				else if (c === "]") { brackets--; if (brackets < 0) return undefined; if (brackets === 0 && subsetEnd < 0) subsetEnd = j; }
+				else if (c === ">" && brackets === 0) break;
+				j++;
+			}
+			if (j >= text.length) return undefined;
+			// The declaration outside the internal subset must match the DOCTYPE grammar: a name, an optional
+			// external ID, then the optional subset. A nameless or otherwise malformed one is not XML.
+			if (subsetStart >= 0 && subsetEnd < 0) return undefined;
+			const outer = subsetStart >= 0 ? text.slice(lt, subsetStart) + "[]" + text.slice(subsetEnd + 1, j + 1) : text.slice(lt, j + 1);
+			if (!DOCTYPE_DECL.test(outer)) return undefined;
+			if (subsetStart >= 0 && !validInternalSubset(text.slice(subsetStart + 1, subsetEnd))) return undefined;
+			i = j + 1;
+			continue;
+		}
+		const close = text.startsWith("</", lt);
+		let j = lt + (close ? 2 : 1);
+		const nameMatch = /^[A-Za-z_][\w.-]*/.exec(text.slice(j, j + 64));
+		if (!nameMatch) return undefined; // a bare '<' is not XML text: malformed input, fail closed
+		const name = nameMatch[0];
+		j += name.length;
+		const nameEnd = j;
+		let selfClose = false, gt = -1;
+		while (j < text.length) {
+			const c = text[j]!;
+			if (c === '"' || c === "'") { j = skipQuoted(j); continue; }
+			if (c === ">") { gt = j; break; }
+			if (c === "/" && text[j + 1] === ">") { selfClose = true; gt = j + 1; break; }
+			if (c === "<") return undefined; // a tag inside a tag: malformed, fail closed
+			j++;
+		}
+		if (gt < 0) return undefined;
+		if (close && selfClose) return undefined; // </dict/> is not a valid end tag
+		// The rest of the tag must be well-formed XML: only whitespace in an end tag, and only
+		// name="value" or name='value' attributes (whitespace variants allowed, no '<' in values)
+		// in an opening tag. A bare word like <dict invalid> is malformed, so fail closed.
+		const attrText = text.slice(nameEnd, selfClose ? gt - 1 : gt);
+		if (close) {
+			if (!/^[ \t\r\n]*$/.test(attrText)) return undefined;
+		} else {
+			// Only name=quoted-value pairs (whitespace variants, no '<' in values), and no name twice:
+			// XML forbids duplicate attributes even when each pair is well-formed.
+			if (!/^([ \t\r\n]+[A-Za-z_][\w.:-]*[ \t\r\n]*=[ \t\r\n]*("[^"<>]*"|'[^'<>]*'))*[ \t\r\n]*$/.test(attrText)) return undefined;
+			const attrNames = [...attrText.matchAll(/[ \t\r\n]+([A-Za-z_][\w.:-]*)[ \t\r\n]*=[ \t\r\n]*(?:"[^"<>]*"|'[^'<>]*')/g)].map((m) => m[1]);
+			if (new Set(attrNames).size !== attrNames.length) return undefined;
+			// Attribute values are XML text too: an undefined entity or malformed reference is not well-formed.
+			for (const m of attrText.matchAll(/=[ \t\r\n]*(?:"([^"<>]*)"|'([^'<>]*)')/g)) {
+				if (decodeEntities((m[1] ?? m[2] ?? "").replaceAll("]]>", "]]&gt;")) === undefined) return undefined;
+			}
+		}
+		if (firstTag) {
+			firstTag = false;
+			if (close || selfClose || name !== "plist") return undefined; // not a plist document: fail closed
+		}
+		if (close) { tokens.push({ kind: "close", name }); i = gt + 1; continue; }
+		if (selfClose) { tokens.push({ kind: "selfclose", name }); i = gt + 1; continue; } // <dict/> and empty scalars hold nothing
+		if (name === "plist" || name === "dict" || name === "array") {
+			if (name === "plist") plistOpens++;
+			tokens.push({ kind: "open", name });
+			i = gt + 1;
+			continue;
+		}
+		// a scalar element: capture its content, then require its exact close tag. Apple's parser reads
+		// string content as text plus CDATA sections (comments and nested elements inside a scalar are
+		// rejected there), so the scan treats <![CDATA[...]]> as opaque literal text - its bytes can
+		// never look like the close tag - and any other '<' must begin the close tag itself. The close
+		// tag must be exactly this name (XML allows only whitespace before '>'): a prefix match like
+		// </keyBad> is a different tag and leaves the element unclosed, so fail closed.
+		let decoded = "";
+		let raw = "", rawCdata = false; // the undecoded text: Apple reads integer digits directly
+		let p = gt + 1, closeGt = -1;
+		for (;;) {
+			const lt2 = text.indexOf("<", p);
+			if (lt2 < 0) return undefined; // the element is never closed
+			if (text.startsWith("<![CDATA[", lt2)) {
+				const e = text.indexOf("]]>", lt2 + 9);
+				if (e < 0) return undefined;
+				const chunk = decodeEntities(text.slice(p, lt2));
+				if (chunk === undefined) return undefined;
+				const literal = text.slice(lt2 + 9, e);
+				if (!XML_CHAR.test(literal)) return undefined; // CDATA holds literal text, but still XML 1.0 Chars
+				decoded += chunk + literal;
+				raw += text.slice(p, lt2); rawCdata = true;
+				p = e + 3;
+				continue;
+			}
+			if (!text.startsWith(`</${name}`, lt2)) return undefined; // markup inside a scalar is not plist content
+			const afterName = lt2 + 2 + name.length;
+			const g = text.indexOf(">", afterName);
+			if (g < 0 || !/^[ \t\r\n]*$/.test(text.slice(afterName, g))) return undefined;
+			const chunk = decodeEntities(text.slice(p, lt2));
+			if (chunk === undefined) return undefined; // unknown entity or malformed reference: fail closed
+			decoded += chunk;
+			raw += text.slice(p, lt2);
+			closeGt = g;
+			break;
+		}
+		// Typed scalars must hold their type's value: an empty <integer> or a non-date <date> is
+		// rejected by real plist parsers, so fail closed. <string> and <key> carry no constraint.
+		if (name === "integer") {
+			// Validated on the raw text: &#49; decodes to 1 but Apple's integer parser rejects the '&'. Apple skips
+			// whitespace (Apple's isWhitespace set) before the digits and rejects it after.
+			if (rawCdata || raw.includes("&") || !isPlistInteger(raw)) return undefined;
+		} else {
+			const format = Object.hasOwn(SCALAR_FORMATS, name) ? SCALAR_FORMATS[name] : undefined; // own keys only: <constructor> must reach the vocabulary check, not Object.prototype
+			// A date is matched on its raw text, untrimmed, and a real with only leading whitespace skipped: Apple's
+			// parsers reject trailing whitespace after the value.
+			if (format && !(name === "date" ? format.test(raw) : name === "real" ? realOk(decoded) : format.test(xmlTrim(decoded)))) return undefined;
+			// Dates and data are read straight from the raw text (Apple's parser rejects a reference such as
+			// &#50;026 and a CDATA section there). <real> goes through the string reader, which decodes both.
+			if ((name === "date" || name === "data") && (rawCdata || raw.includes("&"))) return undefined;
+		}
+		tokens.push({ kind: "elem", name, text: decoded, raw, cdata: rawCdata });
+		i = closeGt + 1;
+	}
+	// Only a complete, well-formed plist can vouch for a Label: exactly one <plist> root holding one
+	// element, every container closed by its own matching tag, and dict children in strict key/value
+	// alternation - a <key> where a value belongs (or a missing value before </dict>) is malformed, and
+	// anything malformed reads as no Label so both commands refuse the file.
+	if (plistOpens !== 1) return undefined;
+	// Only the plist vocabulary can hold a value: string, data, date, integer and real scalars, the
+	// self-closing true/false, and dict/array containers. Any other element is not a plist value,
+	// so the document is malformed and reads as no Label.
+	const SCALARS = new Set(["string", "data", "date", "integer", "real"]);
+	const EMPTY_VALUES = new Set(["true", "false", "dict", "array"]);
+	const stack: { name: string; expecting: "key" | "value" | null; children: number }[] = [];
+	let rootSeen = false;
+	const useValue = (): boolean => {
+		const top = stack[stack.length - 1];
+		if (!top) return false;
+		if (top.name === "plist") { top.children++; return top.children <= 1; } // one root object
+		if (top.name === "array") return true;
+		if (top.expecting !== "value") return false;
+		top.expecting = "key";
+		return true;
+	};
+	for (const t of tokens) {
+		if (t.kind === "open") {
+			if (stack.length === 0) {
+				if (rootSeen || t.name !== "plist") return undefined;
+				rootSeen = true;
+			} else if (!useValue()) return undefined;
+			stack.push({ name: t.name, expecting: t.name === "dict" ? "key" : null, children: 0 });
+		} else if (t.kind === "close") {
+			const top = stack.pop();
+			if (!top || top.name !== t.name) return undefined;
+			if (top.expecting === "value") return undefined; // a key with no value
+		} else if (t.kind === "selfclose") {
+			if (t.name === "key") { // <key/> is an empty key to Apple's reader, valid only where a key belongs
+				const top = stack[stack.length - 1];
+				if (!top || top.name !== "dict" || top.expecting !== "key") return undefined;
+				top.expecting = "value";
+			} else if (!EMPTY_VALUES.has(t.name) || !useValue()) return undefined;
+		} else if (t.name === "key") {
+			const top = stack[stack.length - 1];
+			if (!top || top.name !== "dict" || top.expecting !== "key") return undefined;
+			top.expecting = "value";
+		} else if (t.name === "true" || t.name === "false") {
+			// a paired empty boolean (<true></true>) is accepted like <true/>; content is not, and an empty
+			// CDATA section is content in Apple's reader, which expects the close tag right away
+			const b = t as { raw: string; cdata: boolean };
+			if (b.raw !== "" || b.cdata || !useValue()) return undefined;
+		} else if (!SCALARS.has(t.name) || !useValue()) return undefined;
+	}
+	if (stack.length !== 0) return undefined;
+	// The Label must be a direct child of the root <dict> with a direct <string> value: the token right
+	// after the key has to be that string, so a nested string inside an <array> or <dict> value, a
+	// self-closed or non-string value, all read as no Label.
+	const level: string[] = [];
+	let label: string | undefined;
+	for (let k = 0; k < tokens.length; k++) {
+		const t = tokens[k]!;
+		if (t.kind === "open") level.push(t.name);
+		else if (t.kind === "close") level.pop();
+		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key" && t.text === "Label") {
+			// Text is already decoded, so a reference-spelled key (&#76;abel) is Label here too.
+			if (label !== undefined) return undefined; // duplicate top-level Label: ownership is ambiguous, fail closed
+			const v = tokens[k + 1];
+			if (v?.kind !== "elem" || v.name !== "string") return undefined;
+			label = v.text;
+		}
+	}
+	return label;
+};
+
+/**
+ * Publishes a completed temp file without replacing: link(2) is atomic and fails EEXIST when the path
+ * already exists, so a target created between the absence check and the write is never clobbered - the
+ * race a plain rename would lose. Used for a first install only; replacements go through rename.
+ */
+function writeFileAtomicNoClobber(target: string, content: string | Buffer, mode?: number): void {
+	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+	try {
+		writeFileSync(temp, content, { mode: mode ?? 0o644, flag: "wx" });
+		if (mode !== undefined) chmodSync(temp, mode);
+		linkSync(temp, target);
+	} catch (error) {
+		rmSync(temp, { force: true });
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("target_appeared_during_install"); // another writer won the race: refuse rather than replace
+		throw error;
+	}
+	// The target is published; a failed temp cleanup must not abort the install past that point
+	// (it would skip bootstrap and rollback and leave a live plist). The leftover is a dot-file
+	// that launchd ignores, so cleanup is best effort.
+	try { rmSync(temp, { force: true }); } catch { /* published already: keep going */ }
+}
+
+/**
+ * Reads an existing plist without following symlinks and without blocking: a plain open-for-read on a
+ * named pipe with no writer blocks before any byte arrives, so on POSIX the open is O_NONBLOCK|O_NOFOLLOW
+ * and the descriptor must belong to a regular file before it is read. Windows has no such pipes; a plain
+ * read there is already non-blocking for every file type it can see.
+ */
+// Bytes and permission bits come from the same open descriptor, so the mode always belongs to the content read.
+type FileSnapshot = { bytes: Buffer; mode: number; dev: number; ino: number; mtimeMs: number; size: number };
+export const readRegularFileWithMode = (target: string): FileSnapshot => {
+	if (process.platform === "win32") { const st = statSync(target); return { bytes: readFileSync(target), mode: st.mode, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size }; }
+	const fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+	try {
+		const st = fstatSync(fd);
+		if (!st.isFile()) throw Object.assign(new Error("not a regular file"), { code: "ENOTREG" });
+		return { bytes: readFileSync(fd), mode: st.mode, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
+	} finally {
+		closeSync(fd);
+	}
+};
+const readRegularFile = (target: string): Buffer => readRegularFileWithMode(target).bytes;
+
+/** What `launchctl print gui/UID/LABEL` says: its exit code and, when the service is loaded, the plist path it was bootstrapped from. */
+export type ServiceState = { code: number; path?: string };
+export type Printer = (domain: string) => Promise<ServiceState>;
+/** The service-level `path = ...` line is the first one in the dump; nested ones (endpoints and the like) come later. */
+export const loadedServicePath = (stdout: string): string | undefined => /^\s+path = (.+)$/m.exec(stdout)?.[1]?.trim();
+const samePlistPath = (loaded: string | undefined, target: string): boolean => {
+	if (loaded === undefined) return false;
+	if (loaded === target) return true;
+	// A symlinked LaunchAgents parent stays allowed, but the parent is realpathed only when it resolves to
+	// a directory: realpathSync would open anything else, and a FIFO would block the open on macOS Bun 1.3.x.
+	try { return loaded === join(statSync(dirname(target)).isDirectory() ? realpathSync(dirname(target)) : dirname(target), basename(target)); } catch { return false; }
+};
+
+/** True when the file carries a macOS ACL: `ls -le` lists its entries as numbered lines. Always false elsewhere, where the ACL model differs. A failed inspection throws: an unknown ACL state is not "no ACL", because a rename would then drop one silently. */
+export function fileHasAcl(path: string, spawn: typeof spawnSync = spawnSync, platform: string = process.platform): boolean {
+	if (platform !== "darwin") return false;
+	const r = spawn("/bin/ls", ["-lde", path], { encoding: "utf8" });
+	if (r.error || r.status !== 0 || typeof r.stdout !== "string") throw new Error("acl_inspection_failed");
+	return /^\s+\d+: /m.test(r.stdout);
+}
+
+/** Overwrites an existing file in place so its inode, mode and ACL stay: only used when a rename would drop an ACL. The inode must still be the one that was read. */
+function writeFileInPlace(target: string, content: string | Buffer, expect: { dev: number; ino: number }): void {
+	const bytes = typeof content === "string" ? Buffer.from(content) : content;
+	const fd = openSync(target, constants.O_WRONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+	try {
+		const st = fstatSync(fd);
+		if (!st.isFile() || st.dev !== expect.dev || st.ino !== expect.ino) throw new Error("target_changed_during_install");
+		if (st.nlink !== 1) throw new Error("target_has_other_links"); // an in-place write would change every other name for this file too (a hard-linked backup would get the new plist)
+		for (let done = 0; done < bytes.length;) { const n = writeSync(fd, bytes, done, bytes.length - done, done); if (n <= 0) throw new Error("short_write"); done += n; } // a short write must not leave a partial plist
+		ftruncateSync(fd, bytes.length);
+		fsyncSync(fd);
+	} finally { closeSync(fd); }
+}
+
+/**
+ * One apply at a time (any label), held by the OS: an exclusive flock(2) on a stable file, kept through the
+ * callback and released when the descriptor closes, including when the process dies. No owner record is read
+ * to decide ownership, so there is no stale-lock takeover to race.
+ */
+/** Creates dir and missing parents one component at a time, giving each directory this invocation creates owner write and search access despite a restrictive umask. Existing directories keep their modes. */
+export function ensureDirWritable(dir: string, leafMode = 0o755): void {
+	const missing: string[] = [];
+	for (let d = dir; ;) {
+		let st: ReturnType<typeof statSync> | undefined;
+		try { st = statSync(d); } catch { st = undefined; }
+		if (st !== undefined) {
+			// An existing entry that is not a directory cannot accept the entries below it: refuse it here
+			// instead of failing the mkdir (or, worse, opening it) later. statSync only reads metadata.
+			if (!st.isDirectory()) throw new Error(`dir_not_directory:${d}`);
+			break;
+		}
+		missing.unshift(d);
+		const parent = dirname(d);
+		if (parent === d) break;
+		d = parent;
+	}
+	for (const p of missing) {
+		try {
+			// Each entry is created with its final mode atomically: mkdir applies the complement of the umask, so the
+			// umask is cleared synchronously with the mkdir and the wanted mode is passed in. No permission is ever
+			// changed after creation, so nothing can be redirected to a swapped-in path: a symlink (chmodSync would
+			// follow it) or a real directory put in the new entry's place (O_NOFOLLOW does not reject one) keeps its
+			// own mode, because there is no post-creation chmod at all.
+			const want = p === dir ? leafMode : 0o755;
+			const oldUmask = process.umask(0o000);
+			try { mkdirSync(p, { mode: want }); } finally { process.umask(oldUmask); }
+		} catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+	}
+}
+
+export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
+	ensureDirWritable(dirname(lockFile), 0o700); // the private lock directory, and any new parents it needs
+	const { dlopen } = await import("bun:ffi");
+	const lib = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { flock: { args: ["int", "int"], returns: "int" } });
+	try {
+		// Never follow a symlink: chmodding through one could narrow the mode of an unrelated file the operator can open.
+		let fd: number;
+		try { fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600); }
+		catch (error) { throw (error as NodeJS.ErrnoException).code === "ELOOP" ? new Error("apply_lock_is_symlink") : error; }
+		try {
+			if (!fstatSync(fd).isFile()) throw new Error("apply_lock_not_regular");
+			fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
+			const LOCK_EX = 2, LOCK_NB = 4;
+			if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
+			return await fn();
+		} finally { closeSync(fd); }
+	} finally { lib.close(); } // closed on every path, including a refused (for example symlinked) lock
+}
+
+/** The other name of the same daemon: the default label and the guide's dev.gjc.fleet-daemon. Installing either while the other is registered would register the daemon twice, which retries against the first one's owner lease, so both registration orders are refused. An unrelated explicit label is a deliberate choice. */
+export const counterpartLabel = (label: string): string | undefined => (label === DEFAULT_LABEL ? LEGACY_LABEL : label === LEGACY_LABEL ? DEFAULT_LABEL : undefined);
+/** Returns the reason to refuse, if any. */
+export async function legacyRegistration(label: string, uid: number, home: string, printer: Printer): Promise<string | undefined> {
+	const other = counterpartLabel(label);
+	if (other === undefined) return undefined;
+	try { lstatSync(plistPath(other, home)); return `${other} has a plist in LaunchAgents`; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return `${other} plist could not be inspected`; }
+	const state = await printer(`gui/${uid}/${other}`);
+	if (state.code === 0) return `${other} is loaded`;
+	if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) return `${other} state is unclear (launchctl print exited ${state.code})`;
+	return undefined;
+}
+
+/** Advisory only: after one label is uninstalled, warn when the other is still registered. A failed check must not change the uninstall's outcome, so it becomes a warning of its own. */
+export async function counterpartWarning(label: string, uid: number, home: string, printer: Printer): Promise<string | undefined> {
+	const other = counterpartLabel(label);
+	if (other === undefined) return undefined;
+	try {
+		const reason = await legacyRegistration(label, uid, home, printer);
+		return reason ? `${reason}; this command only removed ${label}` : undefined;
+	} catch { return `the state of ${other} could not be checked`; }
+}
+
+export type InstallOptions = {
+	printer?: Printer; // loaded-service lookup; without it the live registration is not consulted
+	hasAcl?: (path: string) => boolean;
+	signals?: { on(name: string, handler: () => void): unknown; off(name: string, handler: () => void): unknown };
+	exit?: (code: number) => void;
+	report?: (message: string) => void;
+};
+const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const;
+
+/**
+ * Writes the plist, then bootstraps it. If bootstrap fails, the plist is put back as it was: the previous
+ * content when one existed, otherwise removed, so a reported failure leaves nothing for launchd to start at login.
+ */
+export async function installService(target: string, plist: string, run: Launchctl, uid: number, inspect: typeof lstatSync = lstatSync, options: InstallOptions = {}): Promise<number> {
+	ensureDirWritable(dirname(target)); // a LaunchAgents this invocation creates must accept the staged plist despite a restrictive umask
+	let stat: ReturnType<typeof lstatSync> | undefined;
+	try {
+		stat = inspect(target);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; // only confirmed absence counts as absent
+		stat = undefined;
+	}
+	if (stat?.isSymbolicLink()) throw new Error("target_is_symlink");
+	if (stat && !stat.isFile()) throw new Error("target_not_regular_file");
+	// The proposed plist must carry a Label this scanner can confirm: writing an unreadable plist (or
+	// accepting one because an unreadable existing file "matched" it) would plant a file no later
+	// command can own, so refuse before any write.
+	const proposed = topLevelLabel(plist);
+	if (proposed === undefined) throw new Error("proposed_plist_invalid");
+	const read = stat ? readRegularFileWithMode(target) : undefined;
+	const previous = read?.bytes;
+	if (previous !== undefined && topLevelLabel(previous) !== proposed) throw new Error("target_label_mismatch"); // another job's plist: leave it alone, like uninstall
+	// A job already loaded under this label from another path belongs to someone else: never replace its configuration.
+	if (options.printer) {
+		const state = await options.printer(`gui/${uid}/${proposed}`);
+		if (state.code === 0) { if (!samePlistPath(state.path, target)) throw new Error("label_loaded_from_another_path"); }
+		else if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) throw new Error(`service_state_unclear:${state.code}`);
+	}
+		// A rename publishes a new inode, which drops a file-specific ACL: keep the inode when the file has one.
+	const hasAclFn = options.hasAcl ?? fileHasAcl;
+	const inPlace = read !== undefined && hasAclFn(target);
+	// A first install or an interrupted one must not leave a RunAtLoad plist behind: the handlers are in
+	// place before anything is published, and roll the plist back before the process exits.
+	const sigs = Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[];
+	const signals = options.signals ?? process;
+	// The inode this install publishes: rollback must not remove or overwrite a byte-identical replacement.
+	let published: { dev: number; ino: number } | undefined;
+	const restore = (): string => {
+		let current: FileSnapshot | undefined;
+		try {
+			current = existsSync(target) ? readRegularFileWithMode(target) : undefined;
+		} catch {
+			return "skipped (its current state could not be read)"; // cannot confirm what is there now: leave it alone
+		}
+		// When the published inode is known, both its identity and its bytes must match; before it is known (an
+		// interrupt during the publish itself) the bytes alone decide, as before.
+		if (!current?.bytes.equals(Buffer.from(plist)) || (published !== undefined && (current!.dev !== published.dev || current!.ino !== published.ino))) return "skipped (it changed after it was published)"; // another install changed or replaced it: leave it alone
+		if (previous) {
+			// The method follows the ACL of the inode that is there now: one added while bootstrap was pending counts. An ACL state that cannot be read leaves the inode alone.
+			let aclNow: boolean;
+			try { aclNow = hasAclFn(target); } catch { return "skipped (its ACL could not be inspected)"; }
+			if (aclNow) writeFileInPlace(target, previous, current); // same inode: the ACL and the current mode stay
+			else writeFileAtomic(target, previous, current.mode & 0o777); // restore the previous bytes; the mode is whatever the published file has now, so a later chmod is not reverted
+			return "restored";
+		}
+		rmSync(target, { force: true });
+		return "removed";
+	};
+	const runRestore = (): string => { try { return restore(); } catch { return "failed"; } };
+	const handlers = sigs.map((name) => {
+		const handler = () => {
+			const outcome = runRestore(); // must run even when no reporter is configured: the rollback itself is not optional
+			options.report?.(`interrupted by ${name}: rollback ${outcome}`);
+			(options.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
+		};
+		signals.on(name, handler);
+		return [name, handler] as const;
+	});
+	try {
+		if (read) {
+			// Re-read right before replacing: a plist swapped since the first read is not ours to overwrite.
+			let again: FileSnapshot;
+			try { again = readRegularFileWithMode(target); } catch { throw new Error("target_changed_during_install"); }
+			if (again.dev !== read.dev || again.ino !== read.ino || again.mtimeMs !== read.mtimeMs || again.size !== read.size || !again.bytes.equals(read.bytes)) throw new Error("target_changed_during_install");
+			if (inPlace) {
+				try { writeFileInPlace(target, plist, read); } catch (error) {
+					try { writeFileInPlace(target, read.bytes, read); } catch { /* best effort: the original failure is the one reported */ } // a failed in-place write must not leave the proposed plist live
+					throw error;
+				}
+			} else writeFileAtomic(target, plist, again.mode & 0o777); // the mode of the final snapshot: a chmod made while the printer ran is kept
+		} else {
+			// A first install publishes without replacing: the absence was checked before this write, and a
+			// rename would silently take over a file another tool created in between, ownership unread.
+			writeFileAtomicNoClobber(target, plist);
+		}
+		// Record the published inode so the rollback never removes or overwrites a byte-identical replacement.
+		try { const pst = inspect(target); published = { dev: pst.dev, ino: pst.ino }; }
+		catch (error) {
+			// The publish succeeded but its identity cannot be recorded: roll back best-effort so no live RunAtLoad plist is left behind.
+			const outcome = runRestore(); // runs even with no reporter configured
+			options.report?.(`the published plist could not be inspected; rollback ${outcome}`);
+			throw error;
+		}
+		let code: number;
+		try {
+			code = await run("bootstrap", `gui/${uid}`, target);
+		} catch (error) {
+			const outcome = runRestore();
+			if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); // the original error stays the reported one
+			throw error;
+		}
+		if (code !== 0) { const outcome = runRestore(); if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); }
+		return code;
+	} finally {
+		for (const [name, handler] of handlers) signals.off(name, handler);
+	}
+}
+
+export type Launchctl = (...args: string[]) => Promise<number>;
+/** `launchctl print` exits 113 when the service is not in the domain: confirmed absence, not a query error. */
+export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
+/**
+ * Removes the verified plist first, then stops the service. Removing first proves the delete permission
+ * before anything is stopped (a directory ACL can allow delete yet deny adding files, so W_OK says
+ * nothing) and means an interruption leaves a running job that is no longer eligible at the next login,
+ * never the reverse. A failed `bootout` puts the plist back. A `print` failure that is not confirmed absence
+ * keeps everything and returns the failure code, so an unclear state is never reported as removed. A service
+ * loaded from another path is never stopped or removed.
+ */
+export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir(), refused: (reason: string) => void = () => {}, printer?: Printer, interrupt: { signals?: InstallOptions["signals"]; exit?: (code: number) => void } = {}, testHooks?: { readRegularFileWithMode?: typeof readRegularFileWithMode; linkSync?: typeof linkSync }): Promise<number> {
+	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
+	const target = plistPath(label, home);
+	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML
+	// unescaping). Only ENOENT counts as absent: an unreadable plist means an unclear state, so refuse before
+	// any print or bootout rather than severing a service whose plist we cannot inspect.
+	// Identity (inode, size, mtime) and bytes come from the same open descriptor in both snapshots, so a
+	// replacement between reading the bytes and recording the identity cannot be mistaken for the checked file.
+	let checked: FileSnapshot | undefined; // raw bytes: decoded text can hide differences (invalid UTF-8 all reads as U+FFFD)
+	try {
+		checked = readRegularFileWithMode(target);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") checked = undefined;
+		else { refused("the plist is unreadable or not a regular file"); return 1; } // keep the service and the file, report the refusal
+	}
+	if (checked !== undefined && topLevelLabel(checked.bytes) !== label) { refused(`the plist does not carry the Label ${label} as a well-formed top-level key`); return 1; } // mismatched Label: keep the plist, report the refusal
+	const domain = `gui/${uid}/${label}`;
+	const state = printer ? await printer(domain) : { code: await run("print", domain) };
+	const printed = state.code;
+	if (printed === 0) {
+		if (printer && !samePlistPath(state.path, target)) { refused("the service is loaded from another path, so it was not stopped and the plist was not touched"); return 1; }
+	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
+		refused(`launchctl print exited ${printed}, so the service state is unclear; nothing was stopped or removed`);
+		return printed; // state unclear: keep the plist, report the failure
+	}
+	let now: FileSnapshot | undefined;
+	try {
+		now = readRegularFileWithMode(target);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") now = undefined;
+		else { refused("the plist could not be re-checked after the service was queried"); return 1; } // leave it alone
+	}
+	if (checked === undefined) {
+		// Absent at both checks: there is nothing to remove, and a plist published after the last check was
+		// never verified, so it is never deleted here.
+		if (now !== undefined) { refused("a plist appeared while the service was queried and was never checked"); return 1; }
+		if (printed === 0) { const code = await run("bootout", domain); if (code !== 0) return code; } // loaded from this very path, plist already gone: stop it
+		return 0;
+	}
+	let backup: string | undefined;
+	if (now !== undefined) {
+		// Identity catches a rename (new inode); bytes catch an in-place rewrite inside one mtime tick.
+		if (now.dev !== checked.dev || now.ino !== checked.ino || now.mtimeMs !== checked.mtimeMs || now.size !== checked.size || !now.bytes.equals(checked.bytes)) { refused("the plist was replaced while the service was queried; the replacement was left in place"); return 1; } // leave its replacement
+		if (printed === 0) {
+			// A second name for the same inode keeps the original file with its ACL and mode until the service is stopped.
+			// No stop runs when the service is confirmed absent, so no recovery name is needed there, and a directory
+			// that allows deleting entries but denies adding them must not block removing the plist.
+			const keep = join(dirname(target), `.${basename(target)}.uninstall-${process.pid}`);
+			try { linkSync(target, keep); backup = keep; } catch {
+				// Without a recovery copy a failed stop could not be undone (the original and its ACL would be gone), and stopping
+				// first could leave a stopped service whose plist cannot be deleted: so nothing is stopped or removed.
+				refused("the directory does not allow keeping a recovery copy of the plist, so the service was not stopped and the plist was not removed");
+				return 1;
+			}
+		}
+	}
+	let keepBackup = false;
+	let keptWhy = ""; // the full explanation after "the plist could not be put back", for the caller that reports it
+	const putBack = (): "restored" | "retained" | "none" => {
+		const readFile = testHooks?.readRegularFileWithMode ?? readRegularFileWithMode;
+		const link = testHooks?.linkSync ?? linkSync;
+		if (now === undefined || backup === undefined) return "none";
+		// The recovery name must still be the verified inode with the verified bytes: a writer holding it open could
+		// have changed the contents, and another tool could have replaced the name, since verification. One descriptor
+		// (O_NONBLOCK, fstat before read) supplies identity and bytes, so a replacement cannot split the two checks
+		// or turn the read into a blocking open of a non-regular file.
+		let snap: FileSnapshot;
+		try { snap = readFile(backup!); } catch (error) {
+			keepBackup = true;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") { keptWhy = " (the recovery copy is missing)"; return "retained"; } // another process removed it: nothing is left to restore from, so do not claim it is kept
+			keptWhy = ` (the recovery copy could not be verified); the recovery copy is kept at ${backup}`; return "retained"; // never restore bytes that could not be verified
+		}
+		if (snap.dev !== now.dev || snap.ino !== now.ino) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while the service was being stopped); the replacement is at ${backup}`; return "retained"; }
+		if (snap.size !== now.size || !snap.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (its contents changed while the service was being stopped); the original is kept at ${backup}`; return "retained"; }
+		try { link(backup!, target); } catch (error) {
+			// EEXIST means the destination is occupied, not that the original is back: only the verified inode counts as
+			// restored, and a writer that relinked the original inode and then edited it changes the bytes under both
+			// names, so the live bytes must still be the verified ones (same snapshot check as after a successful link).
+			let live: FileSnapshot | undefined;
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { live = readFile(target); } catch { live = undefined; } }
+			if (live !== undefined && live.dev === now.dev && live.ino === now.ino) {
+				if (live.size !== now.size || !live.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (the live plist no longer has the verified bytes); ${backup} names the same inode and was left in place`; return "retained"; }
+				return "restored";
+			}
+			keepBackup = true; // never delete the only copy of the original
+			keptWhy = `${(error as NodeJS.ErrnoException).code === "EEXIST" ? " (another plist is in its place and was left alone)" : ""}; the original is kept at ${backup}`;
+			return "retained";
+		}
+		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
+		// A mismatch means the link published unchecked bytes. Per Jerome's decision (option A), do NOT auto-delete:
+		// the unchecked plist may still load at the next login, but deleting it risks removing a foreign plist in a
+		// TOCTOU race. Preserve the backup and warn that an unverified plist may still be loaded.
+		const warnUnverified = (reason: string): "retained" => {
+			keepBackup = true;
+			keptWhy = ` ${reason}; an unverified plist may still be loaded at ${target}; verify the recovery copy at ${backup} before using it`;
+			return "retained";
+		};
+		try {
+			const st2 = readFile(target);
+			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !st2.bytes.equals(now.bytes)) {
+				return warnUnverified("(the recovery copy was replaced while it was being restored)");
+			}
+		} catch {
+			return warnUnverified("(the restore could not be verified)");
+		}
+		return "restored";
+	};
+	// Delete the recovery name only while it is still the verified inode: another tool can replace it while the stop is
+	// pending (the shared apply lock does not cover that writer), and a replacement is left in place and named.
+	const removeBackup = () => {
+		if (backup === undefined || now === undefined || keepBackup) return;
+		// One descriptor supplies identity and bytes (O_NONBLOCK, fstat before read): a replacement cannot split the
+		// two checks or turn the read into a blocking open of a non-regular file.
+		let snap: FileSnapshot;
+		try { snap = readRegularFileWithMode(backup); } catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // already gone
+			keepBackup = true; refused(`the recovery copy ${backup} could not be verified or removed; delete it by hand`); return;
+		}
+		if (snap.dev !== now.dev || snap.ino !== now.ino) { keepBackup = true; refused(`the recovery copy ${backup} was replaced; the replacement was left in place`); return; }
+		// A freed inode can be reused by a replacement, so identity alone is not enough: the bytes must still be the verified ones.
+		if (snap.size !== now.size || !snap.bytes.equals(now.bytes)) { keepBackup = true; refused(`the recovery copy ${backup} changed while the service was being stopped; it was left in place`); return; }
+		try { rmSync(backup, { force: true }); } catch { keepBackup = true; refused(`the recovery copy ${backup} could not be removed; delete it by hand`); }
+	};
+	// An interrupt between removing the plist and the end of the stop must leave a recoverable state: the plist is put back
+	// (or its recovery copy is kept and named), and the message says the stop may already have happened. With no stop
+	// coming there is no recovery name, so no handlers are registered.
+	const sigs = Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[];
+	const signals = interrupt.signals ?? process;
+	const handlers = backup === undefined ? [] : sigs.map((name) => {
+		const handler = () => {
+			const outcome = putBack();
+			// Say what actually happened to the plist; the stop status is unknown either way.
+			const restored = outcome === "retained" ? `the plist could not be put back${keptWhy}` : "the plist was put back";
+			refused(`interrupted by ${name}: ${restored}; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
+			removeBackup(); // a cleanup failure is reported on its own, after the outcome
+			(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
+		};
+		signals.on(name, handler);
+		return [name, handler] as const;
+	});
+	try {
+		if (now !== undefined) {
+			// Recheck the recovery copy before removing the live plist: if another process removed or replaced
+			// the backup since it was created, removing the target would leave no verified copy to restore.
+			if (backup !== undefined && checked !== undefined) {
+				let backupNow: ReturnType<typeof readRegularFileWithMode> | undefined;
+				try { backupNow = readRegularFileWithMode(backup); } catch { /* missing or unreadable */ }
+				if (backupNow === undefined || backupNow.dev !== checked.dev || backupNow.ino !== checked.ino || backupNow.size !== checked.size || !backupNow.bytes.equals(checked.bytes)) {
+					refused("the recovery copy was replaced or removed before the plist could be deleted; the service was not stopped and the plist was not removed");
+					removeBackup();
+					keepBackup = true;
+					return 1;
+				}
+			}
+			try { remove(target); } catch {
+				// Report the refusal first: a recovery-name cleanup that also fails must not swallow it or let the finally block report a finished uninstall.
+				refused("the plist could not be removed, so the service was not stopped");
+				removeBackup();
+				keepBackup = true; // no second cleanup attempt from the finally block
+				return 1;
+			} // delete permission proven (or refused) before anything stops
+		}
+		if (printed === 0) {
+			let code: number;
+			try { code = await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); throw error; } // a stop that never ran leaves the service as it was
+			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); return code; } // the service is still running: the plist is back as it was
+		}
+		return 0;
+	} finally {
+		for (const [name, handler] of handlers) signals.off(name, handler);
+		// A cleanup failure is reported on its own and never replaces the outcome of the stop (its status or error).
+		// No completion claim here: on a failed stop the plist is back and the command returns the stop's status.
+		removeBackup();
+	}
+}
+
+function parse(args: string[]) {
+	const flags = new Map<string, string>();
+	let apply = false;
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i]!;
+		if (a === "--apply") apply = true;
+		else if (["--bun", "--repo", "--db", "--label", "--log-dir"].includes(a) && args[i + 1] && !flags.has(a)) flags.set(a, args[++i]!);
+		else throw new Error(`unknown_or_repeated_option:${a}`);
+	}
+	return { flags, apply };
+}
+
+export function isExecutableFile(p: string): boolean {
+	try {
+		if (!statSync(p).isFile()) return false;
+		accessSync(p, constants.X_OK);
+		return true;
+	} catch { return false; }
+}
+
+async function launchctl(...args: string[]): Promise<number> {
+	// Absolute path: a PATH-resolved wrapper must not decide whether a job is still registered.
+	// `print` dumps service state, including `launchctl setenv` values: use `launchctlPrint`, which never shows it.
+	const proc = Bun.spawn(["/bin/launchctl", ...args], { stdout: "inherit", stderr: "inherit" });
+	return proc.exited;
+}
+
+/** `launchctl print`: its output stays in memory and only the loaded plist path is read from it; nothing is echoed to the terminal or logs. */
+const launchctlPrint: Printer = async (domain) => {
+	const proc = Bun.spawn(["/bin/launchctl", "print", domain], { stdout: "pipe", stderr: "ignore" });
+	const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+	return { code, path: code === 0 ? loadedServicePath(stdout) : undefined };
+};
+
+// One lock for every label: the default label and dev.gjc.fleet-daemon check each other's absence, so they must not run apart. A file held with flock(2).
+export const applyLockPath = (home = homedir()) => join(home, "Library/Application Support/gjc-fleet", "launchd-apply.lock");
+const lockPath = () => applyLockPath();
+
+export async function main(argv: string[]) {
+	const [command, ...rest] = argv;
+	const { flags, apply } = parse(rest);
+	// uninstall identifies the job by --label alone: install-only flags would be silently ignored.
+	if (command === "uninstall") for (const f of ["--bun", "--repo", "--db", "--log-dir"]) if (flags.has(f)) throw new Error(`uninstall_does_not_accept:${f}`);
+	const label = flags.get("--label") ?? DEFAULT_LABEL;
+	const target = plistPath(label); // validates the label for every command, before any path use
+	const options = () => validateLaunchdOptions({
+		label, bun: flags.get("--bun") ?? "", repo: flags.get("--repo") ?? "", db: flags.get("--db") ?? "",
+		logDir: flags.get("--log-dir") ?? defaultLogDir(label),
+	});
+	if (command === "render") { process.stdout.write(renderPlist(options())); return 0; }
+	if (command === "install") {
+		const o = options();
+		const plist = renderPlist(o);
+		console.log(`${apply ? "install" : "dry run"}: write ${target}, then launchctl bootstrap gui/$UID`);
+		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
+		if (process.platform !== "darwin") throw new Error("install_requires_macos");
+		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
+		assertDbFilesUsable(o.db);
+		const uid = process.getuid!();
+		const lock = lockPath();
+		// Read-only, before the lock creates anything: a refused conflict must not leave the lock's directory or
+		// file where the operator asked for the database. The same check runs again under the lock, which is the
+		// authoritative one; this early pass only avoids creating paths a refusal would strand.
+		assertDbSeparateFromLogs(o.db, o.logDir, target, lock);
+		return withApplyLock(lock, async () => {
+			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
+			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
+			assertDbFilesUsable(o.db); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
+			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
+			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
+			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
+			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`], `${o.db}.results`, [`${o.repo}/src`], o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
+		});
+	}
+	if (command === "uninstall") {
+		console.log(`${apply ? "uninstall" : "dry run"}: remove ${target}, then launchctl bootout gui/$UID/${label} (the plist is put back if the stop fails)`);
+		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
+		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
+		const uid = process.getuid!();
+		return withApplyLock(lockPath(), async () => {
+			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
+			if (code === 0) { const warning = await counterpartWarning(label, uid, homedir(), launchctlPrint); if (warning) console.error(`warning: ${warning}`); }
+			return code;
+		});
+	}
+	throw new Error("usage: launchd-daemon.ts render|install|uninstall ...");
+}
+
+if (import.meta.main) main(process.argv.slice(2)).then((code) => process.exit(code), (e) => { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); });
