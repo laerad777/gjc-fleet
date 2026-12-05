@@ -1590,6 +1590,19 @@ test("a pre-existing log that fails the append probe is never removed", () => {
 	} finally { try { chmodSync(`${d}/daemon.err.log`, 0o600); } catch { /* gone */ } rmSync(d, { recursive: true, force: true }); }
 });
 
+test("install refuses logs inside the source tree and a result path that is not a directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-srctree-");
+	try {
+		mkdirSync(`${d}/src/logs`, { recursive: true }); mkdirSync(`${d}/logs`);
+		expect(() => checkLogFiles(`${d}/src/logs`, [], undefined, [`${d}/src`])).toThrow("log_dir_in_source_tree"); // next to the files Bun loads
+		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]); // logs elsewhere in the checkout stay valid
+		writeFileSync(`${d}/fleet.db.results`, "");
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_results_not_directory"); // ResultStore refuses a non-directory
+		rmSync(`${d}/fleet.db.results`); mkdirSync(`${d}/fleet.db.results`);
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow(); // a plain directory stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("install refuses a database below a dangling symlink", () => {
 	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
 	const d = mkdtempSync(tmpdir() + "/launchd-dbdangle-");
@@ -2590,7 +2603,7 @@ test("a case-folded spelling through a missing component still names the databas
 		writeFileSync(`${d}/DAEMON.OUT.LOG`, "x"); // the database, in upper case
 		// Probe the volume itself: a case-swapped spelling of the directory reaches it only when the volume folds
 		// case (default APFS, Win32). On a case-sensitive volume the two names are distinct files and stay valid.
-		const ci = (() => { try { return statSync(d.toUpperCase()).ino === statSync(d).ino; } catch { return false; } })();
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })(); // looked up inside the fixture directory, which is what the volume's rule decides
 		if (ci) {
 			// "new" is missing, so no inode can prove the identity; the volume's name rules must decide.
 			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).toThrow("db_overlaps_log:daemon.out.log");
@@ -2621,7 +2634,7 @@ test("an upper-cased log spelling through a missing component names the database
 	const d = join(process.platform === "win32" ? tmpdir() : "/tmp", `launchd-casefold-${process.pid}-${Date.now().toString(36)}`);
 	mkdirSync(d, { recursive: true });
 	try {
-		const ci = (() => { try { return statSync(d.toUpperCase()).ino === statSync(d).ino; } catch { return false; } })();
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })(); // looked up inside the fixture directory, which is what the volume's rule decides
 		if (ci) {
 			expect(() => assertDbSeparateFromLogs(`${d}/DAEMON.OUT.LOG`, `${d}/new/..`)).toThrow("db_overlaps_log:daemon.out.log");
 		} else {

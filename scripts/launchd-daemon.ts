@@ -68,7 +68,11 @@ const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigi
 };
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
-export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string): void {
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = []): void {
+	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
+	const treeReals = protectedTrees.map((t) => { try { return realpathSync(t); } catch { return undefined; } });
+	// A log directory inside the source tree puts the daemon's output next to (or over) the files Bun loads.
+	try { const real = realpathSync(logDir); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error("log_dir_in_source_tree"); } catch (error) { if ((error as Error).message === "log_dir_in_source_tree") throw error; }
 	const protectedIds = protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		let st: ReturnType<typeof statSync> | undefined;
@@ -79,11 +83,14 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			// restrictive umask, so launchd can reopen them for append), which proves the directory lets this user
 			// create them, instead of publishing an agent that cannot open its logs.
 			let fd: number | undefined;
-			try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); fchmodSync(fd, 0o600); const cs = fstatSync(fd); created = { dev: cs.dev, ino: cs.ino }; }
+			try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); const cs = fstatSync(fd); created = { dev: cs.dev, ino: cs.ino }; fchmodSync(fd, 0o600); } // identity first, so any later cleanup targets only this inode
 			catch {
-				// Only the entry this call created may be removed; name it if even that fails.
+				// Only the entry this call created may be removed (by inode, so a replacement is kept); name it if that fails or the identity is unknown.
 				let left = "";
-				if (fd !== undefined) { try { rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; delete it by hand)`; } }
+				if (fd !== undefined) {
+					if (created === undefined) left = ` (${logDir}/${name} could not be verified as the file this call created; delete it by hand)`;
+					else { try { const now = lstatSync(`${logDir}/${name}`); if (now.dev === created.dev && now.ino === created.ino) rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; delete it by hand)`; } }
+				}
 				throw new Error(`log_path_not_creatable:${name}${left}`);
 			} finally { if (fd !== undefined) closeSync(fd); }
 		} else {
@@ -91,6 +98,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			// A log that IS the Bun executable or the entrypoint script (through a symlink) is corrupted by the
 			// daemon's own output on the first run: refuse it before publishing.
 			if (protectedIds.some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			try { const real = realpathSync(`${logDir}/${name}`); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error(`log_path_is_entrypoint:${name}`); } catch (error) { if ((error as Error).message.startsWith("log_path_is_entrypoint")) throw error; }
 			// A hard link to a result blob shares its inode and passes any path comparison: appending to it breaks
 			// the blob's SHA-256 on every read. Only a multiply-linked file can be one, so scan the tree just then.
 			if (resultsDir !== undefined && st.nlink > 1 && sharesInode(resultsDir, st)) throw new Error(`log_path_is_result_blob:${name}`);
@@ -111,7 +119,14 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			if (created) { try { const now = lstatSync(`${logDir}/${name}`); if (now.dev === created.dev && now.ino === created.ino) rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; fix its ACL or delete it by hand)`; } }
 			throw new Error(`log_path_not_writable:${name}${left}`); // a failed open starts the job with the stream unredirected
 		}
-		try { if (!fstatSync(fd).isFile()) throw new Error(`log_path_not_regular_file:${name}`); }
+		// The path was opened a second time above: re-check the identity of the descriptor actually opened, since a
+		// writer can swap the entry between the stat and the open.
+		try {
+			const ofd = fstatSync(fd);
+			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
+			if (protectedIds.some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (resultsDir !== undefined && ofd.nlink > 1 && sharesInode(resultsDir, ofd)) throw new Error(`log_path_is_result_blob:${name}`);
+		}
 		finally { closeSync(fd); }
 	}
 }
@@ -327,6 +342,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 
 /** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused, and an existing file the GUI user cannot write or does not own is refused because the store opens it read-write and chmods it at startup. A missing path is fine; the database is created there. */
 export const assertDbFilesUsable = (db: string): void => {
+	// ResultStore refuses a <db>.results that is not a plain directory (src/result-store.ts), and only once results
+	// are enabled and a blob is stored: refuse it now instead of failing after install reported success.
+	try { const rs = lstatSync(`${db}.results`); if (rs.isSymbolicLink() || !rs.isDirectory()) throw new Error("db_results_not_directory"); }
+	catch (error) { if ((error as Error).message === "db_results_not_directory") throw error; }
 	let anyMissing = false;
 	for (const p of [db, `${db}-wal`, `${db}-shm`]) {
 		let st: ReturnType<typeof lstatSync> | undefined;
@@ -1307,7 +1326,7 @@ export async function main(argv: string[]) {
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`], `${o.db}.results`); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`], `${o.db}.results`, [`${o.repo}/src`]); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}
