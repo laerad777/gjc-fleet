@@ -1569,6 +1569,30 @@ test("install refuses logs that reach the result store, by path or by hard link"
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("checkLogFiles refuses a log symlinked to the database", () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsymlink-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "x");
+		const logDir = `${d}/logs`; mkdirSync(logDir);
+		symlinkSync(`${d}/fleet.db`, `${logDir}/daemon.out.log`);
+		writeFileSync(`${logDir}/daemon.err.log`, "");
+		expect(() => checkLogFiles(logDir, [], undefined, [], `${d}/fleet.db`)).toThrow("log_path_is_database:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("checkLogFiles refuses a log hard-linked to the database", () => {
+	if (process.platform === "win32") return; // hard link creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbhardlink-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "x");
+		const logDir = `${d}/logs`; mkdirSync(logDir);
+		linkSync(`${d}/fleet.db`, `${logDir}/daemon.out.log`);
+		writeFileSync(`${logDir}/daemon.err.log`, "");
+		expect(() => checkLogFiles(logDir, [], undefined, [], `${d}/fleet.db`)).toThrow("log_path_is_database:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("install refuses a log directory that would create directories inside the result store", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-logplan-");
 	try {
@@ -1661,15 +1685,22 @@ test.skipIf(process.platform === "win32")("a directory reached via a shallow sym
 		mkdirSync(join(deep, "Y"), { recursive: true });
 		writeFileSync(join(deep, "Y", "module.ts"), "// deep module\n");
 		mkdirSync(`${d}/src`);
-		// Two symlinks in one source tree. "00-deep" sorts before "01-shallow" in readdir,
+		// Two symlinks in one source tree. Inject a readdirSync that returns deep before shallow,
 		// so the deep path is traversed first: X is reached at depth 8, Y would be at depth 9 (beyond
 		// the limit), and X is added to visited at depth 8. The shallow link then reaches X at depth 1;
 		// without the fix, X is skipped (already in visited) and Y/module.ts is never compared.
-		symlinkSync(join(d, "a"), `${d}/src/00-deep`); // src/00-deep -> d/a, so X is at depth 8 from src
-		symlinkSync(deep, `${d}/src/01-shallow`); // src/01-shallow -> X directly
+		symlinkSync(join(d, "a"), `${d}/src/deep`); // src/deep -> d/a, so X is at depth 8 from src
+		symlinkSync(deep, `${d}/src/shallow`); // src/shallow -> X directly
 		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.err.log`, "");
 		linkSync(join(deep, "Y", "module.ts"), `${d}/logs/daemon.out.log`);
-		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log");
+		// Inject a readdirSync that returns deep before shallow for the src directory
+		const testHooks = {
+			readdirSync: (path: string) => {
+				if (path === `${d}/src`) return ["deep", "shallow"];
+				return readdirSync(path);
+			},
+		} as { readdirSync: typeof readdirSync };
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`], undefined, testHooks)).toThrow("log_path_is_entrypoint:daemon.out.log");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

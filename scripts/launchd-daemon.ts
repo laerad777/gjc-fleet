@@ -54,7 +54,7 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
-export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map()): boolean => {
+export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map(), readdir: typeof readdirSync = readdirSync): boolean => {
 	// Cycle detection: a symlinked directory can point back into the tree. Track the depth at which each
 	// directory was fully traversed; a directory reached again at a shallower depth is re-traversed so a
 	// depth-limited first pass does not hide files beneath it.
@@ -65,11 +65,11 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	if (depth > 8) return false;
 	visited.set(dirKey, depth);
 	let names: string[];
-	try { names = readdirSync(dir); } catch { return false; }
+	try { names = readdir(dir); } catch { return false; }
 	for (const n of names) {
 		let e: ReturnType<typeof lstatSync>;
 		try { e = lstatSync(`${dir}/${n}`); } catch { continue; }
-		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1, visited)) return true; }
+		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir)) return true; }
 		// A symlink's own inode is not the file it reaches: resolve it so a log pointing at the same
 		// underlying file is detected (launchd follows the symlink when it appends).
 		else if (e.isSymbolicLink()) {
@@ -77,7 +77,7 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 				const r = statSync(`${dir}/${n}`);
 				if (r.dev === st.dev && r.ino === st.ino) return true;
 				// A symlink to a directory: traverse it so source files beneath are compared.
-				if (r.isDirectory() && sharesInode(`${dir}/${n}`, st, depth + 1, visited)) return true;
+				if (r.isDirectory() && sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir)) return true;
 			} catch { /* broken or unreadable: not a match */ }
 		}
 		else if (e.dev === st.dev && e.ino === st.ino) return true;
@@ -86,7 +86,8 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 };
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
-export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string): void {
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync }): void {
+	const readdir = testHooks?.readdirSync ?? readdirSync;
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
 	const treeReals = protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return undefined; } });
 	// A log directory inside the source tree puts the daemon's output next to (or over) the files Bun loads.
@@ -119,10 +120,10 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			// Compared by inode against the source tree's files, from metadata only: realpath would open the path and
 			// can block on a FIFO swapped in here while the apply lock is held. This also catches a hard link or
 			// a symlink to any file Bun loads (src/daemon.ts, say), not just the entrypoint.
-			if (protectedTrees.some((t) => sharesInode(t, st))) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (protectedTrees.some((t) => sharesInode(t, st, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A hard link to a result blob shares its inode and passes any path comparison: appending to it breaks
 			// the blob's SHA-256 on every read. Only a multiply-linked file can be one, so scan the tree just then.
-			if (resultsDir !== undefined && st.nlink > 1 && sharesInode(resultsDir, st)) throw new Error(`log_path_is_result_blob:${name}`);
+			if (resultsDir !== undefined && st.nlink > 1 && sharesInode(resultsDir, st, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
 		}
 		// launchd opens the log with O_APPEND, and an ACL can allow appends while denying writes to existing data,
 		// which accessSync(W_OK) would reject: prove the append open itself, without creating or truncating the file.
@@ -146,9 +147,9 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			const ofd = fstatSync(fd);
 			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
 			if (protectedIds.some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
-			if (protectedTrees.some((t) => sharesInode(t, ofd))) throw new Error(`log_path_is_entrypoint:${name}`);
-			if (resultsDir !== undefined && ofd.nlink > 1 && sharesInode(resultsDir, ofd)) throw new Error(`log_path_is_result_blob:${name}`);
-			if (db !== undefined) { for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) { try { if (sharesInode(p, ofd)) throw new Error(`log_path_is_database:${name}`); } catch (error) { if ((error as Error).message === `log_path_is_database:${name}`) throw error; } } }
+			if (protectedTrees.some((t) => sharesInode(t, ofd, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (resultsDir !== undefined && ofd.nlink > 1 && sharesInode(resultsDir, ofd, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
+			if (db !== undefined) { for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) { try { const st = statSync(p); if (st.dev === ofd.dev && st.ino === ofd.ino) throw new Error(`log_path_is_database:${name}`); } catch (error) { if ((error as Error).message === `log_path_is_database:${name}`) throw error; } } }
 		}
 		finally { closeSync(fd); }
 	}
