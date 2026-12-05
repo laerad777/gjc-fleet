@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -175,7 +175,27 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			return a.dev === b.dev && a.ino === b.ino;
 		} catch { return false; }
 	};
-	const foldsCase = volumeFoldsCase(nearestExistingDir(logDir)) || volumeFoldsCase(nearestExistingDir(db));
+	// The directory's own name is looked up in its PARENT, which can be another volume (a mount point
+	// sits on the root volume): probe inside the directory itself too, with a case-swapped child
+	// name, so the answer comes from the volume that holds the files. An existing child needs no side effect;
+	// an empty directory gets a short-lived probe file when the user can write there.
+	const swapCase = (n: string): string => n.replace(/[a-zA-Z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+	const sameEntry = (a: string, b: string): boolean => { try { const x = lstatSync(a), y = lstatSync(b); return x.dev === y.dev && x.ino === y.ino; } catch { return false; } };
+	const dirFoldsCase = (dir: string | undefined): boolean => {
+		if (dir === undefined) return false;
+		try {
+			const child = readdirSync(dir).find((n) => swapCase(n) !== n);
+			if (child !== undefined) return sameEntry(`${dir}/${child}`, `${dir}/${swapCase(child)}`);
+		} catch { return false; }
+		const probe = `${dir}/.gjc-case-probe-${process.pid}`;
+		let fd: number | undefined;
+		try {
+			fd = openSync(probe, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE-${process.pid}`);
+		} catch { return false; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { /* best effort */ } } }
+	};
+	const logBase = nearestExistingDir(logDir), dbBase = nearestExistingDir(db);
+	const foldsCase = volumeFoldsCase(logBase) || volumeFoldsCase(dbBase) || dirFoldsCase(logBase) || dirFoldsCase(dbBase);
 	// APFS (and HFS+) also compare names normalization-insensitively on every volume: NFC and NFD spellings of
 	// one name reach the same entry, and a spelling through a missing component has no inode to prove it
 	// (APFS_INCOMPAT_NORMALIZATION_INSENSITIVE, Apple File System Reference). Fold to NFC on the target

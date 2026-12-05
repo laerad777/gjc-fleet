@@ -1543,9 +1543,12 @@ test("install refuses a log that resolves to the entrypoint the agent runs", () 
 	try {
 		const entry = `${d}/cli.ts`; writeFileSync(entry, "// entrypoint\n");
 		writeFileSync(`${d}/daemon.err.log`, "");
-		symlinkSync(entry, `${d}/daemon.out.log`);
-		expect(() => checkLogFiles(d, [entry])).toThrow("log_path_is_entrypoint:daemon.out.log"); // launchd would append the daemon's output over its own source
-		rmSync(`${d}/daemon.out.log`); writeFileSync(`${d}/daemon.out.log`, "");
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(entry, `${d}/daemon.out.log`);
+			expect(() => checkLogFiles(d, [entry])).toThrow("log_path_is_entrypoint:daemon.out.log"); // launchd would append the daemon's output over its own source
+			rmSync(`${d}/daemon.out.log`);
+		}
+		writeFileSync(`${d}/daemon.out.log`, "");
 		checkLogFiles(d, [entry]); // a separate regular log stays accepted
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
