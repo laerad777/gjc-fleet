@@ -330,12 +330,16 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
 		for (const sib of siblings) {
 			const sibPath = `${agentsDir}/${sib}`;
+			// Read without blocking on a writerless FIFO; readRegularFileWithMode opens with O_NONBLOCK and
+			// verifies the opened descriptor is a regular file before reading.
 			let sibContent: string;
-			try { sibContent = readFileSync(sibPath, "utf8"); } catch { continue; }
-			// Extract StandardOutPath and StandardErrorPath from the plist XML, decoding XML entities.
-			const decodeXml = (s: string) => s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
-			const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string>([^<]+)<\/string>/);
-			const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string>([^<]+)<\/string>/);
+			try { sibContent = readRegularFileWithMode(sibPath).bytes.toString("utf8"); } catch { continue; }
+			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
+			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
+			// be decoded LAST so that &amp;lt; becomes &lt; (the original path), not < (double-decoded).
+			const decodeXml = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+			const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
+			const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			for (const match of [outMatch, errMatch]) {
 				if (match === null) continue;
 				const sibLogPath = decodeXml(match[1]);

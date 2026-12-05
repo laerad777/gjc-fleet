@@ -2717,6 +2717,72 @@ test("a database that reaches another agent's log is refused", () => {
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a database that reaches another agent's log with literal &lt; is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsiblt-");
+	try {
+		// Agent A uses a directory named with a literal ampersand followed by "lt;": old&lt;logs
+		// renderPlist encodes & as &amp;, so the plist stores old&amp;lt;logs
+		// Decoding must produce old&lt;logs (the original), not old<logs (double-decoded).
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const logDirA = `${d}/old&lt;logs`; // literal path contains &lt;
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log`, "");
+		// Encode & as &amp; for the plist (what renderPlist does).
+		const encodedLogDir = logDirA.replace(/&/g, "&amp;");
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string>${encodedLogDir}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${encodedLogDir}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's log file as its database.
+		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log`, `${d}/logs`, plistB)).toThrow("db_overlaps_log:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database that reaches another agent's log with whitespace in string tag is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsibws-");
+	try {
+		// Agent A's plist uses <string > (whitespace before closing bracket), which is valid XML.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const logDirA = `${d}/logs-a`;
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log`, "");
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string >${logDirA}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string >${logDirA}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's log file as its database.
+		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log`, `${d}/logs`, plistB)).toThrow("db_overlaps_log:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a writerless FIFO log reaches the regular-file refusal without being opened by the overlap check", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbfifo-");
 	try {
