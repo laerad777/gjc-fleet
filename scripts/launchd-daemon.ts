@@ -62,6 +62,11 @@ const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigi
 		let e: ReturnType<typeof lstatSync>;
 		try { e = lstatSync(`${dir}/${n}`); } catch { continue; }
 		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1)) return true; }
+		// A symlink's own inode is not the file it reaches: resolve it so a log pointing at the same
+		// underlying file is detected (launchd follows the symlink when it appends).
+		else if (e.isSymbolicLink()) {
+			try { const r = statSync(`${dir}/${n}`); if (r.dev === st.dev && r.ino === st.ino) return true; } catch { /* broken or unreadable: not a match */ }
+		}
 		else if (e.dev === st.dev && e.ino === st.ino) return true;
 	}
 	return false;
@@ -279,6 +284,21 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (tag.startsWith("log:") && plistReal !== undefined) {
 			if (resolveDest(dest) === plistReal) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
 			if (target !== undefined && plistTarget !== undefined && target.dev === plistTarget.dev && target.ino === plistTarget.ino) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
+		}
+		// A log that reaches ANOTHER agent's plist corrupts that agent: launchd appends this agent's output
+		// to it, and the appended text makes the plist unreadable to the helper, so a later uninstall of the
+		// other agent refuses before stopping it. Scan the same LaunchAgents directory for existing plists.
+		if (tag.startsWith("log:") && plistDest !== undefined) {
+			const agentsDir = dirname(plistDest);
+			let siblings: string[] = [];
+			try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
+			for (const sib of siblings) {
+				const sibPath = `${agentsDir}/${sib}`;
+				const sibReal = resolveDest(sibPath);
+				if (resolveDest(dest) === sibReal) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
+				const sibTarget = (() => { try { return statSync(sibPath); } catch { return undefined; } })();
+				if (target !== undefined && sibTarget !== undefined && target.dev === sibTarget.dev && target.ino === sibTarget.ino) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
+			}
 		}
 	}
 	// The log directory must not be a database file's path or below it: creating it would make the file a directory.
@@ -1197,10 +1217,17 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			return "retained";
 		}
 		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
+		// A mismatch means the link published unchecked bytes: remove them so they cannot load at the next login.
 		try {
 			const st2 = readRegularFileWithMode(target);
-			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !st2.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while it was being restored); the plist at ${target} was not verified`; return "retained"; }
-		} catch { keepBackup = true; keptWhy = ` (the restore could not be verified); the plist at ${target} may not be the original`; return "retained"; }
+			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !st2.bytes.equals(now.bytes)) {
+				try { rmSync(target, { force: true }); } catch { /* leave it rather than hide the failure */ }
+				keepBackup = true; keptWhy = ` (the recovery copy was replaced while it was being restored); the unchecked plist at ${target} was removed`; return "retained";
+			}
+		} catch {
+			try { rmSync(target, { force: true }); } catch { /* leave it rather than hide the failure */ }
+			keepBackup = true; keptWhy = ` (the restore could not be verified); the unchecked plist at ${target} was removed`; return "retained";
+		}
 		return "restored";
 	};
 	// Delete the recovery name only while it is still the verified inode: another tool can replace it while the stop is

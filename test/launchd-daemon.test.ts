@@ -1613,6 +1613,27 @@ test("install refuses logs inside the source tree and a result path that is not 
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a source file reached through a symlink is protected from log overlap", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-srclink-");
+	try {
+		// A module outside src that a source file symlinks to.
+		mkdirSync(`${d}/lib`); writeFileSync(`${d}/lib/worker.js`, "// module\n");
+		mkdirSync(`${d}/src`); symlinkSync(`${d}/lib/worker.js`, `${d}/src/worker.ts`);
+		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.err.log`, "");
+		// A log pointing to the same underlying module: sharesInode must follow the source symlink.
+		linkSync(`${d}/lib/worker.js`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`);
+		// A symlink to the module is also detected.
+		symlinkSync(`${d}/lib/worker.js`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`);
+		// A separate log stays valid.
+		writeFileSync(`${d}/logs/daemon.out.log`, "");
+		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("install refuses a database below a dangling symlink", () => {
 	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
 	const d = mkdtempSync(tmpdir() + "/launchd-dbdangle-");
@@ -2420,6 +2441,33 @@ test("the database is never a directory install creates, and the log directory i
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${plist}/logs`, plist)).toThrow("log_dir_overlaps_plist");
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, agents, plist)).not.toThrow(); // logs next to the plist stay valid
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plist)).not.toThrow(); // a sibling log directory is fine
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a log that reaches another agent's plist is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibplist-");
+	try {
+		// Two agents in the same LaunchAgents directory: A (existing) and B (being installed).
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistA, plistFor("com.example.a"));
+		writeFileSync(`${d}/fleet.db`, "");
+		// B's log directory with a log that resolves to A's plist.
+		const logs = `${d}/logs`;
+		mkdirSync(logs);
+		linkSync(plistA, `${logs}/daemon.out.log`); // hard link: same inode
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, logs, plistB)).toThrow("log_overlaps_plist:daemon.out.log");
+		rmSync(`${logs}/daemon.out.log`);
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(plistA, `${logs}/daemon.out.log`);
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, logs, plistB)).toThrow("log_overlaps_plist:daemon.out.log");
+			rmSync(`${logs}/daemon.out.log`);
+		}
+		// A separate regular log for B stays valid.
+		writeFileSync(`${logs}/daemon.out.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, logs, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
