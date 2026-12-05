@@ -1235,7 +1235,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		// TOCTOU race. Preserve the backup and warn that an unverified plist may still be loaded.
 		const warnUnverified = (reason: string): "retained" => {
 			keepBackup = true;
-			keptWhy = ` ${reason}; an unverified plist may still be loaded at ${target}; the original is kept at ${backup}`;
+			keptWhy = ` ${reason}; an unverified plist may still be loaded at ${target}; verify the recovery copy at ${backup} before using it`;
 			return "retained";
 		};
 		try {
