@@ -2697,15 +2697,16 @@ test("a database that reaches another agent's log is refused", () => {
 		const logDirA = `${d}/a&b`; // real path contains &
 		mkdirSync(logDirA);
 		writeFileSync(`${logDirA}/daemon.err.log`, "");
+		const escapedLogDir = logDirA.replace(/&/g, "&amp;");
 		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>StandardOutPath</key>
-	<string>${logDirA}/daemon.out.log</string>
+	<string>${escapedLogDir}/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${logDirA.replace(/&/g, "&amp;")}/daemon.err.log</string>
+	<string>${escapedLogDir}/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -2777,6 +2778,39 @@ test("a database that reaches another agent's log with whitespace in string tag 
 		writeFileSync(plistA, plistAContent);
 		// B tries to use A's log file as its database.
 		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log`, `${d}/logs`, plistB)).toThrow("db_overlaps_log:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database that reaches another agent's rotated log is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbrotd-");
+	try {
+		// Agent A's log was rotated: daemon.err.log renamed to daemon.err.log.1, new file at daemon.err.log.
+		// The running A still writes to daemon.err.log.1. B tries to use that rotated file as its database.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const logDirA = `${d}/logs-a`;
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log.1`, ""); // rotated log (A still writes here)
+		writeFileSync(`${logDirA}/daemon.err.log`, ""); // new file at original path
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string>${logDirA}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${logDirA}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's rotated log file as its database.
+		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log.1`, `${d}/logs`, plistB)).toThrow("db_overlaps_rotated_log:");
 		// A separate database stays valid.
 		writeFileSync(`${d}/fleet.db`, "");
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();

@@ -347,6 +347,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibLogReal) || k.startsWith(`${norm(sibLogReal)}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				const sibLogTarget = (() => { try { return statSync(sibLogPath); } catch { return undefined; } })();
 				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
+				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
+				// held open by the running sibling. Refuse a database at any such rotated path.
+				const sibLogDir = dirname(sibLogReal);
+				const sibLogBase = basename(sibLogReal);
+				for (const dbFile of dbFiles) {
+					const dbDir = dirname(dbFile);
+					const dbBase = basename(dbFile);
+					if (dbDir === sibLogDir && dbBase.startsWith(`${sibLogBase}.`)) throw new Error(`db_overlaps_rotated_log:${dbFile}`);
+				}
 			}
 		}
 	}
@@ -416,9 +425,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 /** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused, and an existing file the GUI user cannot write or does not own is refused because the store opens it read-write and chmods it at startup. A missing path is fine; the database is created there. */
 export const assertDbFilesUsable = (db: string): void => {
 	// ResultStore refuses a <db>.results that is not a plain directory (src/result-store.ts), and only once results
-	// are enabled and a blob is stored: refuse it now instead of failing after install reported success.
-	try { const rs = lstatSync(`${db}.results`); if (rs.isSymbolicLink() || !rs.isDirectory()) throw new Error("db_results_not_directory"); }
-	catch (error) { if ((error as Error).message === "db_results_not_directory") throw error; }
+	// are enabled and a blob is stored: refuse it now instead of failing after install reported success. Also check
+	// that the GUI user can search the directory and create staging subdirectories (ResultStore.put uses mkdtempSync
+	// inside it): a mode-0500 directory passes lstatSync but fails on first blob store.
+	try {
+		const rs = lstatSync(`${db}.results`);
+		if (rs.isSymbolicLink() || !rs.isDirectory()) throw new Error("db_results_not_directory");
+		try { accessSync(`${db}.results`, constants.R_OK | constants.W_OK | constants.X_OK); } catch { throw new Error("db_results_not_writable"); }
+	}
+	catch (error) { const msg = (error as Error).message; if (msg === "db_results_not_directory" || msg === "db_results_not_writable") throw error; }
 	let anyMissing = false;
 	for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
 		let st: ReturnType<typeof lstatSync> | undefined;
@@ -1321,6 +1336,18 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	});
 	try {
 		if (now !== undefined) {
+			// Recheck the recovery copy before removing the live plist: if another process removed or replaced
+			// the backup since it was created, removing the target would leave no verified copy to restore.
+			if (backup !== undefined && checked !== undefined) {
+				let backupNow: ReturnType<typeof readRegularFileWithMode> | undefined;
+				try { backupNow = readRegularFileWithMode(backup); } catch { /* missing or unreadable */ }
+				if (backupNow === undefined || backupNow.dev !== checked.dev || backupNow.ino !== checked.ino || backupNow.size !== checked.size || !backupNow.bytes.equals(checked.bytes)) {
+					refused("the recovery copy was replaced or removed before the plist could be deleted; the service was not stopped and the plist was not removed");
+					removeBackup();
+					keepBackup = true;
+					return 1;
+				}
+			}
 			try { remove(target); } catch {
 				// Report the refusal first: a recovery-name cleanup that also fails must not swallow it or let the finally block report a finished uninstall.
 				refused("the plist could not be removed, so the service was not stopped");
