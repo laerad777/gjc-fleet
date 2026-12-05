@@ -1596,6 +1596,16 @@ test("install refuses logs inside the source tree and a result path that is not 
 		mkdirSync(`${d}/src/logs`, { recursive: true }); mkdirSync(`${d}/logs`);
 		expect(() => checkLogFiles(`${d}/src/logs`, [], undefined, [`${d}/src`])).toThrow("log_dir_in_source_tree"); // next to the files Bun loads
 		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]); // logs elsewhere in the checkout stay valid
+		writeFileSync(`${d}/src/daemon.ts`, "// source\n"); rmSync(`${d}/logs/daemon.out.log`); writeFileSync(`${d}/logs/daemon.err.log`, "");
+		linkSync(`${d}/src/daemon.ts`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log"); // a hard link to any file Bun loads
+		rmSync(`${d}/logs/daemon.out.log`);
+		if (process.platform !== "win32") { // symlink creation needs privileges on Windows
+			symlinkSync(`${d}/src/daemon.ts`, `${d}/logs/daemon.out.log`);
+			expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log"); // and a symlink to it
+			rmSync(`${d}/logs/daemon.out.log`);
+		}
+		rmSync(`${d}/logs/daemon.err.log`);
 		writeFileSync(`${d}/fleet.db.results`, "");
 		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).toThrow("db_results_not_directory"); // ResultStore refuses a non-directory
 		rmSync(`${d}/fleet.db.results`); mkdirSync(`${d}/fleet.db.results`);

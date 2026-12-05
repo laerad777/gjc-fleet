@@ -98,7 +98,10 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			// A log that IS the Bun executable or the entrypoint script (through a symlink) is corrupted by the
 			// daemon's own output on the first run: refuse it before publishing.
 			if (protectedIds.some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
-			try { const real = realpathSync(`${logDir}/${name}`); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error(`log_path_is_entrypoint:${name}`); } catch (error) { if ((error as Error).message.startsWith("log_path_is_entrypoint")) throw error; }
+			// Compared by inode against the source tree's files, from metadata only: realpath would open the path and
+			// can block on a FIFO swapped in here while the apply lock is held. This also catches a hard link or
+			// a symlink to any file Bun loads (src/daemon.ts, say), not just the entrypoint.
+			if (protectedTrees.some((t) => sharesInode(t, st))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A hard link to a result blob shares its inode and passes any path comparison: appending to it breaks
 			// the blob's SHA-256 on every read. Only a multiply-linked file can be one, so scan the tree just then.
 			if (resultsDir !== undefined && st.nlink > 1 && sharesInode(resultsDir, st)) throw new Error(`log_path_is_result_blob:${name}`);
@@ -125,6 +128,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			const ofd = fstatSync(fd);
 			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
 			if (protectedIds.some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (protectedTrees.some((t) => sharesInode(t, ofd))) throw new Error(`log_path_is_entrypoint:${name}`);
 			if (resultsDir !== undefined && ofd.nlink > 1 && sharesInode(resultsDir, ofd)) throw new Error(`log_path_is_result_blob:${name}`);
 		}
 		finally { closeSync(fd); }
