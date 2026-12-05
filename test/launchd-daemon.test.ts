@@ -1522,15 +1522,15 @@ test("install probes appends on logs it creates: an inherited ACL can deny them"
 	const d = mkdtempSync(tmpdir() + "/launchd-logacl-");
 	let user = "";
 	try {
+		// On macOS the fixture must work: a setup failure fails the test instead of passing it without a check.
 		user = spawnSync("id", ["-un"]).stdout.toString().trim();
-		if (user === "" || spawnSync("chmod", ["+a", `${user} deny append,file_inherit`, d]).status !== 0) return; // no ACL support here
-		// The scenario needs a volume where creating the file succeeds while the inherited deny blocks appends.
-		let splits = false;
-		try {
-			closeSync(openSync(`${d}/probe`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600));
-			try { const fd = openSync(`${d}/probe`, constants.O_WRONLY | constants.O_APPEND); closeSync(fd); } catch { splits = true; }
-		} catch { /* the create itself was denied: no create/append split on this volume */ }
-		if (!splits) return;
+		expect(user).not.toBe("");
+		const acl = spawnSync("chmod", ["+a", `${user} deny append,file_inherit`, d]);
+		expect(acl.stderr.toString()).toBe("");
+		expect(acl.status).toBe(0);
+		closeSync(openSync(`${d}/probe`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)); // creating still works
+		expect(() => closeSync(openSync(`${d}/probe`, constants.O_WRONLY | constants.O_APPEND))).toThrow(); // the inherited deny blocks appends
+		rmSync(`${d}/probe`);
 		expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.out.log"); // old code skipped the probe on files it created
 	} finally {
 		if (user !== "") spawnSync("chmod", ["-a", `${user} deny append,file_inherit`, d]);
@@ -1550,6 +1550,33 @@ test("install refuses a log that resolves to the entrypoint the agent runs", () 
 		}
 		writeFileSync(`${d}/daemon.out.log`, "");
 		checkLogFiles(d, [entry]); // a separate regular log stays accepted
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install refuses logs that reach the result store, by path or by hard link", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logres-");
+	try {
+		mkdirSync(`${d}/fleet.db.results`);
+		writeFileSync(`${d}/fleet.db.results/blob`, "x");
+		const logDir = `${d}/logs`; mkdirSync(logDir);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, logDir)).not.toThrow(); // separate logs stay valid
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db.results`)).toThrow("results_overlaps_log:daemon.out.log"); // a log inside the result tree
+		linkSync(`${d}/fleet.db.results/blob`, `${logDir}/daemon.out.log`); writeFileSync(`${logDir}/daemon.err.log`, "");
+		expect(() => checkLogFiles(logDir, [], `${d}/fleet.db.results`)).toThrow("log_path_is_result_blob:daemon.out.log"); // a hard link shares the blob's inode
+		rmSync(`${logDir}/daemon.out.log`); writeFileSync(`${logDir}/daemon.out.log`, "");
+		checkLogFiles(logDir, [], `${d}/fleet.db.results`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install refuses a database below a dangling symlink", () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbdangle-");
+	try {
+		symlinkSync(`${d}/missing`, `${d}/current`);
+		expect(() => assertDbFilesUsable(`${d}/current/fleet.db`)).toThrow("db_dir_not_creatable");
+		mkdirSync(`${d}/real`); symlinkSync(`${d}/real`, `${d}/live`);
+		expect(() => assertDbFilesUsable(`${d}/live/fleet.db`)).not.toThrow(); // a symlink to an existing directory stays valid
+		expect(() => assertDbFilesUsable(`${d}/plain/missing/fleet.db`)).not.toThrow(); // ordinary missing directories stay valid
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

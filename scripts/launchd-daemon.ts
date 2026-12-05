@@ -54,8 +54,21 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
+const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0): boolean => {
+	if (depth > 8) return false;
+	let names: string[];
+	try { names = readdirSync(dir); } catch { return false; }
+	for (const n of names) {
+		let e: ReturnType<typeof lstatSync>;
+		try { e = lstatSync(`${dir}/${n}`); } catch { continue; }
+		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1)) return true; }
+		else if (e.dev === st.dev && e.ino === st.ino) return true;
+	}
+	return false;
+};
+
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
-export function checkLogFiles(logDir: string, protectedPaths: string[] = []): void {
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string): void {
 	const protectedIds = protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		let st: ReturnType<typeof statSync> | undefined;
@@ -77,6 +90,9 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = []): vo
 			// A log that IS the Bun executable or the entrypoint script (through a symlink) is corrupted by the
 			// daemon's own output on the first run: refuse it before publishing.
 			if (protectedIds.some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			// A hard link to a result blob shares its inode and passes any path comparison: appending to it breaks
+			// the blob's SHA-256 on every read. Only a multiply-linked file can be one, so scan the tree just then.
+			if (resultsDir !== undefined && st.nlink > 1 && sharesInode(resultsDir, st)) throw new Error(`log_path_is_result_blob:${name}`);
 		}
 		// launchd opens the log with O_APPEND, and an ACL can allow appends while denying writes to existing data,
 		// which accessSync(W_OK) would reject: prove the append open itself, without creating or truncating the file.
@@ -210,6 +226,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// <db>-shm, so the database's identity is all three files. A log that reaches one of them gets daemon
 	// output appended by launchd, and a corrupt WAL can lose committed transactions.
 	const dbFiles = [dbReal, `${dbReal}-wal`, `${dbReal}-shm`];
+	const resultsKey = norm(resolveDest(`${db}.results`)); // ResultStore keeps its content-addressed blobs under <db>.results; appending to one breaks every read of it
 	const dbTargets = [db, `${db}-wal`, `${db}-shm`].map((p) => { try { return statSync(p); } catch { return undefined; } }); // what the daemon would open
 	const dests: [tag: string, path: string][] = [["log:daemon.out.log", `${logDir}/daemon.out.log`], ["log:daemon.err.log", `${logDir}/daemon.err.log`]]; // the same textual suffixes renderPlist publishes, so the check matches the plist
 	if (plistDest !== undefined) dests.push(["plist", plistDest]); // install publishes the plist: the database must not be that file
@@ -222,6 +239,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// Creating the file first would make the database's parent unopenable: the store cannot mkdir through a file.
 		const destKey = norm(destReal);
 		if (dbFiles.some((f) => { const k = norm(f); return k === destKey || k.startsWith(`${destKey}/`); })) throw new Error(`db_overlaps_${tag}`);
+		if (tag.startsWith("log:") && (destKey === resultsKey || destKey.startsWith(`${resultsKey}/`))) throw new Error(`results_overlaps_${tag}`);
 		// lstat would compare the symlink itself; the daemon's and launchd's opens follow it, so compare the entries the opens reach.
 		const target = (() => { try { return statSync(dest); } catch { return undefined; } })();
 		if (target !== undefined && dbTargets.some((t) => t !== undefined && t.dev === target.dev && t.ino === target.ino)) throw new Error(`db_overlaps_${tag}`);
@@ -321,7 +339,11 @@ export const assertDbFilesUsable = (db: string): void => {
 		let st: ReturnType<typeof statSync>;
 		try { st = statSync(anc); } catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT" || code === "ENOTDIR") { const parent = dirname(anc); if (parent === anc) return; anc = parent; continue; }
+			if (code === "ENOENT" || code === "ENOTDIR") {
+				// ENOENT also names a dangling symlink: mkdir cannot create through it (EEXIST), so the store fails at startup.
+				if (code === "ENOENT") { try { if (lstatSync(anc).isSymbolicLink()) throw new Error("db_dir_not_creatable"); } catch (e) { if ((e as Error).message === "db_dir_not_creatable") throw e; } }
+				const parent = dirname(anc); if (parent === anc) return; anc = parent; continue;
+			}
 			throw new Error("db_not_inspectable");
 		}
 		if (!st.isDirectory()) throw new Error("db_dir_not_creatable"); // a file sits where a parent directory must be
@@ -1270,7 +1292,7 @@ export async function main(argv: string[]) {
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`]); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`], `${o.db}.results`); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}
