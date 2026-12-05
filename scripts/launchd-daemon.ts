@@ -896,6 +896,7 @@ function writeFileInPlace(target: string, content: string | Buffer, expect: { de
 	try {
 		const st = fstatSync(fd);
 		if (!st.isFile() || st.dev !== expect.dev || st.ino !== expect.ino) throw new Error("target_changed_during_install");
+		if (st.nlink !== 1) throw new Error("target_has_other_links"); // an in-place write would change every other name for this file too (a hard-linked backup would get the new plist)
 		for (let done = 0; done < bytes.length;) { const n = writeSync(fd, bytes, done, bytes.length - done, done); if (n <= 0) throw new Error("short_write"); done += n; } // a short write must not leave a partial plist
 		ftruncateSync(fd, bytes.length);
 		fsyncSync(fd);

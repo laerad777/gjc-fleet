@@ -1747,6 +1747,18 @@ test("the loaded plist path comes from the service-level path line of launchctl 
 	expect(loadedServicePath("gui/501/x = {\n\tstate = running\n}\n")).toBeUndefined();
 });
 
+test("an ACL-bearing plist with another hard link is never rewritten in place", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-aclink-");
+	try {
+		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
+		writeFileSync(target, old);
+		linkSync(target, join(dir, "x.plist.bak")); // a hard-linked backup: an in-place write would change it too
+		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => 0, 501, lstatSync, { hasAcl: () => true })).rejects.toThrow("target_has_other_links");
+		expect(readFileSync(join(dir, "x.plist.bak"), "utf8")).toBe(old); // the backup still holds the previous plist
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("replacing a plist that has an ACL keeps its inode, and a failed bootstrap restores it in place", async () => {
 	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
 	const { home, target } = mkHome("launchd-acl-");
