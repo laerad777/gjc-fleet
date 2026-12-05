@@ -364,21 +364,32 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// <array> and <array >) and take the value right after "--db", like the plist itself encodes it.
 				const argsMatch = sibContent.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
 				const sibArgs = argsMatch === null ? [] : [...argsMatch[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((m) => decodeXml(m[1]));
-				const sibDbIndex = sibArgs.indexOf("--db");
+				// The daemon uses the LAST --db when the argument repeats (src/cli.ts assigns on each occurrence).
+				const sibDbIndex = sibArgs.lastIndexOf("--db");
 				if (sibDbIndex >= 0 && sibDbIndex + 1 < sibArgs.length) {
 					const sibDbPath = sibArgs[sibDbIndex + 1]!;
 					const sibDbReal = resolveDest(sibDbPath);
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbPath}.results`;
 					const sibResultsReal = resolveDest(sibResultsPath);
-					if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibResultsReal) || k.startsWith(`${norm(sibResultsReal)}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
-					// Sidecar conflict: B's database must not be A's WAL, SHM, or journal (and vice versa).
-					const sibSidecars = [sibDbReal, `${sibDbReal}-wal`, `${sibDbReal}-shm`, `${sibDbReal}-journal`];
-					for (const sibFile of sibSidecars) {
+					const sibResultsKey = norm(sibResultsReal);
+					if (dbFiles.some((f) => { const k = norm(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
+					// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
+					// If B externalises first it creates a directory where A needs a file; if A starts first its file
+					// blocks B's result store.
+					const sibDbAndSidecars = [sibDbReal, `${sibDbReal}-wal`, `${sibDbReal}-shm`, `${sibDbReal}-journal`];
+					for (const sibFile of sibDbAndSidecars) {
+						const sibKey = norm(sibFile);
+						if (resultsKey === sibKey || resultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
+					}
+					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
+					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
+					// store that would create a directory where A needs a file, or a file where A needs a directory.
+					for (const sibFile of sibDbAndSidecars) {
 						const sibKey = norm(sibFile);
 						for (const dbFile of dbFiles) {
 							const dbKey = norm(dbFile);
-							if (dbKey === sibKey) throw new Error(`db_overlaps_sibling_sidecar:${sibFile}`);
+							if (dbKey === sibKey || dbKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbKey}/`)) throw new Error(`db_overlaps_sibling_sidecar:${sibFile}`);
 						}
 					}
 				}

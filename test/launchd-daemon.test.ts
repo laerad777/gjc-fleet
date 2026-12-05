@@ -2857,6 +2857,124 @@ test("a database that reaches another agent's result store is refused", () => {
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a repeated --db reserves storage for the effective (last) value", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dblastdb-");
+	try {
+		// The daemon uses the LAST --db when the argument repeats (src/cli.ts assigns on each occurrence).
+		// A sibling with --db /state/old.db --db /state/live.db runs on live.db: its result store is
+		// /state/live.db.results, and that path is what other agents must not use as a database.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/state`, { recursive: true });
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>--db</string>
+		<string>${d}/state/old.db</string>
+		<string>--db</string>
+		<string>${d}/state/live.db</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${d}/logs-a/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// The effective database is live.db: its result store is reserved.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/live.db.results`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_results:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a result directory on a sibling's database or sidecar path is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbresultssib-");
+	try {
+		// Sibling A uses /state/b.db.results as its database. B installs /state/b.db: B's result directory
+		// would be /state/b.db.results, colliding with A's database file. First writer wins; either order is bad.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/state`, { recursive: true });
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>--db</string>
+		<string>${d}/state/b.db.results</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${d}/logs-a/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs`, plistB)).toThrow("results_overlaps_sibling_db:");
+		// A separate result directory stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database beneath or above a sibling's sidecar path is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsidecarpath-");
+	try {
+		// Sibling A's database is /state/team/a.db. B must not use a path that would create a directory where
+		// A needs a file (below A's sidecar), or a file where A needs a directory (above A's database).
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/state/team`, { recursive: true });
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>--db</string>
+		<string>${d}/state/team/a.db</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${d}/logs-a/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// Below A's WAL: B's store would create /state/team/a.db-wal as a directory (either error is a refusal).
+		expect(() => assertDbSeparateFromLogs(`${d}/state/team/a.db-wal/archive/b.db`, `${d}/logs`, plistB)).toThrow(/db_overlaps_sibling_sidecar:|results_overlaps_sibling_db:/);
+		// Above A's database: B's store would create /state/team as a regular file.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/team`, `${d}/logs`, plistB)).toThrow(/db_overlaps_sibling_sidecar:|results_overlaps_sibling_db:/);
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("a sibling plist with a whitespace <array > spelling still reserves its result store", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbarrayws-");
 	try {
