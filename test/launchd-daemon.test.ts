@@ -1573,7 +1573,8 @@ test("install refuses a log directory that would create directories inside the r
 	const d = mkdtempSync(tmpdir() + "/launchd-logplan-");
 	try {
 		mkdirSync(`${d}/fleet.db.results`);
-		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db.results/abc/../../logs`)).toThrow("log_dir_overlaps_results"); // creates the empty digest directory on the way
+		// POSIX mkdir resolves ".." per component, so it creates the empty digest directory on the way; the Win32 layer folds ".." lexically first and never creates it.
+		if (process.platform !== "win32") expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db.results/abc/../../logs`)).toThrow("log_dir_overlaps_results");
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs/sub`)).not.toThrow(); // ordinary sibling log directories stay valid
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
