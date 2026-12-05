@@ -1656,19 +1656,20 @@ test.skipIf(process.platform === "win32")("a source file below a symlinked direc
 test.skipIf(process.platform === "win32")("a directory reached via a shallow symlink is re-traversed after a depth-limited visit", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-depthvisit-");
 	try {
-		// Deep path: d/a/b/c/d/e/f/g/h/X (X is 9 levels below d/a, so Y is at depth 10 from d/a)
-		const deep = join(d, "a", "b", "c", "d", "e", "f", "g", "h", "X");
+		// Deep path: d/a/b/c/d/e/f/g/X (X is 8 levels below d/a, so Y is at depth 9 from d/a)
+		const deep = join(d, "a", "b", "c", "d", "e", "f", "g", "X");
 		mkdirSync(join(deep, "Y"), { recursive: true });
 		writeFileSync(join(deep, "Y", "module.ts"), "// deep module\n");
-		const logStat = statSync(join(deep, "Y", "module.ts"));
-		// First traversal: reach X at depth 8 via the deep path. Y would be at depth 9, so it is not
-		// traversed. X is added to visited at depth 8.
-		const visited = new Map<string, number>();
-		expect(sharesInode(join(d, "a"), logStat, 0, visited)).toBe(false); // depth limit hides Y
-		// Second traversal: reach X at depth 0 via a shallow path. Without the fix, X is skipped
-		// (already in visited) and Y/module.ts is never compared. With the fix, X is re-traversed
-		// because the previous visit was at a deeper level.
-		expect(sharesInode(deep, logStat, 0, visited)).toBe(true); // shallow path finds Y/module.ts
+		mkdirSync(`${d}/src`);
+		// Two symlinks in one source tree. "deep" sorts before "shallow" in readdir on this platform,
+		// so the deep path is traversed first: X is reached at depth 8, Y would be at depth 9 (beyond
+		// the limit), and X is added to visited at depth 8. The shallow link then reaches X at depth 1;
+		// without the fix, X is skipped (already in visited) and Y/module.ts is never compared.
+		symlinkSync(join(d, "a"), `${d}/src/deep`); // src/deep -> d/a, so X is at depth 8 from src
+		symlinkSync(deep, `${d}/src/shallow`); // src/shallow -> X directly
+		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.err.log`, "");
+		linkSync(join(deep, "Y", "module.ts"), `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`])).toThrow("log_path_is_entrypoint:daemon.out.log");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

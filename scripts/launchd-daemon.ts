@@ -1232,10 +1232,9 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		// The recovery name could have been replaced between the check and the link: confirm what was actually restored.
 		// A mismatch means the link published unchecked bytes: remove them so they cannot load at the next login.
 		// But remove only if the live entry is still the inode we linked: another writer can replace it after linkSync.
-		// TOCTOU note: POSIX unlink() removes a path, not an inode, so a swap between lstat and rmSync can still
-		// delete a replacement. The window is one syscall; a descriptor-based unlink (unlinkat) is not exposed to
-		// Node.js. The check below is the best-available mitigation: it catches a swap that happened before the
-		// lstat, and a swap after the lstat is a one-instruction race that no userspace check can close.
+		// TOCTOU note: POSIX unlink() removes a path, not an inode, so a swap between lstat and rmSync can
+		// delete a replacement. The lstat check catches a swap that happened before it; a swap after it and
+		// before rmSync is a race no path-based userspace check can close (unlinkat is also path-based).
 		const cleanupTarget = (reason: string): "retained" => {
 			let live: ReturnType<typeof lstatSync> | undefined;
 			try { live = lstatSync(target); } catch { /* absent: nothing to clean */ }
