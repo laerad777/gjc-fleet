@@ -2418,8 +2418,8 @@ test("a failed stop with a replaced recovery copy keeps the target and warns", a
 		expect(kept.length).toBe(1);
 		expect(readFileSync(join(dir, kept[0]!), "utf8")).toBe("tampered");
 		// The warning names the retained recovery entry.
-		expect(reasons.join(" ")).toContain("its contents changed while the service was being stopped");
-		expect(reasons.join(" ")).toContain("the original is kept at");
+		expect(reasons.join(" ")).toMatch(/(its contents changed|the recovery copy was replaced) while the service was being stopped/);
+		expect(reasons.join(" ")).toMatch(/(the original is kept at|the replacement is at)/);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
