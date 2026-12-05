@@ -148,7 +148,10 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
 			if (protectedIds.some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
 			if (protectedTrees.some((t) => sharesInode(t, ofd, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
-			if (resultsDir !== undefined && ofd.nlink > 1 && sharesInode(resultsDir, ofd, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
+			// A swap between the stat and the open can replace the checked entry with a symlink to a result blob;
+			// the blob can have nlink === 1, so check the opened identity whenever it differs from the checked one.
+			const swapped = (st !== undefined && (st.dev !== ofd.dev || st.ino !== ofd.ino)) || (created !== undefined && (created.dev !== ofd.dev || created.ino !== ofd.ino));
+			if (resultsDir !== undefined && (ofd.nlink > 1 || swapped) && sharesInode(resultsDir, ofd, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
 			if (db !== undefined) { for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) { let st: ReturnType<typeof statSync> | undefined; try { st = statSync(p); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT") throw new Error(`db_not_inspectable:${p}`); } if (st !== undefined && st.dev === ofd.dev && st.ino === ofd.ino) throw new Error(`log_path_is_database:${name}`); } }
 		}
 		finally { closeSync(fd); }
@@ -315,6 +318,30 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (resolveDest(dest) === sibReal) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
 				const sibTarget = (() => { try { return statSync(sibPath); } catch { return undefined; } })();
 				if (target !== undefined && sibTarget !== undefined && target.dev === sibTarget.dev && target.ino === sibTarget.ino) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
+			}
+		}
+		// The reverse direction: the new database must not overlap an existing agent's logs. Agent A's empty,
+		// writable daemon.err.log can be passed as agent B's --db and pass every preflight above; when A later
+		// writes to stderr, launchd appends text to B's SQLite file. Parse each sibling plist for its log paths.
+		if (tag.startsWith("db:") && plistDest !== undefined) {
+			const agentsDir = dirname(plistDest);
+			let siblings: string[] = [];
+			try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
+			for (const sib of siblings) {
+				const sibPath = `${agentsDir}/${sib}`;
+				let sibContent: string;
+				try { sibContent = readFileSync(sibPath, "utf8"); } catch { continue; }
+				// Extract StandardOutPath and StandardErrorPath from the plist XML.
+				const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string>([^<]+)<\/string>/);
+				const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string>([^<]+)<\/string>/);
+				for (const match of [outMatch, errMatch]) {
+					if (match === null) continue;
+					const sibLogPath = match[1];
+					const sibLogReal = resolveDest(sibLogPath);
+					if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibLogReal) || k.startsWith(`${norm(sibLogReal)}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
+					const sibLogTarget = (() => { try { return statSync(sibLogPath); } catch { return undefined; } })();
+					if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
+				}
 			}
 		}
 	}

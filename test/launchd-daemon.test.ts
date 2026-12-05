@@ -2483,7 +2483,11 @@ test("a failed stop with a post-link verification mismatch keeps the target and 
 				// The second call is the post-link check on target. Return mismatched bytes.
 				if (callCount === 2) {
 					const real = readFileSync(path);
-					return { dev: 1, ino: 1, size: real.length + 1, bytes: Buffer.concat([real, Buffer.from("x")]), mode: 0o644, mtimeMs: Date.now() };
+					const realStat = statSync(path);
+					// Change exactly one byte, preserving the real dev, ino, and size.
+					const bytes = Buffer.from(real);
+					bytes[0] = bytes[0] ^ 0xFF;
+					return { dev: realStat.dev, ino: realStat.ino, size: realStat.size, bytes, mode: 0o644, mtimeMs: Date.now() };
 				}
 				// For other calls, use the real implementation
 				return readRegularFileWithMode(path);
