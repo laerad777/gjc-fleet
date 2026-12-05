@@ -73,12 +73,13 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+		let created = false;
 		if (st === undefined) {
 			// launchd opens the log paths with creation enabled: create them now (owner read/write even under a
 			// restrictive umask, so launchd can reopen them for append), which proves the directory lets this user
 			// create them, instead of publishing an agent that cannot open its logs.
 			let fd: number | undefined;
-			try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); fchmodSync(fd, 0o600); }
+			try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); fchmodSync(fd, 0o600); created = true; }
 			catch {
 				// Only the entry this call created may be removed; name it if even that fails.
 				let left = "";
@@ -102,14 +103,20 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 		// regular-file requirement on the file actually opened.
 		let fd: number | undefined;
 		try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_APPEND | constants.O_NONBLOCK); }
-		catch { throw new Error(`log_path_not_writable:${name}`); } // a failed open starts the job with the stream unredirected
+		catch {
+			// Remove only a log this call created, so the next install is not stuck behind an inherited deny; a
+			// pre-existing log is never touched. Name the file when even that removal fails.
+			let left = "";
+			if (created) { try { rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; fix its ACL or delete it by hand)`; } }
+			throw new Error(`log_path_not_writable:${name}${left}`); // a failed open starts the job with the stream unredirected
+		}
 		try { if (!fstatSync(fd).isFile()) throw new Error(`log_path_not_regular_file:${name}`); }
 		finally { closeSync(fd); }
 	}
 }
 
 /** The database (including its WAL and shared-memory files: the store runs in WAL mode) must never be one of the daemon's logs, the managed plist, the apply lock file, or a directory install or lock setup creates (or a missing ancestor of one), and the log directory must never be the plist path or below it or reach the managed plist: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, lock setup creates the lock directory and file, and creating any of those at a database path or the plist path would strand the daemon or corrupt its data. Missing destinations are compared through their nearest existing ancestors, existing files through the device and inode an open would follow (symlinks included), and the log directory's planned mkdir destinations through their lexical spelling, so a hard link, a symlink, a ".." spelling, or an equivalently spelled path cannot bypass the check. */
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
 	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
@@ -197,21 +204,24 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// an empty directory gets a short-lived probe file when the user can write there.
 	const swapCase = (n: string): string => n.replace(/[a-zA-Z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
 	const sameEntry = (a: string, b: string): boolean => { try { const x = lstatSync(a), y = lstatSync(b); return x.dev === y.dev && x.ino === y.ino; } catch { return false; } };
+	let probeLeft: string | undefined;
 	const dirFoldsCase = (dir: string | undefined): boolean => {
 		if (dir === undefined) return false;
 		try {
 			const child = readdirSync(dir).find((n) => swapCase(n) !== n);
 			if (child !== undefined) return sameEntry(`${dir}/${child}`, `${dir}/${swapCase(child)}`);
 		} catch { return false; }
+		if (!mayProbe) return false; // the pre-lock pass never writes: only the locked passes may create a probe file
 		const probe = `${dir}/.gjc-case-probe-${process.pid}`;
 		let fd: number | undefined;
 		try {
 			fd = openSync(probe, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
 			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE-${process.pid}`);
-		} catch { return false; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { /* best effort */ } } }
+		} catch { return false; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { probeLeft = probe; } } }
 	};
 	const logBase = nearestExistingDir(logDir), dbBase = nearestExistingDir(db);
 	const foldsCase = volumeFoldsCase(logBase) || volumeFoldsCase(dbBase) || dirFoldsCase(logBase) || dirFoldsCase(dbBase);
+	if (probeLeft !== undefined) throw new Error(`case_probe_not_removed: ${probeLeft} could not be removed; delete it by hand`);
 	// APFS (and HFS+) also compare names normalization-insensitively on every volume: NFC and NFD spellings of
 	// one name reach the same entry, and a spelling through a missing component has no inode to prove it
 	// (APFS_INCOMPAT_NORMALIZATION_INSENSITIVE, Apple File System Reference). Fold to NFC on the target
@@ -283,6 +293,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				? spellings.has(norm(p)) || spellings.has(norm(join(p))) || spellings.has(norm(resolveDest(p)))
 				: spellings.has(norm(resolveDest(p)));
 		for (const p of planned) if (reaches(dbSpellings, p)) throw new Error("db_overlaps_log_dir");
+		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
+		// created empty, and ResultStore.put then skips publishing that digest and fails for good.
+		for (const p of planned) { const k = norm(resolveDest(p)); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error("log_dir_overlaps_results"); }
 		if (plistDest !== undefined && plistReal !== undefined) {
 			// A ".." spelling can also route the walk through the managed plist's own path
 			// ("$LaunchAgents/x.plist/../logs"): mkdir would create the plist path as a directory, which every
@@ -1289,9 +1302,9 @@ export async function main(argv: string[]) {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
 			assertDbFilesUsable(o.db); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
-			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // under the apply lock, before any service file is created or the plist is published
+			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
-			assertDbSeparateFromLogs(o.db, o.logDir, target, lock); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
+			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`], `${o.db}.results`); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});

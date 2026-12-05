@@ -1532,6 +1532,7 @@ test("install probes appends on logs it creates: an inherited ACL can deny them"
 		expect(() => closeSync(openSync(`${d}/probe`, constants.O_WRONLY | constants.O_APPEND))).toThrow(); // the inherited deny blocks appends
 		rmSync(`${d}/probe`);
 		expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.out.log"); // old code skipped the probe on files it created
+		expect(existsSync(`${d}/daemon.out.log`)).toBe(false); // the log this call created is removed, so a later install is not stuck behind the inherited deny
 	} finally {
 		if (user !== "") spawnSync("chmod", ["-a", `${user} deny append,file_inherit`, d]);
 		rmSync(d, { recursive: true, force: true });
@@ -1566,6 +1567,26 @@ test("install refuses logs that reach the result store, by path or by hard link"
 		rmSync(`${logDir}/daemon.out.log`); writeFileSync(`${logDir}/daemon.out.log`, "");
 		checkLogFiles(logDir, [], `${d}/fleet.db.results`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install refuses a log directory that would create directories inside the result store", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logplan-");
+	try {
+		mkdirSync(`${d}/fleet.db.results`);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db.results/abc/../../logs`)).toThrow("log_dir_overlaps_results"); // creates the empty digest directory on the way
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs/sub`)).not.toThrow(); // ordinary sibling log directories stay valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a pre-existing log that fails the append probe is never removed", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // needs mode bits that bind
+	const d = mkdtempSync(tmpdir() + "/launchd-logclean-");
+	try {
+		writeFileSync(`${d}/daemon.err.log`, ""); chmodSync(`${d}/daemon.err.log`, 0o444); // pre-existing and unwritable
+		expect(() => checkLogFiles(d)).toThrow("log_path_not_writable:daemon.err.log");
+		expect(existsSync(`${d}/daemon.err.log`)).toBe(true); // never removed
+		expect(existsSync(`${d}/daemon.out.log`)).toBe(true); // out was created and passed its probe
+	} finally { try { chmodSync(`${d}/daemon.err.log`, 0o600); } catch { /* gone */ } rmSync(d, { recursive: true, force: true }); }
 });
 
 test("install refuses a database below a dangling symlink", () => {
