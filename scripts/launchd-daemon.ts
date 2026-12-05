@@ -320,28 +320,29 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (target !== undefined && sibTarget !== undefined && target.dev === sibTarget.dev && target.ino === sibTarget.ino) throw new Error(`log_overlaps_plist:${tag.slice(4)}`);
 			}
 		}
-		// The reverse direction: the new database must not overlap an existing agent's logs. Agent A's empty,
-		// writable daemon.err.log can be passed as agent B's --db and pass every preflight above; when A later
-		// writes to stderr, launchd appends text to B's SQLite file. Parse each sibling plist for its log paths.
-		if (tag.startsWith("db:") && plistDest !== undefined) {
-			const agentsDir = dirname(plistDest);
-			let siblings: string[] = [];
-			try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
-			for (const sib of siblings) {
-				const sibPath = `${agentsDir}/${sib}`;
-				let sibContent: string;
-				try { sibContent = readFileSync(sibPath, "utf8"); } catch { continue; }
-				// Extract StandardOutPath and StandardErrorPath from the plist XML.
-				const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string>([^<]+)<\/string>/);
-				const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string>([^<]+)<\/string>/);
-				for (const match of [outMatch, errMatch]) {
-					if (match === null) continue;
-					const sibLogPath = match[1];
-					const sibLogReal = resolveDest(sibLogPath);
-					if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibLogReal) || k.startsWith(`${norm(sibLogReal)}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
-					const sibLogTarget = (() => { try { return statSync(sibLogPath); } catch { return undefined; } })();
-					if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
-				}
+	}
+	// The reverse direction: the new database must not overlap an existing agent's logs. Agent A's empty,
+	// writable daemon.err.log can be passed as agent B's --db and pass every preflight above; when A later
+	// writes to stderr, launchd appends text to B's SQLite file. Parse each sibling plist for its log paths.
+	if (plistDest !== undefined) {
+		const agentsDir = dirname(plistDest);
+		let siblings: string[] = [];
+		try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
+		for (const sib of siblings) {
+			const sibPath = `${agentsDir}/${sib}`;
+			let sibContent: string;
+			try { sibContent = readFileSync(sibPath, "utf8"); } catch { continue; }
+			// Extract StandardOutPath and StandardErrorPath from the plist XML, decoding XML entities.
+			const decodeXml = (s: string) => s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
+			const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string>([^<]+)<\/string>/);
+			const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string>([^<]+)<\/string>/);
+			for (const match of [outMatch, errMatch]) {
+				if (match === null) continue;
+				const sibLogPath = decodeXml(match[1]);
+				const sibLogReal = resolveDest(sibLogPath);
+				if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibLogReal) || k.startsWith(`${norm(sibLogReal)}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
+				const sibLogTarget = (() => { try { return statSync(sibLogPath); } catch { return undefined; } })();
+				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
 			}
 		}
 	}

@@ -2685,6 +2685,38 @@ test("a log that reaches another agent's plist is refused", () => {
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a database that reaches another agent's log is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsiblog-");
+	try {
+		// Two agents in the same LaunchAgents directory: A (existing) and B (being installed).
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		// Agent A's plist with a log path containing an XML entity (& stored as &amp;).
+		const logDirA = `${d}/a&b`; // real path contains &
+		mkdirSync(logDirA);
+		writeFileSync(`${logDirA}/daemon.err.log`, "");
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>StandardOutPath</key>
+	<string>${logDirA}/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${logDirA.replace(/&/g, "&amp;")}/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's log file as its database.
+		expect(() => assertDbSeparateFromLogs(`${logDirA}/daemon.err.log`, `${d}/logs`, plistB)).toThrow("db_overlaps_log:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a writerless FIFO log reaches the regular-file refusal without being opened by the overlap check", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbfifo-");
 	try {
