@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, renderPlist, sharesInode, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, renderPlist, sharesInode, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -2420,6 +2420,78 @@ test("a failed stop with a replaced recovery copy keeps the target and warns", a
 		// The warning names the retained recovery entry.
 		expect(reasons.join(" ")).toContain("its contents changed while the service was being stopped");
 		expect(reasons.join(" ")).toContain("the original is kept at");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a failed stop with a post-link verification mismatch keeps the target and warns to verify the recovery copy", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-postlink-mm-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// Inject a readFile that returns mismatched bytes on the post-link check, forcing warnUnverified.
+		let callCount = 0;
+		const testHooks = {
+			readRegularFileWithMode: (path: string) => {
+				callCount++;
+				// The first call is the pre-link check on backup. Return the real content.
+				// The second call is the post-link check on target. Return mismatched bytes.
+				if (callCount === 2) {
+					const real = readFileSync(path);
+					return { dev: 1, ino: 1, size: real.length + 1, bytes: Buffer.concat([real, Buffer.from("x")]), mode: 0o644, mtimeMs: Date.now() };
+				}
+				// For other calls, use the real implementation
+				return readRegularFileWithMode(path);
+			},
+		};
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") return 7; // the stop fails, so putBack is called
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, {}, testHooks);
+		expect(code).toBe(7);
+		// The post-link check failed, so putBack returned "retained" without deleting target.
+		expect(existsSync(target)).toBe(true);
+		// The backup (recovery copy) is kept.
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		// The warning says to verify the recovery copy before using it.
+		expect(reasons.join(" ")).toContain("an unverified plist may still be loaded");
+		expect(reasons.join(" ")).toContain("verify the recovery copy");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a failed stop with a post-link read failure keeps the target and warns to verify the recovery copy", async () => {
+	if (process.platform === "win32") return; // inode identity is not meaningful on Windows
+	const { home, dir, target } = mkHome("launchd-postlink-rf-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const reasons: string[] = [];
+		// Inject a readFile that throws on the post-link check, forcing warnUnverified.
+		let callCount = 0;
+		const testHooks = {
+			readRegularFileWithMode: (path: string) => {
+				callCount++;
+				// The first call is the pre-link check on backup. Return the real content.
+				// The second call is the post-link check on target. Throw an error.
+				if (callCount === 2) throw new Error("simulated read failure");
+				return readRegularFileWithMode(path);
+			},
+		};
+		const run = async (...a: string[]) => {
+			if (a[0] === "bootout") return 7; // the stop fails, so putBack is called
+			return 0;
+		};
+		const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, {}, testHooks);
+		expect(code).toBe(7);
+		// The post-link check failed (read error), so putBack returned "retained" without deleting target.
+		expect(existsSync(target)).toBe(true);
+		// The backup (recovery copy) is kept.
+		const kept = readdirSync(dir).filter((n) => n.startsWith(".x.plist.uninstall-"));
+		expect(kept.length).toBe(1);
+		// The warning says to verify the recovery copy before using it.
+		expect(reasons.join(" ")).toContain("an unverified plist may still be loaded");
+		expect(reasons.join(" ")).toContain("verify the recovery copy");
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 

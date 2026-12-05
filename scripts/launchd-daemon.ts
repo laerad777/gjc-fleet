@@ -888,7 +888,7 @@ function writeFileAtomicNoClobber(target: string, content: string | Buffer, mode
  */
 // Bytes and permission bits come from the same open descriptor, so the mode always belongs to the content read.
 type FileSnapshot = { bytes: Buffer; mode: number; dev: number; ino: number; mtimeMs: number; size: number };
-const readRegularFileWithMode = (target: string): FileSnapshot => {
+export const readRegularFileWithMode = (target: string): FileSnapshot => {
 	if (process.platform === "win32") { const st = statSync(target); return { bytes: readFileSync(target), mode: st.mode, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size }; }
 	const fd = openSync(target, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
 	try {
@@ -1143,7 +1143,7 @@ export const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
  * keeps everything and returns the failure code, so an unclear state is never reported as removed. A service
  * loaded from another path is never stopped or removed.
  */
-export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir(), refused: (reason: string) => void = () => {}, printer?: Printer, interrupt: { signals?: InstallOptions["signals"]; exit?: (code: number) => void } = {}): Promise<number> {
+export async function uninstallService(label: string, uid: number, run: Launchctl, remove: (path: string) => void, home = homedir(), refused: (reason: string) => void = () => {}, printer?: Printer, interrupt: { signals?: InstallOptions["signals"]; exit?: (code: number) => void } = {}, testHooks?: { readRegularFileWithMode?: typeof readRegularFileWithMode; linkSync?: typeof linkSync }): Promise<number> {
 	if (!LABEL.test(label)) throw new Error("invalid_label"); // refuse traversal or separators before any path is built, same as install
 	const target = plistPath(label, home);
 	// Verify the plist belongs to this label before changing the service or the file (label chars need no XML
@@ -1202,25 +1202,27 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	let keepBackup = false;
 	let keptWhy = ""; // the full explanation after "the plist could not be put back", for the caller that reports it
 	const putBack = (): "restored" | "retained" | "none" => {
+		const readFile = testHooks?.readRegularFileWithMode ?? readRegularFileWithMode;
+		const link = testHooks?.linkSync ?? linkSync;
 		if (now === undefined || backup === undefined) return "none";
 		// The recovery name must still be the verified inode with the verified bytes: a writer holding it open could
 		// have changed the contents, and another tool could have replaced the name, since verification. One descriptor
 		// (O_NONBLOCK, fstat before read) supplies identity and bytes, so a replacement cannot split the two checks
 		// or turn the read into a blocking open of a non-regular file.
 		let snap: FileSnapshot;
-		try { snap = readRegularFileWithMode(backup!); } catch (error) {
+		try { snap = readFile(backup!); } catch (error) {
 			keepBackup = true;
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") { keptWhy = " (the recovery copy is missing)"; return "retained"; } // another process removed it: nothing is left to restore from, so do not claim it is kept
 			keptWhy = ` (the recovery copy could not be verified); the recovery copy is kept at ${backup}`; return "retained"; // never restore bytes that could not be verified
 		}
 		if (snap.dev !== now.dev || snap.ino !== now.ino) { keepBackup = true; keptWhy = ` (the recovery copy was replaced while the service was being stopped); the replacement is at ${backup}`; return "retained"; }
 		if (snap.size !== now.size || !snap.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (its contents changed while the service was being stopped); the original is kept at ${backup}`; return "retained"; }
-		try { linkSync(backup!, target); } catch (error) {
+		try { link(backup!, target); } catch (error) {
 			// EEXIST means the destination is occupied, not that the original is back: only the verified inode counts as
 			// restored, and a writer that relinked the original inode and then edited it changes the bytes under both
 			// names, so the live bytes must still be the verified ones (same snapshot check as after a successful link).
 			let live: FileSnapshot | undefined;
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { live = readRegularFileWithMode(target); } catch { live = undefined; } }
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") { try { live = readFile(target); } catch { live = undefined; } }
 			if (live !== undefined && live.dev === now.dev && live.ino === now.ino) {
 				if (live.size !== now.size || !live.bytes.equals(now.bytes)) { keepBackup = true; keptWhy = ` (the live plist no longer has the verified bytes); ${backup} names the same inode and was left in place`; return "retained"; }
 				return "restored";
@@ -1239,7 +1241,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			return "retained";
 		};
 		try {
-			const st2 = readRegularFileWithMode(target);
+			const st2 = readFile(target);
 			if (st2.dev !== now.dev || st2.ino !== now.ino || st2.size !== now.size || !st2.bytes.equals(now.bytes)) {
 				return warnUnverified("(the recovery copy was replaced while it was being restored)");
 			}
