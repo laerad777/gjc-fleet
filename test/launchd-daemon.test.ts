@@ -1678,7 +1678,10 @@ test("the SQLite rollback journal path is protected from log overlap", () => {
 	try {
 		writeFileSync(`${d}/fleet.db`, "");
 		// A log directory that would create <db>-journal as a directory through a ".." spelling.
-		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-journal/../logs`)).toThrow("db_overlaps_log_dir");
+		// On Windows the Win32 layer folds ".." lexically, so the journal path is never created as a directory.
+		if (process.platform !== "win32") {
+			expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/fleet.db-journal/../logs`)).toThrow("db_overlaps_log_dir");
+		}
 		// A log file at the journal path itself.
 		writeFileSync(`${d}/fleet.db-journal`, "");
 		mkdirSync(`${d}/logs`);
