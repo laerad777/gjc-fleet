@@ -357,6 +357,16 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					if (dbDir === sibLogDir && dbBase.startsWith(`${sibLogBase}.`)) throw new Error(`db_overlaps_rotated_log:${dbFile}`);
 				}
 			}
+			// Result-store conflict: agent A's database at /state/a.db reserves /state/a.db.results for its
+				// ResultStore. Agent B must not use that path as its own database, or A's first externalised
+				// result fails. Extract the sibling's --db argument from its ProgramArguments.
+				const dbArgMatch = sibContent.match(/<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<string\s*>--db<\/string>\s*<string\s*>([^<]+)<\/string>/);
+				if (dbArgMatch !== null) {
+					const sibDbPath = decodeXml(dbArgMatch[1]);
+					const sibResultsPath = `${sibDbPath}.results`;
+					const sibResultsReal = resolveDest(sibResultsPath);
+					if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibResultsReal) || k.startsWith(`${norm(sibResultsReal)}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
+				}
 		}
 	}
 	// The log directory must not be a database file's path or below it: creating it would make the file a directory.

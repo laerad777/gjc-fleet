@@ -2817,6 +2817,46 @@ test("a database that reaches another agent's rotated log is refused", () => {
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a database that reaches another agent's result store is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbresults-");
+	try {
+		// Agent A's database at /state/a.db reserves /state/a.db.results for its ResultStore.
+		// Agent B must not use that path as its own database.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const sibDb = `${d}/state/a.db`;
+		mkdirSync(`${d}/state`, { recursive: true });
+		// A's plist with --db pointing to its database.
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>--db</string>
+		<string>${sibDb}</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${d}/logs-a/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B tries to use A's result store path as its database.
+		expect(() => assertDbSeparateFromLogs(`${sibDb}.results`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_results:");
+		// A separate database stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a writerless FIFO log reaches the regular-file refusal without being opened by the overlap check", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbfifo-");
 	try {
