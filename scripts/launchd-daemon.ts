@@ -73,13 +73,13 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-		let created = false;
+		let created: { dev: number | bigint; ino: number | bigint } | undefined;
 		if (st === undefined) {
 			// launchd opens the log paths with creation enabled: create them now (owner read/write even under a
 			// restrictive umask, so launchd can reopen them for append), which proves the directory lets this user
 			// create them, instead of publishing an agent that cannot open its logs.
 			let fd: number | undefined;
-			try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); fchmodSync(fd, 0o600); created = true; }
+			try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600); fchmodSync(fd, 0o600); const cs = fstatSync(fd); created = { dev: cs.dev, ino: cs.ino }; }
 			catch {
 				// Only the entry this call created may be removed; name it if even that fails.
 				let left = "";
@@ -107,7 +107,8 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			// Remove only a log this call created, so the next install is not stuck behind an inherited deny; a
 			// pre-existing log is never touched. Name the file when even that removal fails.
 			let left = "";
-			if (created) { try { rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; fix its ACL or delete it by hand)`; } }
+			// Unlink only the inode this call created: a directory writer that swapped the entry in between keeps its file.
+			if (created) { try { const now = lstatSync(`${logDir}/${name}`); if (now.dev === created.dev && now.ino === created.ino) rmSync(`${logDir}/${name}`, { force: true }); } catch { left = ` (${logDir}/${name} could not be removed; fix its ACL or delete it by hand)`; } }
 			throw new Error(`log_path_not_writable:${name}${left}`); // a failed open starts the job with the stream unredirected
 		}
 		try { if (!fstatSync(fd).isFile()) throw new Error(`log_path_not_regular_file:${name}`); }
@@ -212,11 +213,12 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			if (child !== undefined) return sameEntry(`${dir}/${child}`, `${dir}/${swapCase(child)}`);
 		} catch { return false; }
 		if (!mayProbe) return false; // the pre-lock pass never writes: only the locked passes may create a probe file
-		const probe = `${dir}/.gjc-case-probe-${process.pid}`;
+		const probe = `${dir}/.gjc-case-probe`; // a fixed name, so a probe left by an interrupted run is found and removed here
+		try { const old = lstatSync(probe); if (old.isFile() && old.size === 0) rmSync(probe, { force: true }); } catch { /* none left */ }
 		let fd: number | undefined;
 		try {
 			fd = openSync(probe, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
-			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE-${process.pid}`);
+			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE`);
 		} catch { return false; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { probeLeft = probe; } } }
 	};
 	const logBase = nearestExistingDir(logDir), dbBase = nearestExistingDir(db);
