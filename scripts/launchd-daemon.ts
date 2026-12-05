@@ -149,7 +149,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			if (protectedIds.some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
 			if (protectedTrees.some((t) => sharesInode(t, ofd, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
 			if (resultsDir !== undefined && ofd.nlink > 1 && sharesInode(resultsDir, ofd, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
-			if (db !== undefined) { for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) { try { const st = statSync(p); if (st.dev === ofd.dev && st.ino === ofd.ino) throw new Error(`log_path_is_database:${name}`); } catch (error) { if ((error as Error).message === `log_path_is_database:${name}`) throw error; } } }
+			if (db !== undefined) { for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) { let st: ReturnType<typeof statSync> | undefined; try { st = statSync(p); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT") throw new Error(`db_not_inspectable:${p}`); } if (st !== undefined && st.dev === ofd.dev && st.ino === ofd.ino) throw new Error(`log_path_is_database:${name}`); } }
 		}
 		finally { closeSync(fd); }
 	}

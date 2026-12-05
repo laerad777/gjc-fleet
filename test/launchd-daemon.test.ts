@@ -1592,6 +1592,20 @@ test("checkLogFiles refuses a log hard-linked to the database", () => {
 		expect(() => checkLogFiles(logDir, [], undefined, [], `${d}/fleet.db`)).toThrow("log_path_is_database:daemon.out.log");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+test("checkLogFiles refuses a log when a database file cannot be inspected", () => {
+	if (process.platform === "win32") return; // symlink creation needs privileges on Windows
+	const d = mkdtempSync(tmpdir() + "/launchd-dbeacces-");
+	try {
+		writeFileSync(`${d}/fleet.db`, "x");
+		const logDir = `${d}/logs`; mkdirSync(logDir);
+		writeFileSync(`${logDir}/daemon.out.log`, "");
+		writeFileSync(`${logDir}/daemon.err.log`, "");
+		// Create a symlink loop for the WAL file: statSync fails with ELOOP
+		symlinkSync(`${d}/fleet.db-wal`, `${d}/fleet.db-wal`);
+		expect(() => checkLogFiles(logDir, [], undefined, [], `${d}/fleet.db`)).toThrow("db_not_inspectable");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 
 test("install refuses a log directory that would create directories inside the result store", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-logplan-");
