@@ -86,11 +86,11 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 };
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
-export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = []): void {
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string): void {
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
-	const treeReals = protectedTrees.map((t) => { try { return realpathSync(t); } catch { return undefined; } });
+	const treeReals = protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return undefined; } });
 	// A log directory inside the source tree puts the daemon's output next to (or over) the files Bun loads.
-	try { const real = realpathSync(logDir); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error("log_dir_in_source_tree"); } catch (error) { if ((error as Error).message === "log_dir_in_source_tree") throw error; }
+	try { const real = resolveKernel(logDir); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error("log_dir_in_source_tree"); } catch (error) { if ((error as Error).message === "log_dir_in_source_tree") throw error; }
 	const protectedIds = protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		let st: ReturnType<typeof statSync> | undefined;
@@ -148,10 +148,56 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			if (protectedIds.some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
 			if (protectedTrees.some((t) => sharesInode(t, ofd))) throw new Error(`log_path_is_entrypoint:${name}`);
 			if (resultsDir !== undefined && ofd.nlink > 1 && sharesInode(resultsDir, ofd)) throw new Error(`log_path_is_result_blob:${name}`);
+			if (db !== undefined) { for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) { try { if (sharesInode(p, ofd)) throw new Error(`log_path_is_database:${name}`); } catch (error) { if ((error as Error).message === `log_path_is_database:${name}`) throw error; } } }
 		}
 		finally { closeSync(fd); }
 	}
 }
+/** Resolve a path the way the kernel does: lstat each component, splice a symlink's target into the walk, and pop the resolved prefix on "..". Only metadata is read, so no component is ever opened (a writerless FIFO cannot block this walk). */
+const resolveKernel = (p: string): string => {
+	if (!p.startsWith("/")) return join(p); // callers pass absolute paths; a relative one gets a lexical normalization
+	let resolved: string[] = [];
+	let queue = p.split("/").filter((s) => s !== "" && s !== ".");
+	let hops = 0;
+	while (queue.length > 0) {
+		const seg = queue.shift()!;
+		if (seg === "..") { resolved.pop(); continue; }
+		const cur = `/${[...resolved, seg].join("/")}`;
+		let lst: ReturnType<typeof lstatSync>;
+		try { lst = lstatSync(cur); } catch { resolved.push(seg); continue; } // missing or not traversable: append the spelling
+		if (lst.isSymbolicLink() && hops++ < 40) { // the bound only stops a symlink loop, which mkdir would refuse with ELOOP
+			const target = readlinkSync(cur);
+			if (target.startsWith("/")) resolved = [];
+			queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
+			continue;
+		}
+		resolved.push(seg);
+	}
+	return `/${resolved.join("/")}`;
+};
+const resolveDest = (p: string): string => {
+	if (process.platform !== "win32") return resolveKernel(p);
+	const missing: string[] = [];
+	let cur = p;
+	for (;;) {
+		try {
+			if (!statSync(cur).isDirectory()) {
+				// Never open a non-directory component: its resolution is its directory's resolution plus its name.
+				missing.push(basename(cur));
+				cur = dirname(cur);
+				continue;
+			}
+			let out = realpathSync(cur);
+			for (let i = missing.length - 1; i >= 0; i--) out = join(out, missing[i]!);
+			return out;
+		} catch { /* keep walking up */ }
+		const parent = dirname(cur);
+		if (parent === cur) return join(p); // no resolvable ancestor: a lexical normalization is all there is
+		missing.push(basename(cur));
+		cur = parent;
+	}
+};
+
 
 /** The database (including its WAL and shared-memory files: the store runs in WAL mode) must never be one of the daemon's logs, the managed plist, the apply lock file, or a directory install or lock setup creates (or a missing ancestor of one), and the log directory must never be the plist path or below it or reach the managed plist: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, lock setup creates the lock directory and file, and creating any of those at a database path or the plist path would strand the daemon or corrupt its data. Missing destinations are compared through their nearest existing ancestors, existing files through the device and inode an open would follow (symlinks included), and the log directory's planned mkdir destinations through their lexical spelling, so a hard link, a symlink, a ".." spelling, or an equivalently spelled path cannot bypass the check. */
 export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false): void => {
@@ -169,49 +215,6 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// realpathSync folds ".." lexically against the previous name. Resolve the way the kernel does: lstat each
 	// component, splice a symlink's target into the walk, and pop the resolved prefix on "..". Only metadata is
 	// read, so no component is ever opened (a writerless FIFO cannot block this walk).
-	const resolveKernel = (p: string): string => {
-		if (!p.startsWith("/")) return join(p); // callers pass absolute paths; a relative one gets a lexical normalization
-		let resolved: string[] = [];
-		let queue = p.split("/").filter((s) => s !== "" && s !== ".");
-		let hops = 0;
-		while (queue.length > 0) {
-			const seg = queue.shift()!;
-			if (seg === "..") { resolved.pop(); continue; }
-			const cur = `/${[...resolved, seg].join("/")}`;
-			let lst: ReturnType<typeof lstatSync>;
-			try { lst = lstatSync(cur); } catch { resolved.push(seg); continue; } // missing or not traversable: append the spelling
-			if (lst.isSymbolicLink() && hops++ < 40) { // the bound only stops a symlink loop, which mkdir would refuse with ELOOP
-				const target = readlinkSync(cur);
-				if (target.startsWith("/")) resolved = [];
-				queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
-				continue;
-			}
-			resolved.push(seg);
-		}
-		return `/${resolved.join("/")}`;
-	};
-	const resolveDest = (p: string): string => {
-		if (process.platform !== "win32") return resolveKernel(p);
-		const missing: string[] = [];
-		let cur = p;
-		for (;;) {
-			try {
-				if (!statSync(cur).isDirectory()) {
-					// Never open a non-directory component: its resolution is its directory's resolution plus its name.
-					missing.push(basename(cur));
-					cur = dirname(cur);
-					continue;
-				}
-				let out = realpathSync(cur);
-				for (let i = missing.length - 1; i >= 0; i--) out = join(out, missing[i]!);
-				return out;
-			} catch { /* keep walking up */ }
-			const parent = dirname(cur);
-			if (parent === cur) return join(p); // no resolvable ancestor: a lexical normalization is all there is
-			missing.push(basename(cur));
-			cur = parent;
-		}
-	};
 	// APFS is case-insensitive by default: spellings that differ only in case name the same entry, and a
 	// spelling through a MISSING component has no inode to prove it (the database at /state/DAEMON.OUT.LOG
 	// against the log /state/new/../daemon.out.log while "new" is missing). Probe the volumes the paths live
@@ -251,7 +254,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		} catch { return false; }
 		if (!mayProbe) return false; // the pre-lock pass never writes: only the locked passes may create a probe file
 		const probe = `${dir}/.gjc-case-probe`; // a fixed name, so a probe left by an interrupted run is found and removed here
-		try { const old = lstatSync(probe); if (old.isFile() && old.size === 0) rmSync(probe, { force: true }); } catch { /* none left */ }
+		// Do not delete an existing file: another program may have created it. Let the exclusive open fail instead.
 		let fd: number | undefined;
 		try {
 			fd = openSync(probe, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
@@ -384,7 +387,7 @@ export const assertDbFilesUsable = (db: string): void => {
 	try { const rs = lstatSync(`${db}.results`); if (rs.isSymbolicLink() || !rs.isDirectory()) throw new Error("db_results_not_directory"); }
 	catch (error) { if ((error as Error).message === "db_results_not_directory") throw error; }
 	let anyMissing = false;
-	for (const p of [db, `${db}-wal`, `${db}-shm`]) {
+	for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
 		let st: ReturnType<typeof lstatSync> | undefined;
 		try { st = lstatSync(p); } catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
@@ -1378,7 +1381,7 @@ export async function main(argv: string[]) {
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`], `${o.db}.results`, [`${o.repo}/src`]); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`], `${o.db}.results`, [`${o.repo}/src`], o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}
