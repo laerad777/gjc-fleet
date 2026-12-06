@@ -5102,3 +5102,48 @@ test("an interrupt while the stop of a loaded job with no plist on disk runs say
 		expect(signals.listenerCount("SIGTERM")).toBe(0);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a reinstall refuses a result directory over the previous database and a database above the previous path", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevtree-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const lock = `${d}/lock/launchd-apply.lock`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/b.db.results/H/old.db`, `${d}/logs/o.log`, `${d}/logs/e.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).toThrow("results_overlaps_previous_db");
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/team/a.db`, `${d}/logs/o.log`, `${d}/logs/e.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/team`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).toThrow("db_above_previous_storage");
+		expect(() => assertDbSeparateFromLogs(`${d}/other.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/team/a.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the append probe protects the previous plist's checkout source", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevsrc-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/b.db`, `${d}/logs/o.log`, `${d}/logs/e.log`, d));
+		const prot = installLogProtection({ bun: `${d}/new-bun`, repo: `${d}/checkout-b` }, plistB, () => undefined);
+		expect(prot.protectedTrees).toContain(`${d}/work/src`);
+		expect(prot.protectedPaths).toContain(`${d}/work/src/cli.ts`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("an interrupt after bootstrap returned 0 leaves the plist in place and reports an unverified registration", async () => {
+	if (process.platform === "win32") return;
+	const { home, target } = mkHome("launchd-intafter-");
+	try {
+		const signals = new EventEmitter();
+		const exits: number[] = [];
+		const reports: string[] = [];
+		let booted = false;
+		const printer = async () => { if (booted) { signals.emit("SIGTERM"); return { code: 0, path: target }; } return { code: 113 }; };
+		await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, signals, exit: (c) => { exits.push(c); }, report: (m) => reports.push(m) });
+		expect(exits).toEqual([143]);
+		expect(existsSync(target)).toBe(true);
+		expect(reports.join(" ")).toContain("not verified");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});

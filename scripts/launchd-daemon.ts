@@ -148,10 +148,10 @@ const rootArr = (root: PlistRoot, key: string, name: string): string[] | null =>
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { bun?: string[]; entry: string }[] {
+export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
-	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
+	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && (onlySelf ? n === basename(plistDest) : n !== basename(plistDest))); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
 	const out: { bun?: string[]; entry: string }[] = [];
@@ -202,7 +202,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		}
 	}
 	// Jobs still registered from a plist that is no longer on disk.
-	if (query !== undefined) {
+	if (query !== undefined && !onlySelf) {
 		const lister = listLoaded ?? (query === launchctlSiblingQuery ? launchctlListLabels : undefined);
 		const labels = lister === undefined ? [] : lister();
 		if (labels === undefined) throw new Error(`sibling_state_unclear:${agentsDir}`);
@@ -226,6 +226,10 @@ export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistRe
 /** The protected-file and source-tree lists the install append probe uses: this agent's executable, entrypoint and source, plus every sibling Fleet agent's executable, entrypoint and source directory. */
 export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { protectedPaths: string[]; protectedTrees: string[] } {
 	const siblings = siblingAgents(plistDest, readBinary, query, listLoaded);
+	// The previous plist of this label: its executable and checkout can be another place than the proposed ones, and a log landing on them would corrupt the old agent.
+	let previousSelf: { bun?: string[]; entry: string }[] = [];
+	try { previousSelf = siblingAgents(plistDest, readBinary, query, listLoaded, true); } catch { /* an unreadable previous plist is refused where it is read for the install */ }
+	siblings.push(...previousSelf);
 	// Every plist in the agents directory (this agent's own included): a log redirected to one would get the startup record appended to it.
 	let plists: string[] = [plistDest];
 	try { plists = readdirSync(dirname(plistDest)).filter((n) => n.endsWith(".plist")).map((n) => `${dirname(plistDest)}/${n}`); } catch { /* siblingAgents already refused an unlistable directory */ }
@@ -927,6 +931,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		const mainKey = norm(canonSpelling(o.db)); // a proposed WAL/SHM/journal path (or anything below it) on the previous main file would make SQLite reuse that file
 		const slots = new Set(o.files.map((f) => norm(canonSpelling(f))));
 		const rk = norm(canonSpelling(o.results));
+		const nrk = norm(canonSpelling(`${dbReal}.results`)); // the proposed result directory: gc deletes whole digest directories below it
+		const oldKeys = [o.db, ...o.files].map((f) => norm(canonSpelling(f)));
+		const newKeys = dbFiles.map((f) => norm(canonSpelling(f)));
+		if (oldKeys.some((k) => k === nrk || k.startsWith(`${nrk}/`))) throw new Error(`results_overlaps_previous_db:${o.db}`);
+		if (oldKeys.some((k) => newKeys.some((n) => k.startsWith(`${n}/`)))) throw new Error(`db_above_previous_storage:${o.db}`); // the new file would sit where the old database needs a directory
 		if (dbFiles.some((f) => { const k = norm(canonSpelling(f)); return k === mainKey || k.startsWith(`${mainKey}/`) || slots.has(k) || [...slots].some((sl) => k.startsWith(`${sl}/`)) || k === rk || k.startsWith(`${rk}/`); })) throw new Error(`db_overlaps_previous_storage:${o.db}`);
 	}
 	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
@@ -1887,8 +1896,14 @@ export async function installService(target: string, plist: string, run: Launchc
 		return "removed";
 	};
 	const runRestore = (): string => { try { return restore(); } catch { return "failed"; } };
+	let bootstrapped = false; // once bootstrap returned 0 a job may be registered: an interrupt then must not remove the plist it would load at the next login
 	const handlers = sigs.map((name) => {
 		const handler = () => {
+			if (bootstrapped) {
+				options.report?.(`interrupted by ${name} after bootstrap returned 0: the registration was not verified; ${target} was left in place and ${proposed} may be loaded: run \`launchctl print gui/${uid}/${proposed}\` and confirm the path before you rely on or remove it`);
+				(options.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
+				return;
+			}
 			const outcome = runRestore(); // must run even when no reporter is configured: the rollback itself is not optional
 			options.report?.(`interrupted by ${name}: rollback ${outcome}`);
 			(options.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
@@ -1930,6 +1945,7 @@ export async function installService(target: string, plist: string, run: Launchc
 			throw error;
 		}
 		if (code !== 0) { const outcome = runRestore(); if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); return code; }
+		bootstrapped = true;
 		// launchctl reads the plist by pathname: a writer that replaced the file after the identity check above can have launchd register a
 		// different job and still get 0. Confirm launchd now holds this label from this path; when it does not, report a failed install and
 		// leave the replacement alone (it is not ours to stop or delete).
@@ -2115,7 +2131,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			const outcome = putBack();
 			// Say what actually happened to the plist; the stop status is unknown either way.
 			const restored = outcome === "retained" ? `the plist could not be put back${keptWhy}` : "the plist was put back";
-			refused(`interrupted by ${name}: ${restored}; the service may or may not have been stopped, check launchctl print gui/${uid}/${label} and run uninstall again`);
+			refused(`interrupted by ${name}: ${restored}; the service may or may not have been stopped; wait until no launchctl bootout process is running (pgrep -f 'launchctl bootout' returns nothing), then check launchctl print gui/${uid}/${label} and run uninstall again`);
 			removeBackup(); // a cleanup failure is reported on its own, after the outcome
 			(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
 		};
