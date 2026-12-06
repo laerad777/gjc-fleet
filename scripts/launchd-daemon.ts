@@ -676,8 +676,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// A job can stay registered after its plist file is gone. Under the same strictness as the loaded-state reads, find the registrations
 		// whose plist lives in this directory but is no longer listed, and scan them through a stand-in plist that carries only the Label.
 		const virtualPlists = new Map<string, string>();
-		const loadedLabelByFile = new Map<string, string>(); // every registration whose plist lives in this directory, listed on disk or not
-		const loadedPrintByFile = new Map<string, string>(); // the cached loaded definition behind each of those registrations
+		// EVERY registration loaded from a plist in this directory, listed on disk or not: a file's Label can have been
+		// edited after an earlier load, so several jobs can be running from one file, each with its own destinations.
+		const loadedRegsByFile = new Map<string, { label: string; stdout: string }[]>();
 		if (mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile))) {
 			const lister = hooks?.listLoaded ?? (usesRealLauncher ? launchctlListLabels : undefined);
 			const labels = lister === undefined ? [] : listOnce(lister);
@@ -691,7 +692,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (lp === undefined) continue;
 				const lpReal = resolveDest(lp);
 				const name = basename(lpReal);
-				if (dirname(lpReal) === agentsReal) { loadedLabelByFile.set(name, label); loadedPrintByFile.set(name, pr.stdout ?? ""); }
+				if (dirname(lpReal) === agentsReal) { const regs = loadedRegsByFile.get(name) ?? []; regs.push({ label, stdout: pr.stdout ?? "" }); loadedRegsByFile.set(name, regs); }
 				// The selected plist's own file is exempt only while the job is loaded under the selected label (an ordinary same-database reinstall). A job
 				// loaded from that file under another label, after the file was edited, still holds its old database, sidecars and results: reserve them.
 				if (name === basename(plistDest) && label === basename(plistDest, ".plist")) continue;
@@ -721,12 +722,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// loaded definition for this origin (its log destinations included), so the SQLite probe that runs after
 				// this scan never opens or creates sidecars where the loaded job writes. A registration whose loaded plist
 				// no longer resolves back to this file cannot be verified: refuse. Nothing holding it: a vanished file is gone.
-				const heldPrint = loadedPrintByFile.get(sib);
-				if (heldPrint === undefined) continue;
-				const heldLabel = loadedLabelByFile.get(sib)!;
-				const heldPath = loadedServicePath(heldPrint);
-				if (heldPath === undefined || resolveDest(heldPath) !== resolveDest(sibPath)) throw new Error(`sibling_state_unclear:${heldLabel}`);
-				sibContent = loadedStandIn(heldLabel, heldPrint);
+				const held = loadedRegsByFile.get(sib);
+				if (held === undefined) continue;
+				const heldPath = loadedServicePath(held[0]!.stdout);
+				if (heldPath === undefined || resolveDest(heldPath) !== resolveDest(sibPath)) throw new Error(`sibling_state_unclear:${held[0]!.label}`);
+				sibContent = loadedStandIn(held[0]!.label, held[0]!.stdout);
 			}
 			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
 			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
@@ -737,7 +737,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (!removingPlist) throw new Error(`sibling_plist_unreadable:${sib}`);
 				// While lock setup is about to create the lock directory, a registered job may still need that path as its database even though its file cannot be
 				// parsed: reserve what launchd holds for it through a stand-in that carries only its Label. An existing lock adds no check for other plists.
-				const heldLabel = hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile) ? loadedLabelByFile.get(sib) : undefined;
+				const heldLabel = hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile) ? loadedRegsByFile.get(sib)?.[0]?.label : undefined;
 				if (heldLabel === undefined) continue;
 				const esc = heldLabel.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 				sibRoot = plistRoot(`<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${esc}</string></dict></plist>`);
@@ -748,22 +748,24 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// definition's log destinations. The on-disk plist alone is not sufficient. If the sibling is
 			// loaded and the loaded plist path differs from this on-disk path, refuse: the on-disk content
 			// does not reflect what the sibling actually uses.
-			let loadedSibArgs: string[] | undefined;
 			let sibLabelForErrors = sib;
-			let loadedSibWorkDir: string | undefined;
-			const loadedSibLogs: string[] = [];
+			const loadedSibs: { args: string[] | undefined; wd: string | undefined; logs: string[] }[] = [];
 			const labelMatch = rootStr(sibRoot, "Label", sib);
 			// The locked passes treat an unclear answer as a refusal. The read-only lock pre-check does too when lock setup is about to create
 			// the lock directory (a registered sibling may need that path as a database file); where nothing would be created, an unclear answer is ignored.
 			const strict = mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile));
 			const readLoaded = mayProbe || hooks?.readLoaded === true;
-			const applyLoaded = (stdout: string): void => {
+			const appliedLabels = new Set<string>(); // each registration is reserved once, however many paths lead to it
+			const applyLoaded = (label: string, stdout: string): void => {
+				if (appliedLabels.has(label)) return;
+				appliedLabels.add(label);
 				// The same pathname does not prove the same content: the plist can be edited without a reload. Reserve what
 				// the loaded job will use as well as what the file on disk says.
-				loadedSibArgs = loadedServiceArguments(stdout);
+				const rec: { args: string[] | undefined; wd: string | undefined; logs: string[] } = { args: loadedServiceArguments(stdout), wd: undefined, logs: [] };
 				const loadedWdRaw = loadedServiceField(stdout, "working directory");
-				for (const field of ["stdout path", "stderr path"]) { const v = loadedServiceField(stdout, field); if (v !== undefined) loadedSibLogs.push(v); }
-				loadedSibWorkDir = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
+				for (const field of ["stdout path", "stderr path"]) { const v = loadedServiceField(stdout, field); if (v !== undefined) rec.logs.push(v); }
+				rec.wd = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
+				loadedSibs.push(rec);
 			};
 			if (readLoaded) {
 				// A plist whose Label is missing or unreadable here can still be what a registered job was loaded from: it goes straight to the search by plist path.
@@ -774,7 +776,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (printed.status === 0 && loadedPath === undefined && strict) throw new Error(`sibling_state_unclear:${sibLabel}`);
 				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) !== resolveDest(sibPath) && mayProbe) throw new Error(`sibling_plist_changed:${sibLabel}`);
 				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) === resolveDest(sibPath)) {
-					applyLoaded(printed.stdout ?? "");
+					applyLoaded(sibLabel, printed.stdout ?? "");
 				} else if (printed.status !== 0 && printed.status !== 113 && strict) { // 113 = not in domain (confirmed absence); anything else is unclear
 					throw new Error(`sibling_state_unclear:${sibLabel}`);
 				} else if (printed.status === 113 && strict) {
@@ -789,8 +791,17 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (pr.status === 113) continue; // confirmed absent
 						if (pr.status !== 0) throw new Error(`sibling_state_unclear:${other}`);
 						const lp = loadedServicePath(pr.stdout ?? "");
-						if (lp !== undefined && resolveDest(lp) === resolveDest(sibPath)) { applyLoaded(pr.stdout ?? ""); break; }
+						if (lp !== undefined && resolveDest(lp) === resolveDest(sibPath)) applyLoaded(other, pr.stdout ?? "");
 					}
+				}
+				// The file's Label can have been edited after another job was loaded from this same file, and that job keeps running
+				// with its loaded definition while the file now names a different label: reserve the destinations of EVERY registration
+				// whose origin is this plist, not just the label the file names now. The pre-scan cached them all (already-applied ones
+				// are skipped); a read-only pass cached nothing and finds nothing more.
+				for (const reg of loadedRegsByFile.get(sib) ?? []) {
+					const regPath = loadedServicePath(reg.stdout);
+					if (regPath === undefined || resolveDest(regPath) !== resolveDest(sibPath)) continue; // re-pointed elsewhere: it holds nothing of this file
+					applyLoaded(reg.label, reg.stdout);
 				}
 			}
 			// Resolve a sibling's WorkingDirectory first: launchd starts the job there, and both log paths
@@ -806,7 +817,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			const logEntries: { path: string; wd: string | undefined }[] = [];
 			for (const match of [outMatch, errMatch]) if (match !== null) logEntries.push({ path: decodeXml(match[1]), wd: sibWorkDir });
-			for (const lp of loadedSibLogs) if (!logEntries.some((e) => e.path === lp && e.wd === loadedSibWorkDir)) logEntries.push({ path: lp, wd: loadedSibWorkDir });
+			for (const rec of loadedSibs) for (const lp of rec.logs) if (!logEntries.some((e) => e.path === lp && e.wd === rec.wd)) logEntries.push({ path: lp, wd: rec.wd });
 			// A jailed sibling (RootDirectory) opens an absolute log path below its root: reserve the bare path and the path under the root.
 			const rootDirMatch = rootStr(sibRoot, "RootDirectory", sib);
 			if (rootDirMatch !== null && process.platform !== "win32") for (const e of [...logEntries]) if (e.path.startsWith("/")) logEntries.push({ path: `${rootDirMatch[1].replace(/\/+$/, "")}${e.path}`, wd: e.wd });
@@ -874,10 +885,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibDbCandidates: { path: string; wd: string | undefined }[] = [];
 				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, sibWorkDir);
 				if (diskDb !== undefined) sibDbCandidates.push({ path: diskDb, wd: sibWorkDir });
-				if (loadedSibArgs !== undefined) {
-					const loadedWd = loadedSibWorkDir ?? (sibWorkDirRaw === undefined ? undefined : "unknown");
-					if (loadedWd === "unknown" && loadedSibArgs.some((a) => a === "daemon") && (loadedSibArgs.lastIndexOf("--db") < 0 || !loadedSibArgs[loadedSibArgs.lastIndexOf("--db") + 1]!.startsWith("/"))) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
-					const loadedDb = sibDbFromArgs(loadedSibArgs, loadedWd === "unknown" ? undefined : loadedWd);
+				for (const rec of loadedSibs) {
+					if (rec.args === undefined) continue;
+					const loadedWd = rec.wd ?? (sibWorkDirRaw === undefined ? undefined : "unknown");
+					if (loadedWd === "unknown" && rec.args.some((a) => a === "daemon") && (rec.args.lastIndexOf("--db") < 0 || !rec.args[rec.args.lastIndexOf("--db") + 1]!.startsWith("/"))) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
+					const loadedDb = sibDbFromArgs(rec.args, loadedWd === "unknown" ? undefined : loadedWd);
 					if (loadedDb !== undefined && !sibDbCandidates.some((c) => c.path === loadedDb && c.wd === (loadedWd === "unknown" ? undefined : loadedWd))) sibDbCandidates.push({ path: loadedDb, wd: loadedWd === "unknown" ? undefined : loadedWd });
 				}
 				for (const { path: sibDbPath, wd: sibDbWd } of sibDbCandidates) {
@@ -1263,7 +1275,10 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			}
 		} finally { probe.close(); }
 	};
-	if ((() => { try { return lstatSync(db); } catch { return undefined; } })() !== undefined) probeFormat(db, true);
+	// Only ENOENT confirms the database is absent (ENOTDIR proves the same: a parent component is not a directory, so
+	// no file can exist at the path and the ancestor walk in the caller refuses it): any other inspection error (EIO,
+	// EACCES, ...) must not skip the format probe, or the install bootstraps an existing database past the check of its stored cap.
+	if ((() => { try { return lstatSync(db); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return undefined; } })() !== undefined) probeFormat(db, true);
 };
 
 export function renderPlist(input: LaunchdOptions): string {
@@ -1919,6 +1934,11 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 		let r = e;
 		try { r = resolveKernel(e); } catch { /* keep the spelling */ }
 		for (const root of new Set([`${db}.results`, resultRoot])) if (under(e, root) || under(r, root)) throw new Error(`result_root_contains_executable:${e}`);
+		// The endpoints are not enough: an intermediate symlink hop inside the result root dies with its digest directory at
+		// the next results gc, and the configured path stops resolving even though both endpoints lie outside. Refuse a chain
+		// that passes through the root, by spelling and by identity (a case-folding volume names the root differently).
+		const chain = resolveKernelChain(e);
+		for (const hop of [...chain.hops, chain.dest]) if (containsSourcePath(hop)) throw new Error(`result_root_contains_executable:${e}`);
 	}
 	// Case-only spellings (a case-insensitive volume) and links name the same directory differently: compare by identity too. An executable is inside the
 	// result root when one of its ancestors is the root itself, or when its resolved path is.
@@ -2225,6 +2245,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		try { return await run("bootout", domain); }
 		finally { for (const [name, handler] of hs) sg.off(name, handler); }
 	};
+	const loginPlistRemains = (): boolean => { try { lstatSync(target); return true; } catch { return false; } };
 	let now: FileSnapshot | undefined;
 	try {
 		now = readRegularFileWithMode(target);
@@ -2236,7 +2257,14 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		// Absent at both checks: there is nothing to remove, and a plist published after the last check was
 		// never verified, so it is never deleted here.
 		if (now !== undefined) { refused("a plist appeared while the service was queried and was never checked"); return 1; }
-		if (printed === 0) { const code = await stopWithoutPlist(); if (code !== 0) return code; } // loaded from this very path, plist already gone: stop it
+		if (printed === 0) {
+			// Loaded from this very path, plist already gone: stop it. A writer that does not follow this tool can publish a
+			// plist at the live path while the stop runs, and that plist can start the job at the next login, so recheck the
+			// path after the stop, like the outcome that removed a plist does.
+			const code = await stopWithoutPlist();
+			if (code !== 0) return code;
+			if (loginPlistRemains()) { refused(`a plist was published at ${target} while the service was stopped and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it`); return 1; }
+		}
 		return 0;
 	}
 	let backup: string | undefined;
@@ -2258,7 +2286,6 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	}
 	let keepBackup = false;
 	let keptWhy = ""; // the full explanation after "the plist could not be put back", for the caller that reports it
-	const loginPlistRemains = (): boolean => { try { lstatSync(target); return true; } catch { return false; } };
 	const putBack = (): "restored" | "retained" | "none" => {
 		const readFile = testHooks?.readRegularFileWithMode ?? readRegularFileWithMode;
 		const link = testHooks?.linkSync ?? linkSync;

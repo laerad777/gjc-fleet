@@ -5638,3 +5638,87 @@ test.skipIf(process.platform === "win32")("a sibling plist that vanishes after t
 		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, () => ({ status: 113, stdout: "" }), vanish, { listLoaded: () => [] })).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("every registration loaded from one sibling file reserves its destinations, not just the label the file names now", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-twojobs-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const plistC = `${agents}/com.example.c.plist`;
+		// c.plist was edited after the old job loaded: the file now names label c and new destinations, while launchd
+		// still holds the old job under label a with the old destinations, both loaded from the same file.
+		writeFileSync(plistC, sibPlist("com.example.c", `${d}/state/new.db`, `${d}/logs-c/new-out.log`, `${d}/logs-c/new-err.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const defs: Record<string, { db: string; err: string }> = {
+			"com.example.a": { db: `${d}/state/old.db`, err: `${d}/logs-a/old-err.log` },
+			"com.example.c": { db: `${d}/state/new.db`, err: `${d}/logs-c/new-err.log` },
+		};
+		const q = (label: string) => {
+			const def = defs[label];
+			if (def === undefined) return { status: 113, stdout: "" };
+			return { status: 0, stdout: `gui/501/${label} = {\n\tpath = ${plistC}\n\tstderr path = ${def.err}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${def.db}\n\t\tdaemon\n\t\trun\n\t}\n}\n` };
+		};
+		const hooks = { listLoaded: () => ["com.example.a", "com.example.c"] };
+		// The old job's loaded database, sidecars and log stay reserved even though the file names label c now.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/old.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar");
+		expect(() => assertDbSeparateFromLogs(`${d}/state/old.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/old-err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_log");
+		// The file's current label still reserves its own loaded destinations.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/new.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("only ENOENT means no database: another inspection error does not skip the format probe", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-probegate-");
+	try {
+		const db = `${d}/sub/fleet.db`;
+		mkdirSync(`${d}/sub`, { recursive: true });
+		writeFileSync(db, "");
+		chmodSync(`${d}/sub`, 0o000);
+		let statError: NodeJS.ErrnoException | undefined;
+		try { lstatSync(db); } catch (error) { statError = error as NodeJS.ErrnoException; }
+		if (statError === undefined) return; // running as root: no way to make the inspection fail here
+		expect(statError.code).not.toBe("ENOENT");
+		let probed = false;
+		expect(() => assertDbFormatUsable(db, 2, () => { probed = true; throw new Error("unreachable"); })).toThrow();
+		expect(probed).toBe(false); // the inspection error propagates; the probe never runs
+	} finally { try { chmodSync(`${d}/sub`, 0o700); } catch { /* already gone */ } rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("an executable chain whose intermediate link lies inside the result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-exechain-");
+	try {
+		const hex = "c".repeat(64);
+		mkdirSync(`${d}/fleet.db.results/${hex}`, { recursive: true });
+		writeFileSync(`${d}/real-bun`, "");
+		symlinkSync(`${d}/real-bun`, `${d}/fleet.db.results/${hex}/mid`); // the hop that dies with its digest directory at the next results gc
+		symlinkSync(`${d}/fleet.db.results/${hex}/mid`, `${d}/bun`); // the configured path: both endpoints lie outside the root
+		writeFileSync(`${d}/other.db`, "");
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, { protectedPaths: [`${d}/bun`], protectedTrees: [] })).toThrow("result_root_contains_executable");
+		// A chain that stays outside the root passes.
+		symlinkSync(`${d}/real-bun`, `${d}/mid2`);
+		symlinkSync(`${d}/mid2`, `${d}/bun2`);
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, { protectedPaths: [`${d}/bun2`], protectedTrees: [] })).not.toThrow();
+		expect(() => assertDbOutsideSources(`${d}/other.db`, { protectedPaths: [`${d}/bun`], protectedTrees: [] })).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("uninstall of a loaded job whose plist is already gone refuses when a plist appears during the stop", async () => {
+	const { home, target } = mkHome("launchd-stopcheck-");
+	try {
+		const reasons: string[] = [];
+		let calls = 0;
+		// A writer that does not follow this tool publishes a plist while the stop runs.
+		const run = async (...a: string[]) => { calls++; expect(a[0]).toBe("bootout"); writeFileSync(target, plistFor("x")); return 0; };
+		expect(await uninstallService("x", 501, run, () => {}, home, (r) => reasons.push(r), printer(0, target))).toBe(1);
+		expect(calls).toBe(1);
+		expect(existsSync(target)).toBe(true); // the new plist is left in place
+		expect(reasons.length).toBe(1);
+		expect(reasons[0]).toContain("not a complete uninstall");
+		// When the path stays absent, the stop still succeeds.
+		rmSync(target, { force: true });
+		expect(await uninstallService("x", 501, async () => 0, () => {}, home, () => {}, printer(0, target))).toBe(0);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
