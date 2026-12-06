@@ -4319,7 +4319,7 @@ test.skipIf(process.platform === "win32")("a sibling's loaded database is reserv
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		const q = (loadedDb: string) => () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${loadedDb}\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const q = (loadedDb: string) => (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${loadedDb}\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const probe = () => {};
 		expect(() => installDbPreflight({ db: `${d}/old-a.db-wal`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/old-a.db`))).toThrow(/sibling_sidecar|overlaps_sibling/);
 		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/new-a.db`))).not.toThrow();
@@ -4473,7 +4473,7 @@ test.skipIf(process.platform === "win32")("a loaded sibling's old log destinatio
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(plistA, sibPlist("com.example.a", `${d}/a.db`, `${d}/new-logs/out.log`, `${d}/new-logs/err.log`, d));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		const q = () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\tstdout path = ${d}/old-logs/out.log\n\tstderr path = ${d}/old-logs/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const q = (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\tstdout path = ${d}/old-logs/out.log\n\tstderr path = ${d}/old-logs/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const probe = () => {};
 		expect(() => installDbPreflight({ db: `${d}/old-logs/err.log`, logDir: `${d}/logs-b` }, plistB, lock, probe, q)).toThrow(/db_overlaps_log/);
 		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q)).not.toThrow();
@@ -4778,5 +4778,8 @@ test.skipIf(process.platform === "win32")("a plist without a root value is refus
 		// a log directory that would be created on the loaded database's path is refused; the unchanged database with separate logs is fine
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/old.db/logs`, plistB, lock, true, false, q)).toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs`, plistB, lock, true, false, q)).not.toThrow();
+		// a job from a different plist holds the label: refused before any log directory is created
+		const foreign = (label: string) => label === "com.example.b" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${d}/elsewhere.plist\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs`, plistB, lock, true, false, foreign)).toThrow("sibling_plist_changed:com.example.b");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

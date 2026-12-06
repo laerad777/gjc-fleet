@@ -849,7 +849,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (printed.status === 0) {
 			const lp = loadedServicePath(printed.stdout ?? "");
 			if (lp === undefined) throw new Error(`sibling_state_unclear:${basename(plistDest, ".plist")}`);
-			if (resolveDest(lp) === resolveDest(plistDest)) {
+			if (resolveDest(lp) !== resolveDest(plistDest)) throw new Error(`sibling_plist_changed:${basename(plistDest, ".plist")}`); // a foreign job holds this label: refuse before any log directory exists
+			{
 				const lArgs = loadedServiceArguments(printed.stdout ?? "");
 				const lWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
 				if (lArgs !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
@@ -925,7 +926,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		for (const p of planned) { const k = norm(resolveDest(p)); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error("log_dir_overlaps_results"); }
 		// The same holds for a sibling's result store: a planned directory at or below its root (separator-bounded, so a neighbour
 		// such as <db>.results-archive stays valid) would be created before the sibling stores the digest it names.
-		for (const p of planned) { const k = norm(resolveDest(p)); for (const r of sibResultStorePaths) { const rk = norm(r); if (k === rk || k.startsWith(`${rk}/`)) throw new Error("log_dir_overlaps_sibling_results"); } }
+		for (const p of planned) { const k = normC(resolveDest(p)); for (const r of sibResultStorePaths) { const rk = normC(r); if (k === rk || k.startsWith(`${rk}/`)) throw new Error("log_dir_overlaps_sibling_results"); } }
 		if (plistDest !== undefined && plistReal !== undefined) {
 			// A ".." spelling can also route the walk through the managed plist's own path
 			// ("$LaunchAgents/x.plist/../logs"): mkdir would create the plist path as a directory, which every
