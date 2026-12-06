@@ -4246,3 +4246,27 @@ test.skipIf(process.platform === "win32")("uninstall's lock setup also checks th
 		expect(() => assertLockClearOfSiblings(lock, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a new log file above a sibling's database is refused, a separate log file is not", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logabovedb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/logs-b/daemon.out.log/archive/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("log_file_overlaps_sibling_storage:");
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/logs-b/other/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a log directory that plans its own log slot as a directory is refused before anything is created", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logslot-");
+	try {
+		mkdirSync(`${d}/logs`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs/daemon.out.log/..`)).toThrow("log_dir_overlaps_log_file");
+		expect(existsSync(`${d}/logs/daemon.out.log`)).toBe(false);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs/sub/..`)).not.toThrow(); // ".." through a directory that is not a log slot
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});

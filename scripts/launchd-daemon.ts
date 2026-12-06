@@ -591,6 +591,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// a directory, blocking the sibling from opening its sidecar, storing results, or writing its log.
 		const sibSpellings = new Set([...sibSidecarPaths, ...sibResultStorePaths, ...sibLogPaths].map(norm));
 		for (const p of planned) if (reaches(sibSpellings, p)) throw new Error("log_dir_overlaps_sibling_sidecar");
+		// The two log files themselves: checkLogFiles creates each as a regular file. A planned directory on a log
+		// slot ("--log-dir /state/logs/daemon.out.log/.." plans daemon.out.log as a directory) would collide with it,
+		// and a log file that is an ancestor of a sibling's database, sidecar or result directory would sit where the
+		// sibling needs a directory. Separate files in the same directory stay valid.
+		const logSlots = new Set(["daemon.out.log", "daemon.err.log"].map((n) => norm(resolveDest(`${logDir}/${n}`))));
+		for (const p of planned) if (reaches(logSlots, p)) throw new Error("log_dir_overlaps_log_file");
+		for (const slot of logSlots) for (const f of [...sibSidecarPaths, ...sibResultStorePaths]) if (norm(f).startsWith(`${slot}/`)) throw new Error(`log_file_overlaps_sibling_storage:${basename(f)}`);
 		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
 		// created empty, and ResultStore.put then skips publishing that digest and fails for good.
 		for (const p of planned) { const k = norm(resolveDest(p)); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error("log_dir_overlaps_results"); }
