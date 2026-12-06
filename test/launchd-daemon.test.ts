@@ -5035,10 +5035,10 @@ test.skipIf(process.platform === "win32")("a planned log directory cannot sit on
 		mkdirSync(agents, { recursive: true });
 		mkdirSync(`${d}/old`);
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(plistB, sibPlist("com.example.b", `${d}/old.db`, `${d}/old/out.log`, `${d}/old/err.log`, d));
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/old.db`, `${d}/old/daemon.out.log`, `${d}/old/daemon.err.log`, d));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/old/err.log/../new-logs`, plistB, lock, false, false, NO_SERVICE)).toThrow("log_dir_overlaps_sibling_sidecar");
-		writeFileSync(`${d}/old/err.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/old/daemon.err.log/../new-logs`, plistB, lock, false, false, NO_SERVICE)).toThrow("log_dir_overlaps_sibling_sidecar");
+		writeFileSync(`${d}/old/daemon.err.log`, "");
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/old`, plistB, lock, false, false, NO_SERVICE)).not.toThrow(); // reusing the existing log files
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -5069,9 +5069,9 @@ test.skipIf(process.platform === "win32")("the loaded job's log paths are reserv
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(plistB, sibPlist("com.example.b", `${d}/b.db`, `${d}/new/o.log`, `${d}/new/e.log`, d));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		const q = (label: string) => label === "com.example.b" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistB}\n\tstderr path = ${d}/old/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/b.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
-		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/old/err.log/../logs`, plistB, lock, true, false, q)).toThrow("log_dir_overlaps_sibling_sidecar");
-		writeFileSync(`${d}/old/err.log`, "");
+		const q = (label: string) => label === "com.example.b" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistB}\n\tstderr path = ${d}/old/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/b.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/old/daemon.err.log/../logs`, plistB, lock, true, false, q)).toThrow("log_dir_overlaps_sibling_sidecar");
+		writeFileSync(`${d}/old/daemon.err.log`, "");
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/old`, plistB, lock, true, false, q)).not.toThrow(); // reusing the existing log file
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -5145,5 +5145,67 @@ test("an interrupt after bootstrap returned 0 leaves the plist in place and repo
 		expect(exits).toEqual([143]);
 		expect(existsSync(target)).toBe(true);
 		expect(reports.join(" ")).toContain("not verified");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the format probe refuses a database FleetStore cannot open: a missing required table, or a missing metadata row", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-fmt-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const mk = (name: string, edit: (w: InstanceType<typeof Database>) => void): string => {
+			const p = `${d}/${name}.db`;
+			new FleetStore(p, 5).close();
+			const w = new Database(p);
+			w.run("PRAGMA journal_mode = DELETE");
+			edit(w);
+			w.close();
+			for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+			return p;
+		};
+		expect(() => assertDbFormatUsable(mk("ok", () => {}), 5)).not.toThrow();
+		expect(() => assertDbFormatUsable(mk("notable", (w) => { w.run("PRAGMA foreign_keys = OFF"); w.run("DROP TABLE receipts"); }), 5)).toThrow("db_missing_table:receipts");
+		expect(() => assertDbFormatUsable(mk("norow", (w) => { w.run("DELETE FROM fleet_meta"); }), 5)).toThrow("db_meta_row_missing");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a previous log path spelled through a symlink and .. is resolved the way the kernel does", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevlink-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/other/child`, { recursive: true });
+		symlinkSync(`${d}/other/child`, `${d}/link`);
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/b.db`, `${d}/o.log`, `${d}/link/../old.err`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		// /link/../old.err reaches other/old.err, so a planned directory there must be refused
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/other/old.err/../logs`, plistB, lock, false, false, NO_SERVICE)).toThrow("log_dir_overlaps_sibling_sidecar");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("an interrupt during bootstrap tells the operator to wait for the bootstrap to end before checking", async () => {
+	if (process.platform === "win32") return;
+	const { home, target } = mkHome("launchd-intduring-");
+	try {
+		const signals = new EventEmitter();
+		const reports: string[] = [];
+		await installService(target, plistFor("x"), async () => { signals.emit("SIGTERM"); return 0; }, 501, lstatSync, { hasAcl: () => false, signals, exit: () => {}, report: (m) => reports.push(m) });
+		expect(reports.join(" ")).toContain("pgrep -f 'launchctl bootstrap'");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an interrupt during the stop after the plist vanished while the service was queried warns that the stop may still be running", async () => {
+	if (process.platform === "win32") return;
+	const { home, target } = mkHome("launchd-vanish-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		const signals = new EventEmitter();
+		const exits: number[] = [];
+		const reasons: string[] = [];
+		const printer = async () => { rmSync(target, { force: true }); return { code: 0, path: target }; }; // another tool removes the plist while launchd is queried
+		await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") signals.emit("SIGTERM"); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer, { signals, exit: (c) => { exits.push(c); } });
+		expect(exits).toEqual([143]);
+		expect(reasons.join(" ")).toContain("may still be running");
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

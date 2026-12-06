@@ -887,7 +887,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (lm === null) continue;
 						const lpath = un(lm[1]);
 						const labs = process.platform === "win32" ? lpath : lpath.startsWith("/") ? lpath : `${prevWd ?? "/"}/${lpath}`;
-						prevLogPaths.push(resolveDest(process.platform === "win32" ? labs : lexicalResolve(labs)));
+						prevLogPaths.push(resolveDest(labs)); // not lexicalResolve first: a ".." right of a symlinked component backs out of the link's target
 					}
 				}
 			}
@@ -918,7 +918,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						const v = loadedServiceField(printed.stdout ?? "", field);
 						if (v === undefined) continue;
 						const vAbs = process.platform === "win32" || v.startsWith("/") ? v : `${lWd ?? "/"}/${v}`;
-						prevLogPaths.push(resolveDest(process.platform === "win32" ? vAbs : lexicalResolve(vAbs)));
+						prevLogPaths.push(resolveDest(vAbs));
 					}
 				}
 			}
@@ -1187,9 +1187,19 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			// fleet_meta.global_cap must equal the cap the installed agent will open with, or FleetStore throws
 			// SCHEMA_VERSION on every start and KeepAlive restarts it forever. fleet_meta exists from v2; a v1
 			// database stores no cap and adopts the CLI's at migration.
+			// StoreCore (src/store/core.ts inspectFormat) also requires, from v1, the tables nodes, tasks, operations, receipts and audit, and from v2 a
+			// fleet_meta row whose schema_version equals the file's user_version: a database missing them is refused on every start.
+			if (header.user_version !== 0) {
+				for (const required of ["nodes", "tasks", "operations", "receipts", "audit"]) if (!tables.some((t) => t.name === required)) throw new Error(`db_missing_table:${required}`);
+			}
 			if (tables.some((t) => t.name === "fleet_meta")) {
-				const meta = probe.query<{ global_cap: number }, []>("SELECT global_cap FROM fleet_meta WHERE id=1").get();
+				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
+				if (meta && header.user_version >= 2 && meta.schema_version !== header.user_version) throw new Error(`db_meta_version_mismatch:meta=${meta.schema_version},file=${header.user_version}`);
+			}
+			if (header.user_version >= 2) {
+				if (!tables.some((t) => t.name === "fleet_meta")) throw new Error("db_missing_table:fleet_meta");
+				if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM fleet_meta WHERE id=1").get()!.n !== 1) throw new Error("db_meta_row_missing");
 			}
 		} finally { probe.close(); }
 	};
@@ -1905,7 +1915,7 @@ export async function installService(target: string, plist: string, run: Launchc
 				return;
 			}
 			const outcome = runRestore(); // must run even when no reporter is configured: the rollback itself is not optional
-			options.report?.(`interrupted by ${name}: rollback ${outcome}`);
+			options.report?.(`interrupted by ${name}: rollback ${outcome}; a launchctl bootstrap that was already running may still register the job: wait until no launchctl bootstrap process is running (pgrep -f 'launchctl bootstrap' returns nothing), then check launchctl print gui/${uid}/${proposed} before you retry`);
 			(options.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
 		};
 		signals.on(name, handler);
@@ -2010,6 +2020,20 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		refused(`launchctl print exited ${printed}, so the service state is unclear; nothing was stopped or removed`);
 		return printed; // state unclear: keep the plist, report the failure
 	}
+	// A stop with no plist on disk to put back: an interrupt leaves the stop possibly still running and nothing on disk records it, so say it.
+	const stopWithoutPlist = async (): Promise<number> => {
+		const sg = interrupt.signals ?? process;
+		const hs = (Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[]).map((name) => {
+			const handler = () => {
+				refused(`interrupted by ${name}: there was no plist to put back and the stop of ${label} may still be running; wait until no launchctl bootout process is running (pgrep -f 'launchctl bootout' returns nothing), then check launchctl print gui/${uid}/${label} before you run uninstall again or register the label again`);
+				(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
+			};
+			sg.on(name, handler);
+			return [name, handler] as const;
+		});
+		try { return await run("bootout", domain); }
+		finally { for (const [name, handler] of hs) sg.off(name, handler); }
+	};
 	let now: FileSnapshot | undefined;
 	try {
 		now = readRegularFileWithMode(target);
@@ -2021,20 +2045,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		// Absent at both checks: there is nothing to remove, and a plist published after the last check was
 		// never verified, so it is never deleted here.
 		if (now !== undefined) { refused("a plist appeared while the service was queried and was never checked"); return 1; }
-		if (printed === 0) {
-			// Loaded from this very path, plist already gone: stop it. An interrupt leaves that stop possibly still running and nothing on disk records it, so say it.
-			const fileless = (interrupt.signals ?? process);
-			const hs = (Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[]).map((name) => {
-				const handler = () => {
-					refused(`interrupted by ${name}: there was no plist to put back and the stop of ${label} may still be running; wait until no launchctl bootout process is running (pgrep -f 'launchctl bootout' returns nothing), then check launchctl print gui/${uid}/${label} before you run uninstall again or register the label again`);
-					(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
-				};
-				fileless.on(name, handler);
-				return [name, handler] as const;
-			});
-			try { const code = await run("bootout", domain); if (code !== 0) return code; }
-			finally { for (const [name, handler] of hs) fileless.off(name, handler); }
-		}
+		if (printed === 0) { const code = await stopWithoutPlist(); if (code !== 0) return code; } // loaded from this very path, plist already gone: stop it
 		return 0;
 	}
 	let backup: string | undefined;
@@ -2162,7 +2173,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		if (printed === 0) {
 			let code: number;
-			try { code = await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); throw error; } // a stop that never ran leaves the service as it was
+			try { code = backup === undefined ? await stopWithoutPlist() : await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); throw error; } // a stop that never ran leaves the service as it was
 			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); return code; } // the service is still running: the plist is back as it was
 		}
 		return 0;
