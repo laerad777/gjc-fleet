@@ -7,7 +7,7 @@ import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fs
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
+import { basename, dirname, isAbsolute, join, resolve as lexicalResolve } from "node:path/posix"; // macOS paths: POSIX rules on every host
 import { Database } from "bun:sqlite";
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string; cap?: number }
@@ -519,7 +519,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
 					// deriving sidecar and result paths.
 					const sibDbIsRel = process.platform === "win32" ? isRel(sibDbPath) : !sibDbPath.startsWith("/"); // POSIX: only a leading / is absolute
-					const sibDbAbs = sibDbIsRel ? join(sibWorkDir ?? "/", sibDbPath) : sibDbPath; // launchd starts a job without WorkingDirectory in /
+					const sibDbJoined = sibDbIsRel ? join(sibWorkDir ?? "/", sibDbPath) : sibDbPath; // launchd starts a job without WorkingDirectory in /
+					// Fleet applies path.resolve() to --db: a trailing slash or "." segments do not change the file, so derive every
+					// sibling path (sidecars, result store) from the resolved spelling. Win32 keeps its own drive-letter rules.
+					const sibDbAbs = process.platform === "win32" ? sibDbJoined : lexicalResolve(sibDbJoined);
 					const sibDbReal = resolveDest(sibDbAbs);
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbAbs}.results`;
@@ -1299,7 +1302,9 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 /** Uninstall has no database of its own, but it creates the same lock directory and file before it looks at the label. Run the read-only sibling check with placeholder paths inside the lock directory, so a sibling whose database needs that path is refused before anything is created. */
 export const assertLockClearOfSiblings = (lock: string, plistDest: string): void => {
 	const dir = dirname(lock);
-	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, plistDest, lock, false, true); // the plist is being removed, not published: only the storage rules apply
+	// A placeholder plist slot in the same directory makes every real plist, including the one being removed, count as
+	// a scanned agent: its storage is just as unable to survive lock setup.
+	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true); // the plist is being removed, not published: only the storage rules apply
 };
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */

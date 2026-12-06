@@ -4217,6 +4217,32 @@ test.skipIf(process.platform === "win32")("a sibling's relative database path wi
 		const rel = `gjcreldb-${process.pid}-${Date.now().toString(36)}`;
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${rel}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
 		// B's database would be the sibling's WAL, at its absolute location below /.
-		expect(() => assertDbSeparateFromLogs(`/${rel}/a.db-wal`, `${d}/logs-b`, `${agents}/com.example.b.plist`)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`/${rel}/a.db-wal`, `${d}/logs-b`, `${agents}/com.example.b.plist`)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`/${rel}/other.db`, `${d}/logs-b`, `${agents}/com.example.b.plist`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling database written with a trailing slash reserves its real result directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-slashdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db/`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/a.db.results`, `${d}/logs-b`, `${agents}/com.example.b.plist`)).toThrow("db_overlaps_sibling_results:");
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, `${agents}/com.example.b.plist`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("uninstall's lock setup also checks the storage of the agent being removed", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-uninstown-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const lock = `${d}/Support/launchd-apply.lock`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/Support/launchd-apply.lock/state/b.db`, `${d}/logs-b/out.log`, `${d}/logs-b/err.log`, d));
+		expect(() => assertLockClearOfSiblings(lock, plistB)).toThrow("sibling_db_overlaps_lock_dir");
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/b.db`, `${d}/logs-b/out.log`, `${d}/logs-b/err.log`, d));
+		expect(() => assertLockClearOfSiblings(lock, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
