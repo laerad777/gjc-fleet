@@ -5222,3 +5222,23 @@ test.skipIf(process.platform === "win32")("a staging name that is already taken 
 		expect(existsSync(target)).toBe(false);
 	} finally { Math.random = realRandom; rmSync(home, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("install returns 1 when the published plist is removed while launchctl print runs, and 0 when it is unchanged", async () => {
+	const run = async (mutate: (target: string) => void): Promise<{ code: number; reports: string[]; exists: boolean }> => {
+		const { home, target } = mkHome("launchd-recheck-");
+		try {
+			let booted = false;
+			const reports: string[] = [];
+			const printer = async () => { if (booted) { mutate(target); return { code: 0, path: target }; } return { code: 113 }; };
+			const code = await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, report: (m) => reports.push(m) });
+			return { code, reports, exists: existsSync(target) };
+		} finally { rmSync(home, { recursive: true, force: true }); }
+	};
+	const removed = await run((t) => rmSync(t, { force: true }));
+	expect(removed.code).toBe(1);
+	expect(removed.reports.join(" ")).toContain("missing or changed");
+	const changed = await run((t) => { rmSync(t, { force: true }); writeFileSync(t, "<plist/>"); });
+	expect(changed.code).toBe(1);
+	expect(changed.exists).toBe(true); // a replacement is never removed
+	expect((await run(() => {})).code).toBe(0);
+});

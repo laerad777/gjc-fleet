@@ -1983,6 +1983,17 @@ export async function installService(target: string, plist: string, run: Launchc
 				options.report?.(`bootstrap returned 0 but launchd does not hold ${proposed} from ${target}: the plist may have been replaced while it was loading; inspect it and \`launchctl print gui/${uid}/${proposed}\`; nothing was stopped or removed`);
 				return 1;
 			}
+			// launchctl print answers for the label, not for the file: a tool that removed or replaced the plist while the query ran can still
+			// leave the original path in the answer. Recheck what is on disk now; nothing is stopped or removed on this path.
+			let unchanged = false;
+			try {
+				const now = inspect(target);
+				unchanged = published !== undefined && now.dev === published.dev && now.ino === published.ino && readFileSync(target).equals(Buffer.from(plist));
+			} catch { unchanged = false; }
+			if (!unchanged) {
+				options.report?.(`bootstrap returned 0 but the plist at ${target} is missing or changed since it was published: ${proposed} may be registered but its login configuration is not verified; inspect the file and \`launchctl print gui/${uid}/${proposed}\`; nothing was stopped or removed`);
+				return 1;
+			}
 		}
 		return code;
 	} finally {
@@ -2223,7 +2234,7 @@ const launchctlPrint: Printer = async (domain) => {
 	const proc = Bun.spawn(["/bin/launchctl", "print", domain], { stdout: "pipe", stderr: "ignore" });
 	// A stalled query would hold the apply lock for good: end it after a deadline and report the state as unknown (a throw), never as absent.
 	let timedOut = false;
-	const timer = setTimeout(() => { timedOut = true; proc.kill(); }, 30_000);
+	const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, 30_000);
 	try {
 		const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		if (timedOut) throw new Error("launchctl print timed out after 30 seconds");
