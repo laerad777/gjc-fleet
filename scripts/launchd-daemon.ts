@@ -385,7 +385,15 @@ const launchctlListLabels: LoadedLabelLister = () => {
 	const m = /^[ \t]*services = \{\r?\n([\s\S]*?)^[ \t]*\}/m.exec(r.stdout);
 	if (m === null) return undefined;
 	const labels: string[] = [];
-	for (const line of m[1]!.split(/\r?\n/)) { const l = /^\s*(?:-|\d+)\s+(?:-|-?\d+)\s+(\S+)\s*$/.exec(line); if (l !== null) labels.push(l[1]!); }
+	for (const line of m[1]!.split(/\r?\n/)) {
+		if (line.trim() === "") continue;
+		const l = /^\s*(?:-|\d+)\s+(?:-|-?\d+)\s+(\S+)\s*$/.exec(line);
+		if (l !== null) { labels.push(l[1]!); continue; }
+		// A row with another status token (`0 (pe) label`): the label is the last column. A row that cannot be read at all makes the whole listing unclear, never absent.
+		const cols = line.trim().split(/\s+/);
+		if (cols.length < 3) return undefined;
+		labels.push(cols[cols.length - 1]!);
+	}
 	return labels;
 };
 /** Whether two files have identical bytes, compared in fixed-size chunks through open descriptors. */
@@ -1185,9 +1193,9 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				}
 			}
 			// fleet_meta.global_cap must equal the cap the installed agent will open with, or FleetStore throws
-			// SCHEMA_VERSION on every start and KeepAlive restarts it forever. fleet_meta exists from v2; a v1
-			// database stores no cap and adopts the CLI's at migration.
-			// StoreCore (src/store/core.ts inspectFormat) also requires, from v1, the tables nodes, tasks, operations, receipts and audit, and from v2 a
+			// SCHEMA_VERSION on every start and KeepAlive restarts it forever. StoreCore validates the
+			// fleet_meta row (schema_version and cap) before any migration, so a v1 database needs the row too.
+			// StoreCore (src/store/core.ts inspectFormat) also requires, from v1, the tables nodes, tasks, operations, receipts and audit, and from v1 a
 			// fleet_meta row whose schema_version equals the file's user_version: a database missing them is refused on every start.
 			if (header.user_version !== 0) {
 				for (const required of ["nodes", "tasks", "operations", "receipts", "audit"]) if (!tables.some((t) => t.name === required)) throw new Error(`db_missing_table:${required}`);
@@ -1195,9 +1203,9 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			if (tables.some((t) => t.name === "fleet_meta")) {
 				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
-				if (meta && header.user_version >= 2 && meta.schema_version !== header.user_version) throw new Error(`db_meta_version_mismatch:meta=${meta.schema_version},file=${header.user_version}`);
+				if (meta && meta.schema_version !== header.user_version) throw new Error(`db_meta_version_mismatch:meta=${meta.schema_version},file=${header.user_version}`);
 			}
-			if (header.user_version >= 2) {
+			if (header.user_version !== 0) {
 				if (!tables.some((t) => t.name === "fleet_meta")) throw new Error("db_missing_table:fleet_meta");
 				if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM fleet_meta WHERE id=1").get()!.n !== 1) throw new Error("db_meta_row_missing");
 			}
@@ -1782,6 +1790,21 @@ export const assertLockClearOfSiblings = (lock: string, plistDest: string, query
 export const uninstallLockPrecheck = (lock: string, plistDest: string, query?: SiblingQuery): void => { if (!existsSync(lock)) assertLockClearOfSiblings(lock, plistDest, query); };
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
+/** The database and its sidecars must not be a file an agent runs: an empty writable module under a source tree passes the empty-database check, and SQLite would initialize it in place. */
+export const assertDbOutsideSources = (db: string, protection: { protectedPaths: string[]; protectedTrees: string[] }): void => {
+	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
+	const ids = protection.protectedPaths.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
+	const trees = protection.protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return t; } });
+	for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
+		let real = f;
+		try { real = resolveKernel(f); } catch { /* keep the spelling */ }
+		if (trees.some((t) => under(real, t))) throw new Error(`db_in_source_tree:${f}`);
+		let st: ReturnType<typeof statSync> | undefined;
+		try { st = statSync(f); } catch { continue; }
+		if (ids.some((id) => id !== undefined && id.dev === st!.dev && id.ino === st!.ino)) throw new Error(`db_is_executable:${f}`);
+	}
+};
+
 export const installDbPreflight = (o: { db: string; cap?: number; logDir: string }, plistDest: string, lock: string, probe: (db: string, cap: number) => void = assertDbFormatUsable, query?: SiblingQuery): void => {
 	assertDbFilesUsable(o.db, o.cap ?? 2, false); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
 	assertDbSeparateFromLogs(o.db, o.logDir, plistDest, lock, true, false, query); // under the apply lock, before any service file is created or the plist is published
@@ -2277,6 +2300,7 @@ export async function main(argv: string[]) {
 		return withApplyLock(lock, async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
+			assertDbOutsideSources(o.db, installLogProtection(o, target, undefined, launchctlSiblingQuery));
 			installDbPreflight(o, target, lock);
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			let siblingStorage: string[] = [];

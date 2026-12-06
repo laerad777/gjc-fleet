@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbOutsideSources, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -5246,11 +5246,63 @@ test.skipIf(process.platform === "win32")("install returns 1 when the published 
 test.skipIf(process.platform === "win32")("install does not block or return 0 when the published plist is replaced by a named pipe during verification", async () => {
 	const { home, target } = mkHome("launchd-fifo-");
 	try {
-		let booted = false;
-		const reports: string[] = [];
-		const printer = async () => { if (booted) { rmSync(target, { force: true }); Bun.spawnSync(["/usr/bin/mkfifo", target]); return { code: 0, path: target }; } return { code: 113 }; };
-		const code = await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, report: (m) => reports.push(m) });
-		expect(code).toBe(1);
-		expect(reports.join(" ")).toContain("missing or changed");
+		// A blocking read of a writerless FIFO would freeze this runner thread, so the install runs in a child with a parent-side watchdog.
+		const probe = `import { installService } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+import { lstatSync, rmSync } from "node:fs";
+const target = ${JSON.stringify(target)};
+let booted = false, fifo = false, made = -1;
+const reports = [];
+const printer = async () => { if (booted) { rmSync(target, { force: true }); made = Bun.spawnSync(["/usr/bin/mkfifo", target]).exitCode; try { fifo = lstatSync(target).isFIFO(); } catch {} return { code: 0, path: target }; } return { code: 113 }; };
+const code = await installService(target, ${JSON.stringify(plistFor("x"))}, async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, report: (m) => reports.push(m) });
+console.log(JSON.stringify({ code, made, fifo, reports }));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let out = "";
+		try { out = await new Response(child.stdout).text(); await child.exited; } finally { clearTimeout(timer); }
+		if (blocked) throw new Error("install blocked on a writerless FIFO plist");
+		const r = JSON.parse(out);
+		expect(r.made).toBe(0); // the fixture really created the pipe
+		expect(r.fifo).toBe(true);
+		expect(r.code).toBe(1);
+		expect(r.reports.join(" ")).toContain("missing or changed");
+		expect(lstatSync(target).isFIFO()).toBe(true); // an unverified replacement is left untouched
 	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a version-1 database needs the fleet_meta row the store validates before it migrates", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-v1-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const mk = (name: string, edit: (w: InstanceType<typeof Database>) => void): string => {
+			const p = `${d}/${name}.db`;
+			new FleetStore(p, 5).close();
+			const w = new Database(p);
+			w.run("PRAGMA journal_mode = DELETE");
+			edit(w);
+			w.close();
+			for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+			return p;
+		};
+		const toV1 = (w: InstanceType<typeof Database>) => { w.run("PRAGMA foreign_keys = OFF"); w.run("DROP TABLE IF EXISTS fleet_features"); w.run("PRAGMA user_version = 1"); };
+		expect(() => assertDbFormatUsable(mk("v1nometa", (w) => { toV1(w); w.run("DROP TABLE fleet_meta"); }), 5)).toThrow("db_missing_table:fleet_meta");
+		expect(() => assertDbFormatUsable(mk("v1norow", (w) => { toV1(w); w.run("DELETE FROM fleet_meta"); }), 5)).toThrow("db_meta_row_missing");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a database or sidecar that is a source file an agent runs is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsrc-");
+	try {
+		mkdirSync(`${d}/a/src`, { recursive: true });
+		writeFileSync(`${d}/a/src/setup.ts`, "");
+		writeFileSync(`${d}/entry.ts`, "");
+		const protection = { protectedPaths: [`${d}/entry.ts`], protectedTrees: [`${d}/a/src`] };
+		expect(() => assertDbOutsideSources(`${d}/a/src/setup.ts`, protection)).toThrow("db_in_source_tree");
+		expect(() => assertDbOutsideSources(`${d}/a/src/new.db`, protection)).toThrow("db_in_source_tree");
+		linkSync(`${d}/entry.ts`, `${d}/alias.db`);
+		expect(() => assertDbOutsideSources(`${d}/alias.db`, protection)).toThrow("db_is_executable");
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, protection)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
 });
