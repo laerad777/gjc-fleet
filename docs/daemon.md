@@ -2,7 +2,7 @@
 
 `bun src/cli.ts --db DB [--local-node-id ID] daemon run [--cycle-ms MS] [--lease-ms MS] [--queue-limit N] [--grace-ms MS]`
 
-`bun src/cli.ts --db DB [--cap N] [--read-only] daemon status` (pass the same `--cap` the agent was installed with, for example `--cap 5`; it may be left out for the default of 2, and a mismatched cap makes the store refuse to open before it reads the lease) (exit 0 alive, 10 not running; 10 is outside the operator exit-code table, where 3 means
+`bun src/cli.ts --db DB [--cap MATCHING_CAP] [--read-only] daemon status` (MATCHING_CAP is the `--cap` the agent was installed with, for example `--cap 5`; it may be left out for the default of 2, and a mismatched cap makes the store refuse to open before it reads the lease) (exit 0 alive, 10 not running; 10 is outside the operator exit-code table, where 3 means
 `blocked_unknown`)
 
 One supervised loop per Fleet database. While it runs, nothing else needs to poll: the dashboard, scripts and
