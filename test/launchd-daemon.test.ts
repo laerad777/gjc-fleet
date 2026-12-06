@@ -4124,3 +4124,61 @@ test.skipIf(process.platform === "win32")("uninstall's lock setup is checked aga
 		expect(() => assertLockClearOfSiblings(lock, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+const sibPlist = (label: string, db: string, out: string, err: string, d: string) => `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>Label</key><string>${label}</string>
+	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>--db</string><string>${db}</string><string>daemon</string><string>run</string></array>
+	<key>StandardOutPath</key><string>${out}</string>
+	<key>StandardErrorPath</key><string>${err}</string>
+</dict></plist>`;
+
+test.skipIf(process.platform === "win32")("a new log file that is an ancestor of a sibling's log path is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logancestor-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-b/daemon.out.log/archive/err.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("log_overlaps_sibling_log_dir:");
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-b/other.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("uninstall is not blocked by a sibling log that names the plist being removed", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-uninstlog-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, "x");
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, plistB, d));
+		expect(() => assertLockClearOfSiblings(`${d}/Support/launchd-apply.lock`, plistB)).not.toThrow();
+		// the storage rules still apply
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/Support`, `${d}/logs-a/out.log`, plistB, d));
+		expect(() => assertLockClearOfSiblings(`${d}/Support/launchd-apply.lock`, plistB)).toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the sibling's loaded plist path decides whether the SQLite probe is reached", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadedpath-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const o = { db: `${d}/clean/b.db`, cap: 2, logDir: `${d}/logs-b` };
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const plistB = `${agents}/com.example.b.plist`;
+		let probed = 0;
+		const probe = () => { probed++; };
+		const loaded = (path?: string) => () => ({ status: 0, stdout: path === undefined ? "gui/501/x = {\n\tstate = running\n}\n" : `gui/501/x = {\n\tpath = ${path}\n}\n` });
+		expect(() => installDbPreflight(o, plistB, lock, probe, loaded(`${d}/elsewhere.plist`))).toThrow("sibling_plist_changed:com.example.a");
+		expect(() => installDbPreflight(o, plistB, lock, probe, () => ({ status: 1, stdout: "" }))).toThrow("sibling_state_unclear:com.example.a");
+		expect(() => installDbPreflight(o, plistB, lock, probe, loaded())).toThrow("sibling_state_unclear:com.example.a");
+		expect(probed).toBe(0);
+		expect(() => installDbPreflight(o, plistB, lock, probe, loaded(plistA))).not.toThrow();
+		expect(probed).toBe(1);
+		expect(() => installDbPreflight(o, plistB, lock, probe, () => ({ status: 113, stdout: "" }))).not.toThrow(); // confirmed absence
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});

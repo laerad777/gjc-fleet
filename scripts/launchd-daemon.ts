@@ -257,7 +257,10 @@ const resolveDest = (p: string): string => {
 /** Case-insensitive volumes fold more than toLowerCase does: final sigma U+03C2 and sigma U+03C3 name the same entry. */
 export const foldCase = (r: string): string => r.toLowerCase().replace(/\u03c2/g, "\u03c3");
 /** The database (including its WAL and shared-memory files: the store runs in WAL mode) must never be one of the daemon's logs, the managed plist, the apply lock file, or a directory install or lock setup creates (or a missing ancestor of one), and the log directory must never be the plist path or below it or reach the managed plist: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, lock setup creates the lock directory and file, and creating any of those at a database path or the plist path would strand the daemon or corrupt its data. Missing destinations are compared through their nearest existing ancestors, existing files through the device and inode an open would follow (symlinks included), and the log directory's planned mkdir destinations through their lexical spelling, so a hard link, a symlink, a ".." spelling, or an equivalently spelled path cannot bypass the check. */
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false): void => {
+/** How a sibling's loaded state is read: `launchctl print gui/UID/LABEL`. Synchronous, and replaceable so a test never queries the real GUI domain. */
+export type SiblingQuery = (label: string) => { status: number | null; stdout?: string | null };
+const launchctlSiblingQuery: SiblingQuery = (label) => spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${label}`], { encoding: "utf8", timeout: 10_000 });
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
 	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
@@ -423,7 +426,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const labelMatch = sibContent.match(/<key>Label<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			if (mayProbe && labelMatch !== null) {
 				const sibLabel = decodeXml(labelMatch[1]);
-				const printed = spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${sibLabel}`], { encoding: "utf8", timeout: 10_000 });
+				const printed = query(sibLabel);
 				if (printed.status === 0) {
 					const loadedPath = loadedServicePath(printed.stdout ?? "");
 					if (loadedPath === undefined) throw new Error(`sibling_state_unclear:${sibLabel}`);
@@ -457,6 +460,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const a = (() => { try { return statSync(ldest); } catch { return undefined; } })();
 					const b = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
 					if (same || (a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino)) throw new Error(`log_shared_with_sibling:${sibLogPath}`);
+					// A new log file that is an ancestor of the sibling's log path would be created as a regular file where
+					// the sibling needs a directory (separator-bounded, so distinct files in one directory stay valid).
+					if (norm(sibLogReal).startsWith(`${norm(resolveDest(ldest))}/`)) throw new Error(`log_overlaps_sibling_log_dir:${sibLogPath}`);
 				}
 				// Check ancestor in both directions: a database below the sibling's log file collides directly,
 				// and a database above it blocks the sibling's log directory when the log is absent.
@@ -466,7 +472,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				{ const k = norm(sibLogReal); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
 				// A sibling's log destination must not name the managed plist: launchd would append the sibling's
 				// output to the plist file, damaging it for the next install or uninstall.
-				if (plistReal !== undefined && norm(sibLogReal) === norm(plistReal)) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
+				if (!removingPlist && plistReal !== undefined && norm(sibLogReal) === norm(plistReal)) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
 				const sibLogTarget = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
 				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
@@ -518,7 +524,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
 					}
 					// The plist B publishes must not land on A's database or a sidecar: A cannot open XML as SQLite.
-					if (plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normDb(f), pk = normDb(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbAbs}`);
+					if (!removingPlist && plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normDb(f), pk = normDb(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbAbs}`);
 					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
 					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
 					// store that would create a directory where A needs a file, or a file where A needs a directory.
@@ -1280,13 +1286,13 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 /** Uninstall has no database of its own, but it creates the same lock directory and file before it looks at the label. Run the read-only sibling check with placeholder paths inside the lock directory, so a sibling whose database needs that path is refused before anything is created. */
 export const assertLockClearOfSiblings = (lock: string, plistDest: string): void => {
 	const dir = dirname(lock);
-	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, plistDest, lock);
+	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, plistDest, lock, false, true); // the plist is being removed, not published: only the storage rules apply
 };
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
-export const installDbPreflight = (o: { db: string; cap?: number; logDir: string }, plistDest: string, lock: string, probe: (db: string, cap: number) => void = assertDbFormatUsable): void => {
+export const installDbPreflight = (o: { db: string; cap?: number; logDir: string }, plistDest: string, lock: string, probe: (db: string, cap: number) => void = assertDbFormatUsable, query?: SiblingQuery): void => {
 	assertDbFilesUsable(o.db, o.cap ?? 2, false); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
-	assertDbSeparateFromLogs(o.db, o.logDir, plistDest, lock, true); // under the apply lock, before any service file is created or the plist is published
+	assertDbSeparateFromLogs(o.db, o.logDir, plistDest, lock, true, false, query); // under the apply lock, before any service file is created or the plist is published
 	probe(o.db, o.cap ?? 2); // only now: the database overlaps nothing, so a read-only open may create its sidecars
 };
 
