@@ -3006,7 +3006,9 @@ test("a sibling's relative --db resolves from its WorkingDirectory", () => {
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("a log directory created through a sibling's sidecar path is refused", () => {
+test.skipIf(process.platform === "win32")("a log directory created through a sibling's sidecar path is refused", () => {
+	// POSIX mkdir -p creates each intermediate component; on Windows the Win32 layer folds ".." lexically
+	// before any syscall, so a.db-wal is never created. The guard matters only on POSIX.
 	const d = mkdtempSync(tmpdir() + "/launchd-dblogsidecar-");
 	try {
 		// Sibling A's database is /state/a.db. B installs with --log-dir /state/a.db-wal/../logs-b:
