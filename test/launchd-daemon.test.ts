@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4725,5 +4725,41 @@ test.skipIf(process.platform === "win32")("protection also covers a loaded-only 
 		expect(prot.protectedPaths).toContain("/opt/gone/bun");
 		expect(prot.protectedPaths).toContain("/edited/checkout/src/cli.ts");
 		expect(() => installLogProtection({ bun: "/opt/me/bun", repo: `${d}/repo` }, plistB, undefined, q, () => undefined)).toThrow("sibling_state_unclear:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("uninstall does not read unrelated plists when the lock already exists, and a failed query of a listed job is not absence", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-unlock-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const lock = `${d}/lock/launchd-apply.lock`;
+		writeFileSync(`${agents}/com.example.broken.plist`, sibPlist("com.example.broken", `${d}/lock`, `${d}/o.log`, `${d}/e.log`, d)); // its database would be the lock directory
+		expect(() => uninstallLockPrecheck(lock, plistB, NO_SERVICE)).toThrow(/overlaps/);
+		mkdirSync(`${d}/lock`, { recursive: true });
+		writeFileSync(lock, "");
+		expect(() => uninstallLockPrecheck(lock, plistB, NO_SERVICE)).not.toThrow();
+		// a listed job whose query fails is unclear, not absent
+		rmSync(`${agents}/com.example.broken.plist`);
+		const q = (label: string) => label === "com.example.timeout" ? { status: null as unknown as number, stdout: "" } : { status: 113, stdout: "" };
+		expect(() => installLogProtection({ bun: "/opt/me/bun", repo: `${d}/repo` }, plistB, undefined, q, () => ["com.example.timeout"])).toThrow("sibling_state_unclear:com.example.timeout");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, `${d}/lock2/l.lock`, true, false, q, undefined, { listLoaded: () => ["com.example.timeout"] })).toThrow("sibling_state_unclear:com.example.timeout");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("log protection finds a loaded job registered under the Label the file had before an edit", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-oldlabel-prot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const a = `${agents}/com.example.a.plist`;
+		writeFileSync(a, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a-renamed</string><key>ProgramArguments</key><array><string>/new/bun</string><string>/new/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		const q = (label: string) => label === "com.example.a" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${a}\n\targuments = {\n\t\t/old/bun\n\t\t/old/src/cli.ts\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		const prot = installLogProtection({ bun: "/opt/me/bun", repo: `${d}/repo` }, plistB, undefined, q, () => ["com.example.a"]);
+		expect(prot.protectedPaths).toContain("/old/src/cli.ts");
+		expect(prot.protectedTrees).toContain("/old/src");
+		expect(prot.protectedPaths).toContain("/new/src/cli.ts");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

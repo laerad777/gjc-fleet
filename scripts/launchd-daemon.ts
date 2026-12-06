@@ -208,12 +208,13 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const agentsReal = resolveDest(agentsDir);
 		for (const label of labels) {
 			const printed = query(label);
-			if (printed.status !== 0) continue;
+			if (printed.status === 113) continue; // confirmed absent
+			if (printed.status !== 0) throw new Error(`sibling_state_unclear:${label}`);
 			const lp = loadedServicePath(printed.stdout ?? "");
 			if (lp === undefined) continue;
 			const lpReal = resolveDest(lp);
 			const name = basename(lpReal);
-			if (dirname(lpReal) !== agentsReal || names.includes(name) || name === basename(plistDest)) continue;
+			if (dirname(lpReal) !== agentsReal || name === basename(plistDest)) continue;
 			protectLoaded(printed.stdout ?? "");
 		}
 	}
@@ -611,7 +612,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const agentsReal = resolveDest(agentsDir);
 			for (const label of labels) {
 				const pr = query(label);
-				if (pr.status !== 0) continue;
+				if (pr.status === 113) continue; // confirmed absent
+				if (pr.status !== 0) throw new Error(`sibling_state_unclear:${label}`);
 				const lp = loadedServicePath(pr.stdout ?? "");
 				if (lp === undefined) continue;
 				const lpReal = resolveDest(lp);
@@ -684,7 +686,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					for (const other of labels) {
 						if (other === sibLabel) continue;
 						const pr = query(other);
-						if (pr.status !== 0) continue;
+						if (pr.status === 113) continue; // confirmed absent
+						if (pr.status !== 0) throw new Error(`sibling_state_unclear:${other}`);
 						const lp = loadedServicePath(pr.stdout ?? "");
 						if (lp !== undefined && resolveDest(lp) === resolveDest(sibPath)) { applyLoaded(pr.stdout ?? ""); break; }
 					}
@@ -1639,6 +1642,9 @@ export const assertLockClearOfSiblings = (lock: string, plistDest: string, query
 	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true, query, undefined, { readLoaded: true }); // the plist is being removed, not published: only the storage rules apply
 };
 
+/** Uninstall's read-only pre-check: sibling plists matter only when lock setup must create the lock file or its directory. An existing lock needs nothing created, so unrelated plists are not opened. */
+export const uninstallLockPrecheck = (lock: string, plistDest: string, query?: SiblingQuery): void => { if (!existsSync(lock)) assertLockClearOfSiblings(lock, plistDest, query); };
+
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
 export const installDbPreflight = (o: { db: string; cap?: number; logDir: string }, plistDest: string, lock: string, probe: (db: string, cap: number) => void = assertDbFormatUsable, query?: SiblingQuery): void => {
 	assertDbFilesUsable(o.db, o.cap ?? 2, false); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
@@ -2079,7 +2085,7 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
 		const uid = process.getuid!();
-		assertLockClearOfSiblings(lockPath(), target); // read-only, before the lock creates anything
+		uninstallLockPrecheck(lockPath(), target); // read-only, before the lock creates anything; skipped when the lock already exists
 		return withApplyLock(lockPath(), async () => {
 			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
 			if (code === 0) { const warning = await counterpartWarning(label, uid, homedir(), launchctlPrint); if (warning) console.error(`warning: ${warning}`); }
