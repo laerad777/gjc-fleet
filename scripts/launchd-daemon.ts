@@ -324,7 +324,7 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void }): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
 	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
@@ -386,15 +386,25 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			fd = openSync(probe, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
 			const made = fstatSync(fd);
 			created = { dev: made.dev, ino: made.ino };
+			hooks?.afterProbeCreate?.(probe);
 			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE`);
 		} catch { return undefined; } finally {
 			if (fd !== undefined) {
 				closeSync(fd);
-				// Remove only the entry this call created, by identity: in a directory another writer controls, the name may by now
-				// belong to a replacement, which is not ours to delete.
+				// Checking an identity and then deleting a pathname are two steps, and another writer can swap the name between them.
+				// So move whatever holds the name to a private, unguessable name first (one atomic step), check what was moved, and
+				// delete it only when it is the file this call created. A replacement is put back under the probe name (a hard link
+				// fails rather than overwrites); when that is not possible it stays under its private name, which is reported.
+				const moved = `${dir}/.gjc-case-probe-${process.pid}-${Math.random().toString(36).slice(2)}`;
 				try {
-					const now = lstatSync(probe);
-					if (created !== undefined && now.dev === created.dev && now.ino === created.ino) rmSync(probe, { force: true }); else probeLeft = probe;
+					renameSync(probe, moved);
+					try {
+						const now = lstatSync(moved);
+						if (created !== undefined && now.dev === created.dev && now.ino === created.ino) rmSync(moved, { force: true });
+						else {
+							try { linkSync(moved, probe); rmSync(moved, { force: true }); } catch { probeLeft = moved; }
+						}
+					} catch { probeLeft = moved; }
 				} catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") probeLeft = probe; }
 			}
 		}

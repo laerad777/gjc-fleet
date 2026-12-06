@@ -4477,3 +4477,22 @@ test.skipIf(process.platform === "win32")("a loaded sibling's old log destinatio
 		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("the case probe's cleanup never deletes a file another process swapped in under the probe name", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-probe-race-");
+	try {
+		mkdirSync(`${d}/db`, { recursive: true }); // empty: only an empty directory gets a probe file
+		const probe = `${d}/db/.gjc-case-probe`;
+		// A replacement lands between the probe's creation and its cleanup.
+		assertDbSeparateFromLogs(`${d}/db/x.db`, `${d}/logs`, undefined, undefined, true, false, undefined, undefined, {
+			afterProbeCreate: (p) => { rmSync(p); writeFileSync(p, "someone else's file"); },
+		});
+		expect(existsSync(probe)).toBe(true);
+		expect(readFileSync(probe, "utf8")).toBe("someone else's file");
+		expect(readdirSync(`${d}/db`).filter((n) => n.startsWith(".gjc-case-probe-"))).toEqual([]); // nothing stranded under a private name
+		// Without a swap, the probe file it created is removed.
+		rmSync(probe);
+		assertDbSeparateFromLogs(`${d}/db/x.db`, `${d}/logs`, undefined, undefined, true, false);
+		expect(readdirSync(`${d}/db`)).toEqual([]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
