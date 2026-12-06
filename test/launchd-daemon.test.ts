@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, installDbPreflight, assertLockClearOfSiblings, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, installDbPreflight, assertLockClearOfSiblings, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4268,5 +4268,65 @@ test.skipIf(process.platform === "win32")("a log directory that plans its own lo
 		expect(existsSync(`${d}/logs/daemon.out.log`)).toBe(false);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs/sub/..`)).not.toThrow(); // ".." through a directory that is not a log slot
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a cleanly closed WAL database that a read-only connection cannot open is judged from its header", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-walclosed-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const p = `${d}/fleet.db`;
+		new FleetStore(p, 2).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		chmodSync(d, 0o555); // no -shm can be created beside it: the read-only open fails where the platform needs one
+		try { expect(() => assertDbFormatUsable(p, 2)).not.toThrow(); } finally { chmodSync(d, 0o755); }
+		expect(existsSync(`${p}-wal`) || existsSync(`${p}-shm`)).toBe(false);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a binary sibling plist is converted for the scan, or the install is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-binplist-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, Buffer.from("bplist00\u0000\u0001"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, false, false, undefined, () => undefined)).toThrow("sibling_plist_unreadable:com.example.a.plist");
+		const xml = sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/b.db`, d);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, false, false, undefined, () => xml)).toThrow(/db_overlaps_log|log_shared/);
+		const ok = sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, false, false, undefined, () => ok)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the loaded job's arguments are read from the service-level block of launchctl print", () => {
+	const dump = "gui/501/x = {\n\tpath = /p.plist\n\targuments = {\n\t\t/bin/bun\n\t\t--db\n\t\t/s/a b.db\n\t}\n\tendpoints = {\n\t\targuments = {\n\t\t\tno\n\t\t}\n\t}\n}\n";
+	expect(loadedServiceArguments(dump)).toEqual(["/bin/bun", "--db", "/s/a b.db"]);
+	expect(loadedServiceArguments("gui/501/x = {\n\tstate = running\n}\n")).toBeUndefined();
+});
+
+test.skipIf(process.platform === "win32")("a sibling's loaded database is reserved even when its plist file was edited after loading", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadeddb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = (loadedDb: string) => () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${loadedDb}\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const probe = () => {};
+		expect(() => installDbPreflight({ db: `${d}/old-a.db-wal`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/old-a.db`))).toThrow(/sibling_sidecar|overlaps_sibling/);
+		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/new-a.db`))).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a new log file at a sibling's database path is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logatdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/logs-b/daemon.out.log`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, `${agents}/com.example.b.plist`)).toThrow("log_file_overlaps_sibling_storage:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

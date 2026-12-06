@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--cap N]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--cap N] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -260,7 +260,15 @@ export const foldCase = (r: string): string => r.toLowerCase().replace(/\u03c2/g
 /** How a sibling's loaded state is read: `launchctl print gui/UID/LABEL`. Synchronous, and replaceable so a test never queries the real GUI domain. */
 export type SiblingQuery = (label: string) => { status: number | null; stdout?: string | null };
 const launchctlSiblingQuery: SiblingQuery = (label) => spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${label}`], { encoding: "utf8", timeout: 10_000 });
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery): void => {
+/** launchd also loads binary property lists. Convert one to XML so its paths can be read; undefined when it cannot be converted. */
+export type BinaryPlistReader = (path: string) => string | undefined;
+const plutilXml: BinaryPlistReader = (path) => { const r = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path], { encoding: "utf8", timeout: 10_000 }); return r.status === 0 && typeof r.stdout === "string" && r.stdout.length > 0 ? r.stdout : undefined; };
+/** The service-level `arguments = { ... }` block of `launchctl print`: the ProgramArguments the job was loaded with. */
+export const loadedServiceArguments = (stdout: string): string[] | undefined => {
+	const m = /^(?:\t|[ ]{1,4})arguments = \{\r?\n([\s\S]*?)^(?:\t|[ ]{1,4})\}/m.exec(stdout);
+	return m === null ? undefined : m[1]!.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
+};
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
 	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
@@ -427,7 +435,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// Read without blocking on a writerless FIFO; readRegularFileWithMode opens with O_NONBLOCK and
 			// verifies the opened descriptor is a regular file before reading.
 			let sibContent: string;
-			try { sibContent = readRegularFileWithMode(sibPath).bytes.toString("utf8"); } catch { continue; }
+			try {
+				const sibBytes = readRegularFileWithMode(sibPath).bytes;
+				if (sibBytes.subarray(0, 6).toString("latin1") === "bplist") {
+					// A binary plist hides its log and database paths from the XML scan: convert it, or refuse.
+					const converted = readBinary(sibPath);
+					if (converted === undefined) throw new Error(`sibling_plist_unreadable:${sib}`);
+					sibContent = converted;
+				} else sibContent = sibBytes.toString("utf8");
+			} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; continue; }
 			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
 			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
 			// be decoded LAST so that &amp;lt; becomes &lt; (the original path), not < (double-decoded).
@@ -436,6 +452,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// definition's log destinations. The on-disk plist alone is not sufficient. If the sibling is
 			// loaded and the loaded plist path differs from this on-disk path, refuse: the on-disk content
 			// does not reflect what the sibling actually uses.
+			let loadedSibArgs: string[] | undefined;
 			const labelMatch = sibContent.match(/<key>Label<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			if (mayProbe && labelMatch !== null) {
 				const sibLabel = decodeXml(labelMatch[1]);
@@ -444,6 +461,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const loadedPath = loadedServicePath(printed.stdout ?? "");
 					if (loadedPath === undefined) throw new Error(`sibling_state_unclear:${sibLabel}`);
 					if (resolveDest(loadedPath) !== resolveDest(sibPath)) throw new Error(`sibling_plist_changed:${sibLabel}`);
+					// The same pathname does not prove the same content: the plist can be edited without a reload. Reserve what
+					// the loaded job will use as well as what the file on disk says.
+					loadedSibArgs = loadedServiceArguments(printed.stdout ?? "");
 				} else if (printed.status !== 113) { // 113 = not in domain (confirmed absence); anything else is unclear
 					throw new Error(`sibling_state_unclear:${sibLabel}`);
 				}
@@ -510,11 +530,19 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const isFleetDaemon = sibArgs.some((a) => a === "daemon") && sibArgs.some((a) => a === "run");
 				// The daemon uses the LAST --db when the argument repeats (src/cli.ts assigns on each occurrence).
 				const sibDbIndex = sibArgs.lastIndexOf("--db");
-				const sibDbPath = !isFleetDaemon ? undefined
-					: sibDbIndex >= 0 && sibDbIndex + 1 < sibArgs.length
-						? sibArgs[sibDbIndex + 1]!
-						: sibWorkDir === undefined ? undefined : `${sibWorkDir}/.local/fleet.sqlite`;
-				if (sibDbPath !== undefined) {
+				const sibDbFromArgs = (args: string[]): string | undefined => {
+					if (!(args.some((a) => a === "daemon") && args.some((a) => a === "run"))) return undefined;
+					const i = args.lastIndexOf("--db");
+					return i >= 0 && i + 1 < args.length ? args[i + 1]! : sibWorkDir === undefined ? undefined : `${sibWorkDir}/.local/fleet.sqlite`;
+				};
+				const sibDbCandidates = [...new Set([
+					!isFleetDaemon ? undefined
+						: sibDbIndex >= 0 && sibDbIndex + 1 < sibArgs.length
+							? sibArgs[sibDbIndex + 1]!
+							: sibWorkDir === undefined ? undefined : `${sibWorkDir}/.local/fleet.sqlite`,
+					loadedSibArgs === undefined ? undefined : sibDbFromArgs(loadedSibArgs),
+				].filter((v): v is string => v !== undefined))];
+				for (const sibDbPath of sibDbCandidates) {
 					// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
 					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
 					// deriving sidecar and result paths.
@@ -597,7 +625,16 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// sibling needs a directory. Separate files in the same directory stay valid.
 		const logSlots = new Set(["daemon.out.log", "daemon.err.log"].map((n) => norm(resolveDest(`${logDir}/${n}`))));
 		for (const p of planned) if (reaches(logSlots, p)) throw new Error("log_dir_overlaps_log_file");
-		for (const slot of logSlots) for (const f of [...sibSidecarPaths, ...sibResultStorePaths]) if (norm(f).startsWith(`${slot}/`)) throw new Error(`log_file_overlaps_sibling_storage:${basename(f)}`);
+		// An existing log file that is one of a sibling's SQLite files (a hard link, or another spelling of the path).
+		for (const n of ["daemon.out.log", "daemon.err.log"]) {
+			const logStat = (() => { try { return statSync(`${logDir}/${n}`); } catch { return undefined; } })();
+			if (logStat === undefined) continue;
+			for (const f of sibSidecarPaths) {
+				const st = (() => { try { return statSync(f); } catch { return undefined; } })();
+				if (st !== undefined && st.dev === logStat.dev && st.ino === logStat.ino) throw new Error(`log_file_overlaps_sibling_storage:${basename(f)}`);
+			}
+		}
+		for (const slot of logSlots) for (const f of [...sibSidecarPaths, ...sibResultStorePaths]) if (norm(f) === slot || norm(f).startsWith(`${slot}/`)) throw new Error(`log_file_overlaps_sibling_storage:${basename(f)}`);
 		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
 		// created empty, and ResultStore.put then skips publishing that digest and fails for good.
 		for (const p of planned) { const k = norm(resolveDest(p)); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error("log_dir_overlaps_results"); }
@@ -706,6 +743,18 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 	}
 };
 
+/** The SQLite header (first 100 bytes): magic, user_version at 60, application_id at 68. True only for a Fleet database of a known version; anything else keeps the original refusal. */
+const headerFormatUsable = (db: string): boolean => {
+	let fd: number | undefined;
+	try {
+		fd = openSync(db, constants.O_RDONLY | constants.O_NONBLOCK);
+		const buf = Buffer.alloc(100);
+		if (readSync(fd, buf, 0, 100, 0) !== 100) return false;
+		if (buf.subarray(0, 16).toString("latin1") !== "SQLite format 3\0") return false;
+		return [1, 2, 3].includes(buf.readUInt32BE(60)) && buf.readUInt32BE(68) === 0x47464C54;
+	} catch { return false; } finally { if (fd !== undefined) closeSync(fd); }
+};
+
 /** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
 export const assertDbFormatUsable = (db: string, cap = 2): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
@@ -729,6 +778,10 @@ export const assertDbFormatUsable = (db: string, cap = 2): void => {
 				// SQLite confirms this file is not a database. Refuse before publishing the plist.
 				const message = (queryError as Error).message;
 				if (message.includes("not a database")) throw new Error(`db_not_sqlite:${message}`);
+				// A read-only connection cannot open a cleanly closed WAL database whose -wal/-shm files are gone (macOS
+				// reports "unable to open database file"). The installer must not create them, so judge the format from the
+				// header instead: magic, user_version and application_id, which are in the first 100 bytes.
+				if ((message.includes("unable to open database file") || message.includes("attempt to write a readonly database")) && !existsSync(`${db}-journal`) && headerFormatUsable(db)) return; // a rollback journal may be hot: keep the refusal then
 				// Any other failure (a hot rollback journal, a lock held by a running daemon) is not a format verdict.
 				// The installer stays read-only and does not roll anything back: say how to recover.
 				throw new Error(`db_probe_failed:${message}; the database could not be read without writing. If a daemon crashed mid-write, open it once with the daemon (or stop the process holding it) so SQLite can recover, then retry install`);
@@ -1732,6 +1785,7 @@ export async function main(argv: string[]) {
 		// Read-only, before the lock creates anything: a refused conflict must not leave the lock's directory or
 		// file where the operator asked for the database. The same check runs again under the lock, which is the
 		// authoritative one; this early pass only avoids creating paths a refusal would strand.
+		assertLockClearOfSiblings(lock, target); // the lock setup must not occupy the storage of the agent being replaced either
 		assertDbSeparateFromLogs(o.db, o.logDir, target, lock);
 		return withApplyLock(lock, async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
