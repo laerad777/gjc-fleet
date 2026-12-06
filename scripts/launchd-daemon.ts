@@ -369,8 +369,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			for (const match of [outMatch, errMatch]) {
 				if (match === null) continue;
 				const sibLogPath = decodeXml(match[1]);
-				// launchd opens relative log paths after changing to WorkingDirectory.
-				const sibLogAbs = isRel(sibLogPath) ? `${sibWorkDir ?? "/"}/${sibLogPath}` : sibLogPath;
+				// launchd opens relative log paths after changing to WorkingDirectory. Log paths follow POSIX
+				// rules: only a leading / is absolute. A letter-colon prefix (l:ogs/...) is a relative filename.
+				const sibLogAbs = !sibLogPath.startsWith("/") ? `${sibWorkDir ?? "/"}/${sibLogPath}` : sibLogPath;
 				const sibLogReal = resolveDest(sibLogAbs);
 				sibLogPaths.push(sibLogReal);
 				// Check ancestor in both directions: a database below the sibling's log file collides directly,
@@ -501,6 +502,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (!k.startsWith(`${agentsKey}/`)) continue;
 				const slot = k.slice(agentsKey.length + 1).split("/")[0]!;
 				if (slot !== ownSlot && slot.endsWith(".plist")) throw new Error(`log_dir_overlaps_sibling_plist:${slot}`);
+			}
+			// A database at another label's plist slot would block that label's later installation.
+			for (const dbFile of dbFiles) {
+				const k = norm(dbFile);
+				if (!k.startsWith(`${agentsKey}/`)) continue;
+				const slot = k.slice(agentsKey.length + 1).split("/")[0]!;
+				if (slot !== ownSlot && slot.endsWith(".plist")) throw new Error(`db_overlaps_sibling_plist:${slot}`);
 			}
 		}
 	}

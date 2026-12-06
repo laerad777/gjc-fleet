@@ -3719,3 +3719,56 @@ test("a sibling log path that names the managed plist is refused", () => {
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test("a sibling log path with a letter-colon prefix resolves from WorkingDirectory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lettercolon-");
+	try {
+		// A relative sibling log path like l:ogs/err.log is not a Windows drive path on macOS.
+		// It must resolve against the sibling's WorkingDirectory, not the installer's CWD.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/work/l:ogs`, { recursive: true });
+		writeFileSync(`${d}/work/l:ogs/err.log`, "");
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>WorkingDirectory</key>
+	<string>${d}/work</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>${d}/work/src/cli.ts</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>l:ogs/err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B's database at the sibling's resolved log path must be refused.
+		expect(() => assertDbSeparateFromLogs(`${d}/work/l:ogs/err.log`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_log:");
+		// A database elsewhere stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database at another label's plist slot is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbplistslot-");
+	try {
+		// Installing with --db "$LaunchAgents/b.plist" would block a later install of b.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// B's database must not be another label's plist slot.
+		expect(() => assertDbSeparateFromLogs(`${agents}/com.other.plist`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_plist:");
+		// A distinct filename stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
