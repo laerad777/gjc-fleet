@@ -426,6 +426,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibLogAbs = sibLogIsRel ? `${sibWorkDir ?? "/"}/${sibLogPath}` : sibLogPath;
 				const sibLogReal = resolveDest(sibLogAbs);
 				sibLogPaths.push(sibLogReal);
+				// Two agents appending to one log file make every diagnostic ambiguous: refuse a new log that is the
+				// sibling's log by resolved path or, for existing files, by device and inode.
+				for (const [ltag, ldest] of dests) {
+					if (!ltag.startsWith("log:")) continue;
+					const same = norm(resolveDest(ldest)) === norm(sibLogReal);
+					const a = (() => { try { return statSync(ldest); } catch { return undefined; } })();
+					const b = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
+					if (same || (a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino)) throw new Error(`log_shared_with_sibling:${sibLogPath}`);
+				}
 				// Check ancestor in both directions: a database below the sibling's log file collides directly,
 				// and a database above it blocks the sibling's log directory when the log is absent.
 				if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibLogReal) || k.startsWith(`${norm(sibLogReal)}/`) || norm(sibLogReal).startsWith(`${k}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
@@ -1653,7 +1662,7 @@ export async function main(argv: string[]) {
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`, ...siblingEntrypoints(target)], `${o.db}.results`, [`${o.repo}/src`], o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`, ...siblingEntrypoints(target)], `${o.db}.results`, [`${o.repo}/src`, ...siblingEntrypoints(target).map((e) => dirname(e))], o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}

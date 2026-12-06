@@ -3964,3 +3964,31 @@ test.skipIf(process.platform === "win32")("siblingEntrypoints returns other Flee
 		checkLogFiles(`${d}/logs`, entries);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a log directory shared with a sibling agent is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sharedlog-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/logs-a`); writeFileSync(`${d}/logs-a/daemon.out.log`, "");
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${d}/logs-a/daemon.out.log</string><key>StandardErrorPath</key><string>${d}/logs-a/daemon.err.log</string></dict></plist>`);
+		const plistB = `${agents}/com.example.b.plist`;
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-a`, plistB)).toThrow("log_shared_with_sibling:");
+		// A hard link to the sibling's log is the same file by inode.
+		mkdirSync(`${d}/logs-b`); linkSync(`${d}/logs-a/daemon.out.log`, `${d}/logs-b/daemon.out.log`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("log_shared_with_sibling:");
+		// Separate logs stay valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-c`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a log linked to another module in a sibling's src tree is refused by the install-time source scan", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibtree-");
+	try {
+		const entries = [`${d}/a/src/cli.ts`];
+		mkdirSync(`${d}/a/src`, { recursive: true }); writeFileSync(`${d}/a/src/cli.ts`, "//\n"); writeFileSync(`${d}/a/src/daemon.ts`, "//\n");
+		mkdirSync(`${d}/logs`); linkSync(`${d}/a/src/daemon.ts`, `${d}/logs/daemon.out.log`);
+		// Same arguments install builds: sibling entrypoints as protected paths, their directories as protected trees.
+		expect(() => checkLogFiles(`${d}/logs`, entries, undefined, entries.map((e) => dirname(e)))).toThrow("log_path_is_entrypoint:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
