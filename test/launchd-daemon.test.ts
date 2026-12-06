@@ -5441,3 +5441,69 @@ test.skipIf(process.platform === "win32")("a Bun executable or entrypoint under 
 		expect(() => assertDbOutsideSources(`${d}/other.db`, { protectedPaths: [`${d}/real-bun`], protectedTrees: [] })).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a job loaded from the selected plist under another label keeps its source protected", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-relabel-src-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/new.db`, `${d}/logs-b/o.log`, `${d}/logs-b/e.log`, d));
+		const entryA = `${d}/checkout-a/src/cli.ts`;
+		const held = (label: string) => (l: string) => l === label
+			? { status: 0, stdout: `gui/501/${label} = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${entryA}\n\t\t--db\n\t\t${d}/state/old.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` }
+			: { status: 113, stdout: "" };
+		const o = { bun: "/usr/local/bin/bun", repo: `${d}/checkout-b` };
+		expect(installLogProtection(o, plistB, undefined, held("com.example.a"), () => ["com.example.a"]).protectedPaths).toContain(entryA);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("uninstall does not report success when a plist is published again at the live path", async () => {
+	for (const where of ["recheck", "bootout"] as const) {
+		const { home, target } = mkHome("launchd-republish-");
+		try {
+			writeFileSync(target, plistFor("x"));
+			const reasons: string[] = [];
+			const calls: string[] = [];
+			let n = 0;
+			const printer = async () => {
+				n++;
+				if (n === 1) return { code: 0, path: target };
+				if (where === "recheck") { writeFileSync(target, plistFor("x")); return { code: 113 }; }
+				return { code: 0, path: target };
+			};
+			const run = async (...a: string[]) => { calls.push(a[0]!); if (where === "bootout") writeFileSync(target, plistFor("x")); return 0; };
+			const code = await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer);
+			expect(code).toBe(1);
+			expect(existsSync(target)).toBe(true); // the new plist is left in place
+			expect(reasons.join(" ")).toContain("not a complete uninstall");
+		} finally { rmSync(home, { recursive: true, force: true }); }
+	}
+});
+
+test.skipIf(process.platform === "win32")("install returns 1 when the published plist is replaced by a byte-identical copy during verification", async () => {
+	const { home, target } = mkHome("launchd-identical-");
+	try {
+		let booted = false;
+		const reports: string[] = [];
+		const printer = async () => {
+			if (booted) { const copy = `${target}.copy`; writeFileSync(copy, readFileSync(target)); renameSync(copy, target); return { code: 0, path: target }; }
+			return { code: 113 };
+		};
+		const code = await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, report: (m) => reports.push(m) });
+		expect(code).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // the replacement stays
+		expect(reports.join(" ")).toContain("missing or changed");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a Bun path that reaches the result root through another spelling is refused by identity", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-resalias-");
+	try {
+		const hex = "c".repeat(64);
+		mkdirSync(`${d}/fleet.db.results/${hex}`, { recursive: true });
+		writeFileSync(`${d}/fleet.db.results/${hex}/bun`, "");
+		symlinkSync(`${d}/fleet.db.results`, `${d}/alias`);
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, { protectedPaths: [`${d}/alias/${hex}/bun`], protectedTrees: [] })).toThrow("result_root_contains_executable");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});

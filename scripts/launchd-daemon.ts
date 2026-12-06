@@ -215,7 +215,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			if (lp === undefined) continue;
 			const lpReal = resolveDest(lp);
 			const name = basename(lpReal);
-			if (dirname(lpReal) !== agentsReal || name === basename(plistDest)) continue;
+			if (dirname(lpReal) !== agentsReal || (name === basename(plistDest) && label === basename(plistDest, ".plist"))) continue; // the selected file is exempt only under the selected label
 			protectLoaded(printed.stdout ?? "");
 		}
 	}
@@ -1818,6 +1818,22 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 		try { r = resolveKernel(e); } catch { /* keep the spelling */ }
 		for (const root of new Set([`${db}.results`, resultRoot])) if (under(e, root) || under(r, root)) throw new Error(`result_root_contains_executable:${e}`);
 	}
+	// Case-only spellings (a case-insensitive volume) and links name the same directory differently: compare by identity too. An executable is inside the
+	// result root when one of its ancestors is the root itself, or when its resolved path is.
+	const rootStat = (() => { try { return statSync(`${db}.results`); } catch { return undefined; } })();
+	if (rootStat !== undefined) {
+		for (const e of protection.protectedPaths) {
+			let r = e;
+			try { r = resolveKernel(e); } catch { /* keep the spelling */ }
+			for (const spelling of new Set([e, r])) {
+				for (let a = dirname(spelling), prev = ""; a !== prev; prev = a, a = dirname(a)) {
+					let st: ReturnType<typeof statSync> | undefined;
+					try { st = statSync(a); } catch { continue; }
+					if (st.dev === rootStat.dev && st.ino === rootStat.ino) throw new Error(`result_root_contains_executable:${e}`);
+				}
+			}
+		}
+	}
 	const inSources = (id: { dev: number | bigint; ino: number | bigint }): boolean => {
 		// By inode, symlinked source entries included: `src/setup.ts -> /state/setup.db` is the same file as the database. A scan that stopped early cannot show separation: refuse.
 		for (const t of protection.protectedTrees) {
@@ -2140,6 +2156,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	}
 	let keepBackup = false;
 	let keptWhy = ""; // the full explanation after "the plist could not be put back", for the caller that reports it
+	const loginPlistRemains = (): boolean => { try { lstatSync(target); return true; } catch { return false; } };
 	const putBack = (): "restored" | "retained" | "none" => {
 		const readFile = testHooks?.readRegularFileWithMode ?? readRegularFileWithMode;
 		const link = testHooks?.linkSync ?? linkSync;
@@ -2252,7 +2269,10 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 				let again: { code: number; path?: string } | undefined;
 				let why = "";
 				try { again = await printer(domain); } catch (error) { why = `could not be rechecked (${(error as Error).message})`; }
-				if (again !== undefined && again.code === LAUNCHCTL_SERVICE_NOT_FOUND) return 0; // already gone: the plist is removed and nothing is left to stop
+				if (again !== undefined && again.code === LAUNCHCTL_SERVICE_NOT_FOUND) { // already gone: nothing is left to stop
+					if (loginPlistRemains()) { refused(`the job ${label} is no longer registered, but a plist was published again at ${target} and can start it at the next login; it was left in place, so this is not a complete uninstall: inspect it`); return 1; }
+					return 0;
+				}
 				if (again === undefined || again.code !== 0 || !samePlistPath(again.path, target)) {
 					if (again !== undefined) why = again.code === 0 ? "is now loaded from another path" : `could not be rechecked (launchctl print exited ${again.code})`;
 					const outcome = putBack();
@@ -2264,6 +2284,8 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			try { code = backup === undefined ? await stopWithoutPlist() : await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); throw error; } // a stop that never ran leaves the service as it was
 			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); return code; } // the service is still running: the plist is back as it was
 		}
+		// Another writer can publish a plist at the live path after this call removed it: report that instead of a finished uninstall (the window only narrows).
+		if (now !== undefined && loginPlistRemains()) { refused(`the plist at ${target} was published again after this uninstall removed it and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it`); return 1; }
 		return 0;
 	} finally {
 		for (const [name, handler] of handlers) signals.off(name, handler);
