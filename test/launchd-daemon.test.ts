@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, canonSpelling, installDbPreflight, assertLockClearOfSiblings, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4478,21 +4478,104 @@ test.skipIf(process.platform === "win32")("a loaded sibling's old log destinatio
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === "win32")("the case probe's cleanup never deletes a file another process swapped in under the probe name", () => {
+test.skipIf(process.platform === "win32")("the case probe uses an unguessable name and its cleanup never deletes a file swapped in under it", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-probe-race-");
 	try {
 		mkdirSync(`${d}/db`, { recursive: true }); // empty: only an empty directory gets a probe file
-		const probe = `${d}/db/.gjc-case-probe`;
-		// A replacement lands between the probe's creation and its cleanup.
+		let seen = "";
 		assertDbSeparateFromLogs(`${d}/db/x.db`, `${d}/logs`, undefined, undefined, true, false, undefined, undefined, {
-			afterProbeCreate: (p) => { rmSync(p); writeFileSync(p, "someone else's file"); },
+			afterProbeCreate: (p) => { seen = p; rmSync(p); writeFileSync(p, "someone else's file"); }, // a replacement lands before cleanup
 		});
-		expect(existsSync(probe)).toBe(true);
-		expect(readFileSync(probe, "utf8")).toBe("someone else's file");
-		expect(readdirSync(`${d}/db`).filter((n) => n.startsWith(".gjc-case-probe-"))).toEqual([]); // nothing stranded under a private name
-		// Without a swap, the probe file it created is removed.
-		rmSync(probe);
-		assertDbSeparateFromLogs(`${d}/db/x.db`, `${d}/logs`, undefined, undefined, true, false);
+		expect(seen).toMatch(/\/\.gjc-case-probe-[0-9a-f]{24}$/);
+		expect(readFileSync(seen, "utf8")).toBe("someone else's file");
+		expect(readdirSync(`${d}/db`)).toEqual([seen.split("/").pop()!]); // nothing moved aside, nothing stranded
+		// Without a swap, the probe file it created is removed, and a second probe uses another name.
+		rmSync(seen);
+		const names: string[] = [];
+		for (let i = 0; i < 2; i++) assertDbSeparateFromLogs(`${d}/db/x.db`, `${d}/logs`, undefined, undefined, true, false, undefined, undefined, { afterProbeCreate: (p) => { names.push(p); } });
 		expect(readdirSync(`${d}/db`)).toEqual([]);
+		expect(names[0]).not.toBe(names[1]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("only the root dict's own keys are read from a plist", () => {
+	const xml = `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>EnvironmentVariables</key><dict><key>Label</key><string>nested</string><key>ProgramArguments</key><array><string>x</string></array></dict>
+	<key>Label</key><string>real</string>
+	<key>RunAtLoad</key><true/>
+	<key>ProgramArguments</key><array><string>/bin/bun</string><string>daemon</string></array>
+	<key>WorkingDirectory</key><string>/w</string>
+</dict></plist>`;
+	const root = plistRoot(xml);
+	expect(root.strings.get("Label")).toBe("real");
+	expect(root.strings.get("WorkingDirectory")).toBe("/w");
+	expect(root.arrays.get("ProgramArguments")).toEqual(["/bin/bun", "daemon"]);
+	expect(plistRoot(`<plist><dict><key>EnvironmentVariables</key><dict><key>Label</key><string>n</string></dict></dict></plist>`).strings.has("Label")).toBe(false);
+});
+
+test("a loaded log path keeps a trailing space", () => {
+	expect(loadedServiceField("gui/501/x = {\n\tstdout path = /l/out.log \n}\n", "stdout path")).toBe("/l/out.log ");
+});
+
+test.skipIf(process.platform === "win32")("the loaded job is queried by the sibling's root Label, not a nested one", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-rootlabel-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<dict>", "<dict><key>EnvironmentVariables</key><dict><key>Label</key><string>com.example.nested</string></dict>"));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const asked: string[] = [];
+		const q = (label: string) => { asked.push(label); return label !== "com.example.a" ? { status: 113, stdout: "" } : { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/old-a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` }; };
+		expect(() => installDbPreflight({ db: `${d}/old-a.db-wal`, logDir: `${d}/logs-b` }, plistB, lock, () => {}, q)).toThrow(/sibling_sidecar|overlaps_sibling/);
+		expect(asked).toContain("com.example.a");
+		expect(asked).not.toContain("com.example.nested");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a planned log directory below a sibling's result store is refused, a neighbour is not", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-belowresults-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/a.db.results`, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const plistB = `${agents}/com.example.b.plist`;
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/a.db.results/H/logs`, plistB)).toThrow("log_dir_overlaps_sibling_results");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/a.db.results-archive/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a same-label reinstall keeps the previous database out of the new log destinations", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-samelabel-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d));
+		writeFileSync(`${d}/old.db`, "");
+		mkdirSync(`${d}/logs-new`, { recursive: true });
+		symlinkSync(`${d}/old.db`, `${d}/logs-new/daemon.out.log`);
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).toThrow("log_file_overlaps_sibling_storage:");
+		// the same database with separate logs is an ordinary reinstall
+		rmSync(`${d}/logs-new/daemon.out.log`);
+		expect(() => assertDbSeparateFromLogs(`${d}/old.db`, `${d}/logs-new`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the read-only lock pre-check also reserves what a loaded sibling holds", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lockloaded-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/lock\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const plistB = `${agents}/com.example.b.plist`;
+		expect(() => assertLockClearOfSiblings(lock, plistB, q)).toThrow(/sibling_db_overlaps_lock_dir|overlaps/);
+		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: 113, stdout: "" }))).not.toThrow();
+		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).not.toThrow(); // unclear answers refuse only in the locked passes
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

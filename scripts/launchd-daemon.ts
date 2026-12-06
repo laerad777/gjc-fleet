@@ -5,7 +5,7 @@
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
 import { accessSync, chmodSync, closeSync, constants, copyFileSync, mkdtempSync, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as lexicalResolve } from "node:path/posix"; // macOS paths: POSIX rules on every host
 import { Database } from "bun:sqlite";
@@ -96,6 +96,39 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	return false;
 };
 
+/** The top-level (direct children of the root dict) string and string-array values of a plist in XML form, undecoded. A key of the same name
+ * nested deeper (EnvironmentVariables, say) is not the job's own setting and must never stand in for it. */
+export const plistRoot = (xml: string): { strings: Map<string, string>; arrays: Map<string, string[]> } => {
+	const strings = new Map<string, string>(), arrays = new Map<string, string[]>();
+	const tok = /<key>([^<]*)<\/key>|<string\s*>([^<]*)<\/string>|<string\s*\/>|<(\/?)(dict|array)\s*(\/?)>|<(true|false)\s*\/>|<(integer|real|date|data)\b[^>]*>[^<]*<\/\7>/g;
+	let depth = 0, key: string | undefined, arrKey: string | undefined, arr: string[] = [];
+	for (let m = tok.exec(xml); m !== null; m = tok.exec(xml)) {
+		if (m[1] !== undefined) { if (depth === 1) key = m[1]; continue; }
+		if (m[4] !== undefined) {
+			const closing = m[3] === "/", selfClosing = m[5] === "/";
+			if (closing) {
+				depth--;
+				if (m[4] === "array" && depth === 1 && arrKey !== undefined) { arrays.set(arrKey, arr); arrKey = undefined; }
+				if (depth === 1) key = undefined;
+			} else if (!selfClosing) {
+				depth++;
+				if (m[4] === "array" && depth === 2 && key !== undefined) { arrKey = key; arr = []; }
+			} else if (depth === 1) key = undefined;
+			continue;
+		}
+		if (m[0].startsWith("<string")) {
+			const v = m[2] ?? "";
+			if (depth === 1 && key !== undefined) { strings.set(key, v); key = undefined; }
+			else if (depth === 2 && arrKey !== undefined) arr.push(v);
+			continue;
+		}
+		if (depth === 1) key = undefined;
+	}
+	return { strings, arrays };
+};
+const rootStr = (xml: string, key: string): [string, string] | null => { const v = plistRoot(xml).strings.get(key); return v === undefined || v === "" ? null : ["", v]; };
+const rootArr = (xml: string, key: string): string[] | null => plistRoot(xml).arrays.get(key) ?? null;
+
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
 export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery): { bun?: string[]; entry: string }[] {
 	const agentsDir = dirname(plistDest);
@@ -115,10 +148,10 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			} else content = bytes.toString("utf8");
 		} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error(`sibling_plist_unreadable:${n}`); }
 		const decode = (x: string) => x.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
-		const m = content.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
-		const args = m === null ? [] : [...m[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((x) => decode(x[1]));
+		const m = rootArr(content, "ProgramArguments");
+		const args = m === null ? [] : m.map((x) => decode(x));
 		if (!(args.includes("daemon") && args.includes("run"))) continue;
-		const wdm = content.match(/<key>WorkingDirectory<\/key>\s*<string\s*>([^<]+)<\/string>/);
+		const wdm = rootStr(content, "WorkingDirectory");
 		const wd = wdm === null ? "/" : decode(wdm[1]);
 		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wd}/${a}`);
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
@@ -126,11 +159,11 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		if (entry === undefined) continue;
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
-		const programMatch = content.match(/<key>Program<\/key>\s*<string\s*>([^<]+)<\/string>/);
+		const programMatch = rootStr(content, "Program");
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
 		out.push({ bun: bunNames.map(resolveArg), entry: resolveArg(entry) });
 		// The loaded job can still run what it was loaded with after the file was edited: protect that executable and source as well.
-		const labelM = content.match(/<key>Label<\/key>\s*<string\s*>([^<]+)<\/string>/);
+		const labelM = rootStr(content, "Label");
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
 			if (printed.status === 0) {
@@ -287,7 +320,7 @@ export type BinaryPlistReader = (path: string) => string | undefined;
 const plutilXml: BinaryPlistReader = (path) => { const r = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path], { encoding: "utf8", timeout: 10_000 }); return r.status === 0 && typeof r.stdout === "string" && r.stdout.length > 0 ? r.stdout : undefined; };
 /** The service-level `arguments = { ... }` block of `launchctl print`: the ProgramArguments the job was loaded with. */
 /** A service-level `name = value` line of `launchctl print` (one tab or up to four spaces of indent; nested ones are deeper). */
-export const loadedServiceField = (stdout: string, name: string): string | undefined => new RegExp(`^(?:\\t|[ ]{1,4})${name} = (.+)$`, "m").exec(stdout)?.[1]?.trim();
+export const loadedServiceField = (stdout: string, name: string): string | undefined => new RegExp(`^(?:\\t|[ ]{1,4})${name} = (.+)$`, "m").exec(stdout)?.[1]; // verbatim: a path may end in a space
 export const loadedServiceArguments = (stdout: string): string[] | undefined => {
 	const m = /^(?:\t|[ ]{1,4})arguments = \{\r?\n([\s\S]*?)^(?:\t|[ ]{1,4})\}/m.exec(stdout);
 	return m === null ? undefined : m[1]!.split(/\r?\n/).map((l) => l.replace(/^(?:\t+|[ ]+)/, "")).filter((l) => l.trim() !== ""); // only the indentation goes: a --db value may end in a space
@@ -324,7 +357,7 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void }): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean }): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
 	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
@@ -378,8 +411,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			if (child !== undefined) return sameEntry(`${dir}/${child}`, `${dir}/${swapCase(child)}`);
 		} catch { return undefined; }
 		if (!mayProbe) return false; // the pre-lock pass never writes: only the locked passes may create a probe file
-		const probe = `${dir}/.gjc-case-probe`; // a fixed name, so a probe left by an interrupted run is found and removed here
-		// Do not delete an existing file: another program may have created it. Let the exclusive open fail instead.
+		// An unguessable name, so no other writer can put a file of its own under it: cleanup then never meets an entry that is not ours
+		// and never has to move anything aside. The exclusive open fails rather than reuse an existing entry.
+		const probeName = `.gjc-case-probe-${randomBytes(12).toString("hex")}`;
+		const probe = `${dir}/${probeName}`;
 		let fd: number | undefined;
 		let created: { dev: number | bigint; ino: number | bigint } | undefined;
 		try {
@@ -387,24 +422,14 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const made = fstatSync(fd);
 			created = { dev: made.dev, ino: made.ino };
 			hooks?.afterProbeCreate?.(probe);
-			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE`);
+			return sameEntry(probe, `${dir}/${swapCase(probeName)}`);
 		} catch { return undefined; } finally {
 			if (fd !== undefined) {
 				closeSync(fd);
-				// Checking an identity and then deleting a pathname are two steps, and another writer can swap the name between them.
-				// So move whatever holds the name to a private, unguessable name first (one atomic step), check what was moved, and
-				// delete it only when it is the file this call created. A replacement is put back under the probe name (a hard link
-				// fails rather than overwrites); when that is not possible it stays under its private name, which is reported.
-				const moved = `${dir}/.gjc-case-probe-${process.pid}-${Math.random().toString(36).slice(2)}`;
+				// Delete the entry only while it is still the file this call created; a replacement is left alone.
 				try {
-					renameSync(probe, moved);
-					try {
-						const now = lstatSync(moved);
-						if (created !== undefined && now.dev === created.dev && now.ino === created.ino) rmSync(moved, { force: true });
-						else {
-							try { linkSync(moved, probe); rmSync(moved, { force: true }); } catch { probeLeft = moved; }
-						}
-					} catch { probeLeft = moved; }
+					const now = lstatSync(probe);
+					if (created !== undefined && now.dev === created.dev && now.ino === created.ino) rmSync(probe, { force: true });
 				} catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") probeLeft = probe; }
 			}
 		}
@@ -536,35 +561,36 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			let sibLabelForErrors = sib;
 			let loadedSibWorkDir: string | undefined;
 			const loadedSibLogs: string[] = [];
-			const labelMatch = sibContent.match(/<key>Label<\/key>\s*<string\s*>([^<]+)<\/string>/);
-			if (mayProbe && labelMatch !== null) {
+			const labelMatch = rootStr(sibContent, "Label");
+			const readLoaded = mayProbe || hooks?.readLoaded === true; // the read-only lock pre-check also learns what the loaded job holds; only the locked passes treat an unclear answer as a refusal
+			if (readLoaded && labelMatch !== null) {
 				const sibLabel = decodeXml(labelMatch[1]);
 				sibLabelForErrors = sibLabel;
 				const printed = query(sibLabel);
-				if (printed.status === 0) {
-					const loadedPath = loadedServicePath(printed.stdout ?? "");
-					if (loadedPath === undefined) throw new Error(`sibling_state_unclear:${sibLabel}`);
-					if (resolveDest(loadedPath) !== resolveDest(sibPath)) throw new Error(`sibling_plist_changed:${sibLabel}`);
+				const loadedPath = printed.status === 0 ? loadedServicePath(printed.stdout ?? "") : undefined;
+				if (printed.status === 0 && loadedPath === undefined && mayProbe) throw new Error(`sibling_state_unclear:${sibLabel}`);
+				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) !== resolveDest(sibPath) && mayProbe) throw new Error(`sibling_plist_changed:${sibLabel}`);
+				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) === resolveDest(sibPath)) {
 					// The same pathname does not prove the same content: the plist can be edited without a reload. Reserve what
 					// the loaded job will use as well as what the file on disk says.
 					loadedSibArgs = loadedServiceArguments(printed.stdout ?? "");
 					const loadedWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
 					for (const field of ["stdout path", "stderr path"]) { const v = loadedServiceField(printed.stdout ?? "", field); if (v !== undefined) loadedSibLogs.push(v); }
 					loadedSibWorkDir = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
-				} else if (printed.status !== 113) { // 113 = not in domain (confirmed absence); anything else is unclear
+				} else if (printed.status !== 0 && printed.status !== 113 && mayProbe) { // 113 = not in domain (confirmed absence); anything else is unclear
 					throw new Error(`sibling_state_unclear:${sibLabel}`);
 				}
 			}
 			// Resolve a sibling's WorkingDirectory first: launchd starts the job there, and both log paths
 			// and a relative --db resolve against it.
-			const wdMatch = sibContent.match(/<key>WorkingDirectory<\/key>\s*<string\s*>([^<]+)<\/string>/);
+			const wdMatch = rootStr(sibContent, "WorkingDirectory");
 			// launchd chdir()s into WorkingDirectory, and the kernel follows symlinks and ".." there: resolve it the same
 			// way once, before any relative path is joined to it. Win32 keeps its own rules.
 			const sibWorkDirRaw = wdMatch === null ? undefined : decodeXml(wdMatch[1]);
 			const sibWorkDir = sibWorkDirRaw === undefined || process.platform === "win32" ? sibWorkDirRaw : resolveDest(sibWorkDirRaw);
 			const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
-			const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
-			const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
+			const outMatch = rootStr(sibContent, "StandardOutPath");
+			const errMatch = rootStr(sibContent, "StandardErrorPath");
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			const logEntries: { path: string; wd: string | undefined }[] = [];
 			for (const match of [outMatch, errMatch]) if (match !== null) logEntries.push({ path: decodeXml(match[1]), wd: sibWorkDir });
@@ -616,8 +642,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// for its ResultStore, and its WAL/SHM/journal sidecars must not be used as another agent's database.
 				// Read --db from the parsed ProgramArguments array: collect its <string> values in order (accepting
 				// <array> and <array >) and take the value right after "--db", like the plist itself encodes it.
-				const argsMatch = sibContent.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
-				const sibArgs = argsMatch === null ? [] : [...argsMatch[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((m) => decodeXml(m[1]));
+				const argsMatch = rootArr(sibContent, "ProgramArguments");
+				const sibArgs = argsMatch === null ? [] : argsMatch.map((x) => decodeXml(x));
 				// Only infer Fleet's database defaults for a sibling whose ProgramArguments invokes the Fleet
 				// daemon. An unrelated job (e.g., /bin/echo) has no Fleet database to reserve.
 				const isFleetDaemon = sibArgs.some((a) => a === "daemon") && sibArgs.some((a) => a === "run");
@@ -679,6 +705,30 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				}
 		}
 	}
+	// A reinstall under the same label stops the old job first, but its database, sidecars and result store stay where they are: the new
+	// log destinations must not reach them either (a log that is a symlink to the old database would get startup output appended to it).
+	// Only the log-destination and planned-directory guards use these paths, so reinstalling with the same database and separate logs still works.
+	if (plistDest !== undefined && !removingPlist) {
+		try {
+			const bytes = readRegularFileWithMode(plistDest).bytes;
+			const prevXml = bytes.subarray(0, 6).toString("latin1") === "bplist" ? readBinary(plistDest) : bytes.toString("utf8");
+			const prevArgsRaw = prevXml === undefined ? null : rootArr(prevXml, "ProgramArguments");
+			if (prevXml !== undefined && prevArgsRaw !== null) {
+				const un = (x: string) => x.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+				const prevArgs = prevArgsRaw.map(un);
+				if (prevArgs.includes("daemon") && prevArgs.includes("run")) {
+					const wdRaw = rootStr(prevXml, "WorkingDirectory");
+					const prevWd = wdRaw === null ? undefined : (process.platform === "win32" ? un(wdRaw[1]) : resolveDest(un(wdRaw[1])));
+					const i = prevArgs.lastIndexOf("--db");
+					const prevDb = i >= 0 && i + 1 < prevArgs.length ? prevArgs[i + 1]! : `${prevWd ?? ""}/.local/fleet.sqlite`;
+					const prevAbs = process.platform === "win32" || prevDb.startsWith("/") ? prevDb : join(prevWd ?? "/", prevDb);
+					const prevReal = resolveDest(process.platform === "win32" ? prevAbs : lexicalResolve(prevAbs));
+					sibSidecarPaths.push(prevReal, `${prevReal}-wal`, `${prevReal}-shm`, `${prevReal}-journal`);
+					sibResultStorePaths.push(resolveDest(`${prevReal}.results`));
+				}
+			}
+		} catch { /* no previous plist, or one that cannot be read: nothing of the old configuration to protect */ }
+	}
 	// The log directory must not be a database file's path or below it: creating it would make the file a directory.
 	const logDirReal = resolveDest(logDir);
 	const logDirKey = norm(logDirReal);
@@ -735,6 +785,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
 		// created empty, and ResultStore.put then skips publishing that digest and fails for good.
 		for (const p of planned) { const k = norm(resolveDest(p)); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error("log_dir_overlaps_results"); }
+		// The same holds for a sibling's result store: a planned directory at or below its root (separator-bounded, so a neighbour
+		// such as <db>.results-archive stays valid) would be created before the sibling stores the digest it names.
+		for (const p of planned) { const k = norm(resolveDest(p)); for (const r of sibResultStorePaths) { const rk = norm(r); if (k === rk || k.startsWith(`${rk}/`)) throw new Error("log_dir_overlaps_sibling_results"); } }
 		if (plistDest !== undefined && plistReal !== undefined) {
 			// A ".." spelling can also route the walk through the managed plist's own path
 			// ("$LaunchAgents/x.plist/../logs"): mkdir would create the plist path as a directory, which every
@@ -1451,11 +1504,11 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 }
 
 /** Uninstall has no database of its own, but it creates the same lock directory and file before it looks at the label. Run the read-only sibling check with placeholder paths inside the lock directory, so a sibling whose database needs that path is refused before anything is created. */
-export const assertLockClearOfSiblings = (lock: string, plistDest: string): void => {
+export const assertLockClearOfSiblings = (lock: string, plistDest: string, query?: SiblingQuery): void => {
 	const dir = dirname(lock);
 	// A placeholder plist slot in the same directory makes every real plist, including the one being removed, count as
 	// a scanned agent: its storage is just as unable to survive lock setup.
-	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true); // the plist is being removed, not published: only the storage rules apply
+	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true, query, undefined, { readLoaded: true }); // the plist is being removed, not published: only the storage rules apply
 };
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
