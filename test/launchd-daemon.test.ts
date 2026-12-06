@@ -5209,3 +5209,16 @@ test("an interrupt during the stop after the plist vanished while the service wa
 		expect(reasons.join(" ")).toContain("may still be running");
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a staging name that is already taken is refused without deleting the file that holds it", async () => {
+	const { home, dir, target } = mkHome("launchd-staging-");
+	const realRandom = Math.random;
+	try {
+		Math.random = () => 0.5; // "0.5" in base 36 is "0.i": the staging name becomes predictable
+		const taken = join(dir, `.${target.split("/").pop()}.tmp-${process.pid}-i`);
+		writeFileSync(taken, "someone else's file");
+		await expect(installService(target, plistFor("x"), async () => 0, 501, lstatSync, { hasAcl: () => false })).rejects.toThrow();
+		expect(readFileSync(taken, "utf8")).toBe("someone else's file");
+		expect(existsSync(target)).toBe(false);
+	} finally { Math.random = realRandom; rmSync(home, { recursive: true, force: true }); }
+});

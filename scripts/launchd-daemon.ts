@@ -1257,12 +1257,15 @@ export const plistPath = (label: string, home = homedir()) => {
  */
 function writeFileAtomic(target: string, content: string | Buffer, mode?: number): void {
 	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+	let created = false; // only a staging file this call created is removed: an occupied name was refused before it was ours
 	try {
-		writeFileSync(temp, content, { mode: mode ?? 0o644, flag: "wx" });
+		const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode ?? 0o644);
+		created = true;
+		try { writeFileSync(fd, content); } finally { closeSync(fd); }
 		if (mode !== undefined) chmodSync(temp, mode);
 		renameSync(temp, target);
 	} catch (error) {
-		rmSync(temp, { force: true });
+		if (created) rmSync(temp, { force: true });
 		throw error;
 	}
 }
@@ -1657,13 +1660,16 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
  */
 function writeFileAtomicNoClobber(target: string, content: string | Buffer, mode?: number): void {
 	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+	let created = false; // only a staging file this call created is removed: an occupied name was refused before it was ours
 	try {
-		writeFileSync(temp, content, { mode: mode ?? 0o644, flag: "wx" });
+		const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode ?? 0o644);
+		created = true;
+		try { writeFileSync(fd, content); } finally { closeSync(fd); }
 		if (mode !== undefined) chmodSync(temp, mode);
 		linkSync(temp, target);
 	} catch (error) {
-		rmSync(temp, { force: true });
-		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("target_appeared_during_install"); // another writer won the race: refuse rather than replace
+		if (created) rmSync(temp, { force: true });
+		if (created && (error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("target_appeared_during_install"); // another writer won the race: refuse rather than replace
 		throw error;
 	}
 	// The target is published; a failed temp cleanup must not abort the install past that point
@@ -2215,8 +2221,14 @@ async function launchctl(...args: string[]): Promise<number> {
 /** `launchctl print`: its output stays in memory and only the loaded plist path is read from it; nothing is echoed to the terminal or logs. */
 const launchctlPrint: Printer = async (domain) => {
 	const proc = Bun.spawn(["/bin/launchctl", "print", domain], { stdout: "pipe", stderr: "ignore" });
-	const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-	return { code, path: code === 0 ? loadedServicePath(stdout) : undefined };
+	// A stalled query would hold the apply lock for good: end it after a deadline and report the state as unknown (a throw), never as absent.
+	let timedOut = false;
+	const timer = setTimeout(() => { timedOut = true; proc.kill(); }, 30_000);
+	try {
+		const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+		if (timedOut) throw new Error("launchctl print timed out after 30 seconds");
+		return { code, path: code === 0 ? loadedServicePath(stdout) : undefined };
+	} finally { clearTimeout(timer); }
 };
 
 // One lock for every label: the default label and dev.gjc.fleet-daemon check each other's absence, so they must not run apart. A file held with flock(2).
