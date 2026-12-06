@@ -379,6 +379,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// The sibling's log destination must not be the new result directory or below it: the sibling
 				// creates a regular file there, and the new daemon then cannot store externalised results.
 				{ const k = norm(sibLogReal); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
+				// A sibling's log destination must not name the managed plist: launchd would append the sibling's
+				// output to the plist file, damaging it for the next install or uninstall.
+				if (plistReal !== undefined && norm(sibLogReal) === norm(plistReal)) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
 				const sibLogTarget = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
 				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still

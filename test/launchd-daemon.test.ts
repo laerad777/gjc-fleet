@@ -3632,6 +3632,7 @@ test("a Fleet sibling without --db reserves the default database path", () => {
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
+		<string>${d}/work/src/cli.ts</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
@@ -3678,6 +3679,43 @@ test("a planned log directory on a sibling's result store is refused", () => {
 		// A log dir whose planned mkdir would land on the sibling's result store must be refused.
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/state/a.db.results/../logs-b`, plistB)).toThrow("log_dir_overlaps_sibling_sidecar");
 		// A direct log directory stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a sibling log path that names the managed plist is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-siblogplist-");
+	try {
+		// A sibling's StandardErrorPath names the new agent's plist. launchd would append the sibling's
+		// stderr to the plist file, damaging it for the next install or uninstall.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>${d}/work/src/cli.ts</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${plistB}</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).toThrow("sibling_log_overlaps_plist:");
+		// A separate sibling log stays valid.
+		const plistAContent2 = plistAContent.replace(`<string>${plistB}</string>`, `<string>${d}/logs-a/daemon.err.log</string>`);
+		writeFileSync(plistA, plistAContent2);
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
