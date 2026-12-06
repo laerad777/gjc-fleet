@@ -324,9 +324,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// The reverse direction: the new database must not overlap an existing agent's logs. Agent A's empty,
 	// writable daemon.err.log can be passed as agent B's --db and pass every preflight above; when A later
 	// writes to stderr, launchd appends text to B's SQLite file. Parse each sibling plist for its log paths.
-	// Sibling sidecar paths collected for the planned-mkdir guard below: a log directory created on the
-	// way to its destination must not land on a sibling's WAL, SHM, or journal path.
+	// Sibling sidecar and result-store paths collected for the planned-mkdir guard below: a log directory
+	// created on the way to its destination must not land on a sibling's WAL, SHM, journal, or result store.
 	const sibSidecarPaths: string[] = [];
+	const sibResultStorePaths: string[] = [];
 	if (plistDest !== undefined) {
 		const agentsDir = dirname(plistDest);
 		let siblings: string[] = [];
@@ -348,23 +349,33 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const labelMatch = sibContent.match(/<key>Label<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			if (mayProbe && labelMatch !== null) {
 				const sibLabel = decodeXml(labelMatch[1]);
-				const printed = spawnSync("launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${sibLabel}`], { encoding: "utf8", timeout: 10_000 });
+				const printed = spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${sibLabel}`], { encoding: "utf8", timeout: 10_000 });
 				if (printed.status === 0) {
 					const loadedPath = /^\s+path = (.+)$/m.exec(printed.stdout ?? "")?.[1]?.trim();
-					if (loadedPath !== undefined && resolveDest(loadedPath) !== resolveDest(sibPath)) throw new Error(`sibling_plist_changed:${sibLabel}`);
+					if (loadedPath === undefined) throw new Error(`sibling_state_unclear:${sibLabel}`);
+					if (resolveDest(loadedPath) !== resolveDest(sibPath)) throw new Error(`sibling_plist_changed:${sibLabel}`);
+				} else if (printed.status !== 113) { // 113 = not in domain (confirmed absence); anything else is unclear
+					throw new Error(`sibling_state_unclear:${sibLabel}`);
 				}
 			}
+			// Resolve a sibling's WorkingDirectory first: launchd starts the job there, and both log paths
+			// and a relative --db resolve against it.
+			const wdMatch = sibContent.match(/<key>WorkingDirectory<\/key>\s*<string\s*>([^<]+)<\/string>/);
+			const sibWorkDir = wdMatch === null ? undefined : decodeXml(wdMatch[1]);
+			const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
 			const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			for (const match of [outMatch, errMatch]) {
 				if (match === null) continue;
 				const sibLogPath = decodeXml(match[1]);
-				const sibLogReal = resolveDest(sibLogPath);
+				// launchd opens relative log paths after changing to WorkingDirectory.
+				const sibLogAbs = isRel(sibLogPath) && sibWorkDir !== undefined ? `${sibWorkDir}/${sibLogPath}` : sibLogPath;
+				const sibLogReal = resolveDest(sibLogAbs);
 				if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibLogReal) || k.startsWith(`${norm(sibLogReal)}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// The sibling's log destination must not be the new result directory or below it: the sibling
 				// creates a regular file there, and the new daemon then cannot store externalised results.
 				{ const k = norm(sibLogReal); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
-				const sibLogTarget = (() => { try { return statSync(sibLogPath); } catch { return undefined; } })();
+				const sibLogTarget = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
 				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
 				// held open by the running sibling. Refuse a database at any such rotated path. Use norm() for
@@ -383,23 +394,24 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// <array> and <array >) and take the value right after "--db", like the plist itself encodes it.
 				const argsMatch = sibContent.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
 				const sibArgs = argsMatch === null ? [] : [...argsMatch[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((m) => decodeXml(m[1]));
+				// Only infer Fleet's database defaults for a sibling whose ProgramArguments invokes the Fleet
+				// daemon. An unrelated job (e.g., /bin/echo) has no Fleet database to reserve.
+				const isFleetDaemon = sibArgs.some((a) => a === "daemon") && sibArgs.some((a) => a === "run");
 				// The daemon uses the LAST --db when the argument repeats (src/cli.ts assigns on each occurrence).
 				const sibDbIndex = sibArgs.lastIndexOf("--db");
-				// Resolve a relative --db against the sibling's WorkingDirectory, like launchd starts the job.
-				// A sibling without --db uses the CLI default .local/fleet.sqlite under the same base.
-				const wdMatch = sibContent.match(/<key>WorkingDirectory<\/key>\s*<string\s*>([^<]+)<\/string>/);
-				const sibWorkDir = wdMatch === null ? undefined : decodeXml(wdMatch[1]);
-				const sibDbPath = sibDbIndex >= 0 && sibDbIndex + 1 < sibArgs.length
-					? sibArgs[sibDbIndex + 1]!
-					: sibWorkDir === undefined ? undefined : `${sibWorkDir}/.local/fleet.sqlite`;
+				const sibDbPath = !isFleetDaemon ? undefined
+					: sibDbIndex >= 0 && sibDbIndex + 1 < sibArgs.length
+						? sibArgs[sibDbIndex + 1]!
+						: sibWorkDir === undefined ? undefined : `${sibWorkDir}/.local/fleet.sqlite`;
 				if (sibDbPath !== undefined) {
-					// A path with a drive letter (C:\...) or a leading / is absolute; only truly relative paths
-					// resolve against WorkingDirectory.
-					const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
-					const sibDbReal = resolveDest(isRel(sibDbPath) && sibWorkDir !== undefined ? `${sibWorkDir}/${sibDbPath}` : sibDbPath);
+					// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
+					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
+					// deriving sidecar and result paths.
+					const sibDbAbs = isRel(sibDbPath) && sibWorkDir !== undefined ? join(sibWorkDir, sibDbPath) : sibDbPath;
+					const sibDbReal = resolveDest(sibDbAbs);
 					// Result-store conflict: B's database must not be A's result-store path.
-					const sibResultsPath = `${sibDbPath}.results`;
-					const sibResultsReal = resolveDest(isRel(sibDbPath) && sibWorkDir !== undefined ? `${sibWorkDir}/${sibResultsPath}` : sibResultsPath);
+					const sibResultsPath = `${sibDbAbs}.results`;
+					const sibResultsReal = resolveDest(sibResultsPath);
 					const sibResultsKey = norm(sibResultsReal);
 					if (dbFiles.some((f) => { const k = norm(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
 					// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
@@ -407,6 +419,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// blocks B's result store.
 					const sibDbAndSidecars = [sibDbReal, `${sibDbReal}-wal`, `${sibDbReal}-shm`, `${sibDbReal}-journal`];
 					sibSidecarPaths.push(...sibDbAndSidecars);
+					sibResultStorePaths.push(sibResultsReal);
 					for (const sibFile of sibDbAndSidecars) {
 						const sibKey = norm(sibFile);
 						if (resultsKey === sibKey || resultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
@@ -457,9 +470,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				? spellings.has(norm(p)) || spellings.has(norm(join(p))) || spellings.has(norm(resolveDest(p)))
 				: spellings.has(norm(resolveDest(p)));
 		for (const p of planned) if (reaches(dbSpellings, p)) throw new Error("db_overlaps_log_dir");
-		// A planned directory on a sibling's WAL, SHM, or journal path would be created as a directory,
-		// blocking the sibling from opening its sidecar on restart. Check before the first mkdir.
-		const sibSpellings = new Set(sibSidecarPaths.map(norm));
+		// A planned directory on a sibling's WAL, SHM, journal, or result-store path would be created as a
+		// directory, blocking the sibling from opening its sidecar or storing results. Check before mkdir.
+		const sibSpellings = new Set([...sibSidecarPaths, ...sibResultStorePaths].map(norm));
 		for (const p of planned) if (reaches(sibSpellings, p)) throw new Error("log_dir_overlaps_sibling_sidecar");
 		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
 		// created empty, and ResultStore.put then skips publishing that digest and fails for good.

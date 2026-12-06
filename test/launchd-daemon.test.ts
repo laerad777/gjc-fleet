@@ -3540,3 +3540,111 @@ test("an existing directory reached through a symlink is never chmodded", () => 
 		expect(statSync(victim).mode & 0o777).toBe(0o755); // never touched
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test("a sibling's relative log path resolves against its WorkingDirectory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibrellog-");
+	try {
+		// Sibling A has WorkingDirectory /work and a relative StandardErrorPath logs/err.log.
+		// launchd opens it as /work/logs/err.log. B must not put its database there.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/work/logs`, { recursive: true });
+		writeFileSync(`${d}/work/logs/err.log`, "");
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>WorkingDirectory</key>
+	<string>${d}/work</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>logs/out.log</string>
+	<key>StandardErrorPath</key>
+	<string>logs/err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B's database at the sibling's resolved log path must be refused.
+		expect(() => assertDbSeparateFromLogs(`${d}/work/logs/err.log`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_log:");
+		// A database elsewhere stays valid.
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a non-Fleet sibling does not reserve the default database path", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-nonfleet-");
+	try {
+		// A sibling whose ProgramArguments does not invoke the Fleet daemon (e.g., /bin/echo hello)
+		// has no Fleet database. The default .local/fleet.sqlite inference must not fire.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/work/.local`, { recursive: true });
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>WorkingDirectory</key>
+	<string>${d}/work</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/echo</string>
+		<string>hello</string>
+	</array>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// B's database at the would-be-default path is fine: the sibling is not a Fleet daemon.
+		writeFileSync(`${d}/work/.local/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/work/.local/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a planned log directory on a sibling's result store is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibresultsdir-");
+	try {
+		// Sibling A has --db /state/a.db. Its result store is /state/a.db.results.
+		// B's log dir must not create a directory on that path (e.g., via a ".." spelling).
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/state`, { recursive: true });
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>--db</string>
+		<string>${d}/state/a.db</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+	<key>StandardOutPath</key>
+	<string>${d}/logs-a/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>${d}/logs-a/daemon.err.log</string>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		writeFileSync(`${d}/fleet.db`, "");
+		// A log dir whose planned mkdir would land on the sibling's result store must be refused.
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/state/a.db.results/../logs-b`, plistB)).toThrow("log_dir_overlaps_sibling_sidecar");
+		// A direct log directory stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
