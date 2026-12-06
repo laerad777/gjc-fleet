@@ -667,7 +667,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const lpReal = resolveDest(lp);
 				const name = basename(lpReal);
 				if (dirname(lpReal) === agentsReal) loadedLabelByFile.set(name, label);
-				if (dirname(lpReal) !== agentsReal || siblings.includes(name) || name === basename(plistDest)) continue;
+				// The selected plist's own file is exempt only while the job is loaded under the selected label (an ordinary same-database reinstall). A job
+				// loaded from that file under another label, after the file was edited, still holds its old database, sidecars and results: reserve them.
+				if (name === basename(plistDest) && label === basename(plistDest, ".plist")) continue;
+				if (dirname(lpReal) !== agentsReal || siblings.includes(name)) continue;
 				const esc = label.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 				virtualPlists.set(name, `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${esc}</string></dict></plist>`);
 			}
@@ -1809,6 +1812,12 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	// results gc deletes unreferenced hash-named entries under the result root, recursively: a source tree placed there would be deleted with it.
 	const resultRoot = (() => { try { return resolveKernel(`${db}.results`); } catch { return `${db}.results`; } })();
 	if (trees.some((t) => under(t, resultRoot))) throw new Error(`result_root_contains_source:${db}.results`);
+	// The agent's own executables must survive that cleanup too: both the configured spelling and the resolved destination.
+	for (const e of protection.protectedPaths) {
+		let r = e;
+		try { r = resolveKernel(e); } catch { /* keep the spelling */ }
+		for (const root of new Set([`${db}.results`, resultRoot])) if (under(e, root) || under(r, root)) throw new Error(`result_root_contains_executable:${e}`);
+	}
 	const inSources = (id: { dev: number | bigint; ino: number | bigint }): boolean => {
 		// By inode, symlinked source entries included: `src/setup.ts -> /state/setup.db` is the same file as the database. A scan that stopped early cannot show separation: refuse.
 		for (const t of protection.protectedTrees) {

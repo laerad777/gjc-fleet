@@ -5404,3 +5404,40 @@ test.skipIf(process.platform === "win32")("a database whose result root contains
 		expect(() => assertDbOutsideSources(`${d}/other.db`, protection)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("storage of a job loaded from the selected plist under another label stays reserved, a same-label reinstall does not", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-relabel-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/state`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The file was edited after the job loaded: it now names label b and a new database, while launchd still holds label a with the old one.
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/new.db`, `${d}/logs-b/o.log`, `${d}/logs-b/e.log`, d));
+		const held = (label: string, db: string) => (l: string) => l === label
+			? { status: 0, stdout: `gui/501/${label} = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${db}\n\t\tdaemon\n\t\trun\n\t}\n}\n` }
+			: { status: 113, stdout: "" };
+		const run = (q: (l: string) => { status: number; stdout: string }, labels: string[], db: string) =>
+			assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, `${d}/lock/launchd-apply.lock`, true, false, q, undefined, { listLoaded: () => labels });
+		// Loaded as label a with the old database: an install of label b may not take that database over.
+		expect(() => run(held("com.example.a", `${d}/state/old.db`), ["com.example.a"], `${d}/state/old.db`)).toThrow("sibling");
+		expect(() => run(held("com.example.a", `${d}/state/old.db`), ["com.example.a"], `${d}/state/old.db-wal`)).toThrow("sibling");
+		// Loaded under the selected label itself: an ordinary same-database reinstall passes.
+		expect(() => run(held("com.example.b", `${d}/state/old.db`), ["com.example.b"], `${d}/state/old.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a Bun executable or entrypoint under the result root is refused, by configured path and by resolved destination", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-resexe-");
+	try {
+		const hex = "b".repeat(64);
+		mkdirSync(`${d}/fleet.db.results/${hex}`, { recursive: true });
+		writeFileSync(`${d}/fleet.db.results/${hex}/bun`, "");
+		writeFileSync(`${d}/real-bun`, "");
+		symlinkSync(`${d}/fleet.db.results/${hex}/bun`, `${d}/linked-bun`);
+		writeFileSync(`${d}/other.db`, "");
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, { protectedPaths: [`${d}/fleet.db.results/${hex}/bun`], protectedTrees: [] })).toThrow("result_root_contains_executable");
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, { protectedPaths: [`${d}/linked-bun`], protectedTrees: [] })).toThrow("result_root_contains_executable"); // the link lives outside, its target inside
+		expect(() => assertDbOutsideSources(`${d}/other.db`, { protectedPaths: [`${d}/real-bun`], protectedTrees: [] })).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
