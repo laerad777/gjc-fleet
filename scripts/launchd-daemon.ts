@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as lexicalResolve } from "node:path/posix"; // macOS paths: POSIX rules on every host
 import { Database } from "bun:sqlite";
+import { KNOWN_FEATURES } from "../src/store/shared";
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string; cap?: number }
 export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
@@ -57,7 +58,7 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
-export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map(), readdir: typeof readdirSync = readdirSync): boolean => {
+export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map(), readdir: typeof readdirSync = readdirSync, scan?: { incomplete: boolean }): boolean => {
 	// Cycle detection: a symlinked directory can point back into the tree. Track the depth at which each
 	// directory was fully traversed; a directory reached again at a shallower depth is re-traversed so a
 	// depth-limited first pass does not hide files beneath it.
@@ -65,7 +66,7 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	try { const r = realpathSync(dir); dirKey = r; } catch { dirKey = dir; }
 	const prev = visited.get(dirKey);
 	if (prev !== undefined && prev <= depth) return false; // already traversed at this depth or shallower
-	if (depth > 8) return false;
+	if (depth > 8) { if (scan !== undefined) scan.incomplete = true; return false; } // the caller refuses when no match was found and the scan stopped short
 	visited.set(dirKey, depth);
 	let names: string[];
 	try { names = readdir(dir); } catch (error) {
@@ -78,7 +79,7 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	for (const n of names) {
 		let e: ReturnType<typeof lstatSync>;
 		try { e = lstatSync(`${dir}/${n}`); } catch { continue; }
-		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir)) return true; }
+		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir, scan)) return true; }
 		// A symlink's own inode is not the file it reaches: resolve it so a log pointing at the same
 		// underlying file is detected (launchd follows the symlink when it appends).
 		else if (e.isSymbolicLink()) {
@@ -88,7 +89,7 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 				if (r.dev === st.dev && r.ino === st.ino) return true;
 				// A symlink to a directory: traverse it so source files beneath are compared. A listing failure
 				// below propagates: an incomplete scan must refuse, not pass.
-				if (r.isDirectory() && sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir)) return true;
+				if (r.isDirectory() && sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir, scan)) return true;
 			}
 		}
 		else if (e.dev === st.dev && e.ino === st.ino) return true;
@@ -232,11 +233,18 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 }
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
-export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync }, siblingResultRoots: string[] = [], siblingFiles: string[] = []): void {
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync; beforeAppendOpen?: (path: string) => void }, siblingResultRoots: string[] = [], siblingFiles: string[] = []): void {
 	const readdir = testHooks?.readdirSync ?? readdirSync;
 	const resultRoots = [resultsDir, ...siblingResultRoots].filter((r): r is string => r !== undefined);
 	// Identities of the reserved sibling SQLite files are read when the log is checked, not once up front: a file can appear in between.
 	const siblingIds = (): ({ dev: number | bigint; ino: number | bigint } | undefined)[] => siblingFiles.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
+	// A scan that stopped at the depth limit without finding a match cannot show the log is separate from the files under the tree: refuse.
+	const inTree = (t: string, id: { dev: number | bigint; ino: number | bigint }): boolean => {
+		const scan = { incomplete: false };
+		const found = sharesInode(t, id, 0, new Map(), readdir, scan);
+		if (!found && scan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
+		return found;
+	};
 	const viaSymlink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
 	const treeReals = protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return undefined; } });
@@ -274,7 +282,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			// Compared by inode against the source tree's files, from metadata only: realpath would open the path and
 			// can block on a FIFO swapped in here while the apply lock is held. This also catches a hard link or
 			// a symlink to any file Bun loads (src/daemon.ts, say), not just the entrypoint.
-			if (protectedTrees.some((t) => sharesInode(t, st, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (protectedTrees.some((t) => inTree(t, st))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A hard link to a result blob shares its inode and passes any path comparison: appending to it breaks
 			// the blob's SHA-256 on every read. Only a multiply-linked file can be one, so scan the tree just then.
 			if ((st.nlink > 1 || viaSymlink(`${logDir}/${name}`)) && resultRoots.some((r) => sharesInode(r, st, 0, new Map(), readdir))) throw new Error(`log_path_is_result_blob:${name}`);
@@ -286,7 +294,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 		// the stat above from blocking while the apply lock is held, and the descriptor's fstat re-checks the
 		// regular-file requirement on the file actually opened.
 		let fd: number | undefined;
-		try { fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_APPEND | constants.O_NONBLOCK); }
+		try { testHooks?.beforeAppendOpen?.(`${logDir}/${name}`); fd = openSync(`${logDir}/${name}`, constants.O_WRONLY | constants.O_APPEND | constants.O_NONBLOCK); }
 		catch {
 			// Remove only a log this call created, so the next install is not stuck behind an inherited deny; a
 			// pre-existing log is never touched. Name the file when even that removal fails.
@@ -301,7 +309,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			const ofd = fstatSync(fd);
 			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
 			if ([...protectedIds, ...siblingIds()].some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
-			if (protectedTrees.some((t) => sharesInode(t, ofd, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (protectedTrees.some((t) => inTree(t, ofd))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A swap between the stat and the open can replace the checked entry with a symlink to a result blob;
 			// the blob can have nlink === 1, so check the opened identity whenever it differs from the checked one.
 			const swapped = (st !== undefined && (st.dev !== ofd.dev || st.ino !== ofd.ino)) || (created !== undefined && (created.dev !== ofd.dev || created.ino !== ofd.ino));
@@ -688,10 +696,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				for (const field of ["stdout path", "stderr path"]) { const v = loadedServiceField(stdout, field); if (v !== undefined) loadedSibLogs.push(v); }
 				loadedSibWorkDir = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
 			};
-			if (readLoaded && labelMatch !== null) {
-				const sibLabel = decodeXml(labelMatch[1]);
+			if (readLoaded) {
+				// A plist whose Label is missing or unreadable here can still be what a registered job was loaded from: it goes straight to the search by plist path.
+				const sibLabel = labelMatch !== null ? decodeXml(labelMatch[1]) : sib;
 				sibLabelForErrors = sibLabel;
-				const printed = query(sibLabel);
+				const printed = labelMatch !== null ? query(sibLabel) : { status: 113, stdout: "" };
 				const loadedPath = printed.status === 0 ? loadedServicePath(printed.stdout ?? "") : undefined;
 				if (printed.status === 0 && loadedPath === undefined && strict) throw new Error(`sibling_state_unclear:${sibLabel}`);
 				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) !== resolveDest(sibPath) && mayProbe) throw new Error(`sibling_plist_changed:${sibLabel}`);
@@ -755,7 +764,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				}
 				// Check ancestor in both directions: a database below the sibling's log file collides directly,
 				// and a database above it blocks the sibling's log directory when the log is absent.
-				if (dbFiles.some((f) => { const k = norm(f); return k === norm(sibLogReal) || k.startsWith(`${norm(sibLogReal)}/`) || norm(sibLogReal).startsWith(`${k}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
+				if (dbFiles.some((f) => { const k = norm(f), kc = norm(canonSpelling(f)), l = norm(sibLogReal), lc = norm(canonSpelling(sibLogReal)); return k === l || k.startsWith(`${l}/`) || l.startsWith(`${k}/`) || kc === lc || kc.startsWith(`${lc}/`) || lc.startsWith(`${kc}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// The sibling's log destination must not be the new result directory or below it: the sibling
 				// creates a regular file there, and the new daemon then cannot store externalised results.
 				{ const k = norm(sibLogReal); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
@@ -1118,6 +1127,13 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			// Ladder v3 and the fence table exist together or not at all.
 			const features = tables.some((t) => t.name === "fleet_features");
 			if (features !== (header.user_version === 3)) throw new Error("db_unrelated_sqlite");
+			// StoreCore refuses a database that records a feature this build does not understand, on every start.
+			if (features) {
+				let names: string[];
+				try { names = probe.query<{ name: unknown }, []>("SELECT name FROM fleet_features ORDER BY name").all().map((r) => String(r.name)); } catch { throw new Error("db_unrelated_sqlite"); }
+				const unknown = names.filter((n) => !KNOWN_FEATURES.has(n));
+				if (unknown.length > 0) throw new Error(`db_unknown_feature:${unknown.join(",")}`);
+			}
 			// fleet_meta.global_cap must equal the cap the installed agent will open with, or FleetStore throws
 			// SCHEMA_VERSION on every start and KeepAlive restarts it forever. fleet_meta exists from v2; a v1
 			// database stores no cap and adopts the CLI's at migration.

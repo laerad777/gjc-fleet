@@ -4852,3 +4852,67 @@ test.skipIf(process.platform === "win32")("a log that is a hard link to a siblin
 		expect(() => checkLogFiles(logs, [], undefined, [], undefined, undefined, [], [])).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a source-tree scan that stops at the depth limit without a match refuses", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-depthrefuse-");
+	try {
+		const deep = join(d, "src", "a", "b", "c", "d", "e", "f", "g", "h", "i");
+		mkdirSync(deep, { recursive: true });
+		writeFileSync(join(deep, "m.ts"), "x");
+		const logs = `${d}/logs`;
+		mkdirSync(logs);
+		expect(() => checkLogFiles(logs, [], undefined, [`${d}/src`])).toThrow("tree_scan_incomplete");
+		rmSync(`${d}/src/a`, { recursive: true });
+		mkdirSync(`${d}/src/a`);
+		expect(() => checkLogFiles(logs, [], undefined, [`${d}/src`])).not.toThrow(); // a completed scan with no match stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the opened-descriptor check catches a log swapped for a hard link to a sibling database before the append open", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-swapsib-");
+	try {
+		const sib = `${d}/a.db`;
+		writeFileSync(sib, "sqlite");
+		const logs = `${d}/logs`;
+		mkdirSync(logs);
+		writeFileSync(`${logs}/daemon.err.log`, ""); // a separate regular log passes the first identity check
+		const swap = (path: string) => { if (path.endsWith("daemon.err.log")) { rmSync(path); linkSync(sib, path); } };
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, { beforeAppendOpen: swap } as never, [], [sib])).toThrow("log_path_is_entrypoint");
+		rmSync(`${logs}/daemon.err.log`);
+		writeFileSync(`${logs}/daemon.err.log`, "");
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, { beforeAppendOpen: () => {} } as never, [], [sib])).not.toThrow(); // unchanged log
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a database that records a feature this build does not understand is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-feature-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		new FleetStore(p, 5).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		const w = new Database(p);
+		w.run("CREATE TABLE IF NOT EXISTS fleet_features (name TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID");
+		w.run("INSERT OR IGNORE INTO fleet_features(name) VALUES ('from_the_future')");
+		w.run("PRAGMA user_version = 3");
+		w.close();
+		expect(() => assertDbFormatUsable(p, 5)).toThrow("db_unknown_feature:from_the_future");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling plist with no readable Label still reserves what its registered job holds", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-nolabel-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const a = `${agents}/com.example.a.plist`;
+		writeFileSync(a, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/o.log`, `${d}/logs-a/e.log`, d).replace(/<key>Label<\/key><string>[^<]*<\/string>/, ""));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = (label: string) => label === "com.example.old" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${a}\n\tstderr path = ${d}/old-logs/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/old-a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		const hooks = { listLoaded: () => ["com.example.old"] };
+		expect(() => assertDbSeparateFromLogs(`${d}/old-a.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow(/overlaps_sibling|sibling_sidecar/);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
