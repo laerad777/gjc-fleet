@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -3982,13 +3982,25 @@ test.skipIf(process.platform === "win32")("a log directory shared with a sibling
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === "win32")("a log linked to another module in a sibling's src tree is refused by the install-time source scan", () => {
-	const d = mkdtempSync(tmpdir() + "/launchd-sibtree-");
+test.skipIf(process.platform === "win32")("install log protection covers each sibling's executable, entrypoint and source tree", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibprot-");
 	try {
-		const entries = [`${d}/a/src/cli.ts`];
-		mkdirSync(`${d}/a/src`, { recursive: true }); writeFileSync(`${d}/a/src/cli.ts`, "//\n"); writeFileSync(`${d}/a/src/daemon.ts`, "//\n");
-		mkdirSync(`${d}/logs`); linkSync(`${d}/a/src/daemon.ts`, `${d}/logs/daemon.out.log`);
-		// Same arguments install builds: sibling entrypoints as protected paths, their directories as protected trees.
-		expect(() => checkLogFiles(`${d}/logs`, entries, undefined, entries.map((e) => dirname(e)))).toThrow("log_path_is_entrypoint:daemon.out.log");
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/a/src`, { recursive: true }); mkdirSync(`${d}/abin`);
+		writeFileSync(`${d}/a/src/cli.ts`, "//\n"); writeFileSync(`${d}/a/src/daemon.ts`, "//\n"); writeFileSync(`${d}/abin/bun`, "#!/bin/sh\n");
+		mkdirSync(`${d}/b/src`, { recursive: true }); writeFileSync(`${d}/b/src/cli.ts`, "//\n"); writeFileSync(`${d}/bbin-bun`, "#!/bin/sh\n");
+		// A's plist runs a bare "cli.ts" from its src directory with its own Bun.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${d}/a/src</string><key>ProgramArguments</key><array><string>${d}/abin/bun</string><string>cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		const prot = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`);
+		mkdirSync(`${d}/logs`);
+		const check = () => checkLogFiles(`${d}/logs`, prot.protectedPaths, undefined, prot.protectedTrees);
+		// A separate log passes.
+		writeFileSync(`${d}/logs/daemon.out.log`, ""); check();
+		// A hard link to A's executable, entrypoint or another A module is refused.
+		for (const target of [`${d}/abin/bun`, `${d}/a/src/cli.ts`, `${d}/a/src/daemon.ts`]) {
+			rmSync(`${d}/logs/daemon.out.log`); linkSync(target, `${d}/logs/daemon.out.log`);
+			expect(check).toThrow("log_path_is_entrypoint:daemon.out.log");
+		}
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

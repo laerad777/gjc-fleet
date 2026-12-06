@@ -96,14 +96,14 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	return false;
 };
 
-/** Resolved entrypoints (src/cli.ts) of other Fleet agents in the same LaunchAgents directory: B's log must not append to A's entrypoint. */
-export function siblingEntrypoints(plistDest: string): string[] {
+/** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
+export function siblingAgents(plistDest: string): { bun?: string; entry: string }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
-	const out: string[] = [];
+	const out: { bun?: string; entry: string }[] = [];
 	for (const n of names) {
 		let content: string;
 		try { content = readRegularFileWithMode(`${agentsDir}/${n}`).bytes.toString("utf8"); } catch { continue; }
@@ -111,12 +111,27 @@ export function siblingEntrypoints(plistDest: string): string[] {
 		const m = content.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
 		const args = m === null ? [] : [...m[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((x) => decode(x[1]));
 		if (!(args.includes("daemon") && args.includes("run"))) continue;
-		const wd = content.match(/<key>WorkingDirectory<\/key>\s*<string\s*>([^<]+)<\/string>/);
-		const entry = args.find((a) => a.endsWith("/cli.ts"));
+		const wdm = content.match(/<key>WorkingDirectory<\/key>\s*<string\s*>([^<]+)<\/string>/);
+		const wd = wdm === null ? "/" : decode(wdm[1]);
+		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wd}/${a}`);
+		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
+		const entry = args.find((a) => a === "cli.ts" || a.endsWith("/cli.ts"));
 		if (entry === undefined) continue;
-		out.push(entry.startsWith("/") ? entry : `${wd === null ? "/" : decode(wd[1])}/${entry}`);
+		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
+		const bun = args[0] !== undefined && args[0].includes("/") ? resolveArg(args[0]) : undefined;
+		out.push({ ...(bun === undefined ? {} : { bun }), entry: resolveArg(entry) });
 	}
 	return out;
+}
+export const siblingEntrypoints = (plistDest: string): string[] => siblingAgents(plistDest).map((a) => a.entry);
+
+/** The protected-file and source-tree lists the install append probe uses: this agent's executable, entrypoint and source, plus every sibling Fleet agent's executable, entrypoint and source directory. */
+export function installLogProtection(o: { bun: string; repo: string }, plistDest: string): { protectedPaths: string[]; protectedTrees: string[] } {
+	const siblings = siblingAgents(plistDest);
+	return {
+		protectedPaths: [o.bun, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun === undefined ? [] : [a.bun]), a.entry])],
+		protectedTrees: [`${o.repo}/src`, ...siblings.map((a) => dirname(a.entry))],
+	};
 }
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
@@ -303,7 +318,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const logFolds = volumeFoldsCase(logBase) || dirFoldsCase(logBase);
 	const dbFolds = volumeFoldsCase(dbBase) || dirFoldsCase(dbBase);
 	const foldsCase = logFolds || dbFolds;
-	if (probeLeft !== undefined) throw new Error(`case_probe_not_removed: ${probeLeft} could not be removed; delete it by hand`);
+	if (probeLeft !== undefined) throw new Error(`case_probe_not_removed: ${probeLeft} could not be removed; delete it by hand (it sits in the nearest existing ancestor when the database or log directory does not exist yet)`);
 	// APFS (and HFS+) also compare names normalization-insensitively on every volume: NFC and NFD spellings of
 	// one name reach the same entry, and a spelling through a missing component has no inode to prove it
 	// (APFS_INCOMPAT_NORMALIZATION_INSENSITIVE, Apple File System Reference). Fold to NFC on the target
@@ -1535,7 +1550,7 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		if (snap.dev !== now.dev || snap.ino !== now.ino) { keepBackup = true; refused(`the recovery copy ${backup} was replaced; the replacement was left in place`); return; }
 		// A freed inode can be reused by a replacement, so identity alone is not enough: the bytes must still be the verified ones.
 		if (snap.size !== now.size || !snap.bytes.equals(now.bytes)) { keepBackup = true; refused(`the recovery copy ${backup} changed while the service was being stopped; it was left in place`); return; }
-		try { rmSync(backup, { force: true }); } catch { keepBackup = true; refused(`the recovery copy ${backup} could not be removed; delete it by hand`); }
+		try { rmSync(backup, { force: true }); } catch { keepBackup = true; refused(`the recovery copy ${backup} could not be removed; delete it by hand (it sits in the nearest existing ancestor when the database or log directory does not exist yet)`); }
 	};
 	// An interrupt between removing the plist and the end of the stop must leave a recoverable state: the plist is put back
 	// (or its recovery copy is kept and named), and the message says the stop may already have happened. With no stop
@@ -1662,7 +1677,8 @@ export async function main(argv: string[]) {
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`, ...siblingEntrypoints(target)], `${o.db}.results`, [`${o.repo}/src`, ...siblingEntrypoints(target).map((e) => dirname(e))], o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			const protection = installLogProtection(o, target);
+			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}
