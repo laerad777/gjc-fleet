@@ -1795,6 +1795,15 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
 	const ids = protection.protectedPaths.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
 	const trees = protection.protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return t; } });
+	const inSources = (id: { dev: number | bigint; ino: number | bigint }): boolean => {
+		// By inode, symlinked source entries included: `src/setup.ts -> /state/setup.db` is the same file as the database. A scan that stopped early cannot show separation: refuse.
+		for (const t of protection.protectedTrees) {
+			const scan = { incomplete: false };
+			if (sharesInode(t, id, 0, new Map(), readdirSync, scan)) return true;
+			if (scan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
+		}
+		return false;
+	};
 	for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
 		let real = f;
 		try { real = resolveKernel(f); } catch { /* keep the spelling */ }
@@ -1802,6 +1811,7 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = statSync(f); } catch { continue; }
 		if (ids.some((id) => id !== undefined && id.dev === st!.dev && id.ino === st!.ino)) throw new Error(`db_is_executable:${f}`);
+		if (inSources(st)) throw new Error(`db_is_source_file:${f}`);
 	}
 };
 
@@ -2212,6 +2222,21 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			} // delete permission proven (or refused) before anything stops
 		}
 		if (printed === 0) {
+			// bootout stops whatever holds the label: recheck that it is still this plist's registration. Another operator can have unloaded the
+			// checked job and registered the label from a different plist since the first print. The window only narrows; a foreign writer
+			// that registers after this check still needs coordination outside this tool.
+			if (printer) {
+				let again: { code: number; path?: string } | undefined;
+				let why = "";
+				try { again = await printer(domain); } catch (error) { why = `could not be rechecked (${(error as Error).message})`; }
+				if (again !== undefined && again.code === LAUNCHCTL_SERVICE_NOT_FOUND) return 0; // already gone: the plist is removed and nothing is left to stop
+				if (again === undefined || again.code !== 0 || !samePlistPath(again.path, target)) {
+					if (again !== undefined) why = again.code === 0 ? "is now loaded from another path" : `could not be rechecked (launchctl print exited ${again.code})`;
+					const outcome = putBack();
+					refused(`the registration of ${label} ${why}, so it was not stopped; ${outcome === "retained" ? `the plist could not be restored${keptWhy}` : outcome === "restored" ? "the plist was put back" : "there was no plist to put back"}; inspect launchctl print ${domain} before you run uninstall again`);
+					return 1;
+				}
+			}
 			let code: number;
 			try { code = backup === undefined ? await stopWithoutPlist() : await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); throw error; } // a stop that never ran leaves the service as it was
 			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); return code; } // the service is still running: the plist is back as it was

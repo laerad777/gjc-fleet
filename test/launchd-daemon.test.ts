@@ -5306,3 +5306,45 @@ test.skipIf(process.platform === "win32")("a database or sidecar that is a sourc
 		expect(() => assertDbOutsideSources(`${d}/fleet.db`, protection)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("uninstall does not stop a registration that changed after the first print, and restores the plist it removed", async () => {
+	const other = "/srv/other-home/Library/LaunchAgents/x.plist";
+	const attempt = async (second: { code: number; path?: string } | "throw") => {
+		const { home, target } = mkHome("launchd-recheck-un-");
+		try {
+			const good = plistFor("x");
+			writeFileSync(target, good);
+			const calls: string[] = [];
+			const reasons: string[] = [];
+			let n = 0;
+			const printer = async () => { n++; if (n === 1) return { code: 0, path: target }; if (second === "throw") throw new Error("print timed out"); return second; };
+			const code = await uninstallService("x", 501, async (...a: string[]) => { calls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer);
+			return { code, calls, reasons, plist: existsSync(target) ? readFileSync(target, "utf8") : undefined, good };
+		} finally { rmSync(home, { recursive: true, force: true }); }
+	};
+	for (const second of [{ code: 0, path: other }, "throw" as const, { code: 5 }]) {
+		const r = await attempt(second);
+		expect(r.code).toBe(1);
+		expect(r.calls).toEqual([]); // nothing was stopped
+		expect(r.plist).toBe(r.good); // the removed plist is back
+		expect(r.reasons.join(" ")).toContain("was not stopped");
+	}
+	const gone = await attempt({ code: 113 });
+	expect(gone.code).toBe(0); // already unloaded: nothing left to stop
+	expect(gone.calls).toEqual([]);
+	expect(gone.plist).toBeUndefined();
+});
+
+test.skipIf(process.platform === "win32")("a database that is a symlinked source entry is refused by inode", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbsym-");
+	try {
+		mkdirSync(`${d}/a/src`, { recursive: true });
+		mkdirSync(`${d}/state`, { recursive: true });
+		writeFileSync(`${d}/state/setup.db`, "");
+		symlinkSync(`${d}/state/setup.db`, `${d}/a/src/setup.ts`);
+		const protection = { protectedPaths: [] as string[], protectedTrees: [`${d}/a/src`] };
+		expect(() => assertDbOutsideSources(`${d}/state/setup.db`, protection)).toThrow("db_is_source_file");
+		writeFileSync(`${d}/state/other.db`, "");
+		expect(() => assertDbOutsideSources(`${d}/state/other.db`, protection)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
