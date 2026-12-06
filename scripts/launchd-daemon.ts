@@ -1,7 +1,7 @@
 // launchd service for `fleet daemon run` (macOS). Code only: nothing here is applied unless an operator
 // runs `install --apply` on the target host. Default is a dry run that prints the plan and writes nothing.
-//   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR]
-//   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--apply]
+//   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--cap N]
+//   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--cap N] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
 import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
 import { Database } from "bun:sqlite";
 
-export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string }
+export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string; cap?: number }
 export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
 /** The label the merge-base guide (docs/daemon.md) uses for the same daemon: a second registration would retry against the first one's owner lease. */
 export const LEGACY_LABEL = "dev.gjc.fleet-daemon";
@@ -30,7 +30,9 @@ export function validateLaunchdOptions(o: LaunchdOptions): LaunchdOptions {
 	// A trailing slash or a final "." segment names a directory spelling; the CLI's path.resolve drops it and
 	// opens a different path than the plist shows.
 	if (o.db.endsWith("/") || o.db.endsWith("/.")) throw new Error("db_must_not_name_a_directory");
-	return o;
+	const cap = o.cap ?? 2; // FleetStore's default (src/store/core.ts); fleet_meta.global_cap must match it at every open
+	if (!Number.isSafeInteger(cap) || cap < 1) throw new Error("cap_must_be_a_positive_integer");
+	return { ...o, cap };
 }
 
 /** Keeps the daemon alive and starts it at login (a user LaunchAgent is not loaded before a GUI login). A second daemon is refused by the daemon's own owner lease. */
@@ -545,7 +547,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 };
 
 /** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused, and an existing file the GUI user cannot write or does not own is refused because the store opens it read-write and chmods it at startup. A missing path is fine; the database is created there. */
-export const assertDbFilesUsable = (db: string): void => {
+export const assertDbFilesUsable = (db: string, cap = 2): void => {
 	// ResultStore refuses a <db>.results that is not a plain directory (src/result-store.ts), and only once results
 	// are enabled and a blob is stored: refuse it now instead of failing after install reported success. Also check
 	// that the GUI user can search the directory and create staging subdirectories (ResultStore.put uses mkdtempSync
@@ -592,7 +594,8 @@ export const assertDbFilesUsable = (db: string): void => {
 				header = probe.query<{ user_version: number; application_id: number }, []>(
 					"SELECT (SELECT user_version FROM pragma_user_version) AS user_version, (SELECT application_id FROM pragma_application_id) AS application_id",
 				).get()!;
-				tables = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+				tables = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all()
+					.filter((t) => !t.name.startsWith("sqlite_")); // a LIKE 'sqlite_%' pattern would also hide user tables like sqliteNotes: in LIKE, _ matches any one character
 			} catch (queryError) {
 				// SQLite confirms this file is not a database. Refuse before publishing the plist.
 				if ((queryError as Error).message.includes("not a database")) throw new Error(`db_not_sqlite:${(queryError as Error).message}`);
@@ -610,6 +613,13 @@ export const assertDbFilesUsable = (db: string): void => {
 			// Ladder v3 and the fence table exist together or not at all.
 			const features = tables.some((t) => t.name === "fleet_features");
 			if (features !== (header.user_version === 3)) throw new Error("db_unrelated_sqlite");
+			// fleet_meta.global_cap must equal the cap the installed agent will open with, or FleetStore throws
+			// SCHEMA_VERSION on every start and KeepAlive restarts it forever. fleet_meta exists from v2; a v1
+			// database stores no cap and adopts the CLI's at migration.
+			if (tables.some((t) => t.name === "fleet_meta")) {
+				const meta = probe.query<{ global_cap: number }, []>("SELECT global_cap FROM fleet_meta WHERE id=1").get();
+				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
+			}
 		} finally { probe.close(); }
 	}
 	if (!anyMissing) return;
@@ -637,7 +647,8 @@ export function renderPlist(input: LaunchdOptions): string {
 	const o = validateLaunchdOptions(input);
 	// Suffixes are appended textually, not with join(): normalizing ".." here would make the argv and log
 	// paths diverge from the WorkingDirectory and log directory launchd resolves through symlinks.
-	const args = [o.bun, `${o.repo}/src/cli.ts`, "--db", o.db, "daemon", "run"];
+	// --cap goes into argv only when it differs from the CLI default, so a default install's argv stays stable.
+	const args = [o.bun, `${o.repo}/src/cli.ts`, "--db", o.db, ...(o.cap !== 2 ? ["--cap", String(o.cap)] : []), "daemon", "run"];
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1535,7 +1546,7 @@ function parse(args: string[]) {
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i]!;
 		if (a === "--apply") apply = true;
-		else if (["--bun", "--repo", "--db", "--label", "--log-dir"].includes(a) && args[i + 1] && !flags.has(a)) flags.set(a, args[++i]!);
+		else if (["--bun", "--repo", "--db", "--label", "--log-dir", "--cap"].includes(a) && args[i + 1] && !flags.has(a)) flags.set(a, args[++i]!);
 		else throw new Error(`unknown_or_repeated_option:${a}`);
 	}
 	return { flags, apply };
@@ -1571,12 +1582,13 @@ export async function main(argv: string[]) {
 	const [command, ...rest] = argv;
 	const { flags, apply } = parse(rest);
 	// uninstall identifies the job by --label alone: install-only flags would be silently ignored.
-	if (command === "uninstall") for (const f of ["--bun", "--repo", "--db", "--log-dir"]) if (flags.has(f)) throw new Error(`uninstall_does_not_accept:${f}`);
+	if (command === "uninstall") for (const f of ["--bun", "--repo", "--db", "--log-dir", "--cap"]) if (flags.has(f)) throw new Error(`uninstall_does_not_accept:${f}`);
 	const label = flags.get("--label") ?? DEFAULT_LABEL;
 	const target = plistPath(label); // validates the label for every command, before any path use
 	const options = () => validateLaunchdOptions({
 		label, bun: flags.get("--bun") ?? "", repo: flags.get("--repo") ?? "", db: flags.get("--db") ?? "",
 		logDir: flags.get("--log-dir") ?? defaultLogDir(label),
+		...(flags.has("--cap") ? { cap: Number(flags.get("--cap")) } : {}),
 	});
 	if (command === "render") { process.stdout.write(renderPlist(options())); return 0; }
 	if (command === "install") {
@@ -1586,7 +1598,7 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
-		assertDbFilesUsable(o.db);
+		assertDbFilesUsable(o.db, o.cap);
 		const uid = process.getuid!();
 		const lock = lockPath();
 		// Read-only, before the lock creates anything: a refused conflict must not leave the lock's directory or
@@ -1596,7 +1608,7 @@ export async function main(argv: string[]) {
 		return withApplyLock(lock, async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
-			assertDbFilesUsable(o.db); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
+			assertDbFilesUsable(o.db, o.cap); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode

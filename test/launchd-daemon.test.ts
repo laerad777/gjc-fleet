@@ -3830,12 +3830,52 @@ test("ladder v3 without the fence table is refused", () => {
 test("a valid Fleet database passes the format preflight", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-validfleet-");
 	try {
-		const { Database } = require("bun:sqlite");
-		// user_version 3, GFLT application_id, fleet_features fence table: a valid Fleet db.
+		// Build the fixture through the store's own open path and the supported feature-enablement
+		// path so it carries every table inspectFormat requires, not a hand-picked subset.
+		const { FleetStore } = require("../src/store");
 		const dbPath = `${d}/fleet.db`;
-		const db = new Database(dbPath);
-		db.exec("PRAGMA user_version = 3; PRAGMA application_id = 1195789396; CREATE TABLE nodes (id TEXT); CREATE TABLE fleet_features (name TEXT)");
-		db.close();
+		const store = new FleetStore(dbPath, 2);
+		store.enableResultStore({ actor: "test", reason: "install preflight fixture" });
+		store.close();
 		expect(() => assertDbFilesUsable(dbPath)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a fresh database hiding a user table behind the sqlite_ LIKE pattern is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sqliteglob-");
+	try {
+		const { Database } = require("bun:sqlite");
+		// In SQL LIKE, _ matches any one character: NOT LIKE 'sqlite_%' also hides a user table named
+		// sqliteNotes, which would leave an unrelated database looking empty.
+		const dbPath = `${d}/sneaky.db`;
+		const db = new Database(dbPath);
+		db.exec("CREATE TABLE sqliteNotes (id INTEGER PRIMARY KEY)");
+		db.close();
+		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_unrelated_sqlite");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database stored under a different cap is refused, and matching cap passes", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-cap-");
+	try {
+		const { FleetStore } = require("../src/store");
+		// fleet_meta.global_cap is 5; the agent starts with the default cap 2 unless --cap is given, and
+		// FleetStore would throw SCHEMA_VERSION on every start.
+		const dbPath = `${d}/fleet.db`;
+		const store = new FleetStore(dbPath, 5);
+		store.close();
+		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_cap_mismatch:stored=5,requested=2");
+		expect(() => assertDbFilesUsable(dbPath, 5)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a non-default cap is passed through to the agent arguments", () => {
+	const plist = renderPlist({ ...options, cap: 5 });
+	const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)![1]!;
+	expect([...args.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual(["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "--cap", "5", "daemon", "run"]);
+	// The default cap keeps the historical argument vector.
+	const def = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(renderPlist(options))![1]!;
+	expect([...def.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual(["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "daemon", "run"]);
+	expect(() => renderPlist({ ...options, cap: 0 })).toThrow("cap_must_be_a_positive_integer");
+	expect(() => renderPlist({ ...options, cap: 1.5 })).toThrow("cap_must_be_a_positive_integer");
 });
