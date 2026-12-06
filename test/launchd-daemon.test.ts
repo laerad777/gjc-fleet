@@ -5370,3 +5370,37 @@ test.skipIf(process.platform === "win32")("a sibling plist with an invalid UTF-8
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("the uninstall lock pre-check reserves a loaded sibling's database even when its plist cannot be parsed", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-badsib-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		writeFileSync(plistA, "this is not a plist");
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const q = (label: string) => label === "com.example.a"
+			? { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/lock\n\t\tdaemon\n\t\trun\n\t}\n}\n` }
+			: { status: 113, stdout: "" };
+		const lister = () => ["com.example.a"];
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, false, true, q, undefined, { readLoaded: true, listLoaded: lister })).toThrow("sibling_db_overlaps_lock_dir");
+		expect(existsSync(`${d}/lock`)).toBe(false);
+		// An existing lock file adds no check for other plists, and an unregistered unreadable plist is still skipped.
+		mkdirSync(`${d}/lock`, { recursive: true });
+		writeFileSync(lock, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, false, true, q, undefined, { readLoaded: true, listLoaded: lister })).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a database whose result root contains a protected source tree is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-resroot-");
+	try {
+		const hex = "a".repeat(64);
+		mkdirSync(`${d}/fleet.db.results/${hex}/src`, { recursive: true });
+		writeFileSync(`${d}/other.db`, "");
+		const protection = { protectedPaths: [] as string[], protectedTrees: [`${d}/fleet.db.results/${hex}/src`] };
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, protection)).toThrow("result_root_contains_source");
+		expect(() => assertDbOutsideSources(`${d}/other.db`, protection)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});

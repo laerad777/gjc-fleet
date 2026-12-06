@@ -652,6 +652,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// A job can stay registered after its plist file is gone. Under the same strictness as the loaded-state reads, find the registrations
 		// whose plist lives in this directory but is no longer listed, and scan them through a stand-in plist that carries only the Label.
 		const virtualPlists = new Map<string, string>();
+		const loadedLabelByFile = new Map<string, string>(); // every registration whose plist lives in this directory, listed on disk or not
 		if (mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile))) {
 			const lister = hooks?.listLoaded ?? (usesRealLauncher ? launchctlListLabels : undefined);
 			const labels = lister === undefined ? [] : listOnce(lister);
@@ -665,6 +666,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (lp === undefined) continue;
 				const lpReal = resolveDest(lp);
 				const name = basename(lpReal);
+				if (dirname(lpReal) === agentsReal) loadedLabelByFile.set(name, label);
 				if (dirname(lpReal) !== agentsReal || siblings.includes(name) || name === basename(plistDest)) continue;
 				const esc = label.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 				virtualPlists.set(name, `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${esc}</string></dict></plist>`);
@@ -688,9 +690,18 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
 			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
 			// be decoded LAST so that &amp;lt; becomes &lt; (the original path), not < (double-decoded).
-			const sibRoot = plistRoot(sibContent);
+			let sibRoot = plistRoot(sibContent);
 			// A destination that cannot be read is never treated as absent. The lock pre-check of an uninstall scans the plist being removed too, which may well be the broken one.
-			if (sibRoot === undefined) { if (removingPlist) continue; throw new Error(`sibling_plist_unreadable:${sib}`); }
+			if (sibRoot === undefined) {
+				if (!removingPlist) throw new Error(`sibling_plist_unreadable:${sib}`);
+				// While lock setup is about to create the lock directory, a registered job may still need that path as its database even though its file cannot be
+				// parsed: reserve what launchd holds for it through a stand-in that carries only its Label. An existing lock adds no check for other plists.
+				const heldLabel = hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile) ? loadedLabelByFile.get(sib) : undefined;
+				if (heldLabel === undefined) continue;
+				const esc = heldLabel.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+				sibRoot = plistRoot(`<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${esc}</string></dict></plist>`);
+				if (sibRoot === undefined) continue;
+			}
 			const decodeXml = (s: string) => s; // the strict parser already decoded each value once
 			// A sibling that launchd has loaded from a DIFFERENT plist path still writes to the loaded
 			// definition's log destinations. The on-disk plist alone is not sufficient. If the sibling is
@@ -1795,6 +1806,9 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
 	const ids = protection.protectedPaths.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
 	const trees = protection.protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return t; } });
+	// results gc deletes unreferenced hash-named entries under the result root, recursively: a source tree placed there would be deleted with it.
+	const resultRoot = (() => { try { return resolveKernel(`${db}.results`); } catch { return `${db}.results`; } })();
+	if (trees.some((t) => under(t, resultRoot))) throw new Error(`result_root_contains_source:${db}.results`);
 	const inSources = (id: { dev: number | bigint; ino: number | bigint }): boolean => {
 		// By inode, symlinked source entries included: `src/setup.ts -> /state/setup.db` is the same file as the database. A scan that stopped early cannot show separation: refuse.
 		for (const t of protection.protectedTrees) {
