@@ -924,9 +924,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// reopening its database would find another file where SQLite expects its WAL. The same database is fine.
 	for (const o of ownStorage) {
 		if (norm(canonSpelling(dbReal)) === norm(canonSpelling(o.db))) continue;
+		const mainKey = norm(canonSpelling(o.db)); // a proposed WAL/SHM/journal path (or anything below it) on the previous main file would make SQLite reuse that file
 		const slots = new Set(o.files.map((f) => norm(canonSpelling(f))));
 		const rk = norm(canonSpelling(o.results));
-		if (dbFiles.some((f) => { const k = norm(canonSpelling(f)); return slots.has(k) || [...slots].some((sl) => k.startsWith(`${sl}/`)) || k === rk || k.startsWith(`${rk}/`); })) throw new Error(`db_overlaps_previous_storage:${o.db}`);
+		if (dbFiles.some((f) => { const k = norm(canonSpelling(f)); return k === mainKey || k.startsWith(`${mainKey}/`) || slots.has(k) || [...slots].some((sl) => k.startsWith(`${sl}/`)) || k === rk || k.startsWith(`${rk}/`); })) throw new Error(`db_overlaps_previous_storage:${o.db}`);
 	}
 	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
 	hooks?.collectStorage?.([...sibSidecarPaths], [...sibResultStorePaths]);
@@ -1783,10 +1784,9 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 			// database or log, say): chmod would narrow that file's mode, so refuse before touching it.
 			if (lockStat.nlink > 1) throw new Error("apply_lock_is_hard_linked");
 			if (createdLock) {
-				// A restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays. When the mode cannot be set, remove the
-				// file this call created (only that inode) so a retry is not stuck behind an unopenable lock.
-				try { fchmodSync(fd, 0o600); }
-				catch (error) { try { const now = lstatSync(lockFile); if (now.dev === lockStat.dev && now.ino === lockStat.ino) rmSync(lockFile, { force: true }); } catch { /* best effort */ } throw error; }
+				// A restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays.
+				// The name stays even when this fails: another apply may already hold or wait on that inode, and removing the name would let a second lock file take its place.
+				fchmodSync(fd, 0o600);
 			}
 			const LOCK_EX = 2, LOCK_NB = 4;
 			if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
@@ -2005,7 +2005,20 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		// Absent at both checks: there is nothing to remove, and a plist published after the last check was
 		// never verified, so it is never deleted here.
 		if (now !== undefined) { refused("a plist appeared while the service was queried and was never checked"); return 1; }
-		if (printed === 0) { const code = await run("bootout", domain); if (code !== 0) return code; } // loaded from this very path, plist already gone: stop it
+		if (printed === 0) {
+			// Loaded from this very path, plist already gone: stop it. An interrupt leaves that stop possibly still running and nothing on disk records it, so say it.
+			const fileless = (interrupt.signals ?? process);
+			const hs = (Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[]).map((name) => {
+				const handler = () => {
+					refused(`interrupted by ${name}: there was no plist to put back and the stop of ${label} may still be running; wait until no launchctl bootout process is running (pgrep -f 'launchctl bootout' returns nothing), then check launchctl print gui/${uid}/${label} before you run uninstall again or register the label again`);
+					(interrupt.exit ?? ((c: number) => process.exit(c)))(128 + SIGNAL_NUMBERS[name]);
+				};
+				fileless.on(name, handler);
+				return [name, handler] as const;
+			});
+			try { const code = await run("bootout", domain); if (code !== 0) return code; }
+			finally { for (const [name, handler] of hs) fileless.off(name, handler); }
+		}
 		return 0;
 	}
 	let backup: string | undefined;

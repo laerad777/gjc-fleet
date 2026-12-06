@@ -5054,6 +5054,9 @@ test.skipIf(process.platform === "win32")("a reinstall cannot move the database 
 		expect(() => assertDbSeparateFromLogs(`${d}/a.db-wal`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage");
 		expect(() => assertDbSeparateFromLogs(`${d}/a.db-wal/replacement.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage"); // a database below the slot would make the slot a directory
 		expect(() => assertDbSeparateFromLogs(`${d}/a.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).not.toThrow();
+		// the previous MAIN file must not become the proposed database's WAL either
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/live.db-wal`, `${d}/logs/o.log`, `${d}/logs/e.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/live.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -5082,5 +5085,20 @@ test("a post-bootstrap registration query that throws is reported with reconcili
 		expect(await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, report: (m) => reports.push(m) })).toBe(1);
 		expect(reports.join("\n")).toContain("could not be checked");
 		expect(existsSync(target)).toBe(true);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an interrupt while the stop of a loaded job with no plist on disk runs says the stop may still be running", async () => {
+	if (process.platform === "win32") return;
+	const { home, target } = mkHome("launchd-filelessint-");
+	try {
+		const signals = new EventEmitter();
+		const exits: number[] = [];
+		const reasons: string[] = [];
+		const printer = async () => ({ code: 0, path: target });
+		await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") signals.emit("SIGTERM"); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer, { signals, exit: (c) => { exits.push(c); } });
+		expect(exits).toEqual([143]);
+		expect(reasons.join(" ")).toContain("may still be running");
+		expect(signals.listenerCount("SIGTERM")).toBe(0);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
