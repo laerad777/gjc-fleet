@@ -424,7 +424,7 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister }): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (paths: string[]) => void }): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
 	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
@@ -707,6 +707,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const logEntries: { path: string; wd: string | undefined }[] = [];
 			for (const match of [outMatch, errMatch]) if (match !== null) logEntries.push({ path: decodeXml(match[1]), wd: sibWorkDir });
 			for (const lp of loadedSibLogs) if (!logEntries.some((e) => e.path === lp && e.wd === loadedSibWorkDir)) logEntries.push({ path: lp, wd: loadedSibWorkDir });
+			// A jailed sibling (RootDirectory) opens an absolute log path below its root: reserve the bare path and the path under the root.
+			const rootDirMatch = rootStr(sibRoot, "RootDirectory", sib);
+			if (rootDirMatch !== null && process.platform !== "win32") for (const e of [...logEntries]) if (e.path.startsWith("/")) logEntries.push({ path: `${rootDirMatch[1].replace(/\/+$/, "")}${e.path}`, wd: e.wd });
 			for (const { path: sibLogPath, wd: logWd } of logEntries) {
 				// launchd opens relative log paths after changing to WorkingDirectory. On POSIX only a leading
 				// / is absolute; a letter-colon prefix (l:ogs/...) is a relative filename. On Windows a drive
@@ -865,6 +868,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			}
 		}
 	}
+	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
+	hooks?.collectStorage?.([...sibSidecarPaths, ...sibResultStorePaths]);
 	// The log directory must not be a database file's path or below it: creating it would make the file a directory.
 	const logDirReal = resolveDest(logDir);
 	const logDirKey = norm(logDirReal);
@@ -1071,7 +1076,7 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						// A writer that opened, initialized and closed the database during the copy leaves no sidecar behind: the live main file differs from the copy.
 						if (!sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						probeFormat(`${tmp}/probe.db`, false);
-						if (!sameBytes(db, `${tmp}/probe.db`) || existsSync(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
+						if (existsSync(`${db}-journal`) || hasContent(`${db}-wal`) || !sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						return;
 					} finally { rmSync(tmp, { recursive: true, force: true }); }
 				}
@@ -2101,8 +2106,10 @@ export async function main(argv: string[]) {
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
 			installDbPreflight(o, target, lock);
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
-			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
+			let siblingStorage: string[] = [];
+			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true, false, undefined, undefined, { collectStorage: (paths) => { siblingStorage = paths; } }); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			const protection = installLogProtection(o, target, undefined, launchctlSiblingQuery);
+			protection.protectedPaths.push(...siblingStorage); // a log that is another agent's database, sidecar or result store (by inode) is refused like the executables
 			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});

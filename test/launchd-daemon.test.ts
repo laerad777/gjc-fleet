@@ -4127,11 +4127,12 @@ test.skipIf(process.platform === "win32")("uninstall's lock setup is checked aga
 
 // No service is registered: path-conflict tests must not depend on (or wait for) the host's launchctl.
 const NO_SERVICE = () => ({ status: 113, stdout: "" });
+const xmlEsc = (x: string) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const sibPlist = (label: string, db: string, out: string, err: string, d: string) => `<?xml version="1.0"?><plist version="1.0"><dict>
-	<key>Label</key><string>${label}</string>
-	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>--db</string><string>${db}</string><string>daemon</string><string>run</string></array>
-	<key>StandardOutPath</key><string>${out}</string>
-	<key>StandardErrorPath</key><string>${err}</string>
+	<key>Label</key><string>${xmlEsc(label)}</string>
+	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(db)}</string><string>daemon</string><string>run</string></array>
+	<key>StandardOutPath</key><string>${xmlEsc(out)}</string>
+	<key>StandardErrorPath</key><string>${xmlEsc(err)}</string>
 </dict></plist>`;
 
 test.skipIf(process.platform === "win32")("a new log file that is an ancestor of a sibling's log path is refused", () => {
@@ -4781,5 +4782,21 @@ test.skipIf(process.platform === "win32")("a plist without a root value is refus
 		// a job from a different plist holds the label: refused before any log directory is created
 		const foreign = (label: string) => label === "com.example.b" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${d}/elsewhere.plist\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs`, plistB, lock, true, false, foreign)).toThrow("sibling_plist_changed:com.example.b");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling's log is reserved under its RootDirectory, and the sibling storage is handed to the caller", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-rootdir-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${d}/jail</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		expect(() => assertDbSeparateFromLogs(`${d}/jail/logs/out.log`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).toThrow(/db_overlaps_log/);
+		let storage: string[] = [];
+		assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE, undefined, { collectStorage: (p) => { storage = p; } });
+		expect(storage).toContain(`${d}/a.db`);
+		expect(storage).toContain(`${d}/a.db-wal`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
