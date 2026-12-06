@@ -4583,7 +4583,13 @@ test.skipIf(process.platform === "win32")("the read-only lock pre-check also res
 		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: 113, stdout: "" }))).not.toThrow();
 		// An unclear answer refuses when lock setup would create the lock directory, and is ignored when the directory already exists.
 		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).toThrow("sibling_state_unclear:com.example.a");
+		// An existing lock directory without the lock file still means the file is about to be created: the checks stay strict, and nothing is created.
 		mkdirSync(`${d}/lock`, { recursive: true });
+		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).toThrow("sibling_state_unclear:com.example.a");
+		expect(() => assertLockClearOfSiblings(lock, plistB, q)).toThrow("sibling_db_overlaps_lock_dir");
+		expect(existsSync(lock)).toBe(false);
+		// With the lock file present nothing is created, so an unclear answer is ignored.
+		writeFileSync(lock, "");
 		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

@@ -652,7 +652,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// A job can stay registered after its plist file is gone. Under the same strictness as the loaded-state reads, find the registrations
 		// whose plist lives in this directory but is no longer listed, and scan them through a stand-in plist that carries only the Label.
 		const virtualPlists = new Map<string, string>();
-		if (mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(dirname(lockFile)))) {
+		if (mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile))) {
 			const lister = hooks?.listLoaded ?? (usesRealLauncher ? launchctlListLabels : undefined);
 			const labels = lister === undefined ? [] : listOnce(lister);
 			if (labels === undefined) throw new Error(`sibling_state_unclear:${agentsDir}`);
@@ -703,7 +703,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const labelMatch = rootStr(sibRoot, "Label", sib);
 			// The locked passes treat an unclear answer as a refusal. The read-only lock pre-check does too when lock setup is about to create
 			// the lock directory (a registered sibling may need that path as a database file); where nothing would be created, an unclear answer is ignored.
-			const strict = mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(dirname(lockFile)));
+			const strict = mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile));
 			const readLoaded = mayProbe || hooks?.readLoaded === true;
 			const applyLoaded = (stdout: string): void => {
 				// The same pathname does not prove the same content: the plist can be edited without a reload. Reserve what
