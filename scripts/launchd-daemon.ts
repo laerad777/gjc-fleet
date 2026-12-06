@@ -113,7 +113,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 				if (converted === undefined) throw new Error(`sibling_plist_unreadable:${n}`);
 				content = converted;
 			} else content = bytes.toString("utf8");
-		} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; continue; }
+		} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error(`sibling_plist_unreadable:${n}`); }
 		const decode = (x: string) => x.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 		const m = content.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
 		const args = m === null ? [] : [...m[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((x) => decode(x[1]));
@@ -290,7 +290,7 @@ const plutilXml: BinaryPlistReader = (path) => { const r = spawnSync("/usr/bin/p
 export const loadedServiceField = (stdout: string, name: string): string | undefined => new RegExp(`^(?:\\t|[ ]{1,4})${name} = (.+)$`, "m").exec(stdout)?.[1]?.trim();
 export const loadedServiceArguments = (stdout: string): string[] | undefined => {
 	const m = /^(?:\t|[ ]{1,4})arguments = \{\r?\n([\s\S]*?)^(?:\t|[ ]{1,4})\}/m.exec(stdout);
-	return m === null ? undefined : m[1]!.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
+	return m === null ? undefined : m[1]!.split(/\r?\n/).map((l) => l.replace(/^(?:\t+|[ ]+)/, "")).filter((l) => l.trim() !== ""); // only the indentation goes: a --db value may end in a space
 };
 export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
@@ -467,7 +467,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					if (converted === undefined) throw new Error(`sibling_plist_unreadable:${sib}`);
 					sibContent = converted;
 				} else sibContent = sibBytes.toString("utf8");
-			} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; continue; }
+			} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error(`sibling_plist_unreadable:${sib}`); }
 			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
 			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
 			// be decoded LAST so that &amp;lt; becomes &lt; (the original path), not < (double-decoded).
@@ -568,7 +568,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibDbFromArgs = (args: string[], wd: string | undefined): string | undefined => {
 					if (!(args.some((a) => a === "daemon") && args.some((a) => a === "run"))) return undefined;
 					const i = args.lastIndexOf("--db");
-					return i >= 0 && i + 1 < args.length ? args[i + 1]! : wd === undefined ? undefined : `${wd}/.local/fleet.sqlite`;
+					return i >= 0 && i + 1 < args.length ? args[i + 1]! : `${wd ?? ""}/.local/fleet.sqlite`; // no WorkingDirectory: launchd starts the job in /
 				};
 				const sibDbCandidates: { path: string; wd: string | undefined }[] = [];
 				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, sibWorkDir);
@@ -781,14 +781,14 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 };
 
 /** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
-export const assertDbFormatUsable = (db: string, cap = 2): void => {
+export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly })): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
 	// SQLite database would install successfully but fail on every daemon start.
 	const hasContent = (p: string): boolean => { try { return statSync(p).size > 0; } catch { return false; } };
 	const probeFormat = (path: string, readonly: boolean): void => {
-		const probe = new Database(path, { readonly });
+		const probe = open(path, readonly);
 		try {
 			// Read version and application_id in one snapshot (like StoreCore at src/store/core.ts:510)
 			// so a concurrent first initialization cannot produce an incoherent pair.

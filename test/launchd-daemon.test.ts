@@ -4391,3 +4391,57 @@ test.skipIf(process.platform === "win32")("the lock pre-check ignores a sibling 
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/lock/.gjc-no-logs`, `${agents}/com.example.b.plist`)).toThrow(/log_shared_with_sibling|log_overlaps_sibling_log_dir|log_dir_overlaps/); // a real install still refuses it
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test("a --db value that ends in a space survives the loaded-arguments parse", () => {
+	const dump = "gui/501/x = {\n\tpath = /p.plist\n\targuments = {\n\t\t/bin/bun\n\t\t--db\n\t\t/s/a.db \n\t}\n}\n";
+	expect(loadedServiceArguments(dump)).toEqual(["/bin/bun", "--db", "/s/a.db "]);
+});
+
+test.skipIf(process.platform === "win32")("an unreadable sibling plist stops the install instead of being skipped", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-unreadable-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(`${agents}/com.example.a.plist`, { recursive: true }); // not a regular file: the read fails
+		const plistB = `${agents}/com.example.b.plist`;
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_plist_unreadable:com.example.a.plist");
+		expect(() => installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB)).toThrow("sibling_plist_unreadable:com.example.a.plist");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling without --db and without WorkingDirectory reserves /.local/fleet.sqlite", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-defaultdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>Label</key><string>com.example.a</string>
+	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>daemon</string><string>run</string></array>
+	<key>StandardOutPath</key><string>${d}/logs-a/out.log</string>
+	<key>StandardErrorPath</key><string>${d}/logs-a/err.log</string>
+</dict></plist>`);
+		const plistB = `${agents}/com.example.b.plist`;
+		expect(() => assertDbSeparateFromLogs("/.local/fleet.sqlite-wal", `${d}/logs-b`, plistB)).toThrow(/sibling/);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the WAL fallback opens a private copy and keeps the cap check there", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-walcopy-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		new FleetStore(p, 5).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		const opened: string[] = [];
+		const open = (path: string, readonly: boolean) => {
+			opened.push(`${readonly ? "ro" : "rw"}:${path === p ? "orig" : "copy"}`);
+			if (path === p) return { query: () => { throw new Error("unable to open database file"); }, close: () => {} };
+			return new Database(path, { readonly });
+		};
+		expect(() => assertDbFormatUsable(p, 5, open)).not.toThrow();
+		expect(() => assertDbFormatUsable(p, 2, open)).toThrow("db_cap_mismatch");
+		expect(opened).toEqual(["ro:orig", "rw:copy", "ro:orig", "rw:copy"]);
+		expect(existsSync(`${p}-wal`) || existsSync(`${p}-shm`)).toBe(false);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
