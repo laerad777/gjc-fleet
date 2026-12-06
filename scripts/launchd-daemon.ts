@@ -485,7 +485,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				{ const k = norm(sibLogReal); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
 				// A sibling's log destination must not name the managed plist: launchd would append the sibling's
 				// output to the plist file, damaging it for the next install or uninstall.
-				if (!removingPlist && plistReal !== undefined && norm(sibLogReal) === norm(plistReal)) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
+				if (!removingPlist && plistReal !== undefined && (norm(sibLogReal) === norm(plistReal) || norm(sibLogReal).startsWith(`${norm(plistReal)}/`))) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
 				const sibLogTarget = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
 				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
@@ -519,7 +519,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
 					// deriving sidecar and result paths.
 					const sibDbIsRel = process.platform === "win32" ? isRel(sibDbPath) : !sibDbPath.startsWith("/"); // POSIX: only a leading / is absolute
-					const sibDbAbs = sibDbIsRel && sibWorkDir !== undefined ? join(sibWorkDir, sibDbPath) : sibDbPath;
+					const sibDbAbs = sibDbIsRel ? join(sibWorkDir ?? "/", sibDbPath) : sibDbPath; // launchd starts a job without WorkingDirectory in /
 					const sibDbReal = resolveDest(sibDbAbs);
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbAbs}.results`;
