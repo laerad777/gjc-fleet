@@ -2132,10 +2132,12 @@ test("a mode tightened while the loaded-service lookup ran is kept by the replac
 	try {
 		const old = plistFor("x", "\t<key>N</key><integer>1</integer>\n");
 		writeFileSync(target, old); chmodSync(target, 0o644);
-		const tighten = async () => { chmodSync(target, 0o600); return { code: 113 }; }; // a chmod changes ctime, not mtime: the identity guard cannot see it
+		let tightened = false;
+		const tighten = async () => { if (tightened) return { code: 0, path: target }; tightened = true; chmodSync(target, 0o600); return { code: 113 }; }; // a chmod changes ctime, not mtime: the identity guard cannot see it
 		expect(await installService(target, plistFor("x"), async () => 0, 501, lstatSync, { printer: tighten, hasAcl: () => false })).toBe(0);
 		expect(statSync(target).mode & 0o777).toBe(0o600);
 		writeFileSync(target, old); chmodSync(target, 0o644);
+		tightened = false;
 		expect(await installService(target, plistFor("x"), async () => 3, 501, lstatSync, { printer: tighten, hasAcl: () => false })).toBe(3);
 		expect(readFileSync(target, "utf8")).toBe(old);
 		expect(statSync(target).mode & 0o777).toBe(0o600);
@@ -4971,4 +4973,67 @@ test.skipIf(process.platform === "win32")("a WAL commit that lands during the fi
 		writer?.close(); writer = undefined; for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p, 5, open as never)).not.toThrow(); // an unchanged database is still accepted
 	} finally { writer?.close(); rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a bootstrap that returns 0 for a registration that is not this plist is reported as a failed install, and nothing is touched", async () => {
+	const { home, target } = mkHome("launchd-bootverify-");
+	try {
+		const reports: string[] = [];
+		const mk = (afterBoot: { code: number; path?: string }) => { let booted = false; return { run: async () => { booted = true; return 0; }, printer: async () => (booted ? afterBoot : { code: 113 }) }; };
+		const bad = mk({ code: 113 });
+		expect(await installService(target, plistFor("x"), bad.run, 501, lstatSync, { printer: bad.printer, hasAcl: () => false, report: (m) => reports.push(m) })).toBe(1);
+		expect(reports.join("\n")).toContain("does not hold");
+		expect(existsSync(target)).toBe(true); // the published (or replaced) plist is not removed
+		rmSync(target);
+		const elsewhere = mk({ code: 0, path: "/other/x.plist" });
+		expect(await installService(target, plistFor("x"), elsewhere.run, 501, lstatSync, { printer: elsewhere.printer, hasAcl: () => false })).toBe(1);
+		rmSync(target);
+		const good = mk({ code: 0, path: target });
+		expect(await installService(target, plistFor("x"), good.run, 501, lstatSync, { printer: good.printer, hasAcl: () => false })).toBe(0);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("an existing lock file keeps its mode, a lock file this call creates is 0600", async () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lockmode-");
+	try {
+		const lock = `${d}/lock/launchd-apply.lock`;
+		mkdirSync(`${d}/lock`, { recursive: true, mode: 0o700 });
+		writeFileSync(lock, "x"); chmodSync(lock, 0o664);
+		await withApplyLock(lock, async () => {});
+		expect(statSync(lock).mode & 0o777).toBe(0o664);
+		rmSync(lock);
+		await withApplyLock(lock, async () => {});
+		expect(statSync(lock).mode & 0o777).toBe(0o600);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a result-store database without its row-form triggers is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-triggers-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		new FleetStore(p, 5).close();
+		const w = new Database(p);
+		w.run("CREATE TABLE IF NOT EXISTS fleet_features (name TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID");
+		w.run("INSERT OR IGNORE INTO fleet_features(name) VALUES ('result-store-v1')");
+		w.run("PRAGMA user_version = 3");
+		w.close();
+		expect(() => assertDbFormatUsable(p, 5)).toThrow("db_result_triggers_missing");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a planned log directory cannot sit on the previous plist's log path, while reusing the existing log file stays valid", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevlog-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/old`);
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/old.db`, `${d}/old/out.log`, `${d}/old/err.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/old/err.log/../new-logs`, plistB, lock, false, false, NO_SERVICE)).toThrow("log_dir_overlaps_sibling_sidecar");
+		writeFileSync(`${d}/old/err.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/old`, plistB, lock, false, false, NO_SERVICE)).not.toThrow(); // reusing the existing log files
+	} finally { rmSync(d, { recursive: true, force: true }); }
 });

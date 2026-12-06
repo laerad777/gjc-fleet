@@ -9,7 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as lexicalResolve } from "node:path/posix"; // macOS paths: POSIX rules on every host
 import { Database } from "bun:sqlite";
-import { KNOWN_FEATURES } from "../src/store/shared";
+import { KNOWN_FEATURES, RESULT_STORE_FEATURE } from "../src/store/shared";
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string; cap?: number }
 export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
@@ -628,6 +628,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const sibSidecarPaths: string[] = [];
 	const sibResultStorePaths: string[] = [];
 	const sibLogPaths: string[] = [];
+	const prevLogPaths: string[] = []; // the previous plist's own log destinations: reserved against planned directories only (a reinstall may reuse the files)
 	if (plistDest !== undefined) {
 		const agentsDir = dirname(plistDest);
 		let siblings: string[] = [];
@@ -875,6 +876,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const prevReal = resolveDest(process.platform === "win32" ? prevAbs : lexicalResolve(prevAbs));
 					sibSidecarPaths.push(prevReal, `${prevReal}-wal`, `${prevReal}-shm`, `${prevReal}-journal`);
 					sibResultStorePaths.push(resolveDest(`${prevReal}.results`));
+					for (const key of ["StandardOutPath", "StandardErrorPath"]) {
+						const lm = rootStr(prevRoot, key, "previous");
+						if (lm === null) continue;
+						const lpath = un(lm[1]);
+						const labs = process.platform === "win32" ? lpath : lpath.startsWith("/") ? lpath : `${prevWd ?? "/"}/${lpath}`;
+						prevLogPaths.push(resolveDest(process.platform === "win32" ? labs : lexicalResolve(labs)));
+					}
 				}
 			}
 		} catch { /* no previous plist, or one that cannot be read: nothing of the old configuration to protect */ }
@@ -942,7 +950,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		for (const p of planned) if (reaches(dbSpellings, p)) throw new Error("db_overlaps_log_dir");
 		// A planned directory on a sibling's WAL, SHM, journal, result-store, or log path would be created as
 		// a directory, blocking the sibling from opening its sidecar, storing results, or writing its log.
-		const sibSpellings = new Set([...sibSidecarPaths, ...sibResultStorePaths, ...sibLogPaths].map(normC));
+		const sibSpellings = new Set([...sibSidecarPaths, ...sibResultStorePaths, ...sibLogPaths, ...prevLogPaths].map(normC));
 		for (const p of planned) if (reaches(sibSpellings, p)) throw new Error("log_dir_overlaps_sibling_sidecar");
 		// The two log files themselves: checkLogFiles creates each as a regular file. A planned directory on a log
 		// slot ("--log-dir /state/logs/daemon.out.log/.." plans daemon.out.log as a directory) would collide with it,
@@ -1141,6 +1149,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				try { names = probe.query<{ name: unknown }, []>("SELECT name FROM fleet_features ORDER BY name").all().map((r) => String(r.name)); } catch { throw new Error("db_unrelated_sqlite"); }
 				const unknown = names.filter((n) => !KNOWN_FEATURES.has(n));
 				if (unknown.length > 0) throw new Error(`db_unknown_feature:${unknown.join(",")}`);
+				// StoreCore also requires the row-form triggers of the result-store feature (src/store/results.ts hasResultFormTriggers).
+				if (names.includes(RESULT_STORE_FEATURE)) {
+					let n = 0;
+					try { n = probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger' AND tbl_name='tasks' AND name IN ('result_form_fence_insert','result_form_fence_update')").get()!.n; } catch { throw new Error("db_unrelated_sqlite"); }
+					if (n !== 2) throw new Error("db_result_triggers_missing");
+				}
 			}
 			// fleet_meta.global_cap must equal the cap the installed agent will open with, or FleetStore throws
 			// SCHEMA_VERSION on every start and KeepAlive restarts it forever. fleet_meta exists from v2; a v1
@@ -1737,7 +1751,12 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 	try {
 		// Never follow a symlink: chmodding through one could narrow the mode of an unrelated file the operator can open.
 		let fd: number;
-		try { fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600); }
+		// Only a lock file this call creates gets its mode set: an existing file at the path is not proven to be ours, and chmod would narrow its permissions.
+		let createdLock = false;
+		try {
+			try { fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600); createdLock = true; }
+			catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; fd = openSync(lockFile, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0)); }
+		}
 		catch (error) { throw (error as NodeJS.ErrnoException).code === "ELOOP" ? new Error("apply_lock_is_symlink") : error; }
 		try {
 			const lockStat = fstatSync(fd);
@@ -1745,7 +1764,7 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 			// A lock file this tool made has one name. Another name for the inode means the path is a hard link to some other file (a sibling's
 			// database or log, say): chmod would narrow that file's mode, so refuse before touching it.
 			if (lockStat.nlink > 1) throw new Error("apply_lock_is_hard_linked");
-			fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
+			if (createdLock) fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
 			const LOCK_EX = 2, LOCK_NB = 4;
 			if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
 			return await fn();
@@ -1887,7 +1906,17 @@ export async function installService(target: string, plist: string, run: Launchc
 			if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); // the original error stays the reported one
 			throw error;
 		}
-		if (code !== 0) { const outcome = runRestore(); if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); }
+		if (code !== 0) { const outcome = runRestore(); if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); return code; }
+		// launchctl reads the plist by pathname: a writer that replaced the file after the identity check above can have launchd register a
+		// different job and still get 0. Confirm launchd now holds this label from this path; when it does not, report a failed install and
+		// leave the replacement alone (it is not ours to stop or delete).
+		if (options.printer) {
+			const state = await options.printer(`gui/${uid}/${proposed}`);
+			if (state.code !== 0 || !samePlistPath(state.path, target)) {
+				options.report?.(`bootstrap returned 0 but launchd does not hold ${proposed} from ${target}: the plist may have been replaced while it was loading; inspect it and \`launchctl print gui/${uid}/${proposed}\`; nothing was stopped or removed`);
+				return 1;
+			}
+		}
 		return code;
 	} finally {
 		for (const [name, handler] of handlers) signals.off(name, handler);
