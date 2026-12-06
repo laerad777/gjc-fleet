@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, installDbPreflight, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4056,5 +4056,40 @@ test.skipIf(process.platform === "win32")("the file checks leave a WAL database'
 		assertDbFilesUsable(p, 2, false);
 		expect(existsSync(`${p}-wal`) || existsSync(`${p}-shm`)).toBe(false);
 		assertDbFormatUsable(p, 2); // the probe itself is still available and accepts a valid database
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("an overlap refusal never reaches the SQLite probe, a clean destination does", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-preflight-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${plistB}/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		let probed = 0;
+		const probe = () => { probed++; };
+		const lock = `${d}/lock/launchd-apply.lock`;
+		expect(() => installDbPreflight({ db: `${d}/b.db`, cap: 2, logDir: `${d}/logs-b` }, plistB, lock, probe)).toThrow();
+		expect(probed).toBe(0);
+		expect(() => installDbPreflight({ db: `${d}/clean/b.db`, cap: 2, logDir: `${d}/logs-b` }, `${agents}/com.example.c.plist`, lock, probe)).not.toThrow();
+		expect(probed).toBe(1);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a nested endpoint path is not taken as the loaded plist path", () => {
+	expect(loadedServicePath("gui/501/x = {\n\tendpoints = {\n\t\tpath = /nested\n\t}\n}\n")).toBeUndefined();
+});
+
+test.skipIf(process.platform === "win32")("lock setup is refused where it would occupy a sibling's database, but not when the database sits inside the lock directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lockdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const lock = `${d}/Support/launchd-apply.lock`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock)).toThrow("sibling_db_overlaps_lock_dir");
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

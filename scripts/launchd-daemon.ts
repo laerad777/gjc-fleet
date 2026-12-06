@@ -419,7 +419,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibLabel = decodeXml(labelMatch[1]);
 				const printed = spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${sibLabel}`], { encoding: "utf8", timeout: 10_000 });
 				if (printed.status === 0) {
-					const loadedPath = /^\s+path = (.+)$/m.exec(printed.stdout ?? "")?.[1]?.trim();
+					const loadedPath = loadedServicePath(printed.stdout ?? "");
 					if (loadedPath === undefined) throw new Error(`sibling_state_unclear:${sibLabel}`);
 					if (resolveDest(loadedPath) !== resolveDest(sibPath)) throw new Error(`sibling_plist_changed:${sibLabel}`);
 				} else if (printed.status !== 113) { // 113 = not in domain (confirmed absence); anything else is unclear
@@ -609,6 +609,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		const lockDirReal = resolveDest(dirname(lockFile));
 		const lockDirKey = norm(lockDirReal);
 		if (dbFiles.some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`); })) throw new Error("db_overlaps_lock_dir");
+		// A sibling agent's database (or sidecar) is just as unable to survive lock setup: refuse when the lock
+		// directory or the lock file would occupy it. A sibling database inside the lock directory stays allowed.
+		const lockFileKey = norm(resolveDest(lockFile));
+		if (sibSidecarPaths.some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`) || lockFileKey === k; })) throw new Error("sibling_db_overlaps_lock_dir");
 	}
 };
 
@@ -1200,7 +1204,7 @@ const readRegularFile = (target: string): Buffer => readRegularFileWithMode(targ
 export type ServiceState = { code: number; path?: string };
 export type Printer = (domain: string) => Promise<ServiceState>;
 /** The service-level `path = ...` line is the first one in the dump; nested ones (endpoints and the like) come later. */
-export const loadedServicePath = (stdout: string): string | undefined => /^\s+path = (.+)$/m.exec(stdout)?.[1]?.trim();
+export const loadedServicePath = (stdout: string): string | undefined => /^(?:\t|[ ]{1,4})path = (.+)$/m.exec(stdout)?.[1]?.trim();
 const samePlistPath = (loaded: string | undefined, target: string): boolean => {
 	if (loaded === undefined) return false;
 	if (loaded === target) return true;
@@ -1266,6 +1270,13 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
 	}
 }
+
+/** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
+export const installDbPreflight = (o: { db: string; cap?: number; logDir: string }, plistDest: string, lock: string, probe: (db: string, cap: number) => void = assertDbFormatUsable): void => {
+	assertDbFilesUsable(o.db, o.cap ?? 2, false); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
+	assertDbSeparateFromLogs(o.db, o.logDir, plistDest, lock, true); // under the apply lock, before any service file is created or the plist is published
+	probe(o.db, o.cap ?? 2); // only now: the database overlaps nothing, so a read-only open may create its sidecars
+};
 
 export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
 	ensureDirWritable(dirname(lockFile), 0o700); // the private lock directory, and any new parents it needs
@@ -1682,9 +1693,7 @@ export async function main(argv: string[]) {
 		return withApplyLock(lock, async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
-			assertDbFilesUsable(o.db, o.cap, false); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
-			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
-			assertDbFormatUsable(o.db, o.cap); // only now: the database overlaps nothing, so a read-only open may create its sidecars
+			installDbPreflight(o, target, lock);
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			const protection = installLogProtection(o, target);
