@@ -551,6 +551,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		} catch { /* fall back to the parent lookup */ }
 		return volumeFoldsCase(base);
 	})();
+	// The managed plist lives in LaunchAgents, whose lookup rules decide whether names differing only by case are the same entry.
+	const normAgents = (s: string): string => { let r = canonSpelling(s); if (process.platform === "darwin") r = r.normalize("NFC"); if (plistFolds) r = foldCase(r); return r; };
 	const normPlist = (s: string): string => { let r = canonSpelling(s); if (process.platform === "darwin") r = r.normalize("NFC"); if (dbFolds || plistFolds) r = foldCase(r); return r; };
 	const dbReal = resolveDest(db);
 	// The store runs in WAL mode (src/store/core.ts): committed data lives in <db>-wal and its index in
@@ -752,7 +754,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				{ const k = norm(sibLogReal); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
 				// A sibling's log destination must not name the managed plist: launchd would append the sibling's
 				// output to the plist file, damaging it for the next install or uninstall.
-				if (!removingPlist && plistReal !== undefined && (norm(sibLogReal) === norm(plistReal) || norm(sibLogReal).startsWith(`${norm(plistReal)}/`))) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
+				if (!removingPlist && plistReal !== undefined && (normAgents(sibLogReal) === normAgents(plistReal) || normAgents(sibLogReal).startsWith(`${normAgents(plistReal)}/`))) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
 				const sibLogTarget = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
 				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still

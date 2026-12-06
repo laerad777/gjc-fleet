@@ -4575,9 +4575,9 @@ test.skipIf(process.platform === "win32")("the read-only lock pre-check also res
 		const plistA = `${agents}/com.example.a.plist`;
 		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		const q = () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/lock\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const q = () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${lock}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const plistB = `${agents}/com.example.b.plist`;
-		expect(() => assertLockClearOfSiblings(lock, plistB, q)).toThrow(/sibling_db_overlaps_lock_dir|overlaps/);
+		expect(() => assertLockClearOfSiblings(lock, plistB, q)).toThrow("sibling_db_overlaps_lock_dir");
 		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: 113, stdout: "" }))).not.toThrow();
 		// An unclear answer refuses when lock setup would create the lock directory, and is ignored when the directory already exists.
 		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).toThrow("sibling_state_unclear:com.example.a");
@@ -4796,8 +4796,8 @@ test.skipIf(process.platform === "win32")("a jailed sibling's log is reserved un
 		expect(() => assertDbSeparateFromLogs(`${d}/jail/logs/out.log`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).toThrow(/db_overlaps_log/);
 		let storage: string[] = [];
 		assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE, undefined, { collectStorage: (p) => { storage = p; } });
-		expect(storage).toContain(`${d}/a.db`);
-		expect(storage).toContain(`${d}/a.db-wal`);
+		expect(storage.some((x) => x.endsWith("/a.db"))).toBe(true); // the resolved spelling can differ (/var vs /private/var)
+		expect(storage.some((x) => x.endsWith("/a.db-wal"))).toBe(true);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
