@@ -3721,6 +3721,7 @@ test("a sibling log path that names the managed plist is refused", () => {
 });
 
 test("a sibling log path with a letter-colon prefix resolves from WorkingDirectory", () => {
+	if (process.platform === "win32") return; // Windows does not allow : in a directory name
 	const d = mkdtempSync(tmpdir() + "/launchd-lettercolon-");
 	try {
 		// A relative sibling log path like l:ogs/err.log is not a Windows drive path on macOS.
@@ -3770,5 +3771,21 @@ test("a database at another label's plist slot is refused", () => {
 		// A distinct filename stays valid.
 		writeFileSync(`${d}/fleet.db`, "");
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("an unrelated SQLite database is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-unrelateddb-");
+	try {
+		// An operator-owned SQLite file with a notes table passes file property checks but is not a
+		// Fleet database. StoreCore would reject it at startup.
+		const { Database } = require("bun:sqlite");
+		const dbPath = `${d}/notes.db`;
+		const db = new Database(dbPath);
+		db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT)");
+		db.close();
+		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_unrelated_sqlite");
+		// A missing path is fine.
+		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

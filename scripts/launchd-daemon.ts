@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path/posix"; // macOS paths: POSIX rules on every host
+import { Database } from "bun:sqlite";
 
 export interface LaunchdOptions { label: string; bun: string; repo: string; db: string; logDir: string }
 export const DEFAULT_LABEL = "com.gjc.fleet.daemon";
@@ -266,15 +267,24 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		} catch { return false; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { probeLeft = probe; } } }
 	};
 	const logBase = nearestExistingDir(logDir), dbBase = nearestExistingDir(db);
-	const foldsCase = volumeFoldsCase(logBase) || volumeFoldsCase(dbBase) || dirFoldsCase(logBase) || dirFoldsCase(dbBase);
+	const logFolds = volumeFoldsCase(logBase) || dirFoldsCase(logBase);
+	const dbFolds = volumeFoldsCase(dbBase) || dirFoldsCase(dbBase);
+	const foldsCase = logFolds || dbFolds;
 	if (probeLeft !== undefined) throw new Error(`case_probe_not_removed: ${probeLeft} could not be removed; delete it by hand`);
 	// APFS (and HFS+) also compare names normalization-insensitively on every volume: NFC and NFD spellings of
 	// one name reach the same entry, and a spelling through a missing component has no inode to prove it
 	// (APFS_INCOMPAT_NORMALIZATION_INSENSITIVE, Apple File System Reference). Fold to NFC on the target
 	// platform; Linux compares bytes, so distinct normalizations stay valid there.
+	// Use per-volume case rules: a case-insensitive log volume must not make distinct database names
+	// equivalent on a case-sensitive database volume.
 	const norm = (s: string): string => {
 		let r = process.platform === "darwin" ? s.normalize("NFC") : s;
 		if (foldsCase) r = r.toLowerCase();
+		return r;
+	};
+	const normDb = (s: string): string => {
+		let r = process.platform === "darwin" ? s.normalize("NFC") : s;
+		if (dbFolds) r = r.toLowerCase();
 		return r;
 	};
 	const dbReal = resolveDest(db);
@@ -369,9 +379,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			for (const match of [outMatch, errMatch]) {
 				if (match === null) continue;
 				const sibLogPath = decodeXml(match[1]);
-				// launchd opens relative log paths after changing to WorkingDirectory. Log paths follow POSIX
-				// rules: only a leading / is absolute. A letter-colon prefix (l:ogs/...) is a relative filename.
-				const sibLogAbs = !sibLogPath.startsWith("/") ? `${sibWorkDir ?? "/"}/${sibLogPath}` : sibLogPath;
+				// launchd opens relative log paths after changing to WorkingDirectory. On POSIX only a leading
+				// / is absolute; a letter-colon prefix (l:ogs/...) is a relative filename. On Windows a drive
+				// letter is absolute.
+				const sibLogIsRel = process.platform === "win32" ? isRel(sibLogPath) : !sibLogPath.startsWith("/");
+				const sibLogAbs = sibLogIsRel ? `${sibWorkDir ?? "/"}/${sibLogPath}` : sibLogPath;
 				const sibLogReal = resolveDest(sibLogAbs);
 				sibLogPaths.push(sibLogReal);
 				// Check ancestor in both directions: a database below the sibling's log file collides directly,
@@ -420,8 +432,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbAbs}.results`;
 					const sibResultsReal = resolveDest(sibResultsPath);
-					const sibResultsKey = norm(sibResultsReal);
-					if (dbFiles.some((f) => { const k = norm(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
+					const sibResultsKey = normDb(sibResultsReal);
+					if (dbFiles.some((f) => { const k = normDb(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
 					// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
 					// If B externalises first it creates a directory where A needs a file; if A starts first its file
 					// blocks B's result store.
@@ -429,16 +441,16 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					sibSidecarPaths.push(...sibDbAndSidecars);
 					sibResultStorePaths.push(sibResultsReal);
 					for (const sibFile of sibDbAndSidecars) {
-						const sibKey = norm(sibFile);
+						const sibKey = normDb(sibFile);
 						if (resultsKey === sibKey || resultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
 					}
 					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
 					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
 					// store that would create a directory where A needs a file, or a file where A needs a directory.
 					for (const sibFile of sibDbAndSidecars) {
-						const sibKey = norm(sibFile);
+						const sibKey = normDb(sibFile);
 						for (const dbFile of dbFiles) {
-							const dbKey = norm(dbFile);
+							const dbKey = normDb(dbFile);
 							if (dbKey === sibKey || dbKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbKey}/`)) throw new Error(`db_overlaps_sibling_sidecar:${sibFile}`);
 						}
 					}
@@ -562,6 +574,30 @@ export const assertDbFilesUsable = (db: string): void => {
 			try { accessSync(p, constants.R_OK | constants.W_OK); } catch { throw new Error("db_not_writable"); }
 			const uid = process.getuid?.();
 			if (uid !== undefined && uid !== 0 && st.uid !== uid) throw new Error("db_not_owned");
+		}
+	}
+	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
+	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
+	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
+	// SQLite database would install successfully but fail on every daemon start.
+	if ((() => { try { return lstatSync(db); } catch { return undefined; } })() !== undefined) {
+		try {
+			const probe = new Database(db, { readonly: true });
+			try {
+				const { user_version: uv } = probe.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
+				const { application_id: aid } = probe.query<{ application_id: number }, []>("PRAGMA application_id").get()!;
+				if (uv === 0) {
+					if (aid !== 0) throw new Error("db_unrelated_sqlite");
+					const tables = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+					if (!tables.every((t) => /^node_health(_|$)/.test(t.name))) throw new Error("db_unrelated_sqlite");
+				} else if (aid !== 0x47464C54) { // "GFLT"
+					throw new Error("db_unrelated_sqlite");
+				}
+			} finally { probe.close(); }
+		} catch (error) {
+			if ((error as Error).message === "db_unrelated_sqlite") throw error;
+			// Not a SQLite file or unreadable: the existing property checks already passed, so let the store
+			// report the format error at startup.
 		}
 	}
 	if (!anyMissing) return;
