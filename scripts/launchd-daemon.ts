@@ -567,13 +567,34 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// Only ENOENT means "no other plists": a listing failure leaves sibling plists unscanned.
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 		}
+		// A job can stay registered after its plist file is gone. Under the same strictness as the loaded-state reads, find the registrations
+		// whose plist lives in this directory but is no longer listed, and scan them through a stand-in plist that carries only the Label.
+		const virtualPlists = new Map<string, string>();
+		if (mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(dirname(lockFile)))) {
+			const lister = hooks?.listLoaded ?? (query === launchctlSiblingQuery ? launchctlListLabels : undefined);
+			const labels = lister === undefined ? [] : lister();
+			if (labels === undefined) throw new Error(`sibling_state_unclear:${agentsDir}`);
+			const agentsReal = resolveDest(agentsDir);
+			for (const label of labels) {
+				const pr = query(label);
+				if (pr.status !== 0) continue;
+				const lp = loadedServicePath(pr.stdout ?? "");
+				if (lp === undefined) continue;
+				const lpReal = resolveDest(lp);
+				const name = basename(lpReal);
+				if (dirname(lpReal) !== agentsReal || siblings.includes(name) || name === basename(plistDest)) continue;
+				const esc = label.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+				virtualPlists.set(name, `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${esc}</string></dict></plist>`);
+			}
+			siblings = [...siblings, ...virtualPlists.keys()];
+		}
 		for (const sib of siblings) {
 			const sibPath = `${agentsDir}/${sib}`;
 			// Read without blocking on a writerless FIFO; readRegularFileWithMode opens with O_NONBLOCK and
 			// verifies the opened descriptor is a regular file before reading.
 			let sibContent: string;
 			try {
-				const sibBytes = readRegularFileWithMode(sibPath).bytes;
+				const sibBytes = virtualPlists.has(sib) ? Buffer.from(virtualPlists.get(sib)!) : readRegularFileWithMode(sibPath).bytes;
 				if (sibBytes.subarray(0, 6).toString("latin1") === "bplist") {
 					// A binary plist hides its log and database paths from the XML scan: convert it, or refuse.
 					const converted = readBinary(sibPath);
@@ -984,7 +1005,10 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						// A writer that holds the database open can commit to the WAL during the copy; SQLite keeps that out of the main file, so the
 						// copy would read an older state (and an older cap). Look again, and refuse rather than judge a stale copy.
 						if (existsSync(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); stop the process that holds it open and run install again`);
+						// A writer that opened, initialized and closed the database during the copy leaves no sidecar behind: the live main file differs from the copy.
+						if (!readFileSync(db).equals(readFileSync(`${tmp}/probe.db`))) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						probeFormat(`${tmp}/probe.db`, false);
+						if (!readFileSync(db).equals(readFileSync(`${tmp}/probe.db`)) || existsSync(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						return;
 					} finally { rmSync(tmp, { recursive: true, force: true }); }
 				}

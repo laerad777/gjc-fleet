@@ -4071,7 +4071,7 @@ test.skipIf(process.platform === "win32")("an overlap refusal never reaches the 
 		const lock = `${d}/lock/launchd-apply.lock`;
 		expect(() => installDbPreflight({ db: `${d}/b.db`, cap: 2, logDir: `${d}/logs-b` }, plistB, lock, probe)).toThrow();
 		expect(probed).toBe(0);
-		expect(() => installDbPreflight({ db: `${d}/clean/b.db`, cap: 2, logDir: `${d}/logs-b` }, `${agents}/com.example.c.plist`, lock, probe)).not.toThrow();
+		expect(() => installDbPreflight({ db: `${d}/clean/b.db`, cap: 2, logDir: `${d}/logs-b` }, `${agents}/com.example.c.plist`, lock, probe, NO_SERVICE)).not.toThrow();
 		expect(probed).toBe(1);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4649,6 +4649,19 @@ test("the WAL fallback refuses when a write-ahead log appears during the copy", 
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("the fallback copy is refused when another opener initializes the database after the copy", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-copystale-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		writeFileSync(p, ""); // a fresh file: the private copy looks like an empty, usable database
+		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
+		const init = () => { new FleetStore(p, 5).close(); for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true }); };
+		expect(() => assertDbFormatUsable(p, 2, open, init)).toThrow("db_probe_failed");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("an apply lock path that is a hard link to another file is refused without changing that file's mode", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-lockhard-");
 	try {
@@ -4675,6 +4688,23 @@ test.skipIf(process.platform === "win32")("a loaded registration is found by pli
 		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/old-err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow(/db_overlaps_log/);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
 		// when the registrations cannot be listed, publication is refused
-		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, { listLoaded: () => undefined })).toThrow("sibling_state_unclear:com.example.a-renamed");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, { listLoaded: () => undefined })).toThrow("sibling_state_unclear:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a job still registered from a plist that is no longer on disk reserves its database and logs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-gone-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const gone = `${agents}/com.example.gone.plist`; // never written: only launchd still knows it
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = (label: string) => label !== "com.example.gone" ? { status: 113, stdout: "" } : { status: 0, stdout: `gui/501/x = {\n\tpath = ${gone}\n\tstderr path = ${d}/logs-gone/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/gone.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` };
+		const hooks = { listLoaded: () => ["com.apple.x", "com.example.gone"] };
+		expect(() => assertDbSeparateFromLogs(`${d}/gone.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-gone/err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow(/db_overlaps_log/);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, { listLoaded: () => undefined })).toThrow("sibling_state_unclear:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
