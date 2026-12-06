@@ -1912,6 +1912,13 @@ export async function installService(target: string, plist: string, run: Launchc
 		// leave the replacement alone (it is not ours to stop or delete).
 		if (options.printer) {
 			const state = await options.printer(`gui/${uid}/${proposed}`);
+			// Confirmed absent: nothing is registered, so the plist this call published must not stay behind to start at the next login. The rollback
+			// only touches the inode this call published; a replacement by another writer is left alone like in every other rollback.
+			if (state.code === LAUNCHCTL_SERVICE_NOT_FOUND) {
+				const outcome = runRestore();
+				options.report?.(`bootstrap returned 0 but launchd does not hold ${proposed}; rollback ${outcome}`);
+				return 1;
+			}
 			if (state.code !== 0 || !samePlistPath(state.path, target)) {
 				options.report?.(`bootstrap returned 0 but launchd does not hold ${proposed} from ${target}: the plist may have been replaced while it was loading; inspect it and \`launchctl print gui/${uid}/${proposed}\`; nothing was stopped or removed`);
 				return 1;

@@ -4983,7 +4983,12 @@ test("a bootstrap that returns 0 for a registration that is not this plist is re
 		const bad = mk({ code: 113 });
 		expect(await installService(target, plistFor("x"), bad.run, 501, lstatSync, { printer: bad.printer, hasAcl: () => false, report: (m) => reports.push(m) })).toBe(1);
 		expect(reports.join("\n")).toContain("does not hold");
-		expect(existsSync(target)).toBe(true); // the published (or replaced) plist is not removed
+		expect(existsSync(target)).toBe(false); // a confirmed absence rolls back the plist this call published, so nothing starts at the next login
+		// ...but a replacement written by another tool while launchd was loading is left alone
+		let booted2 = false;
+		const swapRun = async () => { booted2 = true; writeFileSync(target, plistFor("x", "\t<key>Other</key><true/>\n")); return 0; };
+		expect(await installService(target, plistFor("x"), swapRun, 501, lstatSync, { printer: async () => (booted2 ? { code: 113 } : { code: 113 }), hasAcl: () => false })).toBe(1);
+		expect(readFileSync(target, "utf8")).toContain("Other");
 		rmSync(target);
 		const elsewhere = mk({ code: 0, path: "/other/x.plist" });
 		expect(await installService(target, plistFor("x"), elsewhere.run, 501, lstatSync, { printer: elsewhere.printer, hasAcl: () => false })).toBe(1);
