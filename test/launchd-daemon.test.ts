@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4941,4 +4941,34 @@ test.skipIf(process.platform === "win32")("the append probe refuses a log swappe
 
 test("loadedServicePath keeps trailing whitespace verbatim", () => {
 	expect(loadedServicePath("gui/501/x = {\n\tpath = /a/b.plist \n}\n")).toBe("/a/b.plist ");
+});
+
+test.skipIf(process.platform === "win32")("siblingAgents reads the script operand, not an argv[0] that is itself named cli.ts", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-operand-");
+	try {
+		const agents = join(d, "LaunchAgents");
+		mkdirSync(agents);
+		const x = sibPlist("com.example.a", `${d}/a.db`, `${d}/la/o.log`, `${d}/la/e.log`, d)
+			.replace(/<array>[\s\S]*?<\/array>/, `<array><string>${d}/tools/cli.ts</string><string>${d}/checkout-a/src/cli.ts</string><string>daemon</string><string>run</string></array>`);
+		writeFileSync(`${agents}/com.example.a.plist`, x);
+		const found = siblingAgents(`${agents}/com.example.b.plist`, () => undefined);
+		expect(found.map((a) => a.entry)).toEqual([`${d}/checkout-a/src/cli.ts`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a WAL commit that lands during the final byte comparison is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-walfinal-");
+	let writer: { close: () => void } | undefined;
+	try {
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		const { FleetStore } = require("../src/store");
+		new FleetStore(p, 5).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		const hook = () => { const w = new Database(p); w.run("PRAGMA wal_autocheckpoint = 0"); w.run("CREATE TABLE zz (x)"); writer = w; };
+		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
+		expect(() => assertDbFormatUsable(p, 5, open as never, undefined, hook)).toThrow("db_probe_failed");
+		writer?.close(); writer = undefined; for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p, 5, open as never)).not.toThrow(); // an unchanged database is still accepted
+	} finally { writer?.close(); rmSync(d, { recursive: true, force: true }); }
 });

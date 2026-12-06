@@ -159,7 +159,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 	const protectLoaded = (stdout: string): void => {
 		const lArgs = loadedServiceArguments(stdout);
 		const lWdRaw = loadedServiceField(stdout, "working directory");
-		const lEntry = lArgs?.find((a) => a === "cli.ts" || a.endsWith("/cli.ts"));
+		const lEntry = lArgs?.slice(1).find((a) => a === "cli.ts" || a.endsWith("/cli.ts")); // argv[0] is the executable even when it is named cli.ts
 		if (lArgs !== undefined && lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
 			const lWd = lWdRaw ?? "/";
 			const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
@@ -188,7 +188,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const wd = wdm === null ? "/" : decode(wdm[1]);
 		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wd}/${a}`);
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
-		const entry = args.find((a) => a === "cli.ts" || a.endsWith("/cli.ts"));
+		const entry = args.slice(1).find((a) => a === "cli.ts" || a.endsWith("/cli.ts")); // argv[0] is the executable even when it is named cli.ts
 		if (args.includes("daemon") && args.includes("run") && entry !== undefined) {
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
@@ -1072,7 +1072,7 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 };
 
 /** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
-export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void): void => {
+export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void, afterFinalSidecarCheck?: () => void): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
@@ -1110,7 +1110,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						// A writer that opened, initialized and closed the database during the copy leaves no sidecar behind: the live main file differs from the copy.
 						if (!sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						probeFormat(`${tmp}/probe.db`, false);
-						if (existsSync(`${db}-journal`) || hasContent(`${db}-wal`) || !sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
+						const sidecars = (): boolean => existsSync(`${db}-journal`) || hasContent(`${db}-wal`);
+						if (sidecars()) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
+						afterFinalSidecarCheck?.();
+						if (!sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
+						// A commit that stays in the WAL during the comparison leaves the main file unchanged: look at the sidecars again afterwards.
+						if (sidecars()) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); run install again`);
 						return;
 					} finally { rmSync(tmp, { recursive: true, force: true }); }
 				}
