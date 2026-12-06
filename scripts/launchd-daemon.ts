@@ -393,10 +393,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					? sibArgs[sibDbIndex + 1]!
 					: sibWorkDir === undefined ? undefined : `${sibWorkDir}/.local/fleet.sqlite`;
 				if (sibDbPath !== undefined) {
-					const sibDbReal = resolveDest(sibDbPath.startsWith("/") ? sibDbPath : `${sibWorkDir ?? "/"}/${sibDbPath}`);
+					// A path with a drive letter (C:\...) or a leading / is absolute; only truly relative paths
+					// resolve against WorkingDirectory.
+					const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
+					const sibDbReal = resolveDest(isRel(sibDbPath) && sibWorkDir !== undefined ? `${sibWorkDir}/${sibDbPath}` : sibDbPath);
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbPath}.results`;
-					const sibResultsReal = resolveDest(sibResultsPath.startsWith("/") ? sibResultsPath : `${sibWorkDir ?? "/"}/${sibResultsPath}`);
+					const sibResultsReal = resolveDest(isRel(sibDbPath) && sibWorkDir !== undefined ? `${sibWorkDir}/${sibResultsPath}` : sibResultsPath);
 					const sibResultsKey = norm(sibResultsReal);
 					if (dbFiles.some((f) => { const k = norm(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
 					// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
