@@ -226,8 +226,11 @@ export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistRe
 /** The protected-file and source-tree lists the install append probe uses: this agent's executable, entrypoint and source, plus every sibling Fleet agent's executable, entrypoint and source directory. */
 export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { protectedPaths: string[]; protectedTrees: string[] } {
 	const siblings = siblingAgents(plistDest, readBinary, query, listLoaded);
+	// Every plist in the agents directory (this agent's own included): a log redirected to one would get the startup record appended to it.
+	let plists: string[] = [plistDest];
+	try { plists = readdirSync(dirname(plistDest)).filter((n) => n.endsWith(".plist")).map((n) => `${dirname(plistDest)}/${n}`); } catch { /* siblingAgents already refused an unlistable directory */ }
 	return {
-		protectedPaths: [o.bun, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry])],
+		protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry])],
 		protectedTrees: [`${o.repo}/src`, ...siblings.map((a) => dirname(a.entry))],
 	};
 }
@@ -959,7 +962,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		for (const slot of logSlots) for (const f of [...sibSidecarPaths, ...sibResultStorePaths]) if (normC(f) === slot || normC(f).startsWith(`${slot}/`)) throw new Error(`log_file_overlaps_sibling_storage:${basename(f)}`);
 		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
 		// created empty, and ResultStore.put then skips publishing that digest and fails for good.
-		for (const p of planned) { const k = norm(resolveDest(p)); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error("log_dir_overlaps_results"); }
+		{ const rk = normC(resultsKey); for (const p of planned) { const k = normC(resolveDest(p)); if (k === rk || k.startsWith(`${rk}/`)) throw new Error("log_dir_overlaps_results"); } }
 		// The same holds for a sibling's result store: a planned directory at or below its root (separator-bounded, so a neighbour
 		// such as <db>.results-archive stays valid) would be created before the sibling stores the digest it names.
 		for (const p of planned) { const k = normC(resolveDest(p)); for (const r of sibResultStorePaths) { const rk = normC(r); if (k === rk || k.startsWith(`${rk}/`)) throw new Error("log_dir_overlaps_sibling_results"); } }
@@ -1637,7 +1640,7 @@ const readRegularFile = (target: string): Buffer => readRegularFileWithMode(targ
 export type ServiceState = { code: number; path?: string };
 export type Printer = (domain: string) => Promise<ServiceState>;
 /** The service-level `path = ...` line is the first one in the dump; nested ones (endpoints and the like) come later. */
-export const loadedServicePath = (stdout: string): string | undefined => /^(?:\t|[ ]{1,4})path = (.+)$/m.exec(stdout)?.[1]?.trim();
+export const loadedServicePath = (stdout: string): string | undefined => /^(?:\t|[ ]{1,4})path = (.+)$/m.exec(stdout)?.[1]?.replace(/\r$/, ""); // verbatim: trailing whitespace is part of a path
 const samePlistPath = (loaded: string | undefined, target: string): boolean => {
 	if (loaded === undefined) return false;
 	if (loaded === target) return true;

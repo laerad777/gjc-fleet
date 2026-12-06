@@ -4916,3 +4916,29 @@ test.skipIf(process.platform === "win32")("a sibling plist with no readable Labe
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("the append probe refuses a log swapped for a hard link to a sibling plist, and the unchanged log passes", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-plistswap-");
+	try {
+		const agents = join(d, "LaunchAgents");
+		mkdirSync(agents);
+		const own = `${agents}/com.example.b.plist`;
+		const sib = `${agents}/com.example.a.plist`;
+		writeFileSync(sib, sibPlist("com.example.a", `${d}/a.db`, `${d}/la/o.log`, `${d}/la/e.log`, d));
+		const prot = installLogProtection({ bun: `${d}/bun`, repo: `${d}/repo` }, own, () => "<plist/>", undefined, undefined);
+		expect(prot.protectedPaths).toContain(sib);
+		const logs = `${d}/logs`;
+		mkdirSync(logs);
+		writeFileSync(`${logs}/daemon.out.log`, "");
+		writeFileSync(`${logs}/daemon.err.log`, "");
+		const swap = (path: string) => { if (path.endsWith("daemon.out.log")) { rmSync(path); linkSync(sib, path); } };
+		expect(() => checkLogFiles(logs, prot.protectedPaths, undefined, [], undefined, { beforeAppendOpen: swap })).toThrow("log_path_is_entrypoint");
+		rmSync(`${logs}/daemon.out.log`);
+		writeFileSync(`${logs}/daemon.out.log`, "");
+		expect(() => checkLogFiles(logs, prot.protectedPaths, undefined, [], undefined, { beforeAppendOpen: () => {} })).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("loadedServicePath keeps trailing whitespace verbatim", () => {
+	expect(loadedServicePath("gui/501/x = {\n\tpath = /a/b.plist \n}\n")).toBe("/a/b.plist ");
+});
