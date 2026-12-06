@@ -3830,15 +3830,54 @@ test("ladder v3 without the fence table is refused", () => {
 test("a valid Fleet database passes the format preflight", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-validfleet-");
 	try {
-		// Build the fixture through the store's own open path and the supported feature-enablement
-		// path so it carries every table inspectFormat requires, not a hand-picked subset.
+		// Build the fixture through the store's own open path: a fresh v2 database, then the supported
+		// feature-enablement path and a real migration so user_version actually reaches 3.
 		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const v2Path = `${d}/fleet-v2.db`;
+		const plain = new FleetStore(v2Path, 2);
+		plain.close();
+		expect(() => assertDbFilesUsable(v2Path)).not.toThrow(); // v2 control
 		const dbPath = `${d}/fleet.db`;
 		const store = new FleetStore(dbPath, 2);
 		store.enableResultStore({ actor: "test", reason: "install preflight fixture" });
+		// enableResultStore alone keeps user_version at 2: the v2 -> v3 step commits with the first
+		// externalised row. Write an inline manifest as an older build would have, then migrate it.
+		const task = store.submit({ schemaVersion: 1, key: "k", caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} });
+		const writer = new Database(dbPath);
+		writer.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...task, resultManifest: { patch: "x".repeat(5000) } }), task.id);
+		writer.close();
+		store.migrateResults(true);
 		store.close();
+		const probe = new Database(dbPath, { readonly: true });
+		try { expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 3 }); } finally { probe.close(); }
 		expect(() => assertDbFilesUsable(dbPath)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("an unlistable source tree refuses the log scan", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-unlistable-");
+	try {
+		mkdirSync(`${d}/src`); writeFileSync(`${d}/src/cli.ts`, "// entry\n");
+		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.out.log`, "");
+		// A readdir failure is an incomplete scan, not a verified non-match.
+		const failing = (p: string) => { if (p === `${d}/src`) { const e = new Error("denied") as NodeJS.ErrnoException; e.code = "EACCES"; throw e; } return readdirSync(p); };
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`], undefined, { readdirSync: failing as typeof readdirSync })).toThrow("tree_not_listable:");
+		// A missing tree has no aliases and stays a non-match.
+		expect(sharesInode(`${d}/missing`, statSync(`${d}/logs/daemon.out.log`))).toBe(false);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("an unlistable LaunchAgents directory refuses the sibling scan", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-agentsunlist-");
+	const agents = `${d}/Library/LaunchAgents`;
+	try {
+		// Searchable but not listable (x without r): sibling plists cannot be scanned.
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(`${agents}/other.plist`, "<plist/>");
+		chmodSync(agents, 0o300);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs`, `${agents}/com.gjc.fleet.daemon.plist`)).toThrow("agents_dir_not_listable:");
+	} finally { chmodSync(agents, 0o700); rmSync(d, { recursive: true, force: true }); }
 });
 
 test("a fresh database hiding a user table behind the sqlite_ LIKE pattern is refused", () => {

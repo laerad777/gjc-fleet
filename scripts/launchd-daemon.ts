@@ -68,7 +68,13 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	if (depth > 8) return false;
 	visited.set(dirKey, depth);
 	let names: string[];
-	try { names = readdir(dir); } catch { return false; }
+	try { names = readdir(dir); } catch (error) {
+		// Only a missing tree has no aliases for sure. A directory the installer can search but not list
+		// (x without r) can still hold a module the agent reads by name, so an incomplete scan is a refusal,
+		// not a non-match.
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw new Error(`tree_not_listable:${dir}`);
+	}
 	for (const n of names) {
 		let e: ReturnType<typeof lstatSync>;
 		try { e = lstatSync(`${dir}/${n}`); } catch { continue; }
@@ -324,7 +330,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (tag.startsWith("log:") && plistDest !== undefined) {
 			const agentsDir = dirname(plistDest);
 			let siblings: string[] = [];
-			try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
+			try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
+				// Only ENOENT means "no other plists": a listing failure leaves sibling plists unscanned.
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
+			}
 			for (const sib of siblings) {
 				const sibPath = `${agentsDir}/${sib}`;
 				const sibReal = resolveDest(sibPath);
@@ -345,7 +354,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	if (plistDest !== undefined) {
 		const agentsDir = dirname(plistDest);
 		let siblings: string[] = [];
-		try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch { /* directory missing or unreadable: no other plists to protect */ }
+		try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
+			// Only ENOENT means "no other plists": a listing failure leaves sibling plists unscanned.
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
+		}
 		for (const sib of siblings) {
 			const sibPath = `${agentsDir}/${sib}`;
 			// Read without blocking on a writerless FIFO; readRegularFileWithMode opens with O_NONBLOCK and
