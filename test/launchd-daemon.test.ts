@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, renderPlist, sharesInode, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -3917,4 +3917,50 @@ test("a non-default cap is passed through to the agent arguments", () => {
 	expect([...def.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual(["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "daemon", "run"]);
 	expect(() => renderPlist({ ...options, cap: 0 })).toThrow("cap_must_be_a_positive_integer");
 	expect(() => renderPlist({ ...options, cap: 1.5 })).toThrow("cap_must_be_a_positive_integer");
+});
+
+test.skipIf(process.platform === "win32")("a sibling --db with a letter-colon prefix resolves from its WorkingDirectory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbcolon-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/work`, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${d}/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>--db</string><string>x:live.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		const plistB = `${agents}/com.example.b.plist`;
+		// x:live.db is relative on macOS: the sibling really uses <work>/x:live.db.
+		expect(() => assertDbSeparateFromLogs(`${d}/work/x:live.db`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${d}/work/x:live.db-wal`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		writeFileSync(`${d}/fleet.db`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("an unlistable symlinked source directory refuses the log scan", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-symunlist-");
+	try {
+		mkdirSync(`${d}/checkout/store`, { recursive: true }); writeFileSync(`${d}/checkout/store/core.ts`, "//\n");
+		mkdirSync(`${d}/src`); symlinkSync(`${d}/checkout/store`, `${d}/src/store`);
+		mkdirSync(`${d}/logs`); writeFileSync(`${d}/logs/daemon.out.log`, "");
+		const failing = (p: string) => { if (p.endsWith("/store")) { const e = new Error("denied") as NodeJS.ErrnoException; e.code = "EACCES"; throw e; } return readdirSync(p); };
+		expect(() => checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`], undefined, { readdirSync: failing as typeof readdirSync })).toThrow("tree_not_listable:");
+		// A readable symlinked directory without a match still passes.
+		checkLogFiles(`${d}/logs`, [], undefined, [`${d}/src`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("siblingEntrypoints returns other Fleet agents' entrypoints and checkLogFiles protects them", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibentry-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/a/src`, { recursive: true }); writeFileSync(`${d}/a/src/cli.ts`, "// a\n");
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${d}/a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.other.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.other</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>/x/cli.ts</string></array></dict></plist>`);
+		const entries = siblingEntrypoints(`${agents}/com.example.b.plist`);
+		expect(entries).toEqual([`${d}/a/src/cli.ts`]);
+		mkdirSync(`${d}/logs`); linkSync(`${d}/a/src/cli.ts`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, entries)).toThrow("log_path_is_entrypoint:daemon.out.log");
+		rmSync(`${d}/logs/daemon.out.log`); writeFileSync(`${d}/logs/daemon.out.log`, "");
+		checkLogFiles(`${d}/logs`, entries);
+	} finally { rmSync(d, { recursive: true, force: true }); }
 });

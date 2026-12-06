@@ -82,17 +82,42 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 		// A symlink's own inode is not the file it reaches: resolve it so a log pointing at the same
 		// underlying file is detected (launchd follows the symlink when it appends).
 		else if (e.isSymbolicLink()) {
-			try {
-				const r = statSync(`${dir}/${n}`);
+			let r: ReturnType<typeof statSync> | undefined;
+			try { r = statSync(`${dir}/${n}`); } catch { /* broken or unreadable: not a match */ }
+			if (r !== undefined) {
 				if (r.dev === st.dev && r.ino === st.ino) return true;
-				// A symlink to a directory: traverse it so source files beneath are compared.
+				// A symlink to a directory: traverse it so source files beneath are compared. A listing failure
+				// below propagates: an incomplete scan must refuse, not pass.
 				if (r.isDirectory() && sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir)) return true;
-			} catch { /* broken or unreadable: not a match */ }
+			}
 		}
 		else if (e.dev === st.dev && e.ino === st.ino) return true;
 	}
 	return false;
 };
+
+/** Resolved entrypoints (src/cli.ts) of other Fleet agents in the same LaunchAgents directory: B's log must not append to A's entrypoint. */
+export function siblingEntrypoints(plistDest: string): string[] {
+	const agentsDir = dirname(plistDest);
+	let names: string[] = [];
+	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
+	}
+	const out: string[] = [];
+	for (const n of names) {
+		let content: string;
+		try { content = readRegularFileWithMode(`${agentsDir}/${n}`).bytes.toString("utf8"); } catch { continue; }
+		const decode = (x: string) => x.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+		const m = content.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
+		const args = m === null ? [] : [...m[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((x) => decode(x[1]));
+		if (!(args.includes("daemon") && args.includes("run"))) continue;
+		const wd = content.match(/<key>WorkingDirectory<\/key>\s*<string\s*>([^<]+)<\/string>/);
+		const entry = args.find((a) => a.endsWith("/cli.ts"));
+		if (entry === undefined) continue;
+		out.push(entry.startsWith("/") ? entry : `${wd === null ? "/" : decode(wd[1])}/${entry}`);
+	}
+	return out;
+}
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
 export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync }): void {
@@ -442,7 +467,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
 					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
 					// deriving sidecar and result paths.
-					const sibDbAbs = isRel(sibDbPath) && sibWorkDir !== undefined ? join(sibWorkDir, sibDbPath) : sibDbPath;
+					const sibDbIsRel = process.platform === "win32" ? isRel(sibDbPath) : !sibDbPath.startsWith("/"); // POSIX: only a leading / is absolute
+					const sibDbAbs = sibDbIsRel && sibWorkDir !== undefined ? join(sibWorkDir, sibDbPath) : sibDbPath;
 					const sibDbReal = resolveDest(sibDbAbs);
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbAbs}.results`;
@@ -610,8 +636,11 @@ export const assertDbFilesUsable = (db: string, cap = 2): void => {
 					.filter((t) => !t.name.startsWith("sqlite_")); // a LIKE 'sqlite_%' pattern would also hide user tables like sqliteNotes: in LIKE, _ matches any one character
 			} catch (queryError) {
 				// SQLite confirms this file is not a database. Refuse before publishing the plist.
-				if ((queryError as Error).message.includes("not a database")) throw new Error(`db_not_sqlite:${(queryError as Error).message}`);
-				throw queryError;
+				const message = (queryError as Error).message;
+				if (message.includes("not a database")) throw new Error(`db_not_sqlite:${message}`);
+				// Any other failure (a hot rollback journal, a lock held by a running daemon) is not a format verdict.
+				// The installer stays read-only and does not roll anything back: say how to recover.
+				throw new Error(`db_probe_failed:${message}; the database could not be read without writing. If a daemon crashed mid-write, open it once with the daemon (or stop the process holding it) so SQLite can recover, then retry install`);
 			}
 			const KNOWN_VERSIONS = new Set([1, 2, 3]); // LEGACY_VERSION, ARCHIVE_VERSION, FEATURES_VERSION (src/store/shared.ts)
 			if (header.user_version === 0) {
@@ -1624,7 +1653,7 @@ export async function main(argv: string[]) {
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`], `${o.db}.results`, [`${o.repo}/src`], o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			checkLogFiles(o.logDir, [o.bun, `${o.repo}/src/cli.ts`, ...siblingEntrypoints(target)], `${o.db}.results`, [`${o.repo}/src`], o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}
