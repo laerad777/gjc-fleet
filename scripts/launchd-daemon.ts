@@ -293,6 +293,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// output appended by launchd, and a corrupt WAL can lose committed transactions.
 	const dbFiles = [dbReal, `${dbReal}-wal`, `${dbReal}-shm`, `${dbReal}-journal`]; // SQLite's rollback journal when WAL is not active
 	const resultsKey = norm(resolveDest(`${db}.results`)); // ResultStore keeps its content-addressed blobs under <db>.results; appending to one breaks every read of it
+	const dbResultsKey = normDb(resolveDest(`${db}.results`)); // the result directory sits on the database volume
 	const dbTargets = [db, `${db}-wal`, `${db}-shm`, `${db}-journal`].map((p) => { try { return statSync(p); } catch { return undefined; } }); // what the daemon would open
 	const dests: [tag: string, path: string][] = [["log:daemon.out.log", `${logDir}/daemon.out.log`], ["log:daemon.err.log", `${logDir}/daemon.err.log`]]; // the same textual suffixes renderPlist publishes, so the check matches the plist
 	if (plistDest !== undefined) dests.push(["plist", plistDest]); // install publishes the plist: the database must not be that file
@@ -442,7 +443,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					sibResultStorePaths.push(sibResultsReal);
 					for (const sibFile of sibDbAndSidecars) {
 						const sibKey = normDb(sibFile);
-						if (resultsKey === sibKey || resultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
+						if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
 					}
 					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
 					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
@@ -581,24 +582,35 @@ export const assertDbFilesUsable = (db: string): void => {
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
 	// SQLite database would install successfully but fail on every daemon start.
 	if ((() => { try { return lstatSync(db); } catch { return undefined; } })() !== undefined) {
+		const probe = new Database(db, { readonly: true });
 		try {
-			const probe = new Database(db, { readonly: true });
+			// Read version and application_id in one snapshot (like StoreCore at src/store/core.ts:510)
+			// so a concurrent first initialization cannot produce an incoherent pair.
+			let header: { user_version: number; application_id: number };
+			let tables: { name: string }[];
 			try {
-				const { user_version: uv } = probe.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
-				const { application_id: aid } = probe.query<{ application_id: number }, []>("PRAGMA application_id").get()!;
-				if (uv === 0) {
-					if (aid !== 0) throw new Error("db_unrelated_sqlite");
-					const tables = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
-					if (!tables.every((t) => /^node_health(_|$)/.test(t.name))) throw new Error("db_unrelated_sqlite");
-				} else if (aid !== 0x47464C54) { // "GFLT"
-					throw new Error("db_unrelated_sqlite");
-				}
-			} finally { probe.close(); }
-		} catch (error) {
-			if ((error as Error).message === "db_unrelated_sqlite") throw error;
-			// Not a SQLite file or unreadable: the existing property checks already passed, so let the store
-			// report the format error at startup.
-		}
+				header = probe.query<{ user_version: number; application_id: number }, []>(
+					"SELECT (SELECT user_version FROM pragma_user_version) AS user_version, (SELECT application_id FROM pragma_application_id) AS application_id",
+				).get()!;
+				tables = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+			} catch (queryError) {
+				// SQLite confirms this file is not a database. Refuse before publishing the plist.
+				if ((queryError as Error).message.includes("not a database")) throw new Error(`db_not_sqlite:${(queryError as Error).message}`);
+				throw queryError;
+			}
+			const KNOWN_VERSIONS = new Set([1, 2, 3]); // LEGACY_VERSION, ARCHIVE_VERSION, FEATURES_VERSION (src/store/shared.ts)
+			if (header.user_version === 0) {
+				if (header.application_id !== 0) throw new Error("db_unrelated_sqlite");
+				if (!tables.every((t) => /^node_health(_|$)/.test(t.name))) throw new Error("db_unrelated_sqlite");
+			} else if (!KNOWN_VERSIONS.has(header.user_version)) {
+				throw new Error("db_unrelated_sqlite");
+			} else if (header.application_id !== 0x47464C54) { // "GFLT"
+				throw new Error("db_unrelated_sqlite");
+			}
+			// Ladder v3 and the fence table exist together or not at all.
+			const features = tables.some((t) => t.name === "fleet_features");
+			if (features !== (header.user_version === 3)) throw new Error("db_unrelated_sqlite");
+		} finally { probe.close(); }
 	}
 	if (!anyMissing) return;
 	// The store creates whatever is missing (the database, its sidecars, and missing parents) at open time, so

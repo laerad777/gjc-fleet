@@ -3789,3 +3789,53 @@ test("an unrelated SQLite database is refused", () => {
 		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test("a plain-text file at --db is refused as not a database", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-notsql-");
+	try {
+		// A writable plain-text file passes fs property checks, but SQLite confirms it is not a
+		// database. Install must refuse before publishing the plist.
+		const dbPath = `${d}/fleet.db`;
+		writeFileSync(dbPath, "not a sqlite database");
+		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_not_sqlite:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a SQLite database with an unsupported user_version is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-badver-");
+	try {
+		const { Database } = require("bun:sqlite");
+		// user_version 4 is not a known Fleet format.
+		const dbPath = `${d}/v4.db`;
+		const db = new Database(dbPath);
+		db.exec("PRAGMA user_version = 4; PRAGMA application_id = 1195789396; CREATE TABLE nodes (id TEXT)"); // GFLT aid
+		db.close();
+		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_unrelated_sqlite");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("ladder v3 without the fence table is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-nofence-");
+	try {
+		const { Database } = require("bun:sqlite");
+		// user_version 3 (FEATURES) but no fleet_features table: invalid per StoreCore inspectFormat.
+		const dbPath = `${d}/v3nofence.db`;
+		const db = new Database(dbPath);
+		db.exec("PRAGMA user_version = 3; PRAGMA application_id = 1195789396; CREATE TABLE nodes (id TEXT)");
+		db.close();
+		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_unrelated_sqlite");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a valid Fleet database passes the format preflight", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-validfleet-");
+	try {
+		const { Database } = require("bun:sqlite");
+		// user_version 3, GFLT application_id, fleet_features fence table: a valid Fleet db.
+		const dbPath = `${d}/fleet.db`;
+		const db = new Database(dbPath);
+		db.exec("PRAGMA user_version = 3; PRAGMA application_id = 1195789396; CREATE TABLE nodes (id TEXT); CREATE TABLE fleet_features (name TEXT)");
+		db.close();
+		expect(() => assertDbFilesUsable(dbPath)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
