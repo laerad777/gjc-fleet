@@ -5477,6 +5477,13 @@ test.skipIf(process.platform === "win32")("uninstall does not report success whe
 			expect(code).toBe(1);
 			expect(existsSync(target)).toBe(true); // the new plist is left in place
 			expect(reasons.join(" ")).toContain("not a complete uninstall");
+			// Confirmed absence never runs bootout; only the still-registered case stops the job before reporting.
+			if (where === "recheck") expect(calls).toEqual([]);
+			else expect(calls).toEqual(["bootout"]);
+			// Not a finished uninstall: the recovery copy of the original plist stays for the inspection, and the refusal names it.
+			const kept = readdirSync(dirname(target)).filter((f) => f.includes(".uninstall-"));
+			expect(kept.length).toBe(1);
+			expect(reasons.join(" ")).toContain("the original plist is kept at");
 		} finally { rmSync(home, { recursive: true, force: true }); }
 	}
 });
@@ -5505,5 +5512,87 @@ test.skipIf(process.platform === "win32")("a Bun path that reaches the result ro
 		writeFileSync(`${d}/fleet.db.results/${hex}/bun`, "");
 		symlinkSync(`${d}/fleet.db.results`, `${d}/alias`);
 		expect(() => assertDbOutsideSources(`${d}/fleet.db`, { protectedPaths: [`${d}/alias/${hex}/bun`], protectedTrees: [] })).toThrow("result_root_contains_executable");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// A case-only alias is the spelling the resolved-string check cannot see: on a case-folding volume both names reach
+// the same result root, so only the device-and-inode ancestor check can refuse it. The symlink test above stays as
+// the control whose resolved spelling already names the root.
+test("a Bun path that reaches the result root through a case-only spelling is refused by identity", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-rescase-");
+	try {
+		mkdirSync(`${d}/MiXeD/Store.db.results`, { recursive: true });
+		writeFileSync(`${d}/MiXeD/Store.db.results/bun`, "");
+		// Probe the volume itself: the upper-case spelling reaches the same directory only when the volume folds
+		// case (default APFS, Win32). On a case-sensitive volume the alias names nothing and stays valid.
+		const ci = (() => { try { return statSync(`${d}/MIXED`).ino === statSync(`${d}/MiXeD`).ino; } catch { return false; } })();
+		const aliasDb = `${d}/mixed/store.db`;
+		const aliasBun = `${d}/MIXED/STORE.DB.RESULTS/bun`;
+		// The containment is invisible to the string check: the spellings differ by more than a symlink splice.
+		expect(aliasBun.startsWith(`${aliasDb}.results`)).toBe(false);
+		if (ci) {
+			expect(() => assertDbOutsideSources(aliasDb, { protectedPaths: [aliasBun], protectedTrees: [] })).toThrow("result_root_contains_executable");
+		} else {
+			expect(() => assertDbOutsideSources(aliasDb, { protectedPaths: [aliasBun], protectedTrees: [] })).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// results gc --apply deletes unreferenced digest directories under the result root recursively: a source module
+// linked into one disappears with it, and the installed agent can no longer import it.
+test.skipIf(process.platform === "win32")("a source module that resolves inside the result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-reslink-");
+	try {
+		const hex = "d".repeat(64);
+		mkdirSync(`${d}/fleet.db.results/${hex}`, { recursive: true });
+		writeFileSync(`${d}/fleet.db.results/${hex}/worker.ts`, "");
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		mkdirSync(`${d}/elsewhere`, { recursive: true });
+		writeFileSync(`${d}/elsewhere/util.ts`, "");
+		symlinkSync(`${d}/fleet.db.results/${hex}/worker.ts`, `${d}/checkout/src/worker.ts`); // a linked module
+		symlinkSync(`${d}/elsewhere/util.ts`, `${d}/checkout/src/util.ts`); // a link that stays outside: fine
+		symlinkSync(`${d}/elsewhere`, `${d}/checkout/mods`); // a linked directory outside the result root: fine
+		const protection = { protectedPaths: [] as string[], protectedTrees: [`${d}/checkout`] };
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, protection)).toThrow("result_root_contains_source");
+		expect(() => assertDbOutsideSources(`${d}/other.db`, protection)).not.toThrow(); // no link reaches this result root
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// A linked module directory inside the tree: the modules beneath it resolve through it into the result root.
+test.skipIf(process.platform === "win32")("a linked source directory that resolves inside the result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-reslinkdir-");
+	try {
+		const hex = "e".repeat(64);
+		mkdirSync(`${d}/fleet.db.results/${hex}/gen`, { recursive: true });
+		writeFileSync(`${d}/fleet.db.results/${hex}/gen/worker.ts`, "");
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		symlinkSync(`${d}/fleet.db.results/${hex}/gen`, `${d}/checkout/src/gen`);
+		const protection = { protectedPaths: [] as string[], protectedTrees: [`${d}/checkout`] };
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, protection)).toThrow("result_root_contains_source");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// Listed by readdir, then gone before the read: the registration still holds the loaded definition, so its log and
+// database paths stay reserved. Without the reservation the SQLite probe that follows could create sidecars where
+// the loaded job writes. The bplist magic routes the read through the injected converter, which reports the ENOENT.
+test.skipIf(process.platform === "win32")("a sibling plist that vanishes after the listing keeps its loaded paths reserved", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-vanish-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistA, Buffer.from("bplist00vanished"));
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/b.db`, `${d}/logs-b/o.log`, `${d}/logs-b/e.log`, d));
+		const stdoutA = `gui/501/com.example.a = {\n\tpath = ${plistA}\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: stdoutA } : { status: 113, stdout: "" };
+		const vanish = () => { const e = new Error("gone") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e; };
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] });
+		expect(() => run(`${d}/logs-a/daemon.err.log`)).toThrow("db_overlaps_log");
+		expect(() => run(`${d}/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(() => run(`${d}/fine.db`)).not.toThrow();
+		// No registration holds the file: a vanished sibling is simply skipped.
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, () => ({ status: 113, stdout: "" }), vanish, { listLoaded: () => [] })).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

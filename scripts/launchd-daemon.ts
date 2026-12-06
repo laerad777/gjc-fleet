@@ -653,6 +653,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// whose plist lives in this directory but is no longer listed, and scan them through a stand-in plist that carries only the Label.
 		const virtualPlists = new Map<string, string>();
 		const loadedLabelByFile = new Map<string, string>(); // every registration whose plist lives in this directory, listed on disk or not
+		const loadedPrintByFile = new Map<string, string>(); // the cached loaded definition behind each of those registrations
 		if (mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile))) {
 			const lister = hooks?.listLoaded ?? (usesRealLauncher ? launchctlListLabels : undefined);
 			const labels = lister === undefined ? [] : listOnce(lister);
@@ -666,7 +667,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (lp === undefined) continue;
 				const lpReal = resolveDest(lp);
 				const name = basename(lpReal);
-				if (dirname(lpReal) === agentsReal) loadedLabelByFile.set(name, label);
+				if (dirname(lpReal) === agentsReal) { loadedLabelByFile.set(name, label); loadedPrintByFile.set(name, pr.stdout ?? ""); }
 				// The selected plist's own file is exempt only while the job is loaded under the selected label (an ordinary same-database reinstall). A job
 				// loaded from that file under another label, after the file was edited, still holds its old database, sidecars and results: reserve them.
 				if (name === basename(plistDest) && label === basename(plistDest, ".plist")) continue;
@@ -689,7 +690,20 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					if (converted === undefined) throw new Error(`sibling_plist_unreadable:${sib}`);
 					sibContent = converted;
 				} else sibContent = sibBytes;
-			} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error(`sibling_plist_unreadable:${sib}`); }
+			} catch (e) {
+				if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e;
+				if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`sibling_plist_unreadable:${sib}`);
+				// Listed, then gone before the read: a registration can still hold what the file said. Reserve the cached
+				// loaded definition for this origin (its log destinations included), so the SQLite probe that runs after
+				// this scan never opens or creates sidecars where the loaded job writes. A registration whose loaded plist
+				// no longer resolves back to this file cannot be verified: refuse. Nothing holding it: a vanished file is gone.
+				const heldPrint = loadedPrintByFile.get(sib);
+				if (heldPrint === undefined) continue;
+				const heldLabel = loadedLabelByFile.get(sib)!;
+				const heldPath = loadedServicePath(heldPrint);
+				if (heldPath === undefined || resolveDest(heldPath) !== resolveDest(sibPath)) throw new Error(`sibling_state_unclear:${heldLabel}`);
+				sibContent = loadedStandIn(heldLabel, heldPrint);
+			}
 			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
 			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
 			// be decoded LAST so that &amp;lt; becomes &lt; (the original path), not < (double-decoded).
@@ -1725,6 +1739,21 @@ const readRegularFile = (target: string): Buffer => readRegularFileWithMode(targ
 export type ServiceState = { code: number; path?: string };
 export type Printer = (domain: string) => Promise<ServiceState>;
 /** The service-level `path = ...` line is the first one in the dump; nested ones (endpoints and the like) come later. */
+/** A stand-in plist carrying a cached `launchctl print` definition: the file is gone, but the registration still reserves the loaded log destinations, working directory, and database arguments. Values are plain text here and are encoded once, which the strict parser decodes once. */
+const loadedStandIn = (label: string, printed: string): string => {
+	const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	let out = `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${esc(label)}</string>`;
+	const wd = loadedServiceField(printed, "working directory");
+	if (wd !== undefined) out += `<key>WorkingDirectory</key><string>${esc(wd)}</string>`;
+	for (const [key, field] of [["StandardOutPath", "stdout path"], ["StandardErrorPath", "stderr path"]] as const) {
+		const v = loadedServiceField(printed, field);
+		if (v !== undefined) out += `<key>${key}</key><string>${esc(v)}</string>`;
+	}
+	const args = loadedServiceArguments(printed);
+	if (args !== undefined) out += `<key>ProgramArguments</key><array>${args.map((a) => `<string>${esc(a)}</string>`).join("")}</array>`;
+	return `${out}</dict></plist>`;
+};
+
 export const loadedServicePath = (stdout: string): string | undefined => /^(?:\t|[ ]{1,4})path = (.+)$/m.exec(stdout)?.[1]?.replace(/\r$/, ""); // verbatim: trailing whitespace is part of a path
 const samePlistPath = (loaded: string | undefined, target: string): boolean => {
 	if (loaded === undefined) return false;
@@ -1812,6 +1841,42 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	// results gc deletes unreferenced hash-named entries under the result root, recursively: a source tree placed there would be deleted with it.
 	const resultRoot = (() => { try { return resolveKernel(`${db}.results`); } catch { return `${db}.results`; } })();
 	if (trees.some((t) => under(t, resultRoot))) throw new Error(`result_root_contains_source:${db}.results`);
+	// results gc also deletes what a symlinked source entry reaches: a module (or a directory of modules) linked into
+	// the result root's digest directories disappears with its unreferenced entry, and the installed agent can no
+	// longer import it, while the tree and the entrypoint still pass every check above. Resolve every link below each
+	// protected tree and refuse one that lands inside the result root. Same walk discipline as sharesInode:
+	// cycle-safe, depth-capped, and a listing failure refuses through the caller.
+	const linkIntoResultRoot = (dir: string, depth: number, visited: Map<string, number>, scan: { incomplete: boolean }): void => {
+		let dirKey: string;
+		try { dirKey = realpathSync(dir); } catch { dirKey = dir; }
+		const prev = visited.get(dirKey);
+		if (prev !== undefined && prev <= depth) return; // already traversed at this depth or shallower
+		if (depth > 8) { scan.incomplete = true; return; } // the caller refuses when the scan stopped short
+		visited.set(dirKey, depth);
+		let names: string[];
+		try { names = readdirSync(dir); } catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // a missing tree links nowhere
+			throw new Error(`tree_not_listable:${dir}`);
+		}
+		for (const n of names) {
+			const entry = `${dir}/${n}`;
+			let e: ReturnType<typeof lstatSync>;
+			try { e = lstatSync(entry); } catch { continue; }
+			if (e.isSymbolicLink()) {
+				let resolved: string;
+				try { resolved = resolveKernel(entry); } catch { continue; }
+				if (under(resolved, resultRoot)) throw new Error(`result_root_contains_source:${entry}`);
+				let r: ReturnType<typeof statSync> | undefined;
+				try { r = statSync(entry); } catch { /* a broken link reaches nothing */ }
+				if (r !== undefined && r.isDirectory()) linkIntoResultRoot(entry, depth + 1, visited, scan); // a linked module directory: what is beneath it resolves through it
+			} else if (e.isDirectory()) linkIntoResultRoot(entry, depth + 1, visited, scan);
+		}
+	};
+	for (const t of protection.protectedTrees) {
+		const linkScan = { incomplete: false };
+		linkIntoResultRoot(t, 0, new Map(), linkScan);
+		if (linkScan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
+	}
 	// The agent's own executables must survive that cleanup too: both the configured spelling and the resolved destination.
 	for (const e of protection.protectedPaths) {
 		let r = e;
@@ -2270,7 +2335,12 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 				let why = "";
 				try { again = await printer(domain); } catch (error) { why = `could not be rechecked (${(error as Error).message})`; }
 				if (again !== undefined && again.code === LAUNCHCTL_SERVICE_NOT_FOUND) { // already gone: nothing is left to stop
-					if (loginPlistRemains()) { refused(`the job ${label} is no longer registered, but a plist was published again at ${target} and can start it at the next login; it was left in place, so this is not a complete uninstall: inspect it`); return 1; }
+					if (loginPlistRemains()) {
+						// Not a finished uninstall, so the operator still needs the original plist and its ACL: keep the recovery copy and name it.
+						keepBackup = true;
+						refused(`the job ${label} is no longer registered, but a plist was published again at ${target} and can start it at the next login; it was left in place, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`);
+						return 1;
+					}
 					return 0;
 				}
 				if (again === undefined || again.code !== 0 || !samePlistPath(again.path, target)) {
@@ -2285,7 +2355,12 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); return code; } // the service is still running: the plist is back as it was
 		}
 		// Another writer can publish a plist at the live path after this call removed it: report that instead of a finished uninstall (the window only narrows).
-		if (now !== undefined && loginPlistRemains()) { refused(`the plist at ${target} was published again after this uninstall removed it and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it`); return 1; }
+		if (now !== undefined && loginPlistRemains()) {
+			// Not a finished uninstall, so the operator still needs the original plist and its ACL: keep the recovery copy and name it.
+			keepBackup = true;
+			refused(`the plist at ${target} was published again after this uninstall removed it and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`);
+			return 1;
+		}
 		return 0;
 	} finally {
 		for (const [name, handler] of handlers) signals.off(name, handler);
