@@ -4578,7 +4578,10 @@ test.skipIf(process.platform === "win32")("the read-only lock pre-check also res
 		const plistB = `${agents}/com.example.b.plist`;
 		expect(() => assertLockClearOfSiblings(lock, plistB, q)).toThrow(/sibling_db_overlaps_lock_dir|overlaps/);
 		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: 113, stdout: "" }))).not.toThrow();
-		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).not.toThrow(); // unclear answers refuse only in the locked passes
+		// An unclear answer refuses when lock setup would create the lock directory, and is ignored when the directory already exists.
+		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).toThrow("sibling_state_unclear:com.example.a");
+		mkdirSync(`${d}/lock`, { recursive: true });
+		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -4655,5 +4658,23 @@ test.skipIf(process.platform === "win32")("an apply lock path that is a hard lin
 		linkSync(`${d}/other.db`, `${d}/lock/launchd-apply.lock`);
 		await expect(withApplyLock(`${d}/lock/launchd-apply.lock`, async () => 1)).rejects.toThrow("apply_lock_is_hard_linked");
 		expect(statSync(`${d}/other.db`).mode & 0o777).toBe(0o664);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a loaded registration is found by plist path when the file's Label was edited after loading", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-oldlabel-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistA, sibPlist("com.example.a-renamed", `${d}/a.db`, `${d}/logs-a/new-out.log`, `${d}/logs-a/new-err.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = (label: string) => label !== "com.example.a" ? { status: 113, stdout: "" } : { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\tstderr path = ${d}/logs-a/old-err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` };
+		const hooks = { listLoaded: () => ["com.apple.something", "com.example.a", "com.example.other"] };
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/old-err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow(/db_overlaps_log/);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
+		// when the registrations cannot be listed, publication is refused
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, { listLoaded: () => undefined })).toThrow("sibling_state_unclear:com.example.a-renamed");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

@@ -335,6 +335,17 @@ export const foldCase = (r: string): string => r.toLowerCase().replace(/\u03c2/g
 /** The database (including its WAL and shared-memory files: the store runs in WAL mode) must never be one of the daemon's logs, the managed plist, the apply lock file, or a directory install or lock setup creates (or a missing ancestor of one), and the log directory must never be the plist path or below it or reach the managed plist: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, lock setup creates the lock directory and file, and creating any of those at a database path or the plist path would strand the daemon or corrupt its data. Missing destinations are compared through their nearest existing ancestors, existing files through the device and inode an open would follow (symlinks included), and the log directory's planned mkdir destinations through their lexical spelling, so a hard link, a symlink, a ".." spelling, or an equivalently spelled path cannot bypass the check. */
 /** How a sibling's loaded state is read: `launchctl print gui/UID/LABEL`. Synchronous, and replaceable so a test never queries the real GUI domain. */
 export type SiblingQuery = (label: string) => { status: number | null; stdout?: string | null };
+/** Labels registered in the user's GUI domain (the `services` block of `launchctl print gui/<uid>`), or undefined when that cannot be read. */
+export type LoadedLabelLister = () => string[] | undefined;
+const launchctlListLabels: LoadedLabelLister = () => {
+	const r = spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}`], { encoding: "utf8", timeout: 10_000 });
+	if (r.status !== 0 || typeof r.stdout !== "string") return undefined;
+	const m = /^[ \t]*services = \{\r?\n([\s\S]*?)^[ \t]*\}/m.exec(r.stdout);
+	if (m === null) return undefined;
+	const labels: string[] = [];
+	for (const line of m[1]!.split(/\r?\n/)) { const l = /^\s*(?:-|\d+)\s+(?:-|-?\d+)\s+(\S+)\s*$/.exec(line); if (l !== null && !l[1]!.startsWith("com.apple.")) labels.push(l[1]!); }
+	return labels;
+};
 const launchctlSiblingQuery: SiblingQuery = (label) => spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${label}`], { encoding: "utf8", timeout: 10_000 });
 /** launchd also loads binary property lists. Convert one to XML so its paths can be read; undefined when it cannot be converted. */
 export type BinaryPlistReader = (path: string) => string | undefined;
@@ -378,7 +389,7 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean }): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister }): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
 	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
@@ -586,23 +597,42 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			let loadedSibWorkDir: string | undefined;
 			const loadedSibLogs: string[] = [];
 			const labelMatch = rootStr(sibRoot, "Label", sib);
-			const readLoaded = mayProbe || hooks?.readLoaded === true; // the read-only lock pre-check also learns what the loaded job holds; only the locked passes treat an unclear answer as a refusal
+			// The locked passes treat an unclear answer as a refusal. The read-only lock pre-check does too when lock setup is about to create
+			// the lock directory (a registered sibling may need that path as a database file); where nothing would be created, an unclear answer is ignored.
+			const strict = mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(dirname(lockFile)));
+			const readLoaded = mayProbe || hooks?.readLoaded === true;
+			const applyLoaded = (stdout: string): void => {
+				// The same pathname does not prove the same content: the plist can be edited without a reload. Reserve what
+				// the loaded job will use as well as what the file on disk says.
+				loadedSibArgs = loadedServiceArguments(stdout);
+				const loadedWdRaw = loadedServiceField(stdout, "working directory");
+				for (const field of ["stdout path", "stderr path"]) { const v = loadedServiceField(stdout, field); if (v !== undefined) loadedSibLogs.push(v); }
+				loadedSibWorkDir = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
+			};
 			if (readLoaded && labelMatch !== null) {
 				const sibLabel = decodeXml(labelMatch[1]);
 				sibLabelForErrors = sibLabel;
 				const printed = query(sibLabel);
 				const loadedPath = printed.status === 0 ? loadedServicePath(printed.stdout ?? "") : undefined;
-				if (printed.status === 0 && loadedPath === undefined && mayProbe) throw new Error(`sibling_state_unclear:${sibLabel}`);
+				if (printed.status === 0 && loadedPath === undefined && strict) throw new Error(`sibling_state_unclear:${sibLabel}`);
 				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) !== resolveDest(sibPath) && mayProbe) throw new Error(`sibling_plist_changed:${sibLabel}`);
 				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) === resolveDest(sibPath)) {
-					// The same pathname does not prove the same content: the plist can be edited without a reload. Reserve what
-					// the loaded job will use as well as what the file on disk says.
-					loadedSibArgs = loadedServiceArguments(printed.stdout ?? "");
-					const loadedWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
-					for (const field of ["stdout path", "stderr path"]) { const v = loadedServiceField(printed.stdout ?? "", field); if (v !== undefined) loadedSibLogs.push(v); }
-					loadedSibWorkDir = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
-				} else if (printed.status !== 0 && printed.status !== 113 && mayProbe) { // 113 = not in domain (confirmed absence); anything else is unclear
+					applyLoaded(printed.stdout ?? "");
+				} else if (printed.status !== 0 && printed.status !== 113 && strict) { // 113 = not in domain (confirmed absence); anything else is unclear
 					throw new Error(`sibling_state_unclear:${sibLabel}`);
+				} else if (printed.status === 113 && strict) {
+					// Nothing is registered under the label the file names now, but the file may have been edited (Label included) after the job was
+					// loaded: look for a registration whose plist is this very file. Without a lister (a test query) there is nothing else to find.
+					const lister = hooks?.listLoaded ?? (query === launchctlSiblingQuery ? launchctlListLabels : () => []);
+					const labels = lister();
+					if (labels === undefined) throw new Error(`sibling_state_unclear:${sibLabel}`);
+					for (const other of labels) {
+						if (other === sibLabel) continue;
+						const pr = query(other);
+						if (pr.status !== 0) continue;
+						const lp = loadedServicePath(pr.stdout ?? "");
+						if (lp !== undefined && resolveDest(lp) === resolveDest(sibPath)) { applyLoaded(pr.stdout ?? ""); break; }
+					}
 				}
 			}
 			// Resolve a sibling's WorkingDirectory first: launchd starts the job there, and both log paths
