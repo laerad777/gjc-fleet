@@ -97,7 +97,7 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml): { bun?: string[]; entry: string }[] {
+export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery): { bun?: string[]; entry: string }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
@@ -129,14 +129,29 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const programMatch = content.match(/<key>Program<\/key>\s*<string\s*>([^<]+)<\/string>/);
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
 		out.push({ bun: bunNames.map(resolveArg), entry: resolveArg(entry) });
+		// The loaded job can still run what it was loaded with after the file was edited: protect that executable and source as well.
+		const labelM = content.match(/<key>Label<\/key>\s*<string\s*>([^<]+)<\/string>/);
+		if (query !== undefined && labelM !== null) {
+			const printed = query(decode(labelM[1]));
+			if (printed.status === 0) {
+				const lArgs = loadedServiceArguments(printed.stdout ?? "");
+				const lWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
+				const lEntry = lArgs?.find((a) => a === "cli.ts" || a.endsWith("/cli.ts"));
+				if (lArgs !== undefined && lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
+					const lWd = lWdRaw ?? "/";
+					const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
+					out.push({ bun: lArgs[0]!.includes("/") ? [lResolve(lArgs[0]!)] : [], entry: lResolve(lEntry) });
+				}
+			}
+		}
 	}
 	return out;
 }
-export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistReader): string[] => siblingAgents(plistDest, readBinary).map((a) => a.entry);
+export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery): string[] => siblingAgents(plistDest, readBinary, query).map((a) => a.entry);
 
 /** The protected-file and source-tree lists the install append probe uses: this agent's executable, entrypoint and source, plus every sibling Fleet agent's executable, entrypoint and source directory. */
-export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader): { protectedPaths: string[]; protectedTrees: string[] } {
-	const siblings = siblingAgents(plistDest, readBinary);
+export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery): { protectedPaths: string[]; protectedTrees: string[] } {
+	const siblings = siblingAgents(plistDest, readBinary, query);
 	return {
 		protectedPaths: [o.bun, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry])],
 		protectedTrees: [`${o.repo}/src`, ...siblings.map((a) => dirname(a.entry))],
@@ -505,7 +520,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// Two agents appending to one log file make every diagnostic ambiguous: refuse a new log that is the
 				// sibling's log by resolved path or, for existing files, by device and inode.
 				for (const [ltag, ldest] of dests) {
-					if (!ltag.startsWith("log:")) continue;
+					// The lock pre-check passes a placeholder log directory that is never created: a sibling log under it is no conflict.
+					if (!ltag.startsWith("log:") || removingPlist) continue;
 					const same = norm(resolveDest(ldest)) === norm(sibLogReal);
 					const a = (() => { try { return statSync(ldest); } catch { return undefined; } })();
 					const b = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
@@ -1808,7 +1824,7 @@ export async function main(argv: string[]) {
 			installDbPreflight(o, target, lock);
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			const protection = installLogProtection(o, target);
+			const protection = installLogProtection(o, target, undefined, launchctlSiblingQuery);
 			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});

@@ -4361,7 +4361,33 @@ test.skipIf(process.platform === "win32")("a loaded relative --db resolves again
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const q = (wd: string | undefined) => () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n${wd === undefined ? "" : `\tworking directory = ${wd}\n`}\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\trel.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const probe = () => {};
-		expect(() => installDbPreflight({ db: `${d}/oldwd/rel.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/oldwd`))).toThrow(/overlaps_sibling|sibling/);
+		expect(() => installDbPreflight({ db: `${d}/oldwd/rel.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/oldwd`))).toThrow(/sibling_sidecar|db_overlaps_sibling|overlaps_sibling/);
 		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(undefined))).toThrow("sibling_state_unclear");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the loaded sibling's executable and source tree are protected after its plist was edited", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadedprot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const q = () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/old/bin/bun\n\t\t/old/src/cli.ts\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const prot = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`, undefined, q);
+		expect(prot.protectedPaths).toContain("/old/bin/bun");
+		expect(prot.protectedPaths).toContain("/old/src/cli.ts");
+		expect(prot.protectedTrees).toContain("/old/src");
+		expect(installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`).protectedTrees).not.toContain("/old/src");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the lock pre-check ignores a sibling log under its never-created placeholder log directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-placeholder-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/lock/.gjc-no-logs/daemon.out.log`, `${d}/lock/.gjc-no-logs/daemon.err.log`, d));
+		expect(() => assertLockClearOfSiblings(`${d}/lock/launchd-apply.lock`, `${agents}/com.example.b.plist`)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/lock/.gjc-no-logs`, `${agents}/com.example.b.plist`)).toThrow(/log_shared_with_sibling|log_overlaps_sibling_log_dir|log_dir_overlaps/); // a real install still refuses it
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
