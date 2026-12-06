@@ -4833,6 +4833,22 @@ test.skipIf(process.platform === "win32")("one preflight pass asks launchd about
 		let lists = 0;
 		assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, `${d}/lock/l.lock`, true, false, q, undefined, { listLoaded: () => { lists++; return ["com.x.1", "com.x.2"]; } });
 		expect(lists).toBe(1);
+		for (const l of ["com.x.1", "com.x.2"]) expect(counts.get(l)).toBe(1); // every listed job was asked about
 		expect(Math.max(...counts.values())).toBe(1);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a log that is a hard link to a sibling's database is refused by the opened-descriptor check, and an unrelated log is not", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibdb-");
+	try {
+		const sib = `${d}/a.db`;
+		writeFileSync(sib, "sqlite");
+		const logs = `${d}/logs`;
+		mkdirSync(logs, { recursive: true });
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, undefined, [], [sib, `${sib}-wal`])).not.toThrow(); // control, missing sidecars are fine
+		rmSync(`${logs}/daemon.err.log`);
+		linkSync(sib, `${logs}/daemon.err.log`);
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, undefined, [], [sib, `${sib}-wal`])).toThrow("log_path_is_entrypoint");
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, undefined, [], [])).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

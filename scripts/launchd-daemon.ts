@@ -232,9 +232,11 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 }
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
-export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync }, siblingResultRoots: string[] = []): void {
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync }, siblingResultRoots: string[] = [], siblingFiles: string[] = []): void {
 	const readdir = testHooks?.readdirSync ?? readdirSync;
 	const resultRoots = [resultsDir, ...siblingResultRoots].filter((r): r is string => r !== undefined);
+	// Identities of the reserved sibling SQLite files are read when the log is checked, not once up front: a file can appear in between.
+	const siblingIds = (): ({ dev: number | bigint; ino: number | bigint } | undefined)[] => siblingFiles.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
 	const viaSymlink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
 	const treeReals = protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return undefined; } });
@@ -268,7 +270,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			if (!st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
 			// A log that IS the Bun executable or the entrypoint script (through a symlink) is corrupted by the
 			// daemon's own output on the first run: refuse it before publishing.
-			if (protectedIds.some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			if ([...protectedIds, ...siblingIds()].some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
 			// Compared by inode against the source tree's files, from metadata only: realpath would open the path and
 			// can block on a FIFO swapped in here while the apply lock is held. This also catches a hard link or
 			// a symlink to any file Bun loads (src/daemon.ts, say), not just the entrypoint.
@@ -298,7 +300,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 		try {
 			const ofd = fstatSync(fd);
 			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
-			if (protectedIds.some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			if ([...protectedIds, ...siblingIds()].some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
 			if (protectedTrees.some((t) => sharesInode(t, ofd, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A swap between the stat and the open can replace the checked entry with a symlink to a result blob;
 			// the blob can have nlink === 1, so check the opened identity whenever it differs from the checked one.
@@ -373,10 +375,13 @@ const launchctlListLabels: LoadedLabelLister = () => {
 };
 /** Whether two files have identical bytes, compared in fixed-size chunks through open descriptors. */
 const sameBytes = (a: string, b: string): boolean => {
-	const fa = openSync(a, "r");
+	// No final symlink and no blocking open, and only regular files are read: a path swapped for a FIFO or a link is a mismatch.
+	const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+	const fa = openSync(a, flags);
 	try {
-		const fb = openSync(b, "r");
+		const fb = openSync(b, flags);
 		try {
+			if (!fstatSync(fa).isFile() || !fstatSync(fb).isFile()) return false;
 			if (fstatSync(fa).size !== fstatSync(fb).size) return false;
 			const ba = Buffer.alloc(1 << 20), bb = Buffer.alloc(1 << 20);
 			for (;;) {
@@ -572,7 +577,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// The destination is a file apply creates: the database must neither be that file nor sit below it.
 		// Creating the file first would make the database's parent unopenable: the store cannot mkdir through a file.
 		const destKey = norm(destReal);
-		if (dbFiles.some((f) => { const k = norm(f); return k === destKey || k.startsWith(`${destKey}/`); })) throw new Error(`db_overlaps_${tag}`);
+		// Existing ancestors are compared through their on-disk spelling (a mount or directory case alias names the same entry); leaves keep theirs.
+		const destKeyC = norm(canonSpelling(destReal));
+		if (dbFiles.some((f) => { const k = norm(f), kc = norm(canonSpelling(f)); return k === destKey || k.startsWith(`${destKey}/`) || kc === destKeyC || kc.startsWith(`${destKeyC}/`); })) throw new Error(`db_overlaps_${tag}`);
 		if (tag.startsWith("log:") && (destKey === resultsKey || destKey.startsWith(`${resultsKey}/`))) throw new Error(`results_overlaps_${tag}`);
 		// lstat would compare the symlink itself; the daemon's and launchd's opens follow it, so compare the entries the opens reach.
 		const target = (() => { try { return statSync(dest); } catch { return undefined; } })();
@@ -2125,8 +2132,7 @@ export async function main(argv: string[]) {
 			let siblingResultRoots: string[] = [];
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true, false, undefined, undefined, { collectStorage: (files, roots) => { siblingStorage = files; siblingResultRoots = roots; } }); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			const protection = installLogProtection(o, target, undefined, launchctlSiblingQuery);
-			protection.protectedPaths.push(...siblingStorage); // a log that is another agent's database, sidecar or result store (by inode) is refused like the executables
-			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db, undefined, siblingResultRoots); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db, undefined, siblingResultRoots, siblingStorage); // a log that is another agent's database or sidecar (by inode, read when the log is checked) is refused like the executables; a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}
