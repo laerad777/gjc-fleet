@@ -4004,3 +4004,32 @@ test.skipIf(process.platform === "win32")("install log protection covers each si
 		}
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a sibling's Program key is protected beside ProgramArguments[0]", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibprogram-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/a/src`, { recursive: true }); writeFileSync(`${d}/a/src/cli.ts`, "//\n");
+		writeFileSync(`${d}/real-bun`, "#!/bin/sh\n"); writeFileSync(`${d}/other-bun`, "#!/bin/sh\n");
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>Program</key><string>${d}/real-bun</string><key>ProgramArguments</key><array><string>${d}/other-bun</string><string>${d}/a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		const prot = installLogProtection({ bun: `${d}/mybun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`);
+		expect(prot.protectedPaths).toContain(`${d}/real-bun`);
+		expect(prot.protectedPaths).toContain(`${d}/other-bun`);
+		mkdirSync(`${d}/logs`); linkSync(`${d}/real-bun`, `${d}/logs/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs`, prot.protectedPaths, undefined, prot.protectedTrees)).toThrow("log_path_is_entrypoint:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the new plist path is refused when it is a sibling's database or sidecar", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-plistsibdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${plistB}</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("plist_overlaps_sibling_db:");
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});

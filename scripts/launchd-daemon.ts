@@ -97,13 +97,13 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string): { bun?: string; entry: string }[] {
+export function siblingAgents(plistDest: string): { bun?: string[]; entry: string }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
-	const out: { bun?: string; entry: string }[] = [];
+	const out: { bun?: string[]; entry: string }[] = [];
 	for (const n of names) {
 		let content: string;
 		try { content = readRegularFileWithMode(`${agentsDir}/${n}`).bytes.toString("utf8"); } catch { continue; }
@@ -118,8 +118,10 @@ export function siblingAgents(plistDest: string): { bun?: string; entry: string 
 		const entry = args.find((a) => a === "cli.ts" || a.endsWith("/cli.ts"));
 		if (entry === undefined) continue;
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
-		const bun = args[0] !== undefined && args[0].includes("/") ? resolveArg(args[0]) : undefined;
-		out.push({ ...(bun === undefined ? {} : { bun }), entry: resolveArg(entry) });
+		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
+		const programMatch = content.match(/<key>Program<\/key>\s*<string\s*>([^<]+)<\/string>/);
+		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
+		out.push({ bun: bunNames.map(resolveArg), entry: resolveArg(entry) });
 	}
 	return out;
 }
@@ -129,7 +131,7 @@ export const siblingEntrypoints = (plistDest: string): string[] => siblingAgents
 export function installLogProtection(o: { bun: string; repo: string }, plistDest: string): { protectedPaths: string[]; protectedTrees: string[] } {
 	const siblings = siblingAgents(plistDest);
 	return {
-		protectedPaths: [o.bun, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun === undefined ? [] : [a.bun]), a.entry])],
+		protectedPaths: [o.bun, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry])],
 		protectedTrees: [`${o.repo}/src`, ...siblings.map((a) => dirname(a.entry))],
 	};
 }
@@ -509,6 +511,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						const sibKey = normDb(sibFile);
 						if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
 					}
+					// The plist B publishes must not land on A's database or a sidecar: A cannot open XML as SQLite.
+					if (plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normDb(f), pk = normDb(plistReal); return pk === k || pk.startsWith(`${k}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbAbs}`);
 					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
 					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
 					// store that would create a directory where A needs a file, or a file where A needs a directory.
