@@ -3,10 +3,10 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--cap N]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--cap N] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, copyFileSync, mkdtempSync, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as lexicalResolve } from "node:path/posix"; // macOS paths: POSIX rules on every host
 import { Database } from "bun:sqlite";
 
@@ -97,7 +97,7 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string): { bun?: string[]; entry: string }[] {
+export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml): { bun?: string[]; entry: string }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
@@ -106,7 +106,14 @@ export function siblingAgents(plistDest: string): { bun?: string[]; entry: strin
 	const out: { bun?: string[]; entry: string }[] = [];
 	for (const n of names) {
 		let content: string;
-		try { content = readRegularFileWithMode(`${agentsDir}/${n}`).bytes.toString("utf8"); } catch { continue; }
+		try {
+			const bytes = readRegularFileWithMode(`${agentsDir}/${n}`).bytes;
+			if (bytes.subarray(0, 6).toString("latin1") === "bplist") {
+				const converted = readBinary(`${agentsDir}/${n}`);
+				if (converted === undefined) throw new Error(`sibling_plist_unreadable:${n}`);
+				content = converted;
+			} else content = bytes.toString("utf8");
+		} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; continue; }
 		const decode = (x: string) => x.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 		const m = content.match(/<key>ProgramArguments<\/key>\s*<array\s*>([\s\S]*?)<\/array>/);
 		const args = m === null ? [] : [...m[1].matchAll(/<string\s*>([^<]*)<\/string>/g)].map((x) => decode(x[1]));
@@ -125,11 +132,11 @@ export function siblingAgents(plistDest: string): { bun?: string[]; entry: strin
 	}
 	return out;
 }
-export const siblingEntrypoints = (plistDest: string): string[] => siblingAgents(plistDest).map((a) => a.entry);
+export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistReader): string[] => siblingAgents(plistDest, readBinary).map((a) => a.entry);
 
 /** The protected-file and source-tree lists the install append probe uses: this agent's executable, entrypoint and source, plus every sibling Fleet agent's executable, entrypoint and source directory. */
-export function installLogProtection(o: { bun: string; repo: string }, plistDest: string): { protectedPaths: string[]; protectedTrees: string[] } {
-	const siblings = siblingAgents(plistDest);
+export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader): { protectedPaths: string[]; protectedTrees: string[] } {
+	const siblings = siblingAgents(plistDest, readBinary);
 	return {
 		protectedPaths: [o.bun, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry])],
 		protectedTrees: [`${o.repo}/src`, ...siblings.map((a) => dirname(a.entry))],
@@ -264,6 +271,8 @@ const launchctlSiblingQuery: SiblingQuery = (label) => spawnSync("/bin/launchctl
 export type BinaryPlistReader = (path: string) => string | undefined;
 const plutilXml: BinaryPlistReader = (path) => { const r = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path], { encoding: "utf8", timeout: 10_000 }); return r.status === 0 && typeof r.stdout === "string" && r.stdout.length > 0 ? r.stdout : undefined; };
 /** The service-level `arguments = { ... }` block of `launchctl print`: the ProgramArguments the job was loaded with. */
+/** A service-level `name = value` line of `launchctl print` (one tab or up to four spaces of indent; nested ones are deeper). */
+export const loadedServiceField = (stdout: string, name: string): string | undefined => new RegExp(`^(?:\\t|[ ]{1,4})${name} = (.+)$`, "m").exec(stdout)?.[1]?.trim();
 export const loadedServiceArguments = (stdout: string): string[] | undefined => {
 	const m = /^(?:\t|[ ]{1,4})arguments = \{\r?\n([\s\S]*?)^(?:\t|[ ]{1,4})\}/m.exec(stdout);
 	return m === null ? undefined : m[1]!.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
@@ -453,9 +462,12 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// loaded and the loaded plist path differs from this on-disk path, refuse: the on-disk content
 			// does not reflect what the sibling actually uses.
 			let loadedSibArgs: string[] | undefined;
+			let sibLabelForErrors = sib;
+			let loadedSibWorkDir: string | undefined;
 			const labelMatch = sibContent.match(/<key>Label<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			if (mayProbe && labelMatch !== null) {
 				const sibLabel = decodeXml(labelMatch[1]);
+				sibLabelForErrors = sibLabel;
 				const printed = query(sibLabel);
 				if (printed.status === 0) {
 					const loadedPath = loadedServicePath(printed.stdout ?? "");
@@ -464,6 +476,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// The same pathname does not prove the same content: the plist can be edited without a reload. Reserve what
 					// the loaded job will use as well as what the file on disk says.
 					loadedSibArgs = loadedServiceArguments(printed.stdout ?? "");
+					const loadedWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
+					loadedSibWorkDir = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
 				} else if (printed.status !== 113) { // 113 = not in domain (confirmed absence); anything else is unclear
 					throw new Error(`sibling_state_unclear:${sibLabel}`);
 				}
@@ -471,7 +485,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// Resolve a sibling's WorkingDirectory first: launchd starts the job there, and both log paths
 			// and a relative --db resolve against it.
 			const wdMatch = sibContent.match(/<key>WorkingDirectory<\/key>\s*<string\s*>([^<]+)<\/string>/);
-			const sibWorkDir = wdMatch === null ? undefined : decodeXml(wdMatch[1]);
+			// launchd chdir()s into WorkingDirectory, and the kernel follows symlinks and ".." there: resolve it the same
+			// way once, before any relative path is joined to it. Win32 keeps its own rules.
+			const sibWorkDirRaw = wdMatch === null ? undefined : decodeXml(wdMatch[1]);
+			const sibWorkDir = sibWorkDirRaw === undefined || process.platform === "win32" ? sibWorkDirRaw : resolveDest(sibWorkDirRaw);
 			const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
 			const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
@@ -530,24 +547,28 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const isFleetDaemon = sibArgs.some((a) => a === "daemon") && sibArgs.some((a) => a === "run");
 				// The daemon uses the LAST --db when the argument repeats (src/cli.ts assigns on each occurrence).
 				const sibDbIndex = sibArgs.lastIndexOf("--db");
-				const sibDbFromArgs = (args: string[]): string | undefined => {
+				// The loaded job resolves its own arguments against its own loaded working directory, which an edit of the plist
+				// file does not change. A relative loaded database whose working directory cannot be established is refused.
+				const sibDbFromArgs = (args: string[], wd: string | undefined): string | undefined => {
 					if (!(args.some((a) => a === "daemon") && args.some((a) => a === "run"))) return undefined;
 					const i = args.lastIndexOf("--db");
-					return i >= 0 && i + 1 < args.length ? args[i + 1]! : sibWorkDir === undefined ? undefined : `${sibWorkDir}/.local/fleet.sqlite`;
+					return i >= 0 && i + 1 < args.length ? args[i + 1]! : wd === undefined ? undefined : `${wd}/.local/fleet.sqlite`;
 				};
-				const sibDbCandidates = [...new Set([
-					!isFleetDaemon ? undefined
-						: sibDbIndex >= 0 && sibDbIndex + 1 < sibArgs.length
-							? sibArgs[sibDbIndex + 1]!
-							: sibWorkDir === undefined ? undefined : `${sibWorkDir}/.local/fleet.sqlite`,
-					loadedSibArgs === undefined ? undefined : sibDbFromArgs(loadedSibArgs),
-				].filter((v): v is string => v !== undefined))];
-				for (const sibDbPath of sibDbCandidates) {
+				const sibDbCandidates: { path: string; wd: string | undefined }[] = [];
+				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, sibWorkDir);
+				if (diskDb !== undefined) sibDbCandidates.push({ path: diskDb, wd: sibWorkDir });
+				if (loadedSibArgs !== undefined) {
+					const loadedWd = loadedSibWorkDir ?? (sibWorkDirRaw === undefined ? undefined : "unknown");
+					if (loadedWd === "unknown" && loadedSibArgs.some((a) => a === "daemon") && (loadedSibArgs.lastIndexOf("--db") < 0 || !loadedSibArgs[loadedSibArgs.lastIndexOf("--db") + 1]!.startsWith("/"))) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
+					const loadedDb = sibDbFromArgs(loadedSibArgs, loadedWd === "unknown" ? undefined : loadedWd);
+					if (loadedDb !== undefined && !sibDbCandidates.some((c) => c.path === loadedDb && c.wd === (loadedWd === "unknown" ? undefined : loadedWd))) sibDbCandidates.push({ path: loadedDb, wd: loadedWd === "unknown" ? undefined : loadedWd });
+				}
+				for (const { path: sibDbPath, wd: sibDbWd } of sibDbCandidates) {
 					// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
 					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
 					// deriving sidecar and result paths.
 					const sibDbIsRel = process.platform === "win32" ? isRel(sibDbPath) : !sibDbPath.startsWith("/"); // POSIX: only a leading / is absolute
-					const sibDbJoined = sibDbIsRel ? join(sibWorkDir ?? "/", sibDbPath) : sibDbPath; // launchd starts a job without WorkingDirectory in /
+					const sibDbJoined = sibDbIsRel ? join(sibDbWd ?? "/", sibDbPath) : sibDbPath; // launchd starts a job without WorkingDirectory in /
 					// Fleet applies path.resolve() to --db: a trailing slash or "." segments do not change the file, so derive every
 					// sibling path (sidecars, result store) from the resolved spelling. Win32 keeps its own drive-letter rules.
 					const sibDbAbs = process.platform === "win32" ? sibDbJoined : lexicalResolve(sibDbJoined);
@@ -743,26 +764,15 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 	}
 };
 
-/** The SQLite header (first 100 bytes): magic, user_version at 60, application_id at 68. True only for a Fleet database of a known version; anything else keeps the original refusal. */
-const headerFormatUsable = (db: string): boolean => {
-	let fd: number | undefined;
-	try {
-		fd = openSync(db, constants.O_RDONLY | constants.O_NONBLOCK);
-		const buf = Buffer.alloc(100);
-		if (readSync(fd, buf, 0, 100, 0) !== 100) return false;
-		if (buf.subarray(0, 16).toString("latin1") !== "SQLite format 3\0") return false;
-		return [1, 2, 3].includes(buf.readUInt32BE(60)) && buf.readUInt32BE(68) === 0x47464C54;
-	} catch { return false; } finally { if (fd !== undefined) closeSync(fd); }
-};
-
 /** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
 export const assertDbFormatUsable = (db: string, cap = 2): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
 	// SQLite database would install successfully but fail on every daemon start.
-	if ((() => { try { return lstatSync(db); } catch { return undefined; } })() !== undefined) {
-		const probe = new Database(db, { readonly: true });
+	const hasContent = (p: string): boolean => { try { return statSync(p).size > 0; } catch { return false; } };
+	const probeFormat = (path: string, readonly: boolean): void => {
+		const probe = new Database(path, { readonly });
 		try {
 			// Read version and application_id in one snapshot (like StoreCore at src/store/core.ts:510)
 			// so a concurrent first initialization cannot produce an incoherent pair.
@@ -779,9 +789,13 @@ export const assertDbFormatUsable = (db: string, cap = 2): void => {
 				const message = (queryError as Error).message;
 				if (message.includes("not a database")) throw new Error(`db_not_sqlite:${message}`);
 				// A read-only connection cannot open a cleanly closed WAL database whose -wal/-shm files are gone (macOS
-				// reports "unable to open database file"). The installer must not create them, so judge the format from the
-				// header instead: magic, user_version and application_id, which are in the first 100 bytes.
-				if ((message.includes("unable to open database file") || message.includes("attempt to write a readonly database")) && !existsSync(`${db}-journal`) && headerFormatUsable(db)) return; // a rollback journal may be hot: keep the refusal then
+				// reports "unable to open database file"). The installer must not create them beside the database, so the
+				// fallback probes a private copy of the main file: with no -wal and no hot -journal the main file is the
+				// whole database, and the copy answers the same questions, including the stored cap.
+				if (readonly && (message.includes("unable to open database file") || message.includes("attempt to write a readonly database")) && !existsSync(`${db}-journal`) && !hasContent(`${db}-wal`)) {
+					const tmp = mkdtempSync(join(tmpdir(), "gjc-probe-"));
+					try { copyFileSync(db, `${tmp}/probe.db`); probeFormat(`${tmp}/probe.db`, false); return; } finally { rmSync(tmp, { recursive: true, force: true }); }
+				}
 				// Any other failure (a hot rollback journal, a lock held by a running daemon) is not a format verdict.
 				// The installer stays read-only and does not roll anything back: say how to recover.
 				throw new Error(`db_probe_failed:${message}; the database could not be read without writing. If a daemon crashed mid-write, open it once with the daemon (or stop the process holding it) so SQLite can recover, then retry install`);
@@ -806,7 +820,8 @@ export const assertDbFormatUsable = (db: string, cap = 2): void => {
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
 			}
 		} finally { probe.close(); }
-	}
+	};
+	if ((() => { try { return lstatSync(db); } catch { return undefined; } })() !== undefined) probeFormat(db, true);
 };
 
 export function renderPlist(input: LaunchdOptions): string {

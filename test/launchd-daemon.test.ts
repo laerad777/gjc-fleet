@@ -4271,15 +4271,18 @@ test.skipIf(process.platform === "win32")("a log directory that plans its own lo
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === "win32")("a cleanly closed WAL database that a read-only connection cannot open is judged from its header", () => {
+test.skipIf(process.platform === "win32")("a cleanly closed WAL database that a read-only connection cannot open is judged on a private copy, cap included", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-walclosed-");
 	try {
 		const { FleetStore } = require("../src/store");
 		const p = `${d}/fleet.db`;
-		new FleetStore(p, 2).close();
+		new FleetStore(p, 5).close();
 		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
 		chmodSync(d, 0o555); // no -shm can be created beside it: the read-only open fails where the platform needs one
-		try { expect(() => assertDbFormatUsable(p, 2)).not.toThrow(); } finally { chmodSync(d, 0o755); }
+		try {
+			expect(() => assertDbFormatUsable(p, 5)).not.toThrow();
+			expect(() => assertDbFormatUsable(p, 2)).toThrow("db_cap_mismatch"); // the fallback keeps the stored-cap check
+		} finally { chmodSync(d, 0o755); }
 		expect(existsSync(`${p}-wal`) || existsSync(`${p}-shm`)).toBe(false);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4328,5 +4331,37 @@ test.skipIf(process.platform === "win32")("a new log file at a sibling's databas
 		mkdirSync(agents, { recursive: true });
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/logs-b/daemon.out.log`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, `${agents}/com.example.b.plist`)).toThrow("log_file_overlaps_sibling_storage:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a binary sibling plist still protects its executable and source tree", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-binprot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, Buffer.from("bplist00\u0000\u0001"));
+		const xml = sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d);
+		const prot = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`, () => xml);
+		expect(prot.protectedPaths).toContain("/usr/local/bin/bun");
+		expect(prot.protectedTrees.some((t) => t.startsWith(`${d}/work`))).toBe(true);
+		expect(() => installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`, () => undefined)).toThrow("sibling_plist_unreadable:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a loaded relative --db resolves against the loaded working directory, not the edited plist's", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadedwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/oldwd`, { recursive: true });
+		mkdirSync(`${d}/newwd`, { recursive: true });
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("</dict>", `<key>WorkingDirectory</key><string>${d}/newwd</string></dict>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = (wd: string | undefined) => () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n${wd === undefined ? "" : `\tworking directory = ${wd}\n`}\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\trel.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const probe = () => {};
+		expect(() => installDbPreflight({ db: `${d}/oldwd/rel.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/oldwd`))).toThrow(/overlaps_sibling|sibling/);
+		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(undefined))).toThrow("sibling_state_unclear");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
