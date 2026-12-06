@@ -4172,13 +4172,27 @@ test.skipIf(process.platform === "win32")("the sibling's loaded plist path decid
 		const plistB = `${agents}/com.example.b.plist`;
 		let probed = 0;
 		const probe = () => { probed++; };
-		const loaded = (path?: string) => () => ({ status: 0, stdout: path === undefined ? "gui/501/x = {\n\tstate = running\n}\n" : `gui/501/x = {\n\tpath = ${path}\n}\n` });
+		const loaded = (path?: string) => (label: string) => { expect(label).toBe("com.example.a"); return { status: 0, stdout: path === undefined ? "gui/501/x = {\n\tstate = running\n}\n" : `gui/501/x = {\n\tpath = ${path}\n}\n` }; };
 		expect(() => installDbPreflight(o, plistB, lock, probe, loaded(`${d}/elsewhere.plist`))).toThrow("sibling_plist_changed:com.example.a");
-		expect(() => installDbPreflight(o, plistB, lock, probe, () => ({ status: 1, stdout: "" }))).toThrow("sibling_state_unclear:com.example.a");
+		expect(() => installDbPreflight(o, plistB, lock, probe, (label: string) => { expect(label).toBe("com.example.a"); return { status: 1, stdout: "" }; })).toThrow("sibling_state_unclear:com.example.a");
 		expect(() => installDbPreflight(o, plistB, lock, probe, loaded())).toThrow("sibling_state_unclear:com.example.a");
 		expect(probed).toBe(0);
 		expect(() => installDbPreflight(o, plistB, lock, probe, loaded(plistA))).not.toThrow();
 		expect(probed).toBe(1);
-		expect(() => installDbPreflight(o, plistB, lock, probe, () => ({ status: 113, stdout: "" }))).not.toThrow(); // confirmed absence
+		expect(() => installDbPreflight(o, plistB, lock, probe, (label: string) => { expect(label).toBe("com.example.a"); return { status: 113, stdout: "" }; })).not.toThrow(); // confirmed absence
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("lock setup is refused where it would occupy a sibling's log path, a separate log inside the lock directory stays valid", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-locklog-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const lock = `${d}/Support/launchd-apply.lock`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/Support`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock)).toThrow("sibling_db_overlaps_lock_dir");
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/Support/a.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

@@ -346,6 +346,19 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (dbFolds) r = foldCase(r);
 		return r;
 	};
+	// The plist is published into LaunchAgents, whose volume can fold case even when the database volume does not:
+	// compare a sibling database against the plist path under either rule. Read-only: it never creates a probe file.
+	const plistFolds = ((): boolean => {
+		if (plistDest === undefined) return false;
+		const base = nearestExistingDir(dirname(plistDest));
+		if (base === undefined) return false;
+		try {
+			const child = readdirSync(base).find((n) => swapCase(n) !== n);
+			if (child !== undefined) return sameEntry(`${base}/${child}`, `${base}/${swapCase(child)}`);
+		} catch { /* fall back to the parent lookup */ }
+		return volumeFoldsCase(base);
+	})();
+	const normPlist = (s: string): string => { let r = process.platform === "darwin" ? s.normalize("NFC") : s; if (dbFolds || plistFolds) r = foldCase(r); return r; };
 	const dbReal = resolveDest(db);
 	// The store runs in WAL mode (src/store/core.ts): committed data lives in <db>-wal and its index in
 	// <db>-shm, so the database's identity is all three files. A log that reaches one of them gets daemon
@@ -524,7 +537,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
 					}
 					// The plist B publishes must not land on A's database or a sidecar: A cannot open XML as SQLite.
-					if (!removingPlist && plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normDb(f), pk = normDb(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbAbs}`);
+					if (!removingPlist && plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normPlist(f), pk = normPlist(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbAbs}`);
 					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
 					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
 					// store that would create a directory where A needs a file, or a file where A needs a directory.
@@ -624,7 +637,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// A sibling agent's database (or sidecar) is just as unable to survive lock setup: refuse when the lock
 		// directory or the lock file would occupy it. A sibling database inside the lock directory stays allowed.
 		const lockFileKey = norm(resolveDest(lockFile));
-		if (sibSidecarPaths.some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`) || lockFileKey === k || k.startsWith(`${lockFileKey}/`); })) throw new Error("sibling_db_overlaps_lock_dir");
+		if ([...sibSidecarPaths, ...sibLogPaths].some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`) || lockFileKey === k || k.startsWith(`${lockFileKey}/`); })) throw new Error("sibling_db_overlaps_lock_dir");
 	}
 };
 
