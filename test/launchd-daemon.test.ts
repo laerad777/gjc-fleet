@@ -3612,6 +3612,7 @@ test("a non-Fleet sibling does not reserve the default database path", () => {
 });
 
 test("a planned log directory on a sibling's result store is refused", () => {
+	if (process.platform === "win32") return; // Win32 folds ".." lexically, so the intermediate dir is never created
 	const d = mkdtempSync(tmpdir() + "/launchd-sibresultsdir-");
 	try {
 		// Sibling A has --db /state/a.db. Its result store is /state/a.db.results.
