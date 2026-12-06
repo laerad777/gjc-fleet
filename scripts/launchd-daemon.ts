@@ -628,6 +628,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const sibSidecarPaths: string[] = [];
 	const sibResultStorePaths: string[] = [];
 	const sibLogPaths: string[] = [];
+	const ownStorage: { db: string; files: string[]; results: string }[] = []; // the selected label's previous and loaded databases, for the proposed database's own overlap check
 	const prevLogPaths: string[] = []; // the previous plist's own log destinations: reserved against planned directories only (a reinstall may reuse the files)
 	if (plistDest !== undefined) {
 		const agentsDir = dirname(plistDest);
@@ -876,6 +877,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const prevReal = resolveDest(process.platform === "win32" ? prevAbs : lexicalResolve(prevAbs));
 					sibSidecarPaths.push(prevReal, `${prevReal}-wal`, `${prevReal}-shm`, `${prevReal}-journal`);
 					sibResultStorePaths.push(resolveDest(`${prevReal}.results`));
+					ownStorage.push({ db: prevReal, files: [`${prevReal}-wal`, `${prevReal}-shm`, `${prevReal}-journal`], results: resolveDest(`${prevReal}.results`) });
 					for (const key of ["StandardOutPath", "StandardErrorPath"]) {
 						const lm = rootStr(prevRoot, key, "previous");
 						if (lm === null) continue;
@@ -906,9 +908,25 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const lReal = resolveDest(process.platform === "win32" ? lAbs : lexicalResolve(lAbs));
 					sibSidecarPaths.push(lReal, `${lReal}-wal`, `${lReal}-shm`, `${lReal}-journal`);
 					sibResultStorePaths.push(resolveDest(`${lReal}.results`));
+					ownStorage.push({ db: lReal, files: [`${lReal}-wal`, `${lReal}-shm`, `${lReal}-journal`], results: resolveDest(`${lReal}.results`) });
+					// The loaded job keeps the log destinations it was loaded with, even after the plist file was edited: reserve them against planned directories.
+					for (const field of ["stdout path", "stderr path"]) {
+						const v = loadedServiceField(printed.stdout ?? "", field);
+						if (v === undefined) continue;
+						const vAbs = process.platform === "win32" || v.startsWith("/") ? v : `${lWd ?? "/"}/${v}`;
+						prevLogPaths.push(resolveDest(process.platform === "win32" ? vAbs : lexicalResolve(vAbs)));
+					}
 				}
 			}
 		}
+	}
+	// The proposed database (or one of its sidecars) must not be a sidecar slot or result path of the database this label ran before: the old agent
+	// reopening its database would find another file where SQLite expects its WAL. The same database is fine.
+	for (const o of ownStorage) {
+		if (norm(canonSpelling(dbReal)) === norm(canonSpelling(o.db))) continue;
+		const slots = new Set(o.files.map((f) => norm(canonSpelling(f))));
+		const rk = norm(canonSpelling(o.results));
+		if (dbFiles.some((f) => { const k = norm(canonSpelling(f)); return slots.has(k) || k === rk || k.startsWith(`${rk}/`); })) throw new Error(`db_overlaps_previous_storage:${o.db}`);
 	}
 	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
 	hooks?.collectStorage?.([...sibSidecarPaths], [...sibResultStorePaths]);
@@ -1911,7 +1929,12 @@ export async function installService(target: string, plist: string, run: Launchc
 		// different job and still get 0. Confirm launchd now holds this label from this path; when it does not, report a failed install and
 		// leave the replacement alone (it is not ours to stop or delete).
 		if (options.printer) {
-			const state = await options.printer(`gui/${uid}/${proposed}`);
+			let state: { code: number; path?: string };
+			try { state = await options.printer(`gui/${uid}/${proposed}`); }
+			catch (error) {
+				options.report?.(`bootstrap returned 0 but the registration could not be checked (${(error as Error).message}); ${target} stays in place and ${proposed} may be loaded: run \`launchctl print gui/${uid}/${proposed}\` and confirm the path before you rely on or remove it`);
+				return 1;
+			}
 			// Confirmed absent: nothing is registered, so the plist this call published must not stay behind to start at the next login. The rollback
 			// only touches the inode this call published; a replacement by another writer is left alone like in every other rollback.
 			if (state.code === LAUNCHCTL_SERVICE_NOT_FOUND) {

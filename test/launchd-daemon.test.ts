@@ -5042,3 +5042,44 @@ test.skipIf(process.platform === "win32")("a planned log directory cannot sit on
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/old`, plistB, lock, false, false, NO_SERVICE)).not.toThrow(); // reusing the existing log files
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a reinstall cannot move the database onto the previous database's WAL slot, but keeping the same database is valid", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevwal-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/a.db`, `${d}/logs/o.log`, `${d}/logs/e.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		expect(() => assertDbSeparateFromLogs(`${d}/a.db-wal`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage");
+		expect(() => assertDbSeparateFromLogs(`${d}/a.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the loaded job's log paths are reserved against planned directories even after the plist was edited", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadedlog-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/old`);
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/b.db`, `${d}/new/o.log`, `${d}/new/e.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = (label: string) => label === "com.example.b" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistB}\n\tstderr path = ${d}/old/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/b.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/old/err.log/../logs`, plistB, lock, true, false, q)).toThrow("log_dir_overlaps_sibling_sidecar");
+		writeFileSync(`${d}/old/err.log`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/old`, plistB, lock, true, false, q)).not.toThrow(); // reusing the existing log file
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a post-bootstrap registration query that throws is reported with reconciliation steps instead of exiting silently", async () => {
+	const { home, target } = mkHome("launchd-printthrows-");
+	try {
+		const reports: string[] = [];
+		let booted = false;
+		const printer = async () => { if (booted) throw new Error("spawn failed"); return { code: 113 }; };
+		expect(await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, report: (m) => reports.push(m) })).toBe(1);
+		expect(reports.join("\n")).toContain("could not be checked");
+		expect(existsSync(target)).toBe(true);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
