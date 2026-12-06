@@ -3,7 +3,7 @@
 //   bun scripts/launchd-daemon.ts render  --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--cap N]
 //   bun scripts/launchd-daemon.ts install --bun BUN --repo DIR --db FILE [--label L] [--log-dir DIR] [--cap N] [--apply]
 //   bun scripts/launchd-daemon.ts uninstall [--label L] [--apply]
-import { accessSync, chmodSync, closeSync, constants, copyFileSync, mkdtempSync, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, copyFileSync, mkdtempSync, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
@@ -147,13 +147,26 @@ const rootArr = (root: PlistRoot, key: string, name: string): string[] | null =>
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery): { bun?: string[]; entry: string }[] {
+export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { bun?: string[]; entry: string }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
 	const out: { bun?: string[]; entry: string }[] = [];
+	// The loaded job can still run what it was loaded with after the file was edited, or after its on-disk command stopped being a Fleet command.
+	const protectLoaded = (stdout: string): void => {
+		const lArgs = loadedServiceArguments(stdout);
+		const lWdRaw = loadedServiceField(stdout, "working directory");
+		const lEntry = lArgs?.find((a) => a === "cli.ts" || a.endsWith("/cli.ts"));
+		if (lArgs !== undefined && lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
+			const lWd = lWdRaw ?? "/";
+			const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
+			// launchd runs the loaded Program when there is one, whatever argv[0] says: protect both.
+			const lProgram = loadedServiceField(stdout, "program");
+			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolve), entry: lResolve(lEntry) });
+		}
+	};
 	for (const n of names) {
 		let content: string;
 		try {
@@ -169,34 +182,39 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const decode = (x: string) => x; // the strict parser already decoded each value once
 		const m = rootArr(root, "ProgramArguments", n);
 		const args = m === null ? [] : m.map((x) => decode(x));
-		if (!(args.includes("daemon") && args.includes("run"))) continue;
+		const labelM = rootStr(root, "Label", n);
 		const wdm = rootStr(root, "WorkingDirectory", n);
 		const wd = wdm === null ? "/" : decode(wdm[1]);
 		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wd}/${a}`);
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
 		const entry = args.find((a) => a === "cli.ts" || a.endsWith("/cli.ts"));
-		if (entry === undefined) continue;
+		if (args.includes("daemon") && args.includes("run") && entry !== undefined) {
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
 		const programMatch = rootStr(root, "Program", n);
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
 		out.push({ bun: bunNames.map(resolveArg), entry: resolveArg(entry) });
-		// The loaded job can still run what it was loaded with after the file was edited: protect that executable and source as well.
-		const labelM = rootStr(root, "Label", n);
+		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
-			if (printed.status === 0) {
-				const lArgs = loadedServiceArguments(printed.stdout ?? "");
-				const lWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
-				const lEntry = lArgs?.find((a) => a === "cli.ts" || a.endsWith("/cli.ts"));
-				if (lArgs !== undefined && lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
-					const lWd = lWdRaw ?? "/";
-					const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
-					// launchd runs the loaded Program when there is one, whatever argv[0] says: protect both.
-					const lProgram = loadedServiceField(printed.stdout ?? "", "program");
-					out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolve), entry: lResolve(lEntry) });
-				}
-			}
+			if (printed.status === 0) protectLoaded(printed.stdout ?? "");
+		}
+	}
+	// Jobs still registered from a plist that is no longer on disk.
+	if (query !== undefined) {
+		const lister = listLoaded ?? (query === launchctlSiblingQuery ? launchctlListLabels : undefined);
+		const labels = lister === undefined ? [] : lister();
+		if (labels === undefined) throw new Error(`sibling_state_unclear:${agentsDir}`);
+		const agentsReal = resolveDest(agentsDir);
+		for (const label of labels) {
+			const printed = query(label);
+			if (printed.status !== 0) continue;
+			const lp = loadedServicePath(printed.stdout ?? "");
+			if (lp === undefined) continue;
+			const lpReal = resolveDest(lp);
+			const name = basename(lpReal);
+			if (dirname(lpReal) !== agentsReal || names.includes(name) || name === basename(plistDest)) continue;
+			protectLoaded(printed.stdout ?? "");
 		}
 	}
 	return out;
@@ -204,8 +222,8 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery): string[] => siblingAgents(plistDest, readBinary, query).map((a) => a.entry);
 
 /** The protected-file and source-tree lists the install append probe uses: this agent's executable, entrypoint and source, plus every sibling Fleet agent's executable, entrypoint and source directory. */
-export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery): { protectedPaths: string[]; protectedTrees: string[] } {
-	const siblings = siblingAgents(plistDest, readBinary, query);
+export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { protectedPaths: string[]; protectedTrees: string[] } {
+	const siblings = siblingAgents(plistDest, readBinary, query, listLoaded);
 	return {
 		protectedPaths: [o.bun, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry])],
 		protectedTrees: [`${o.repo}/src`, ...siblings.map((a) => dirname(a.entry))],
@@ -343,8 +361,24 @@ const launchctlListLabels: LoadedLabelLister = () => {
 	const m = /^[ \t]*services = \{\r?\n([\s\S]*?)^[ \t]*\}/m.exec(r.stdout);
 	if (m === null) return undefined;
 	const labels: string[] = [];
-	for (const line of m[1]!.split(/\r?\n/)) { const l = /^\s*(?:-|\d+)\s+(?:-|-?\d+)\s+(\S+)\s*$/.exec(line); if (l !== null && !l[1]!.startsWith("com.apple.")) labels.push(l[1]!); }
+	for (const line of m[1]!.split(/\r?\n/)) { const l = /^\s*(?:-|\d+)\s+(?:-|-?\d+)\s+(\S+)\s*$/.exec(line); if (l !== null) labels.push(l[1]!); }
 	return labels;
+};
+/** Whether two files have identical bytes, compared in fixed-size chunks through open descriptors. */
+const sameBytes = (a: string, b: string): boolean => {
+	const fa = openSync(a, "r");
+	try {
+		const fb = openSync(b, "r");
+		try {
+			if (fstatSync(fa).size !== fstatSync(fb).size) return false;
+			const ba = Buffer.alloc(1 << 20), bb = Buffer.alloc(1 << 20);
+			for (;;) {
+				const na = readSync(fa, ba, 0, ba.length, null), nb = readSync(fb, bb, 0, bb.length, null);
+				if (na !== nb || !ba.subarray(0, na).equals(bb.subarray(0, nb))) return false;
+				if (na === 0) return true;
+			}
+		} finally { closeSync(fb); }
+	} finally { closeSync(fa); }
 };
 const launchctlSiblingQuery: SiblingQuery = (label) => spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${label}`], { encoding: "utf8", timeout: 10_000 });
 /** launchd also loads binary property lists. Convert one to XML so its paths can be read; undefined when it cannot be converted. */
@@ -1006,9 +1040,9 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						// copy would read an older state (and an older cap). Look again, and refuse rather than judge a stale copy.
 						if (existsSync(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); stop the process that holds it open and run install again`);
 						// A writer that opened, initialized and closed the database during the copy leaves no sidecar behind: the live main file differs from the copy.
-						if (!readFileSync(db).equals(readFileSync(`${tmp}/probe.db`))) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
+						if (!sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						probeFormat(`${tmp}/probe.db`, false);
-						if (!readFileSync(db).equals(readFileSync(`${tmp}/probe.db`)) || existsSync(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
+						if (!sameBytes(db, `${tmp}/probe.db`) || existsSync(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						return;
 					} finally { rmSync(tmp, { recursive: true, force: true }); }
 				}

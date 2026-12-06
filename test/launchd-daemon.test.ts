@@ -4069,7 +4069,7 @@ test.skipIf(process.platform === "win32")("an overlap refusal never reaches the 
 		let probed = 0;
 		const probe = () => { probed++; };
 		const lock = `${d}/lock/launchd-apply.lock`;
-		expect(() => installDbPreflight({ db: `${d}/b.db`, cap: 2, logDir: `${d}/logs-b` }, plistB, lock, probe)).toThrow();
+		expect(() => installDbPreflight({ db: `${d}/b.db`, cap: 2, logDir: `${d}/logs-b` }, plistB, lock, probe, NO_SERVICE)).toThrow(/plist_overlaps_sibling_db:/);
 		expect(probed).toBe(0);
 		expect(() => installDbPreflight({ db: `${d}/clean/b.db`, cap: 2, logDir: `${d}/logs-b` }, `${agents}/com.example.c.plist`, lock, probe, NO_SERVICE)).not.toThrow();
 		expect(probed).toBe(1);
@@ -4706,5 +4706,24 @@ test.skipIf(process.platform === "win32")("a job still registered from a plist t
 		expect(() => assertDbSeparateFromLogs(`${d}/logs-gone/err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow(/db_overlaps_log/);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, { listLoaded: () => undefined })).toThrow("sibling_state_unclear:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("protection also covers a loaded-only sibling's executable and source, and a loaded job whose file no longer runs Fleet", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-protect-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const gone = `${agents}/com.example.gone.plist`;
+		const edited = `${agents}/com.example.edited.plist`;
+		writeFileSync(edited, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.edited</string><key>ProgramArguments</key><array><string>/bin/echo</string></array></dict></plist>`);
+		const loaded = (path: string, root: string) => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${path}\n\tprogram = /opt/${root}/bun\n\targuments = {\n\t\t/opt/${root}/bun\n\t\t/${root}/checkout/src/cli.ts\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const q = (label: string) => label === "com.example.gone" ? loaded(gone, "gone") : label === "com.example.edited" ? loaded(edited, "edited") : { status: 113, stdout: "" };
+		const prot = installLogProtection({ bun: "/opt/me/bun", repo: `${d}/repo` }, plistB, undefined, q, () => ["com.apple.x", "com.example.gone"]);
+		expect(prot.protectedPaths).toContain("/gone/checkout/src/cli.ts");
+		expect(prot.protectedPaths).toContain("/opt/gone/bun");
+		expect(prot.protectedPaths).toContain("/edited/checkout/src/cli.ts");
+		expect(() => installLogProtection({ bun: "/opt/me/bun", repo: `${d}/repo` }, plistB, undefined, q, () => undefined)).toThrow("sibling_state_unclear:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
