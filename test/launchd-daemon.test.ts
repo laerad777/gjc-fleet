@@ -4174,14 +4174,14 @@ test.skipIf(process.platform === "win32")("the sibling's loaded plist path decid
 		const plistB = `${agents}/com.example.b.plist`;
 		let probed = 0;
 		const probe = () => { probed++; };
-		const loaded = (path?: string) => (label: string) => { expect(label).toBe("com.example.a"); return { status: 0, stdout: path === undefined ? "gui/501/x = {\n\tstate = running\n}\n" : `gui/501/x = {\n\tpath = ${path}\n}\n` }; };
+		const loaded = (path?: string) => (label: string) => { if (label === "com.example.b") return { status: 113, stdout: "" }; expect(label).toBe("com.example.a"); return { status: 0, stdout: path === undefined ? "gui/501/x = {\n\tstate = running\n}\n" : `gui/501/x = {\n\tpath = ${path}\n}\n` }; };
 		expect(() => installDbPreflight(o, plistB, lock, probe, loaded(`${d}/elsewhere.plist`))).toThrow("sibling_plist_changed:com.example.a");
-		expect(() => installDbPreflight(o, plistB, lock, probe, (label: string) => { expect(label).toBe("com.example.a"); return { status: 1, stdout: "" }; })).toThrow("sibling_state_unclear:com.example.a");
+		expect(() => installDbPreflight(o, plistB, lock, probe, (label: string) => { if (label === "com.example.b") return { status: 113, stdout: "" }; expect(label).toBe("com.example.a"); return { status: 1, stdout: "" }; })).toThrow("sibling_state_unclear:com.example.a");
 		expect(() => installDbPreflight(o, plistB, lock, probe, loaded())).toThrow("sibling_state_unclear:com.example.a");
 		expect(probed).toBe(0);
 		expect(() => installDbPreflight(o, plistB, lock, probe, loaded(plistA))).not.toThrow();
 		expect(probed).toBe(1);
-		expect(() => installDbPreflight(o, plistB, lock, probe, (label: string) => { expect(label).toBe("com.example.a"); return { status: 113, stdout: "" }; })).not.toThrow(); // confirmed absence
+		expect(() => installDbPreflight(o, plistB, lock, probe, (label: string) => { if (label === "com.example.b") return { status: 113, stdout: "" }; expect(label).toBe("com.example.a"); return { status: 113, stdout: "" }; })).not.toThrow(); // confirmed absence
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -4761,5 +4761,22 @@ test.skipIf(process.platform === "win32")("log protection finds a loaded job reg
 		expect(prot.protectedPaths).toContain("/old/src/cli.ts");
 		expect(prot.protectedTrees).toContain("/old/src");
 		expect(prot.protectedPaths).toContain("/new/src/cli.ts");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a plist without a root value is refused; the selected label's loaded database is reserved before logs are created", () => {
+	expect(plistRoot('<?xml version="1.0"?><plist version="1.0"></plist>')).toBeUndefined();
+	expect(plistRoot('<?xml version="1.0"?><plist version="1.0"><dict></dict></plist>')).toBeDefined();
+	const d = mkdtempSync(tmpdir() + "/launchd-ownloaded-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/new.db`, `${d}/o.log`, `${d}/e.log`, d)); // the file on disk names another database
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = (label: string) => label === "com.example.b" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/src/cli.ts\n\t\t--db\n\t\t${d}/old.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		// a log directory that would be created on the loaded database's path is refused; the unchanged database with separate logs is fine
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/old.db/logs`, plistB, lock, true, false, q)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs`, plistB, lock, true, false, q)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

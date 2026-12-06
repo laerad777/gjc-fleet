@@ -842,6 +842,28 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			}
 		} catch { /* no previous plist, or one that cannot be read: nothing of the old configuration to protect */ }
 	}
+	// The selected label's LOADED job keeps the database it was loaded with, even when the plist file on disk names another: reserve it too.
+	if (plistDest !== undefined && !removingPlist && mayProbe) {
+		const printed = query(basename(plistDest, ".plist"));
+		if (printed.status !== 0 && printed.status !== 113) throw new Error(`sibling_state_unclear:${basename(plistDest, ".plist")}`);
+		if (printed.status === 0) {
+			const lp = loadedServicePath(printed.stdout ?? "");
+			if (lp === undefined) throw new Error(`sibling_state_unclear:${basename(plistDest, ".plist")}`);
+			if (resolveDest(lp) === resolveDest(plistDest)) {
+				const lArgs = loadedServiceArguments(printed.stdout ?? "");
+				const lWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
+				if (lArgs !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
+					const lWd = lWdRaw === undefined ? undefined : process.platform === "win32" ? lWdRaw : resolveDest(lWdRaw);
+					const i = lArgs.lastIndexOf("--db");
+					const lDb = i >= 0 && i + 1 < lArgs.length ? lArgs[i + 1]! : `${lWd ?? ""}/.local/fleet.sqlite`;
+					const lAbs = process.platform === "win32" || lDb.startsWith("/") ? lDb : join(lWd ?? "/", lDb);
+					const lReal = resolveDest(process.platform === "win32" ? lAbs : lexicalResolve(lAbs));
+					sibSidecarPaths.push(lReal, `${lReal}-wal`, `${lReal}-shm`, `${lReal}-journal`);
+					sibResultStorePaths.push(resolveDest(`${lReal}.results`));
+				}
+			}
+		}
+	}
 	// The log directory must not be a database file's path or below it: creating it would make the file a directory.
 	const logDirReal = resolveDest(logDir);
 	const logDirKey = norm(logDirReal);
@@ -865,25 +887,28 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			if (parent === d) break;
 			d = parent;
 		}
-		const dbSpellings = new Set([...dbFiles, join(db), `${join(db)}-wal`, `${join(db)}-shm`].map(norm));
+		// Existing ancestors are compared through their spelling on disk (a case alias of a mount or directory names the same entry), the
+		// leaf keeps its own spelling, so distinct names on a case-sensitive volume stay distinct.
+		const normC = (x: string): string => norm(canonSpelling(x));
+		const dbSpellings = new Set([...dbFiles, join(db), `${join(db)}-wal`, `${join(db)}-shm`].map(normC));
 		// On POSIX only the kernel-resolved form is what creation reaches: the lexical fold can name a directory
 		// the syscall never touches (a ".." right of a symlink), and refusing that spelling would reject a valid
 		// install. On Windows the Win32 layer folds ".." lexically, so there the folded spelling IS what creation
 		// reaches and all three forms are compared.
 		const reaches = (spellings: Set<string>, p: string) =>
 			process.platform === "win32"
-				? spellings.has(norm(p)) || spellings.has(norm(join(p))) || spellings.has(norm(resolveDest(p)))
-				: spellings.has(norm(resolveDest(p)));
+				? spellings.has(normC(p)) || spellings.has(normC(join(p))) || spellings.has(normC(resolveDest(p)))
+				: spellings.has(normC(resolveDest(p)));
 		for (const p of planned) if (reaches(dbSpellings, p)) throw new Error("db_overlaps_log_dir");
 		// A planned directory on a sibling's WAL, SHM, journal, result-store, or log path would be created as
 		// a directory, blocking the sibling from opening its sidecar, storing results, or writing its log.
-		const sibSpellings = new Set([...sibSidecarPaths, ...sibResultStorePaths, ...sibLogPaths].map(norm));
+		const sibSpellings = new Set([...sibSidecarPaths, ...sibResultStorePaths, ...sibLogPaths].map(normC));
 		for (const p of planned) if (reaches(sibSpellings, p)) throw new Error("log_dir_overlaps_sibling_sidecar");
 		// The two log files themselves: checkLogFiles creates each as a regular file. A planned directory on a log
 		// slot ("--log-dir /state/logs/daemon.out.log/.." plans daemon.out.log as a directory) would collide with it,
 		// and a log file that is an ancestor of a sibling's database, sidecar or result directory would sit where the
 		// sibling needs a directory. Separate files in the same directory stay valid.
-		const logSlots = new Set(["daemon.out.log", "daemon.err.log"].map((n) => norm(resolveDest(`${logDir}/${n}`))));
+		const logSlots = new Set(["daemon.out.log", "daemon.err.log"].map((n) => normC(resolveDest(`${logDir}/${n}`))));
 		for (const p of planned) if (reaches(logSlots, p)) throw new Error("log_dir_overlaps_log_file");
 		// An existing log file that is one of a sibling's SQLite files (a hard link, or another spelling of the path).
 		for (const n of ["daemon.out.log", "daemon.err.log"]) {
@@ -894,7 +919,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (st !== undefined && st.dev === logStat.dev && st.ino === logStat.ino) throw new Error(`log_file_overlaps_sibling_storage:${basename(f)}`);
 			}
 		}
-		for (const slot of logSlots) for (const f of [...sibSidecarPaths, ...sibResultStorePaths]) if (norm(f) === slot || norm(f).startsWith(`${slot}/`)) throw new Error(`log_file_overlaps_sibling_storage:${basename(f)}`);
+		for (const slot of logSlots) for (const f of [...sibSidecarPaths, ...sibResultStorePaths]) if (normC(f) === slot || normC(f).startsWith(`${slot}/`)) throw new Error(`log_file_overlaps_sibling_storage:${basename(f)}`);
 		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
 		// created empty, and ResultStore.put then skips publishing that digest and fails for good.
 		for (const p of planned) { const k = norm(resolveDest(p)); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error("log_dir_overlaps_results"); }
@@ -905,7 +930,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// A ".." spelling can also route the walk through the managed plist's own path
 			// ("$LaunchAgents/x.plist/../logs"): mkdir would create the plist path as a directory, which every
 			// later install then rejects as target_not_regular_file. Refuse before anything is created.
-			const plistSpellings = new Set([plistReal, join(plistDest)].map(norm));
+			const plistSpellings = new Set([plistReal, join(plistDest)].map(normC));
 			for (const p of planned) if (reaches(plistSpellings, p)) throw new Error("log_dir_overlaps_plist");
 			// The guard above protects only the selected label's slot. A log directory at or below ANOTHER label's
 			// absent plist pathname ("$LaunchAgents/com.other.plist/logs") creates a directory there, blocking that
@@ -1476,6 +1501,7 @@ const plistTokens = (plist: string | Buffer): PlistTok[] | undefined => {
 			const top = stack.pop();
 			if (!top || top.name !== t.name) return undefined;
 			if (top.expecting === "value") return undefined; // a key with no value
+			if (top.name === "plist" && top.children !== 1) return undefined; // a plist with no root value is not a plist
 		} else if (t.kind === "selfclose") {
 			if (t.name === "key") { // <key/> is an empty key to Apple's reader, valid only where a key belongs
 				const top = stack[stack.length - 1];
