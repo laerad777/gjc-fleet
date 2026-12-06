@@ -3606,8 +3606,40 @@ test("a non-Fleet sibling does not reserve the default database path", () => {
 </plist>`;
 		writeFileSync(plistA, plistAContent);
 		// B's database at the would-be-default path is fine: the sibling is not a Fleet daemon.
-		writeFileSync(`${d}/work/.local/fleet.db`, "");
-		expect(() => assertDbSeparateFromLogs(`${d}/work/.local/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		writeFileSync(`${d}/work/.local/fleet.sqlite`, "");
+		expect(() => assertDbSeparateFromLogs(`${d}/work/.local/fleet.sqlite`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a Fleet sibling without --db reserves the default database path", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-fleetnodb-");
+	try {
+		// Control for the non-Fleet test: a sibling whose ProgramArguments invokes the Fleet daemon
+		// but omits --db defaults to .local/fleet.sqlite under its WorkingDirectory. A new install must
+		// refuse to use that path.
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/work/.local`, { recursive: true });
+		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.a</string>
+	<key>WorkingDirectory</key>
+	<string>${d}/work</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/bun</string>
+		<string>daemon</string>
+		<string>run</string>
+	</array>
+</dict>
+</plist>`;
+		writeFileSync(plistA, plistAContent);
+		// The sibling's default .local/fleet.sqlite reserves that path.
+		expect(() => assertDbSeparateFromLogs(`${d}/work/.local/fleet.sqlite`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
