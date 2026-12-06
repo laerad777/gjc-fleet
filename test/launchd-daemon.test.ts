@@ -5052,6 +5052,7 @@ test.skipIf(process.platform === "win32")("a reinstall cannot move the database 
 		writeFileSync(plistB, sibPlist("com.example.b", `${d}/a.db`, `${d}/logs/o.log`, `${d}/logs/e.log`, d));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		expect(() => assertDbSeparateFromLogs(`${d}/a.db-wal`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage");
+		expect(() => assertDbSeparateFromLogs(`${d}/a.db-wal/replacement.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage"); // a database below the slot would make the slot a directory
 		expect(() => assertDbSeparateFromLogs(`${d}/a.db`, `${d}/logs-new`, plistB, lock, false, false, NO_SERVICE)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

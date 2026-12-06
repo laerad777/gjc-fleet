@@ -926,7 +926,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (norm(canonSpelling(dbReal)) === norm(canonSpelling(o.db))) continue;
 		const slots = new Set(o.files.map((f) => norm(canonSpelling(f))));
 		const rk = norm(canonSpelling(o.results));
-		if (dbFiles.some((f) => { const k = norm(canonSpelling(f)); return slots.has(k) || k === rk || k.startsWith(`${rk}/`); })) throw new Error(`db_overlaps_previous_storage:${o.db}`);
+		if (dbFiles.some((f) => { const k = norm(canonSpelling(f)); return slots.has(k) || [...slots].some((sl) => k.startsWith(`${sl}/`)) || k === rk || k.startsWith(`${rk}/`); })) throw new Error(`db_overlaps_previous_storage:${o.db}`);
 	}
 	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
 	hooks?.collectStorage?.([...sibSidecarPaths], [...sibResultStorePaths]);
@@ -1782,7 +1782,12 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 			// A lock file this tool made has one name. Another name for the inode means the path is a hard link to some other file (a sibling's
 			// database or log, say): chmod would narrow that file's mode, so refuse before touching it.
 			if (lockStat.nlink > 1) throw new Error("apply_lock_is_hard_linked");
-			if (createdLock) fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
+			if (createdLock) {
+				// A restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays. When the mode cannot be set, remove the
+				// file this call created (only that inode) so a retry is not stuck behind an unopenable lock.
+				try { fchmodSync(fd, 0o600); }
+				catch (error) { try { const now = lstatSync(lockFile); if (now.dev === lockStat.dev && now.ino === lockStat.ino) rmSync(lockFile, { force: true }); } catch { /* best effort */ } throw error; }
+			}
 			const LOCK_EX = 2, LOCK_NB = 4;
 			if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");
 			return await fn();
