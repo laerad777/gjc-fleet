@@ -1446,8 +1446,8 @@ test("the default log directory is per label", async () => {
 		};
 		const one = await render("--label", "a.one");
 		const two = await render("--label", "a.two");
-		expect(one).toContain(`${home}/Library/Logs/gjc-fleet/a.one/daemon.out.log`);
-		expect(two).toContain(`${home}/Library/Logs/gjc-fleet/a.two/daemon.err.log`);
+		expect(one).toContain(`${xmlEsc(home)}/Library/Logs/gjc-fleet/a.one/daemon.out.log`);
+		expect(two).toContain(`${xmlEsc(home)}/Library/Logs/gjc-fleet/a.two/daemon.err.log`);
 		expect(one).not.toContain("a.two");
 		expect(await render("--label", "a.one", "--log-dir", "/srv/logs")).toContain("/srv/logs/daemon.out.log"); // explicit override unchanged
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -2772,9 +2772,9 @@ test("a database that reaches another agent's log with whitespace in string tag 
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>StandardOutPath</key>
-	<string >${logDirA}/daemon.out.log</string>
+	<string >${xmlEsc(logDirA)}/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string >${logDirA}/daemon.err.log</string>
+	<string >${xmlEsc(logDirA)}/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -2805,9 +2805,9 @@ test("a database that reaches another agent's rotated log is refused", () => {
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>StandardOutPath</key>
-	<string>${logDirA}/daemon.out.log</string>
+	<string>${xmlEsc(logDirA)}/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${logDirA}/daemon.err.log</string>
+	<string>${xmlEsc(logDirA)}/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -2840,14 +2840,14 @@ test("a database that reaches another agent's result store is refused", () => {
 	<array>
 		<string>/usr/local/bin/bun</string>
 		<string>--db</string>
-		<string>${sibDb}</string>
+		<string>${xmlEsc(sibDb)}</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -2879,16 +2879,16 @@ test("a repeated --db reserves storage for the effective (last) value", () => {
 	<array>
 		<string>/usr/local/bin/bun</string>
 		<string>--db</string>
-		<string>${d}/state/old.db</string>
+		<string>${xmlEsc(d)}/state/old.db</string>
 		<string>--db</string>
-		<string>${d}/state/live.db</string>
+		<string>${xmlEsc(d)}/state/live.db</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -2919,14 +2919,14 @@ test("a result directory on a sibling's database or sidecar path is refused", ()
 	<array>
 		<string>/usr/local/bin/bun</string>
 		<string>--db</string>
-		<string>${d}/state/b.db.results</string>
+		<string>${xmlEsc(d)}/state/b.db.results</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -2954,9 +2954,9 @@ test("a sibling log destination on the new result directory is refused", () => {
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/state/b.db.results</string>
+	<string>${xmlEsc(d)}/state/b.db.results</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -2984,7 +2984,7 @@ test("a sibling's relative --db resolves from its WorkingDirectory", () => {
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>WorkingDirectory</key>
-	<string>${workDir}</string>
+	<string>${xmlEsc(workDir)}</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
@@ -2994,9 +2994,9 @@ test("a sibling's relative --db resolves from its WorkingDirectory", () => {
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -3030,14 +3030,14 @@ test.skipIf(process.platform === "win32")("a log directory created through a sib
 	<array>
 		<string>/usr/local/bin/bun</string>
 		<string>--db</string>
-		<string>${d}/state/a.db</string>
+		<string>${xmlEsc(d)}/state/a.db</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -3067,14 +3067,14 @@ test("a database beneath or above a sibling's sidecar path is refused", () => {
 	<array>
 		<string>/usr/local/bin/bun</string>
 		<string>--db</string>
-		<string>${d}/state/team/a.db</string>
+		<string>${xmlEsc(d)}/state/team/a.db</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -3108,14 +3108,14 @@ test("a sibling plist with a whitespace <array > spelling still reserves its res
 	<array >
 		<string>/usr/local/bin/bun</string>
 		<string>--db</string>
-		<string>${sibDb}</string>
+		<string>${xmlEsc(sibDb)}</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -3146,14 +3146,14 @@ test("a database on another agent's SQLite sidecar path is refused, in both dire
 	<array>
 		<string>/usr/local/bin/bun</string>
 		<string>--db</string>
-		<string>${sibDb}</string>
+		<string>${xmlEsc(sibDb)}</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -3163,7 +3163,7 @@ test("a database on another agent's SQLite sidecar path is refused, in both dire
 		expect(() => assertDbSeparateFromLogs(`${sibDb}-journal`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
 		// The reverse direction: A configured at <B's db>-wal would reuse B's database pathname as A's WAL.
 		const plistA2 = `${agents}/com.example.a2.plist`;
-		writeFileSync(plistA2, plistAContent.replace("com.example.a", "com.example.a2").replace(sibDb, `${d}/state/b.db-wal`));
+		writeFileSync(plistA2, plistAContent.replace("com.example.a", "com.example.a2").replace(xmlEsc(sibDb), xmlEsc(`${d}/state/b.db-wal`)));
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
 		// A separate database stays valid.
 		writeFileSync(`${d}/fleet.db`, "");
@@ -3189,9 +3189,9 @@ test("a case-folded spelling of another agent's rotated log is refused on a case
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>StandardOutPath</key>
-	<string>${logDirA}/daemon.out.log</string>
+	<string>${xmlEsc(logDirA)}/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${logDirA}/daemon.err.log</string>
+	<string>${xmlEsc(logDirA)}/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -3560,7 +3560,7 @@ test("a sibling's relative log path resolves against its WorkingDirectory", () =
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>WorkingDirectory</key>
-	<string>${d}/work</string>
+	<string>${xmlEsc(d)}/work</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
@@ -3598,7 +3598,7 @@ test("a non-Fleet sibling does not reserve the default database path", () => {
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>WorkingDirectory</key>
-	<string>${d}/work</string>
+	<string>${xmlEsc(d)}/work</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/bin/echo</string>
@@ -3630,11 +3630,11 @@ test("a Fleet sibling without --db reserves the default database path", () => {
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>WorkingDirectory</key>
-	<string>${d}/work</string>
+	<string>${xmlEsc(d)}/work</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
-		<string>${d}/work/src/cli.ts</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
@@ -3666,14 +3666,14 @@ test("a planned log directory on a sibling's result store is refused", () => {
 	<array>
 		<string>/usr/local/bin/bun</string>
 		<string>--db</string>
-		<string>${d}/state/a.db</string>
+		<string>${xmlEsc(d)}/state/a.db</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${d}/logs-a/daemon.err.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
@@ -3702,21 +3702,21 @@ test("a sibling log path that names the managed plist is refused", () => {
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
-		<string>${d}/work/src/cli.ts</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
 	<key>StandardOutPath</key>
-	<string>${d}/logs-a/daemon.out.log</string>
+	<string>${xmlEsc(d)}/logs-a/daemon.out.log</string>
 	<key>StandardErrorPath</key>
-	<string>${plistB}</string>
+	<string>${xmlEsc(plistB)}</string>
 </dict>
 </plist>`;
 		writeFileSync(plistA, plistAContent);
 		writeFileSync(`${d}/fleet.db`, "");
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).toThrow("sibling_log_overlaps_plist:");
 		// A separate sibling log stays valid.
-		const plistAContent2 = plistAContent.replace(`<string>${plistB}</string>`, `<string>${d}/logs-a/daemon.err.log</string>`);
+		const plistAContent2 = plistAContent.replace(`<string>${xmlEsc(plistB)}</string>`, `<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>`);
 		writeFileSync(plistA, plistAContent2);
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
@@ -3740,11 +3740,11 @@ test("a sibling log path with a letter-colon prefix resolves from WorkingDirecto
 	<key>Label</key>
 	<string>com.example.a</string>
 	<key>WorkingDirectory</key>
-	<string>${d}/work</string>
+	<string>${xmlEsc(d)}/work</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
-		<string>${d}/work/src/cli.ts</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>daemon</string>
 		<string>run</string>
 	</array>
@@ -3927,7 +3927,7 @@ test.skipIf(process.platform === "win32")("a sibling --db with a letter-colon pr
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		mkdirSync(`${d}/work`, { recursive: true });
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${d}/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>--db</string><string>x:live.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>x:live.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		const plistB = `${agents}/com.example.b.plist`;
 		// x:live.db is relative on macOS: the sibling really uses <work>/x:live.db.
 		expect(() => assertDbSeparateFromLogs(`${d}/work/x:live.db`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
@@ -3956,7 +3956,7 @@ test.skipIf(process.platform === "win32")("siblingEntrypoints returns other Flee
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		mkdirSync(`${d}/a/src`, { recursive: true }); writeFileSync(`${d}/a/src/cli.ts`, "// a\n");
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${d}/a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		writeFileSync(`${agents}/com.example.other.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.other</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>/x/cli.ts</string></array></dict></plist>`);
 		const entries = siblingEntrypoints(`${agents}/com.example.b.plist`);
 		expect(entries).toEqual([`${d}/a/src/cli.ts`]);
@@ -3973,7 +3973,7 @@ test.skipIf(process.platform === "win32")("a log directory shared with a sibling
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		mkdirSync(`${d}/logs-a`); writeFileSync(`${d}/logs-a/daemon.out.log`, "");
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${d}/logs-a/daemon.out.log</string><key>StandardErrorPath</key><string>${d}/logs-a/daemon.err.log</string></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/daemon.out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/daemon.err.log</string></dict></plist>`);
 		const plistB = `${agents}/com.example.b.plist`;
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-a`, plistB)).toThrow("log_shared_with_sibling:");
 		// A hard link to the sibling's log is the same file by inode.
@@ -3993,7 +3993,7 @@ test.skipIf(process.platform === "win32")("install log protection covers each si
 		writeFileSync(`${d}/a/src/cli.ts`, "//\n"); writeFileSync(`${d}/a/src/daemon.ts`, "//\n"); writeFileSync(`${d}/abin/bun`, "#!/bin/sh\n");
 		mkdirSync(`${d}/b/src`, { recursive: true }); writeFileSync(`${d}/b/src/cli.ts`, "//\n"); writeFileSync(`${d}/bbin-bun`, "#!/bin/sh\n");
 		// A's plist runs a bare "cli.ts" from its src directory with its own Bun.
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${d}/a/src</string><key>ProgramArguments</key><array><string>${d}/abin/bun</string><string>cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/a/src</string><key>ProgramArguments</key><array><string>${xmlEsc(d)}/abin/bun</string><string>cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		const prot = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`);
 		mkdirSync(`${d}/logs`);
 		const check = () => checkLogFiles(`${d}/logs`, prot.protectedPaths, undefined, prot.protectedTrees);
@@ -4014,7 +4014,7 @@ test.skipIf(process.platform === "win32")("a sibling's Program key is protected 
 		mkdirSync(agents, { recursive: true });
 		mkdirSync(`${d}/a/src`, { recursive: true }); writeFileSync(`${d}/a/src/cli.ts`, "//\n");
 		writeFileSync(`${d}/real-bun`, "#!/bin/sh\n"); writeFileSync(`${d}/other-bun`, "#!/bin/sh\n");
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>Program</key><string>${d}/real-bun</string><key>ProgramArguments</key><array><string>${d}/other-bun</string><string>${d}/a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>Program</key><string>${xmlEsc(d)}/real-bun</string><key>ProgramArguments</key><array><string>${xmlEsc(d)}/other-bun</string><string>${xmlEsc(d)}/a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		const prot = installLogProtection({ bun: `${d}/mybun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`);
 		expect(prot.protectedPaths).toContain(`${d}/real-bun`);
 		expect(prot.protectedPaths).toContain(`${d}/other-bun`);
@@ -4029,9 +4029,9 @@ test.skipIf(process.platform === "win32")("the new plist path is refused when it
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${plistB}</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(plistB)}</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("plist_overlaps_sibling_db:");
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4043,7 +4043,7 @@ test.skipIf(process.platform === "win32")("the new plist path is refused when it
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		// A's database lives below the path where B's plist would be created as a file.
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${plistB}/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(plistB)}/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("plist_overlaps_sibling_db:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4067,7 +4067,7 @@ test.skipIf(process.platform === "win32")("an overlap refusal never reaches the 
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${plistB}/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(plistB)}/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		let probed = 0;
 		const probe = () => { probed++; };
 		const lock = `${d}/lock/launchd-apply.lock`;
@@ -4089,9 +4089,9 @@ test.skipIf(process.platform === "win32")("lock setup is refused where it would 
 		mkdirSync(agents, { recursive: true });
 		const lock = `${d}/Support/launchd-apply.lock`;
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/Support</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock)).toThrow("sibling_db_overlaps_lock_dir");
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/Support/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4107,7 +4107,7 @@ test.skipIf(process.platform === "win32")("a sibling database below the lock fil
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const lock = `${d}/Support/launchd-apply.lock`;
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support/launchd-apply.lock/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/Support/launchd-apply.lock/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, `${agents}/com.example.b.plist`, lock)).toThrow("sibling_db_overlaps_lock_dir");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4119,7 +4119,7 @@ test.skipIf(process.platform === "win32")("uninstall's lock setup is checked aga
 		mkdirSync(agents, { recursive: true });
 		const lock = `${d}/Support/launchd-apply.lock`;
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support/launchd-apply.lock/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/Support/launchd-apply.lock/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertLockClearOfSiblings(lock, plistB, NO_SERVICE)).toThrow("sibling_db_overlaps_lock_dir");
 		expect(existsSync(`${d}/Support`)).toBe(false);
 		rmSync(`${agents}/com.example.a.plist`);
@@ -4362,7 +4362,7 @@ test.skipIf(process.platform === "win32")("a loaded relative --db resolves again
 		const plistB = `${agents}/com.example.b.plist`;
 		mkdirSync(`${d}/oldwd`, { recursive: true });
 		mkdirSync(`${d}/newwd`, { recursive: true });
-		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("</dict>", `<key>WorkingDirectory</key><string>${d}/newwd</string></dict>`));
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("</dict>", `<key>WorkingDirectory</key><string>${xmlEsc(d)}/newwd</string></dict>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const q = (wd: string | undefined) => () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n${wd === undefined ? "" : `\tworking directory = ${wd}\n`}\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\trel.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const probe = () => {};
@@ -4420,9 +4420,9 @@ test.skipIf(process.platform === "win32")("a sibling without --db and without Wo
 		mkdirSync(agents, { recursive: true });
 		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict>
 	<key>Label</key><string>com.example.a</string>
-	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>daemon</string><string>run</string></array>
-	<key>StandardOutPath</key><string>${d}/logs-a/out.log</string>
-	<key>StandardErrorPath</key><string>${d}/logs-a/err.log</string>
+	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>daemon</string><string>run</string></array>
+	<key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string>
+	<key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string>
 </dict></plist>`);
 		const plistB = `${agents}/com.example.b.plist`;
 		expect(() => assertDbSeparateFromLogs("/.local/fleet.sqlite-wal", `${d}/logs-b`, plistB)).toThrow(/sibling/);
@@ -4609,12 +4609,12 @@ test.skipIf(process.platform === "win32")("a stopped sibling's log written as a 
 		const plistB = `${agents}/com.example.b.plist`;
 		const mk = (err: string) => `<?xml version="1.0"?><plist version="1.0"><dict>
 	<key>Label</key><string>com.example.a</string>
-	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>--db</string><string>${d}/a.db</string><string>daemon</string><string>run</string></array>
-	<key>StandardOutPath</key><string>${d}/logs-a/out.log</string>
+	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/a.db</string><string>daemon</string><string>run</string></array>
+	<key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string>
 	<key>StandardErrorPath</key>${err}
 </dict></plist>`;
 		const q = NO_SERVICE;
-		for (const spelling of [`<string>${d}/logs-a/err&#46;log</string>`, `<string><![CDATA[${d}/logs-a/err.log]]></string>`]) {
+		for (const spelling of [`<string>${xmlEsc(d)}/logs-a/err&#46;log</string>`, `<string><![CDATA[${d}/logs-a/err.log]]></string>`]) {
 			writeFileSync(`${agents}/com.example.a.plist`, mk(spelling));
 			expect(() => installDbPreflight({ db: `${d}/logs-a/err.log`, logDir: `${d}/logs-b` }, plistB, `${d}/lock/launchd-apply.lock`, () => {}, q)).toThrow(/db_overlaps_log/);
 			expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, `${d}/lock/launchd-apply.lock`, () => {}, q)).not.toThrow();
@@ -4793,7 +4793,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's log is reserved un
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${d}/jail</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		expect(() => assertDbSeparateFromLogs(`${d}/jail/logs/out.log`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).toThrow(/db_overlaps_log/);
 		let storage: string[] = [];
@@ -4951,7 +4951,7 @@ test.skipIf(process.platform === "win32")("siblingAgents reads the script operan
 		const agents = join(d, "LaunchAgents");
 		mkdirSync(agents);
 		const x = sibPlist("com.example.a", `${d}/a.db`, `${d}/la/o.log`, `${d}/la/e.log`, d)
-			.replace(/<array>[\s\S]*?<\/array>/, `<array><string>${d}/tools/cli.ts</string><string>${d}/checkout-a/src/cli.ts</string><string>daemon</string><string>run</string></array>`);
+			.replace(/<array>[\s\S]*?<\/array>/, `<array><string>${xmlEsc(d)}/tools/cli.ts</string><string>${xmlEsc(d)}/checkout-a/src/cli.ts</string><string>daemon</string><string>run</string></array>`);
 		writeFileSync(`${agents}/com.example.a.plist`, x);
 		const found = siblingAgents(`${agents}/com.example.b.plist`, () => undefined);
 		expect(found.map((a) => a.entry)).toEqual([`${d}/checkout-a/src/cli.ts`]);
@@ -5346,5 +5346,21 @@ test.skipIf(process.platform === "win32")("a database that is a symlinked source
 		expect(() => assertDbOutsideSources(`${d}/state/setup.db`, protection)).toThrow("db_is_source_file");
 		writeFileSync(`${d}/state/other.db`, "");
 		expect(() => assertDbOutsideSources(`${d}/state/other.db`, protection)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling plist with an invalid UTF-8 byte is refused, while a literal U+FFFD stays valid", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-badutf-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const base = sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/o.log`, `${d}/logs-a/e.log`, d);
+		const withNote = (note: Buffer) => Buffer.concat([Buffer.from(base.replace("</dict></plist>", "\t<key>Note</key><string>")), note, Buffer.from("</string>\n</dict></plist>")]);
+		writeFileSync(plistA, withNote(Buffer.from([0x61, 0xff, 0x62])));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_plist_unreadable");
+		writeFileSync(plistA, withNote(Buffer.from("a\uFFFDb", "utf8")));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

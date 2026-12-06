@@ -169,14 +169,14 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		}
 	};
 	for (const n of names) {
-		let content: string;
+		let content: string | Buffer; // the original bytes for XML: the strict parser's fatal UTF-8 decoder must see them, not text already repaired
 		try {
 			const bytes = readRegularFileWithMode(`${agentsDir}/${n}`).bytes;
 			if (bytes.subarray(0, 6).toString("latin1") === "bplist") {
 				const converted = readBinary(`${agentsDir}/${n}`);
 				if (converted === undefined) throw new Error(`sibling_plist_unreadable:${n}`);
 				content = converted;
-			} else content = bytes.toString("utf8");
+			} else content = bytes;
 		} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error(`sibling_plist_unreadable:${n}`); }
 		const root = plistRoot(content);
 		if (root === undefined) throw new Error(`sibling_plist_unreadable:${n}`); // a destination that cannot be read is never treated as absent
@@ -675,7 +675,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const sibPath = `${agentsDir}/${sib}`;
 			// Read without blocking on a writerless FIFO; readRegularFileWithMode opens with O_NONBLOCK and
 			// verifies the opened descriptor is a regular file before reading.
-			let sibContent: string;
+			let sibContent: string | Buffer;
 			try {
 				const sibBytes = virtualPlists.has(sib) ? Buffer.from(virtualPlists.get(sib)!) : readRegularFileWithMode(sibPath).bytes;
 				if (sibBytes.subarray(0, 6).toString("latin1") === "bplist") {
@@ -683,7 +683,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const converted = readBinary(sibPath);
 					if (converted === undefined) throw new Error(`sibling_plist_unreadable:${sib}`);
 					sibContent = converted;
-				} else sibContent = sibBytes.toString("utf8");
+				} else sibContent = sibBytes;
 			} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error(`sibling_plist_unreadable:${sib}`); }
 			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
 			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
@@ -874,7 +874,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	if (plistDest !== undefined && !removingPlist) {
 		try {
 			const bytes = readRegularFileWithMode(plistDest).bytes;
-			const prevXml = bytes.subarray(0, 6).toString("latin1") === "bplist" ? readBinary(plistDest) : bytes.toString("utf8");
+			const prevXml = bytes.subarray(0, 6).toString("latin1") === "bplist" ? readBinary(plistDest) : bytes;
 			const prevRoot = prevXml === undefined ? undefined : plistRoot(prevXml);
 			const prevArgsRaw = prevRoot === undefined ? null : rootArr(prevRoot, "ProgramArguments", "previous");
 			if (prevXml !== undefined && prevRoot !== undefined && prevArgsRaw !== null) {
