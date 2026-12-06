@@ -1987,8 +1987,8 @@ export async function installService(target: string, plist: string, run: Launchc
 			// leave the original path in the answer. Recheck what is on disk now; nothing is stopped or removed on this path.
 			let unchanged = false;
 			try {
-				const now = inspect(target);
-				unchanged = published !== undefined && now.dev === published.dev && now.ino === published.ino && readFileSync(target).equals(Buffer.from(plist));
+				const now = readRegularFileWithMode(target); // one descriptor for identity and bytes; never blocks on a writerless FIFO
+				unchanged = published !== undefined && now.dev === published.dev && now.ino === published.ino && now.bytes.equals(Buffer.from(plist));
 			} catch { unchanged = false; }
 			if (!unchanged) {
 				options.report?.(`bootstrap returned 0 but the plist at ${target} is missing or changed since it was published: ${proposed} may be registered but its login configuration is not verified; inspect the file and \`launchctl print gui/${uid}/${proposed}\`; nothing was stopped or removed`);

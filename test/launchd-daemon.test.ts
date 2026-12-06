@@ -5242,3 +5242,15 @@ test.skipIf(process.platform === "win32")("install returns 1 when the published 
 	expect(changed.exists).toBe(true); // a replacement is never removed
 	expect((await run(() => {})).code).toBe(0);
 });
+
+test.skipIf(process.platform === "win32")("install does not block or return 0 when the published plist is replaced by a named pipe during verification", async () => {
+	const { home, target } = mkHome("launchd-fifo-");
+	try {
+		let booted = false;
+		const reports: string[] = [];
+		const printer = async () => { if (booted) { rmSync(target, { force: true }); Bun.spawnSync(["/usr/bin/mkfifo", target]); return { code: 0, path: target }; } return { code: 113 }; };
+		const code = await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, report: (m) => reports.push(m) });
+		expect(code).toBe(1);
+		expect(reports.join(" ")).toContain("missing or changed");
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
