@@ -232,14 +232,20 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 }
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
-export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync }): void {
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync }, siblingResultRoots: string[] = []): void {
 	const readdir = testHooks?.readdirSync ?? readdirSync;
+	const resultRoots = [resultsDir, ...siblingResultRoots].filter((r): r is string => r !== undefined);
+	const viaSymlink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
 	const treeReals = protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return undefined; } });
 	// A log directory inside the source tree puts the daemon's output next to (or over) the files Bun loads.
 	try { const real = resolveKernel(logDir); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error("log_dir_in_source_tree"); } catch (error) { if ((error as Error).message === "log_dir_in_source_tree") throw error; }
 	const protectedIds = protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
+		// A log that resolves to a path inside another agent's result store would get daemon output appended to a blob it verifies by digest.
+		for (const root of siblingResultRoots) {
+			try { if (under(resolveKernel(`${logDir}/${name}`), resolveKernel(root))) throw new Error(`log_path_is_result_blob:${name}`); } catch (error) { if ((error as Error).message.startsWith("log_path_is_result_blob:")) throw error; }
+		}
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 		let created: { dev: number | bigint; ino: number | bigint } | undefined;
@@ -269,7 +275,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			if (protectedTrees.some((t) => sharesInode(t, st, 0, new Map(), readdir))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A hard link to a result blob shares its inode and passes any path comparison: appending to it breaks
 			// the blob's SHA-256 on every read. Only a multiply-linked file can be one, so scan the tree just then.
-			if (resultsDir !== undefined && st.nlink > 1 && sharesInode(resultsDir, st, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
+			if ((st.nlink > 1 || viaSymlink(`${logDir}/${name}`)) && resultRoots.some((r) => sharesInode(r, st, 0, new Map(), readdir))) throw new Error(`log_path_is_result_blob:${name}`);
 		}
 		// launchd opens the log with O_APPEND, and an ACL can allow appends while denying writes to existing data,
 		// which accessSync(W_OK) would reject: prove the append open itself, without creating or truncating the file.
@@ -297,7 +303,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			// A swap between the stat and the open can replace the checked entry with a symlink to a result blob;
 			// the blob can have nlink === 1, so check the opened identity whenever it differs from the checked one.
 			const swapped = (st !== undefined && (st.dev !== ofd.dev || st.ino !== ofd.ino)) || (created !== undefined && (created.dev !== ofd.dev || created.ino !== ofd.ino));
-			if (resultsDir !== undefined && (ofd.nlink > 1 || swapped) && sharesInode(resultsDir, ofd, 0, new Map(), readdir)) throw new Error(`log_path_is_result_blob:${name}`);
+			if ((ofd.nlink > 1 || swapped || viaSymlink(`${logDir}/${name}`)) && resultRoots.some((r) => sharesInode(r, ofd, 0, new Map(), readdir))) throw new Error(`log_path_is_result_blob:${name}`);
 			if (db !== undefined) { for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) { let st: ReturnType<typeof statSync> | undefined; try { st = statSync(p); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT") throw new Error(`db_not_inspectable:${p}`); } if (st !== undefined && st.dev === ofd.dev && st.ino === ofd.ino) throw new Error(`log_path_is_database:${name}`); } }
 		}
 		finally { closeSync(fd); }
@@ -424,7 +430,14 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (paths: string[]) => void }): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (files: string[], resultRoots: string[]) => void }): void => {
+	// One preflight pass asks launchd about each listed job once: the answers (and the listing) are reused by the pre-scan and the sibling fallback.
+	const usesRealLauncher = query === launchctlSiblingQuery;
+	const rawQuery = query;
+	const queryCache = new Map<string, ReturnType<SiblingQuery>>();
+	query = (label: string) => { let r = queryCache.get(label); if (r === undefined) { r = rawQuery(label); queryCache.set(label, r); } return r; };
+	let listCache: { labels: string[] | undefined } | undefined;
+	const listOnce = (lister: LoadedLabelLister): string[] | undefined => { if (listCache === undefined) listCache = { labels: lister() }; return listCache.labels; };
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
 	// does not resolve to a directory is never realpathed, whether it is the leaf or an ancestor of missing
@@ -606,8 +619,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// whose plist lives in this directory but is no longer listed, and scan them through a stand-in plist that carries only the Label.
 		const virtualPlists = new Map<string, string>();
 		if (mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(dirname(lockFile)))) {
-			const lister = hooks?.listLoaded ?? (query === launchctlSiblingQuery ? launchctlListLabels : undefined);
-			const labels = lister === undefined ? [] : lister();
+			const lister = hooks?.listLoaded ?? (usesRealLauncher ? launchctlListLabels : undefined);
+			const labels = lister === undefined ? [] : listOnce(lister);
 			if (labels === undefined) throw new Error(`sibling_state_unclear:${agentsDir}`);
 			const agentsReal = resolveDest(agentsDir);
 			for (const label of labels) {
@@ -680,8 +693,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				} else if (printed.status === 113 && strict) {
 					// Nothing is registered under the label the file names now, but the file may have been edited (Label included) after the job was
 					// loaded: look for a registration whose plist is this very file. Without a lister (a test query) there is nothing else to find.
-					const lister = hooks?.listLoaded ?? (query === launchctlSiblingQuery ? launchctlListLabels : () => []);
-					const labels = lister();
+					const lister = hooks?.listLoaded ?? (usesRealLauncher ? launchctlListLabels : () => []);
+					const labels = listOnce(lister);
 					if (labels === undefined) throw new Error(`sibling_state_unclear:${sibLabel}`);
 					for (const other of labels) {
 						if (other === sibLabel) continue;
@@ -869,7 +882,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		}
 	}
 	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
-	hooks?.collectStorage?.([...sibSidecarPaths, ...sibResultStorePaths]);
+	hooks?.collectStorage?.([...sibSidecarPaths], [...sibResultStorePaths]);
 	// The log directory must not be a database file's path or below it: creating it would make the file a directory.
 	const logDirReal = resolveDest(logDir);
 	const logDirKey = norm(logDirReal);
@@ -2107,10 +2120,11 @@ export async function main(argv: string[]) {
 			installDbPreflight(o, target, lock);
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			let siblingStorage: string[] = [];
-			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true, false, undefined, undefined, { collectStorage: (paths) => { siblingStorage = paths; } }); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
+			let siblingResultRoots: string[] = [];
+			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true, false, undefined, undefined, { collectStorage: (files, roots) => { siblingStorage = files; siblingResultRoots = roots; } }); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			const protection = installLogProtection(o, target, undefined, launchctlSiblingQuery);
 			protection.protectedPaths.push(...siblingStorage); // a log that is another agent's database, sidecar or result store (by inode) is refused like the executables
-			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db); // a log resolving to the executable or the entrypoint would corrupt the agent itself
+			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db, undefined, siblingResultRoots); // a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}

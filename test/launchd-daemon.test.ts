@@ -4800,3 +4800,39 @@ test.skipIf(process.platform === "win32")("a jailed sibling's log is reserved un
 		expect(storage).toContain(`${d}/a.db-wal`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("the append probe refuses a log that is, or links to, a blob inside a sibling's result store", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibblob-");
+	try {
+		const root = `${d}/a.db.results`;
+		mkdirSync(`${root}/ab`, { recursive: true });
+		writeFileSync(`${root}/ab/blob`, "payload");
+		const logs = `${d}/logs`;
+		mkdirSync(logs, { recursive: true });
+		// control: ordinary logs stay valid
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, undefined, [root])).not.toThrow();
+		rmSync(`${logs}/daemon.out.log`);
+		symlinkSync(`${root}/ab/blob`, `${logs}/daemon.out.log`); // single-link blob reached through a symlink
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, undefined, [root])).toThrow("log_path_is_result_blob");
+		rmSync(`${logs}/daemon.out.log`);
+		linkSync(`${root}/ab/blob`, `${logs}/daemon.out.log`); // hard link
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, undefined, [root])).toThrow("log_path_is_result_blob");
+		expect(() => checkLogFiles(logs, [], undefined, [], undefined, undefined, [])).not.toThrow(); // without the sibling root nothing names the blob
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("one preflight pass asks launchd about each listed job once", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-memo-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		for (const n of ["a", "c", "e"]) writeFileSync(`${agents}/com.example.${n}.plist`, sibPlist(`com.example.${n}`, `${d}/${n}.db`, `${d}/logs-${n}/o.log`, `${d}/logs-${n}/e.log`, d));
+		const counts = new Map<string, number>();
+		const q = (label: string) => { counts.set(label, (counts.get(label) ?? 0) + 1); return { status: 113, stdout: "" }; };
+		let lists = 0;
+		assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, `${d}/lock/l.lock`, true, false, q, undefined, { listLoaded: () => { lists++; return ["com.x.1", "com.x.2"]; } });
+		expect(lists).toBe(1);
+		expect(Math.max(...counts.values())).toBe(1);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
