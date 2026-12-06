@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, installDbPreflight, assertLockClearOfSiblings, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, canonSpelling, installDbPreflight, assertLockClearOfSiblings, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4443,5 +4443,37 @@ test("the WAL fallback opens a private copy and keeps the cap check there", () =
 		expect(() => assertDbFormatUsable(p, 2, open)).toThrow("db_cap_mismatch");
 		expect(opened).toEqual(["ro:orig", "rw:copy", "ro:orig", "rw:copy"]);
 		expect(existsSync(`${p}-wal`) || existsSync(`${p}-shm`)).toBe(false);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a mount reached under another case spelling is spelled the way its directory lists it", () => {
+	// /mnt folds case, the Fleet volume mounted below it does not: /mnt/FLEET and /mnt/Fleet are one directory.
+	const ino: Record<string, number> = { "/mnt": 1, "/mnt/Fleet": 2, "/mnt/FLEET": 2, "/mnt/Fleet/a.db": 3, "/mnt/Fleet/A.DB": 4 };
+	const dirs: Record<string, string[]> = { "/": ["mnt"], "/mnt": ["Fleet"], "/mnt/Fleet": ["a.db", "A.DB"] };
+	const fs = {
+		lstat: (p: string) => { if (ino[p] === undefined) throw new Error("ENOENT"); return { dev: 1, ino: ino[p]! }; },
+		readdir: (p: string) => dirs[p] ?? [],
+	};
+	expect(canonSpelling("/mnt/FLEET/a.db-wal", fs)).toBe("/mnt/Fleet/a.db-wal");
+	expect(canonSpelling("/mnt/Fleet/a.db-wal", fs)).toBe("/mnt/Fleet/a.db-wal");
+	// distinct entries that the case-sensitive volume lists as written stay distinct
+	expect(canonSpelling("/mnt/FLEET/A.DB", fs)).toBe("/mnt/Fleet/A.DB");
+	expect(canonSpelling("/mnt/FLEET/a.db", fs)).toBe("/mnt/Fleet/a.db");
+	expect(canonSpelling("/mnt/FLEET/a.db", fs)).not.toBe(canonSpelling("/mnt/FLEET/A.DB", fs));
+});
+
+test.skipIf(process.platform === "win32")("a loaded sibling's old log destination stays reserved after its plist was edited", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadedlog-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/a.db`, `${d}/new-logs/out.log`, `${d}/new-logs/err.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const q = () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\tstdout path = ${d}/old-logs/out.log\n\tstderr path = ${d}/old-logs/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const probe = () => {};
+		expect(() => installDbPreflight({ db: `${d}/old-logs/err.log`, logDir: `${d}/logs-b` }, plistB, lock, probe, q)).toThrow(/db_overlaps_log/);
+		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

@@ -292,6 +292,38 @@ export const loadedServiceArguments = (stdout: string): string[] | undefined => 
 	const m = /^(?:\t|[ ]{1,4})arguments = \{\r?\n([\s\S]*?)^(?:\t|[ ]{1,4})\}/m.exec(stdout);
 	return m === null ? undefined : m[1]!.split(/\r?\n/).map((l) => l.replace(/^(?:\t+|[ ]+)/, "")).filter((l) => l.trim() !== ""); // only the indentation goes: a --db value may end in a space
 };
+/** Spell every existing component of an absolute path the way its directory lists it. A component reached through another
+ * volume's case rules (a case-sensitive mount below a case-insensitive parent: `/mnt/FLEET` and `/mnt/Fleet`) is the
+ * same entry under two spellings, and a plain string compare cannot tell: matching by device and inode can. A name that the directory
+ * lists as written is left alone, so distinct case spellings on a case-sensitive volume stay distinct; components that do not
+ * exist yet keep their own spelling. POSIX only. */
+export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: number | bigint; ino: number | bigint }; readdir: (p: string) => string[] } = { lstat: (x) => lstatSync(x), readdir: (x) => readdirSync(x) }): string => {
+	if (process.platform === "win32" || !p.startsWith("/")) return p;
+	const out: string[] = [];
+	let cur = "";
+	let exists = true;
+	for (const part0 of p.split("/")) {
+		if (part0 === "") continue;
+		let part = part0;
+		if (exists) {
+			const cand = `${cur}/${part}`;
+			let st: { dev: number | bigint; ino: number | bigint } | undefined;
+			try { st = fs.lstat(cand); } catch { st = undefined; }
+			if (st === undefined) exists = false;
+			else {
+				let names: string[] = [];
+				try { names = fs.readdir(cur === "" ? "/" : cur); } catch { /* unreadable: keep the spelling */ }
+				if (names.length > 0 && !names.includes(part)) {
+					const alt = names.find((n) => foldCase(n.normalize("NFC")) === foldCase(part.normalize("NFC")) && (() => { try { const o = fs.lstat(`${cur}/${n}`); return o.dev === st!.dev && o.ino === st!.ino; } catch { return false; } })());
+					if (alt !== undefined) part = alt;
+				}
+			}
+		}
+		out.push(part);
+		cur = `${cur}/${part}`;
+	}
+	return `/${out.join("/")}`;
+};
 export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
 	// normalizes "." and resolves symlinked directories above the missing parts. An existing component that
@@ -349,10 +381,23 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		const probe = `${dir}/.gjc-case-probe`; // a fixed name, so a probe left by an interrupted run is found and removed here
 		// Do not delete an existing file: another program may have created it. Let the exclusive open fail instead.
 		let fd: number | undefined;
+		let created: { dev: number | bigint; ino: number | bigint } | undefined;
 		try {
 			fd = openSync(probe, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+			const made = fstatSync(fd);
+			created = { dev: made.dev, ino: made.ino };
 			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE`);
-		} catch { return undefined; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { probeLeft = probe; } } }
+		} catch { return undefined; } finally {
+			if (fd !== undefined) {
+				closeSync(fd);
+				// Remove only the entry this call created, by identity: in a directory another writer controls, the name may by now
+				// belong to a replacement, which is not ours to delete.
+				try {
+					const now = lstatSync(probe);
+					if (created !== undefined && now.dev === created.dev && now.ino === created.ino) rmSync(probe, { force: true }); else probeLeft = probe;
+				} catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") probeLeft = probe; }
+			}
+		}
 	};
 	const dirFoldsCase = (dir: string | undefined): boolean => dirFolds(dir) ?? false;
 	const logBase = nearestExistingDir(logDir), dbBase = nearestExistingDir(db);
@@ -374,7 +419,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		return r;
 	};
 	const normDb = (s: string): string => {
-		let r = process.platform === "darwin" ? s.normalize("NFC") : s;
+		let r = canonSpelling(s);
+		if (process.platform === "darwin") r = r.normalize("NFC");
 		if (dbFolds) r = foldCase(r);
 		return r;
 	};
@@ -390,7 +436,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		} catch { /* fall back to the parent lookup */ }
 		return volumeFoldsCase(base);
 	})();
-	const normPlist = (s: string): string => { let r = process.platform === "darwin" ? s.normalize("NFC") : s; if (dbFolds || plistFolds) r = foldCase(r); return r; };
+	const normPlist = (s: string): string => { let r = canonSpelling(s); if (process.platform === "darwin") r = r.normalize("NFC"); if (dbFolds || plistFolds) r = foldCase(r); return r; };
 	const dbReal = resolveDest(db);
 	// The store runs in WAL mode (src/store/core.ts): committed data lives in <db>-wal and its index in
 	// <db>-shm, so the database's identity is all three files. A log that reaches one of them gets daemon
@@ -479,6 +525,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			let loadedSibArgs: string[] | undefined;
 			let sibLabelForErrors = sib;
 			let loadedSibWorkDir: string | undefined;
+			const loadedSibLogs: string[] = [];
 			const labelMatch = sibContent.match(/<key>Label<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			if (mayProbe && labelMatch !== null) {
 				const sibLabel = decodeXml(labelMatch[1]);
@@ -492,6 +539,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// the loaded job will use as well as what the file on disk says.
 					loadedSibArgs = loadedServiceArguments(printed.stdout ?? "");
 					const loadedWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
+					for (const field of ["stdout path", "stderr path"]) { const v = loadedServiceField(printed.stdout ?? "", field); if (v !== undefined) loadedSibLogs.push(v); }
 					loadedSibWorkDir = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
 				} else if (printed.status !== 113) { // 113 = not in domain (confirmed absence); anything else is unclear
 					throw new Error(`sibling_state_unclear:${sibLabel}`);
@@ -507,14 +555,16 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
 			const outMatch = sibContent.match(/<key>StandardOutPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
 			const errMatch = sibContent.match(/<key>StandardErrorPath<\/key>\s*<string\s*>([^<]+)<\/string>/);
-			for (const match of [outMatch, errMatch]) {
-				if (match === null) continue;
-				const sibLogPath = decodeXml(match[1]);
+			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
+			const logEntries: { path: string; wd: string | undefined }[] = [];
+			for (const match of [outMatch, errMatch]) if (match !== null) logEntries.push({ path: decodeXml(match[1]), wd: sibWorkDir });
+			for (const lp of loadedSibLogs) if (!logEntries.some((e) => e.path === lp && e.wd === loadedSibWorkDir)) logEntries.push({ path: lp, wd: loadedSibWorkDir });
+			for (const { path: sibLogPath, wd: logWd } of logEntries) {
 				// launchd opens relative log paths after changing to WorkingDirectory. On POSIX only a leading
 				// / is absolute; a letter-colon prefix (l:ogs/...) is a relative filename. On Windows a drive
 				// letter is absolute.
 				const sibLogIsRel = process.platform === "win32" ? isRel(sibLogPath) : !sibLogPath.startsWith("/");
-				const sibLogAbs = sibLogIsRel ? `${sibWorkDir ?? "/"}/${sibLogPath}` : sibLogPath;
+				const sibLogAbs = sibLogIsRel ? `${logWd ?? "/"}/${sibLogPath}` : sibLogPath;
 				const sibLogReal = resolveDest(sibLogAbs);
 				sibLogPaths.push(sibLogReal);
 				// Two agents appending to one log file make every diagnostic ambiguous: refuse a new log that is the
