@@ -5558,6 +5558,48 @@ test.skipIf(process.platform === "win32")("a source module that resolves inside 
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+// A chain whose final module lies outside the result root is still unsafe when an intermediate link sits inside
+// it: gc removes the unreferenced digest directory with the link, and the chain stops resolving.
+test.skipIf(process.platform === "win32")("a source module whose resolution chain passes through the result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-reschain-");
+	try {
+		const hex = "f".repeat(64);
+		mkdirSync(`${d}/fleet.db.results/${hex}`, { recursive: true });
+		mkdirSync(`${d}/outside`, { recursive: true });
+		writeFileSync(`${d}/outside/worker.ts`, "");
+		symlinkSync(`${d}/outside/worker.ts`, `${d}/fleet.db.results/${hex}/mid.ts`); // the intermediate link lives in the store
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		symlinkSync(`${d}/fleet.db.results/${hex}/mid.ts`, `${d}/checkout/src/worker.ts`);
+		const protection = { protectedPaths: [] as string[], protectedTrees: [`${d}/checkout`] };
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, protection)).toThrow("result_root_contains_source");
+		// Re-pointed at the module directly, every link on the chain stays outside the result root: accepted.
+		rmSync(`${d}/checkout/src/worker.ts`);
+		symlinkSync(`${d}/outside/worker.ts`, `${d}/checkout/src/worker.ts`);
+		expect(() => assertDbOutsideSources(`${d}/fleet.db`, protection)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// On a case-folding volume the link destination keeps its own spelling while the result root keeps the one from
+// --db: the string check cannot match them, so only the device-and-inode ancestor check refuses.
+test.skipIf(process.platform === "win32")("a source link that reaches an aliased result root is refused by identity", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-reslc-");
+	try {
+		mkdirSync(`${d}/MiXeD/Store.db.results/aa`, { recursive: true });
+		writeFileSync(`${d}/MiXeD/Store.db.results/aa/worker.ts`, "");
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		symlinkSync(`${d}/MiXeD/Store.db.results/aa/worker.ts`, `${d}/checkout/src/worker.ts`);
+		// Probe the volume itself: the upper-case spelling reaches the same directory only when the volume folds case.
+		const ci = (() => { try { return statSync(`${d}/MIXED`).ino === statSync(`${d}/MiXeD`).ino; } catch { return false; } })();
+		const protection = { protectedPaths: [] as string[], protectedTrees: [`${d}/checkout`] };
+		if (ci) {
+			expect(() => assertDbOutsideSources(`${d}/mixed/store.db`, protection)).toThrow("result_root_contains_source");
+		} else {
+			// Case-sensitive: the alias names another result root, which holds nothing and stays valid.
+			expect(() => assertDbOutsideSources(`${d}/mixed/store.db`, protection)).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 // A linked module directory inside the tree: the modules beneath it resolve through it into the result root.
 test.skipIf(process.platform === "win32")("a linked source directory that resolves inside the result root is refused", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-reslinkdir-");

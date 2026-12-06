@@ -348,6 +348,30 @@ const resolveKernel = (p: string): string => {
 	}
 	return `/${resolved.join("/")}`;
 };
+/** resolveKernel, plus every symlink on the resolution chain by the spelling the kernel visits it under: a result-store check must see a link inside the root even when the chain's final destination lies outside. */
+const resolveKernelChain = (p: string): { hops: string[]; dest: string } => {
+	if (!p.startsWith("/")) return { hops: [], dest: join(p) };
+	const hops: string[] = [];
+	let resolved: string[] = [];
+	let queue = p.split("/").filter((s) => s !== "" && s !== ".");
+	let n = 0;
+	while (queue.length > 0) {
+		const seg = queue.shift()!;
+		if (seg === "..") { resolved.pop(); continue; }
+		const cur = `/${[...resolved, seg].join("/")}`;
+		let lst: ReturnType<typeof lstatSync>;
+		try { lst = lstatSync(cur); } catch { resolved.push(seg); continue; }
+		if (lst.isSymbolicLink() && n++ < 40) { // the bound only stops a symlink loop
+			hops.push(cur);
+			const target = readlinkSync(cur);
+			if (target.startsWith("/")) resolved = [];
+			queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
+			continue;
+		}
+		resolved.push(seg);
+	}
+	return { hops, dest: `/${resolved.join("/")}` };
+};
 const resolveDest = (p: string): string => {
 	if (process.platform !== "win32") return resolveKernel(p);
 	const missing: string[] = [];
@@ -1841,11 +1865,24 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	// results gc deletes unreferenced hash-named entries under the result root, recursively: a source tree placed there would be deleted with it.
 	const resultRoot = (() => { try { return resolveKernel(`${db}.results`); } catch { return `${db}.results`; } })();
 	if (trees.some((t) => under(t, resultRoot))) throw new Error(`result_root_contains_source:${db}.results`);
+	const resultRootStat = (() => { try { return statSync(`${db}.results`); } catch { return undefined; } })();
+	// Case-only spellings (a case-insensitive volume) name the same result root differently: compare by identity too.
+	const containsSourcePath = (spelling: string): boolean => {
+		if (under(spelling, resultRoot)) return true;
+		if (resultRootStat === undefined) return false;
+		for (let a = spelling, prev = ""; a !== prev; prev = a, a = dirname(a)) {
+			let st: ReturnType<typeof statSync> | undefined;
+			try { st = statSync(a); } catch { continue; }
+			if (st.dev === resultRootStat.dev && st.ino === resultRootStat.ino) return true;
+		}
+		return false;
+	};
 	// results gc also deletes what a symlinked source entry reaches: a module (or a directory of modules) linked into
 	// the result root's digest directories disappears with its unreferenced entry, and the installed agent can no
-	// longer import it, while the tree and the entrypoint still pass every check above. Resolve every link below each
-	// protected tree and refuse one that lands inside the result root. Same walk discipline as sharesInode:
-	// cycle-safe, depth-capped, and a listing failure refuses through the caller.
+	// longer import it, while the tree and the entrypoint still pass every check above. A chain whose FINAL destination
+	// lies outside is not safe either: an intermediate link inside the root disappears with its digest directory and
+	// the chain stops resolving. Check every link on the chain, and the destination, by spelling and by identity.
+	// Same walk discipline as sharesInode: cycle-safe, depth-capped, and a listing failure refuses through the caller.
 	const linkIntoResultRoot = (dir: string, depth: number, visited: Map<string, number>, scan: { incomplete: boolean }): void => {
 		let dirKey: string;
 		try { dirKey = realpathSync(dir); } catch { dirKey = dir; }
@@ -1863,9 +1900,9 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 			let e: ReturnType<typeof lstatSync>;
 			try { e = lstatSync(entry); } catch { continue; }
 			if (e.isSymbolicLink()) {
-				let resolved: string;
-				try { resolved = resolveKernel(entry); } catch { continue; }
-				if (under(resolved, resultRoot)) throw new Error(`result_root_contains_source:${entry}`);
+				let chain: ReturnType<typeof resolveKernelChain>;
+				try { chain = resolveKernelChain(entry); } catch { continue; }
+				for (const hop of [...chain.hops, chain.dest]) if (containsSourcePath(hop)) throw new Error(`result_root_contains_source:${entry}`);
 				let r: ReturnType<typeof statSync> | undefined;
 				try { r = statSync(entry); } catch { /* a broken link reaches nothing */ }
 				if (r !== undefined && r.isDirectory()) linkIntoResultRoot(entry, depth + 1, visited, scan); // a linked module directory: what is beneath it resolves through it
@@ -1885,7 +1922,7 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	}
 	// Case-only spellings (a case-insensitive volume) and links name the same directory differently: compare by identity too. An executable is inside the
 	// result root when one of its ancestors is the root itself, or when its resolved path is.
-	const rootStat = (() => { try { return statSync(`${db}.results`); } catch { return undefined; } })();
+	const rootStat = resultRootStat;
 	if (rootStat !== undefined) {
 		for (const e of protection.protectedPaths) {
 			let r = e;
