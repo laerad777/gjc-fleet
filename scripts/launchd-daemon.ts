@@ -96,38 +96,55 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	return false;
 };
 
-/** The top-level (direct children of the root dict) string and string-array values of a plist in XML form, undecoded. A key of the same name
- * nested deeper (EnvironmentVariables, say) is not the job's own setting and must never stand in for it. */
-export const plistRoot = (xml: string): { strings: Map<string, string>; arrays: Map<string, string[]> } => {
-	const strings = new Map<string, string>(), arrays = new Map<string, string[]>();
-	const tok = /<key>([^<]*)<\/key>|<string\s*>([^<]*)<\/string>|<string\s*\/>|<(\/?)(dict|array)\s*(\/?)>|<(true|false)\s*\/>|<(integer|real|date|data)\b[^>]*>[^<]*<\/\7>/g;
-	let depth = 0, key: string | undefined, arrKey: string | undefined, arr: string[] = [];
-	for (let m = tok.exec(xml); m !== null; m = tok.exec(xml)) {
-		if (m[1] !== undefined) { if (depth === 1) key = m[1]; continue; }
-		if (m[4] !== undefined) {
-			const closing = m[3] === "/", selfClosing = m[5] === "/";
-			if (closing) {
-				depth--;
-				if (m[4] === "array" && depth === 1 && arrKey !== undefined) { arrays.set(arrKey, arr); arrKey = undefined; }
-				if (depth === 1) key = undefined;
-			} else if (!selfClosing) {
-				depth++;
-				if (m[4] === "array" && depth === 2 && key !== undefined) { arrKey = key; arr = []; }
-			} else if (depth === 1) key = undefined;
+/** The direct children of a plist's root dict, read with the strict parser (CDATA and numeric references decoded exactly once). `strings` and
+ * `arrays` hold plain string and string-array values; a key whose value is any other type is in `other`, a key that appears twice is in `dups`.
+ * Undefined when the document is malformed: callers refuse rather than guess a destination. A key nested deeper (EnvironmentVariables) is never the job's own. */
+export type PlistRoot = { strings: Map<string, string>; arrays: Map<string, string[]>; other: Set<string>; dups: Set<string> };
+export const plistRoot = (xml: string | Buffer): PlistRoot | undefined => {
+	const tokens = plistTokens(xml);
+	if (tokens === undefined) return undefined;
+	const root: PlistRoot = { strings: new Map(), arrays: new Map(), other: new Set(), dups: new Set() };
+	const level: string[] = [];
+	const seen = new Set<string>();
+	for (let k = 0; k < tokens.length; k++) {
+		const t = tokens[k]!;
+		if (t.kind === "open") { level.push(t.name); continue; }
+		if (t.kind === "close") { level.pop(); continue; }
+		if (!(t.kind === "elem" && t.name === "key" && level.length === 2 && level[0] === "plist" && level[1] === "dict")) continue;
+		const key = t.text;
+		if (seen.has(key)) root.dups.add(key);
+		seen.add(key);
+		const v = tokens[k + 1];
+		if (v === undefined) { root.other.add(key); continue; }
+		if (v.kind === "elem" && v.name === "string") { root.strings.set(key, v.text); continue; }
+		if (v.kind === "open" && v.name === "array") {
+			const items: string[] = [];
+			let depth = 1, simple = true;
+			for (let j = k + 2; j < tokens.length && depth > 0; j++) {
+				const u = tokens[j]!;
+				if (u.kind === "open") { depth++; simple = false; }
+				else if (u.kind === "close") depth--;
+				else if (u.kind === "selfclose") simple = false;
+				else if (u.kind === "elem" && depth === 1 && u.name === "string") items.push(u.text);
+				else simple = false;
+			}
+			if (simple) root.arrays.set(key, items); else root.other.add(key);
 			continue;
 		}
-		if (m[0].startsWith("<string")) {
-			const v = m[2] ?? "";
-			if (depth === 1 && key !== undefined) { strings.set(key, v); key = undefined; }
-			else if (depth === 2 && arrKey !== undefined) arr.push(v);
-			continue;
-		}
-		if (depth === 1) key = undefined;
+		root.other.add(key);
 	}
-	return { strings, arrays };
+	return root;
 };
-const rootStr = (xml: string, key: string): [string, string] | null => { const v = plistRoot(xml).strings.get(key); return v === undefined || v === "" ? null : ["", v]; };
-const rootArr = (xml: string, key: string): string[] | null => plistRoot(xml).arrays.get(key) ?? null;
+/** One string of the root dict, or null when absent or empty. A value of the wrong type or a repeated key is refused. */
+const rootStr = (root: PlistRoot, key: string, name: string): [string, string] | null => {
+	if (root.dups.has(key) || root.other.has(key) || root.arrays.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
+	const v = root.strings.get(key);
+	return v === undefined || v === "" ? null : ["", v];
+};
+const rootArr = (root: PlistRoot, key: string, name: string): string[] | null => {
+	if (root.dups.has(key) || root.other.has(key) || root.strings.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
+	return root.arrays.get(key) ?? null;
+};
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
 export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery): { bun?: string[]; entry: string }[] {
@@ -147,11 +164,13 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 				content = converted;
 			} else content = bytes.toString("utf8");
 		} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error(`sibling_plist_unreadable:${n}`); }
-		const decode = (x: string) => x.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
-		const m = rootArr(content, "ProgramArguments");
+		const root = plistRoot(content);
+		if (root === undefined) throw new Error(`sibling_plist_unreadable:${n}`); // a destination that cannot be read is never treated as absent
+		const decode = (x: string) => x; // the strict parser already decoded each value once
+		const m = rootArr(root, "ProgramArguments", n);
 		const args = m === null ? [] : m.map((x) => decode(x));
 		if (!(args.includes("daemon") && args.includes("run"))) continue;
-		const wdm = rootStr(content, "WorkingDirectory");
+		const wdm = rootStr(root, "WorkingDirectory", n);
 		const wd = wdm === null ? "/" : decode(wdm[1]);
 		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wd}/${a}`);
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
@@ -159,11 +178,11 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		if (entry === undefined) continue;
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
-		const programMatch = rootStr(content, "Program");
+		const programMatch = rootStr(root, "Program", n);
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
 		out.push({ bun: bunNames.map(resolveArg), entry: resolveArg(entry) });
 		// The loaded job can still run what it was loaded with after the file was edited: protect that executable and source as well.
-		const labelM = rootStr(content, "Label");
+		const labelM = rootStr(root, "Label", n);
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
 			if (printed.status === 0) {
@@ -173,7 +192,9 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 				if (lArgs !== undefined && lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
 					const lWd = lWdRaw ?? "/";
 					const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
-					out.push({ bun: lArgs[0]!.includes("/") ? [lResolve(lArgs[0]!)] : [], entry: lResolve(lEntry) });
+					// launchd runs the loaded Program when there is one, whatever argv[0] says: protect both.
+					const lProgram = loadedServiceField(printed.stdout ?? "", "program");
+					out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolve), entry: lResolve(lEntry) });
 				}
 			}
 		}
@@ -552,7 +573,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
 			// <string > (whitespace before the closing bracket). Decode XML entities exactly once: &amp; must
 			// be decoded LAST so that &amp;lt; becomes &lt; (the original path), not < (double-decoded).
-			const decodeXml = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+			const sibRoot = plistRoot(sibContent);
+			// A destination that cannot be read is never treated as absent. The lock pre-check of an uninstall scans the plist being removed too, which may well be the broken one.
+			if (sibRoot === undefined) { if (removingPlist) continue; throw new Error(`sibling_plist_unreadable:${sib}`); }
+			const decodeXml = (s: string) => s; // the strict parser already decoded each value once
 			// A sibling that launchd has loaded from a DIFFERENT plist path still writes to the loaded
 			// definition's log destinations. The on-disk plist alone is not sufficient. If the sibling is
 			// loaded and the loaded plist path differs from this on-disk path, refuse: the on-disk content
@@ -561,7 +585,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			let sibLabelForErrors = sib;
 			let loadedSibWorkDir: string | undefined;
 			const loadedSibLogs: string[] = [];
-			const labelMatch = rootStr(sibContent, "Label");
+			const labelMatch = rootStr(sibRoot, "Label", sib);
 			const readLoaded = mayProbe || hooks?.readLoaded === true; // the read-only lock pre-check also learns what the loaded job holds; only the locked passes treat an unclear answer as a refusal
 			if (readLoaded && labelMatch !== null) {
 				const sibLabel = decodeXml(labelMatch[1]);
@@ -583,14 +607,14 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			}
 			// Resolve a sibling's WorkingDirectory first: launchd starts the job there, and both log paths
 			// and a relative --db resolve against it.
-			const wdMatch = rootStr(sibContent, "WorkingDirectory");
+			const wdMatch = rootStr(sibRoot, "WorkingDirectory", sib);
 			// launchd chdir()s into WorkingDirectory, and the kernel follows symlinks and ".." there: resolve it the same
 			// way once, before any relative path is joined to it. Win32 keeps its own rules.
 			const sibWorkDirRaw = wdMatch === null ? undefined : decodeXml(wdMatch[1]);
 			const sibWorkDir = sibWorkDirRaw === undefined || process.platform === "win32" ? sibWorkDirRaw : resolveDest(sibWorkDirRaw);
 			const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
-			const outMatch = rootStr(sibContent, "StandardOutPath");
-			const errMatch = rootStr(sibContent, "StandardErrorPath");
+			const outMatch = rootStr(sibRoot, "StandardOutPath", sib);
+			const errMatch = rootStr(sibRoot, "StandardErrorPath", sib);
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			const logEntries: { path: string; wd: string | undefined }[] = [];
 			for (const match of [outMatch, errMatch]) if (match !== null) logEntries.push({ path: decodeXml(match[1]), wd: sibWorkDir });
@@ -642,7 +666,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// for its ResultStore, and its WAL/SHM/journal sidecars must not be used as another agent's database.
 				// Read --db from the parsed ProgramArguments array: collect its <string> values in order (accepting
 				// <array> and <array >) and take the value right after "--db", like the plist itself encodes it.
-				const argsMatch = rootArr(sibContent, "ProgramArguments");
+				const argsMatch = rootArr(sibRoot, "ProgramArguments", sib);
 				const sibArgs = argsMatch === null ? [] : argsMatch.map((x) => decodeXml(x));
 				// Only infer Fleet's database defaults for a sibling whose ProgramArguments invokes the Fleet
 				// daemon. An unrelated job (e.g., /bin/echo) has no Fleet database to reserve.
@@ -712,12 +736,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		try {
 			const bytes = readRegularFileWithMode(plistDest).bytes;
 			const prevXml = bytes.subarray(0, 6).toString("latin1") === "bplist" ? readBinary(plistDest) : bytes.toString("utf8");
-			const prevArgsRaw = prevXml === undefined ? null : rootArr(prevXml, "ProgramArguments");
-			if (prevXml !== undefined && prevArgsRaw !== null) {
-				const un = (x: string) => x.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+			const prevRoot = prevXml === undefined ? undefined : plistRoot(prevXml);
+			const prevArgsRaw = prevRoot === undefined ? null : rootArr(prevRoot, "ProgramArguments", "previous");
+			if (prevXml !== undefined && prevRoot !== undefined && prevArgsRaw !== null) {
+				const un = (x: string) => x; // already decoded by the strict parser
 				const prevArgs = prevArgsRaw.map(un);
 				if (prevArgs.includes("daemon") && prevArgs.includes("run")) {
-					const wdRaw = rootStr(prevXml, "WorkingDirectory");
+					const wdRaw = rootStr(prevRoot, "WorkingDirectory", "previous");
 					const prevWd = wdRaw === null ? undefined : (process.platform === "win32" ? un(wdRaw[1]) : resolveDest(un(wdRaw[1])));
 					const i = prevArgs.lastIndexOf("--db");
 					const prevDb = i >= 0 && i + 1 < prevArgs.length ? prevArgs[i + 1]! : `${prevWd ?? ""}/.local/fleet.sqlite`;
@@ -894,7 +919,7 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 };
 
 /** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
-export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly })): void => {
+export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
@@ -923,7 +948,15 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				// whole database, and the copy answers the same questions, including the stored cap.
 				if (readonly && (message.includes("unable to open database file") || message.includes("attempt to write a readonly database")) && !existsSync(`${db}-journal`) && !hasContent(`${db}-wal`)) {
 					const tmp = mkdtempSync(join(tmpdir(), "gjc-probe-"));
-					try { copyFileSync(db, `${tmp}/probe.db`); probeFormat(`${tmp}/probe.db`, false); return; } finally { rmSync(tmp, { recursive: true, force: true }); }
+					try {
+						copyFileSync(db, `${tmp}/probe.db`);
+						afterCopy?.();
+						// A writer that holds the database open can commit to the WAL during the copy; SQLite keeps that out of the main file, so the
+						// copy would read an older state (and an older cap). Look again, and refuse rather than judge a stale copy.
+						if (existsSync(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); stop the process that holds it open and run install again`);
+						probeFormat(`${tmp}/probe.db`, false);
+						return;
+					} finally { rmSync(tmp, { recursive: true, force: true }); }
 				}
 				// Any other failure (a hot rollback journal, a lock held by a running daemon) is not a format verdict.
 				// The installer stays read-only and does not roll anything back: say how to recover.
@@ -1130,7 +1163,9 @@ const decodeEntities = (raw: string): string | undefined => {
 	return XML_CHAR.test(out) ? out : undefined;
 };
 
-const topLevelLabel = (plist: string | Buffer): string | undefined => {
+type PlistTok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string; raw: string; cdata: boolean };
+/** Tokens of a complete, well-formed plist (strict, like Apple's reader), or undefined for anything malformed. */
+const plistTokens = (plist: string | Buffer): PlistTok[] | undefined => {
 	// Apple's parser skips one leading UTF-8 BOM; anything else must start the document exactly.
 	// Strict UTF-8: invalid bytes would decode to U+FFFD and pass as ordinary text, so a plist that
 	// is not valid UTF-8 reads as no Label. ignoreBOM keeps the BOM so the strip below sees it.
@@ -1143,8 +1178,7 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 	if (!XML_CHAR.test(text)) return undefined;
 	// dict, array and plist are containers; every other element is a scalar captured whole. Open and close
 	// tags carry their name so the structure check can require an exact match, not just a balanced count.
-	type Tok = { kind: "open" | "close" | "selfclose"; name: string } | { kind: "elem"; name: string; text: string; raw: string; cdata: boolean };
-	const tokens: Tok[] = [];
+	const tokens: PlistTok[] = [];
 	let firstTag = true; // the document's root element must be <plist>
 	let plistOpens = 0;
 	let doctypeSeen = false;
@@ -1369,6 +1403,12 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		} else if (!SCALARS.has(t.name) || !useValue()) return undefined;
 	}
 	if (stack.length !== 0) return undefined;
+	return tokens;
+};
+
+const topLevelLabel = (plist: string | Buffer): string | undefined => {
+	const tokens = plistTokens(plist);
+	if (tokens === undefined) return undefined;
 	// The Label must be a direct child of the root <dict> with a direct <string> value: the token right
 	// after the key has to be that string, so a nested string inside an <array> or <dict> value, a
 	// self-closed or non-string value, all read as no Label.
@@ -1528,7 +1568,11 @@ export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): 
 		try { fd = openSync(lockFile, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600); }
 		catch (error) { throw (error as NodeJS.ErrnoException).code === "ELOOP" ? new Error("apply_lock_is_symlink") : error; }
 		try {
-			if (!fstatSync(fd).isFile()) throw new Error("apply_lock_not_regular");
+			const lockStat = fstatSync(fd);
+			if (!lockStat.isFile()) throw new Error("apply_lock_not_regular");
+			// A lock file this tool made has one name. Another name for the inode means the path is a hard link to some other file (a sibling's
+			// database or log, say): chmod would narrow that file's mode, so refuse before touching it.
+			if (lockStat.nlink > 1) throw new Error("apply_lock_is_hard_linked");
 			fchmodSync(fd, 0o600); // a restrictive umask must not leave a lock file the next apply cannot reopen; the inode stays
 			const LOCK_EX = 2, LOCK_NB = 4;
 			if (lib.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("apply_in_progress");

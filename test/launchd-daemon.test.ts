@@ -4118,13 +4118,15 @@ test.skipIf(process.platform === "win32")("uninstall's lock setup is checked aga
 		const lock = `${d}/Support/launchd-apply.lock`;
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support/launchd-apply.lock/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
-		expect(() => assertLockClearOfSiblings(lock, plistB)).toThrow("sibling_db_overlaps_lock_dir");
+		expect(() => assertLockClearOfSiblings(lock, plistB, NO_SERVICE)).toThrow("sibling_db_overlaps_lock_dir");
 		expect(existsSync(`${d}/Support`)).toBe(false);
 		rmSync(`${agents}/com.example.a.plist`);
-		expect(() => assertLockClearOfSiblings(lock, plistB)).not.toThrow();
+		expect(() => assertLockClearOfSiblings(lock, plistB, NO_SERVICE)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+// No service is registered: path-conflict tests must not depend on (or wait for) the host's launchctl.
+const NO_SERVICE = () => ({ status: 113, stdout: "" });
 const sibPlist = (label: string, db: string, out: string, err: string, d: string) => `<?xml version="1.0"?><plist version="1.0"><dict>
 	<key>Label</key><string>${label}</string>
 	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>--db</string><string>${db}</string><string>daemon</string><string>run</string></array>
@@ -4153,10 +4155,10 @@ test.skipIf(process.platform === "win32")("uninstall is not blocked by a sibling
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(plistB, "x");
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, plistB, d));
-		expect(() => assertLockClearOfSiblings(`${d}/Support/launchd-apply.lock`, plistB)).not.toThrow();
+		expect(() => assertLockClearOfSiblings(`${d}/Support/launchd-apply.lock`, plistB, NO_SERVICE)).not.toThrow();
 		// the storage rules still apply
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/Support`, `${d}/logs-a/out.log`, plistB, d));
-		expect(() => assertLockClearOfSiblings(`${d}/Support/launchd-apply.lock`, plistB)).toThrow();
+		expect(() => assertLockClearOfSiblings(`${d}/Support/launchd-apply.lock`, plistB, NO_SERVICE)).toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -4205,7 +4207,7 @@ test.skipIf(process.platform === "win32")("a new plist above a sibling's log pat
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${plistB}/archive/err.log`, d));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_log_overlaps_plist:");
-		expect(() => assertLockClearOfSiblings(`${d}/Support/launchd-apply.lock`, plistB)).not.toThrow();
+		expect(() => assertLockClearOfSiblings(`${d}/Support/launchd-apply.lock`, plistB, NO_SERVICE)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -4241,9 +4243,9 @@ test.skipIf(process.platform === "win32")("uninstall's lock setup also checks th
 		const plistB = `${agents}/com.example.b.plist`;
 		const lock = `${d}/Support/launchd-apply.lock`;
 		writeFileSync(plistB, sibPlist("com.example.b", `${d}/Support/launchd-apply.lock/state/b.db`, `${d}/logs-b/out.log`, `${d}/logs-b/err.log`, d));
-		expect(() => assertLockClearOfSiblings(lock, plistB)).toThrow("sibling_db_overlaps_lock_dir");
+		expect(() => assertLockClearOfSiblings(lock, plistB, NO_SERVICE)).toThrow("sibling_db_overlaps_lock_dir");
 		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/b.db`, `${d}/logs-b/out.log`, `${d}/logs-b/err.log`, d));
-		expect(() => assertLockClearOfSiblings(lock, plistB)).not.toThrow();
+		expect(() => assertLockClearOfSiblings(lock, plistB, NO_SERVICE)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -4387,7 +4389,7 @@ test.skipIf(process.platform === "win32")("the lock pre-check ignores a sibling 
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/lock/.gjc-no-logs/daemon.out.log`, `${d}/lock/.gjc-no-logs/daemon.err.log`, d));
-		expect(() => assertLockClearOfSiblings(`${d}/lock/launchd-apply.lock`, `${agents}/com.example.b.plist`)).not.toThrow();
+		expect(() => assertLockClearOfSiblings(`${d}/lock/launchd-apply.lock`, `${agents}/com.example.b.plist`, NO_SERVICE)).not.toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/lock/.gjc-no-logs`, `${agents}/com.example.b.plist`)).toThrow(/log_shared_with_sibling|log_overlaps_sibling_log_dir|log_dir_overlaps/); // a real install still refuses it
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4506,11 +4508,11 @@ test("only the root dict's own keys are read from a plist", () => {
 	<key>ProgramArguments</key><array><string>/bin/bun</string><string>daemon</string></array>
 	<key>WorkingDirectory</key><string>/w</string>
 </dict></plist>`;
-	const root = plistRoot(xml);
+	const root = plistRoot(xml)!;
 	expect(root.strings.get("Label")).toBe("real");
 	expect(root.strings.get("WorkingDirectory")).toBe("/w");
 	expect(root.arrays.get("ProgramArguments")).toEqual(["/bin/bun", "daemon"]);
-	expect(plistRoot(`<plist><dict><key>EnvironmentVariables</key><dict><key>Label</key><string>n</string></dict></dict></plist>`).strings.has("Label")).toBe(false);
+	expect(plistRoot(`<plist><dict><key>EnvironmentVariables</key><dict><key>Label</key><string>n</string></dict></dict></plist>`)!.strings.has("Label")).toBe(false);
 });
 
 test("a loaded log path keeps a trailing space", () => {
@@ -4577,5 +4579,81 @@ test.skipIf(process.platform === "win32")("the read-only lock pre-check also res
 		expect(() => assertLockClearOfSiblings(lock, plistB, q)).toThrow(/sibling_db_overlaps_lock_dir|overlaps/);
 		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: 113, stdout: "" }))).not.toThrow();
 		expect(() => assertLockClearOfSiblings(lock, plistB, () => ({ status: null, stdout: "" }))).not.toThrow(); // unclear answers refuse only in the locked passes
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the sibling's decoded paths are what is reserved: numeric references and CDATA", () => {
+	const mk = (err: string) => `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>Label</key><string>com.example.a</string>
+	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/w/src/cli.ts</string><string>daemon</string><string>run</string></array>
+	<key>StandardErrorPath</key>${err}
+</dict></plist>`;
+	expect(plistRoot(mk("<string>/s/err&#46;log</string>"))!.strings.get("StandardErrorPath")).toBe("/s/err.log");
+	expect(plistRoot(mk("<string>/s/err&#x2E;log</string>"))!.strings.get("StandardErrorPath")).toBe("/s/err.log");
+	expect(plistRoot(mk("<string><![CDATA[/s/err.log]]></string>"))!.strings.get("StandardErrorPath")).toBe("/s/err.log");
+	expect(plistRoot(mk("<string>/s/a&amp;lt;b</string>"))!.strings.get("StandardErrorPath")).toBe("/s/a&lt;b"); // decoded once, never twice
+	expect(plistRoot("not a plist")).toBeUndefined();
+});
+
+test.skipIf(process.platform === "win32")("a stopped sibling's log written as a numeric reference or CDATA is reserved, and an unparseable plist is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-decodedlog-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const mk = (err: string) => `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>Label</key><string>com.example.a</string>
+	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${d}/work/src/cli.ts</string><string>--db</string><string>${d}/a.db</string><string>daemon</string><string>run</string></array>
+	<key>StandardOutPath</key><string>${d}/logs-a/out.log</string>
+	<key>StandardErrorPath</key>${err}
+</dict></plist>`;
+		const q = NO_SERVICE;
+		for (const spelling of [`<string>${d}/logs-a/err&#46;log</string>`, `<string><![CDATA[${d}/logs-a/err.log]]></string>`]) {
+			writeFileSync(`${agents}/com.example.a.plist`, mk(spelling));
+			expect(() => installDbPreflight({ db: `${d}/logs-a/err.log`, logDir: `${d}/logs-b` }, plistB, `${d}/lock/launchd-apply.lock`, () => {}, q)).toThrow(/db_overlaps_log/);
+			expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, `${d}/lock/launchd-apply.lock`, () => {}, q)).not.toThrow();
+		}
+		writeFileSync(`${agents}/com.example.a.plist`, mk("<string>unterminated"));
+		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, `${d}/lock/launchd-apply.lock`, () => {}, q)).toThrow("sibling_plist_unreadable:com.example.a.plist");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the loaded sibling's Program is protected beside argv[0]", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadedprogram-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const q = () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${agents}/com.example.a.plist\n\tprogram = /old/bin/bun\n\targuments = {\n\t\t/other/bin/bun\n\t\t/old/src/cli.ts\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const prot = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`, undefined, q);
+		expect(prot.protectedPaths).toContain("/old/bin/bun");
+		expect(prot.protectedPaths).toContain("/other/bin/bun");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the WAL fallback refuses when a write-ahead log appears during the copy", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-walrace-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		new FleetStore(p, 5).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
+		expect(() => assertDbFormatUsable(p, 5, open, () => writeFileSync(`${p}-wal`, "committed after the copy"))).toThrow("db_probe_failed");
+		rmSync(`${p}-wal`);
+		expect(() => assertDbFormatUsable(p, 5, open)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("an apply lock path that is a hard link to another file is refused without changing that file's mode", async () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lockhard-");
+	try {
+		writeFileSync(`${d}/other.db`, "x");
+		chmodSync(`${d}/other.db`, 0o664);
+		mkdirSync(`${d}/lock`, { recursive: true });
+		linkSync(`${d}/other.db`, `${d}/lock/launchd-apply.lock`);
+		await expect(withApplyLock(`${d}/lock/launchd-apply.lock`, async () => 1)).rejects.toThrow("apply_lock_is_hard_linked");
+		expect(statSync(`${d}/other.db`).mode & 0o777).toBe(0o664);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
