@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4031,5 +4031,30 @@ test.skipIf(process.platform === "win32")("the new plist path is refused when it
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("plist_overlaps_sibling_db:");
 		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the new plist path is refused when it would sit above a sibling's database", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-plistabove-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// A's database lives below the path where B's plist would be created as a file.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${plistB}/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("plist_overlaps_sibling_db:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the file checks leave a WAL database's sidecars alone until the format probe runs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-walprobe-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const p = `${d}/fleet.db`;
+		new FleetStore(p, 2).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		assertDbFilesUsable(p, 2, false);
+		expect(existsSync(`${p}-wal`) || existsSync(`${p}-shm`)).toBe(false);
+		assertDbFormatUsable(p, 2); // the probe itself is still available and accepts a valid database
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

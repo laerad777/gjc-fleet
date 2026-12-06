@@ -512,7 +512,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
 					}
 					// The plist B publishes must not land on A's database or a sidecar: A cannot open XML as SQLite.
-					if (plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normDb(f), pk = normDb(plistReal); return pk === k || pk.startsWith(`${k}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbAbs}`);
+					if (plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normDb(f), pk = normDb(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbAbs}`);
 					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
 					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
 					// store that would create a directory where A needs a file, or a file where A needs a directory.
@@ -613,7 +613,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 };
 
 /** The store opens the database with its WAL and shared-memory sidecars and refuses any of the three that is not a regular, unshared local file (src/store/core.ts: UNSAFE_DB_PATH, "Database files must be regular unshared local files"). Check the same invariant here, before apply creates anything, so install never bootstraps a daemon whose store cannot open: a directory, a symlink, or a hard-linked (nlink > 1) file at any of the three paths is refused, and an existing file the GUI user cannot write or does not own is refused because the store opens it read-write and chmods it at startup. A missing path is fine; the database is created there. */
-export const assertDbFilesUsable = (db: string, cap = 2): void => {
+export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): void => {
 	// ResultStore refuses a <db>.results that is not a plain directory (src/result-store.ts), and only once results
 	// are enabled and a blob is stored: refuse it now instead of failing after install reported success. Also check
 	// that the GUI user can search the directory and create staging subdirectories (ResultStore.put uses mkdtempSync
@@ -645,6 +645,30 @@ export const assertDbFilesUsable = (db: string, cap = 2): void => {
 			if (uid !== undefined && uid !== 0 && st.uid !== uid) throw new Error("db_not_owned");
 		}
 	}
+	if (probeFormat) assertDbFormatUsable(db, cap);
+	if (!anyMissing) return;
+	// The store creates whatever is missing (the database, its sidecars, and missing parents) at open time, so
+	// install over an uncreatable path would register a daemon that fails at startup while launchd restarts it.
+	// The nearest existing ancestor must be a directory the GUI user can search and create in.
+	for (let anc = dirname(db); ;) {
+		let st: ReturnType<typeof statSync>;
+		try { st = statSync(anc); } catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") {
+				// ENOENT also names a dangling symlink: mkdir cannot create through it (EEXIST), so the store fails at startup.
+				if (code === "ENOENT") { try { if (lstatSync(anc).isSymbolicLink()) throw new Error("db_dir_not_creatable"); } catch (e) { if ((e as Error).message === "db_dir_not_creatable") throw e; } }
+				const parent = dirname(anc); if (parent === anc) return; anc = parent; continue;
+			}
+			throw new Error("db_not_inspectable");
+		}
+		if (!st.isDirectory()) throw new Error("db_dir_not_creatable"); // a file sits where a parent directory must be
+		try { accessSync(anc, constants.W_OK | constants.X_OK); } catch { throw new Error("db_dir_not_writable"); }
+		return;
+	}
+};
+
+/** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
+export const assertDbFormatUsable = (db: string, cap = 2): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
@@ -690,25 +714,6 @@ export const assertDbFilesUsable = (db: string, cap = 2): void => {
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
 			}
 		} finally { probe.close(); }
-	}
-	if (!anyMissing) return;
-	// The store creates whatever is missing (the database, its sidecars, and missing parents) at open time, so
-	// install over an uncreatable path would register a daemon that fails at startup while launchd restarts it.
-	// The nearest existing ancestor must be a directory the GUI user can search and create in.
-	for (let anc = dirname(db); ;) {
-		let st: ReturnType<typeof statSync>;
-		try { st = statSync(anc); } catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT" || code === "ENOTDIR") {
-				// ENOENT also names a dangling symlink: mkdir cannot create through it (EEXIST), so the store fails at startup.
-				if (code === "ENOENT") { try { if (lstatSync(anc).isSymbolicLink()) throw new Error("db_dir_not_creatable"); } catch (e) { if ((e as Error).message === "db_dir_not_creatable") throw e; } }
-				const parent = dirname(anc); if (parent === anc) return; anc = parent; continue;
-			}
-			throw new Error("db_not_inspectable");
-		}
-		if (!st.isDirectory()) throw new Error("db_dir_not_creatable"); // a file sits where a parent directory must be
-		try { accessSync(anc, constants.W_OK | constants.X_OK); } catch { throw new Error("db_dir_not_writable"); }
-		return;
 	}
 };
 
@@ -1667,7 +1672,7 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing written; pass --apply on the target host to install"); return 0; }
 		if (process.platform !== "darwin") throw new Error("install_requires_macos");
 		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
-		assertDbFilesUsable(o.db, o.cap);
+		assertDbFilesUsable(o.db, o.cap, false); // the SQLite open waits until the overlap checks pass: a refused install must not leave -wal/-shm files behind
 		const uid = process.getuid!();
 		const lock = lockPath();
 		// Read-only, before the lock creates anything: a refused conflict must not leave the lock's directory or
@@ -1677,8 +1682,9 @@ export async function main(argv: string[]) {
 		return withApplyLock(lock, async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
-			assertDbFilesUsable(o.db, o.cap); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
+			assertDbFilesUsable(o.db, o.cap, false); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // under the apply lock, before any service file is created or the plist is published
+			assertDbFormatUsable(o.db, o.cap); // only now: the database overlaps nothing, so a read-only open may create its sidecars
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			const protection = installLogProtection(o, target);
