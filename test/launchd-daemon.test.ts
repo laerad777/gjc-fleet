@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
-import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, installDbPreflight, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, installDbPreflight, assertLockClearOfSiblings, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4091,5 +4091,36 @@ test.skipIf(process.platform === "win32")("lock setup is refused where it would 
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock)).toThrow("sibling_db_overlaps_lock_dir");
 		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("case folding maps final sigma to sigma and lowercases ASCII", () => {
+	expect(foldCase("\u03c2.db")).toBe(foldCase("\u03c3.db"));
+	expect(foldCase("A.DB")).toBe("a.db");
+});
+
+test.skipIf(process.platform === "win32")("a sibling database below the lock file is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lockbelow-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const lock = `${d}/Support/launchd-apply.lock`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support/launchd-apply.lock/state/a.db</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, `${agents}/com.example.b.plist`, lock)).toThrow("sibling_db_overlaps_lock_dir");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("uninstall's lock setup is checked against sibling storage before anything is created", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-uninstlock-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const lock = `${d}/Support/launchd-apply.lock`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>/a/src/cli.ts</string><string>--db</string><string>${d}/Support</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		expect(() => assertLockClearOfSiblings(lock, plistB)).toThrow(/overlaps_sibling_db|sibling_db_overlaps_lock_dir/);
+		expect(existsSync(`${d}/Support`)).toBe(false);
+		rmSync(`${agents}/com.example.a.plist`);
+		expect(() => assertLockClearOfSiblings(lock, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

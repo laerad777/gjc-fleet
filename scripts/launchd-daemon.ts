@@ -254,6 +254,8 @@ const resolveDest = (p: string): string => {
 };
 
 
+/** Case-insensitive volumes fold more than toLowerCase does: final sigma U+03C2 and sigma U+03C3 name the same entry. */
+export const foldCase = (r: string): string => r.toLowerCase().replace(/\u03c2/g, "\u03c3");
 /** The database (including its WAL and shared-memory files: the store runs in WAL mode) must never be one of the daemon's logs, the managed plist, the apply lock file, or a directory install or lock setup creates (or a missing ancestor of one), and the log directory must never be the plist path or below it or reach the managed plist: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, lock setup creates the lock directory and file, and creating any of those at a database path or the plist path would strand the daemon or corrupt its data. Missing destinations are compared through their nearest existing ancestors, existing files through the device and inode an open would follow (symlinks included), and the log directory's planned mkdir destinations through their lexical spelling, so a hard link, a symlink, a ".." spelling, or an equivalently spelled path cannot bypass the check. */
 export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false): void => {
 	// A missing leaf cannot be resolved itself; resolve the nearest existing ancestor instead, which also
@@ -301,12 +303,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const swapCase = (n: string): string => n.replace(/[a-zA-Z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
 	const sameEntry = (a: string, b: string): boolean => { try { const x = lstatSync(a), y = lstatSync(b); return x.dev === y.dev && x.ino === y.ino; } catch { return false; } };
 	let probeLeft: string | undefined;
-	const dirFoldsCase = (dir: string | undefined): boolean => {
+	// undefined: the directory itself could not be probed (unreadable, or no probe file could be created).
+	const dirFolds = (dir: string | undefined): boolean | undefined => {
 		if (dir === undefined) return false;
 		try {
 			const child = readdirSync(dir).find((n) => swapCase(n) !== n);
 			if (child !== undefined) return sameEntry(`${dir}/${child}`, `${dir}/${swapCase(child)}`);
-		} catch { return false; }
+		} catch { return undefined; }
 		if (!mayProbe) return false; // the pre-lock pass never writes: only the locked passes may create a probe file
 		const probe = `${dir}/.gjc-case-probe`; // a fixed name, so a probe left by an interrupted run is found and removed here
 		// Do not delete an existing file: another program may have created it. Let the exclusive open fail instead.
@@ -314,11 +317,14 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		try {
 			fd = openSync(probe, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
 			return sameEntry(probe, `${dir}/.GJC-CASE-PROBE`);
-		} catch { return false; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { probeLeft = probe; } } }
+		} catch { return undefined; } finally { if (fd !== undefined) { closeSync(fd); try { rmSync(probe, { force: true }); } catch { probeLeft = probe; } } }
 	};
+	const dirFoldsCase = (dir: string | undefined): boolean => dirFolds(dir) ?? false;
 	const logBase = nearestExistingDir(logDir), dbBase = nearestExistingDir(db);
 	const logFolds = volumeFoldsCase(logBase) || dirFoldsCase(logBase);
-	const dbFolds = volumeFoldsCase(dbBase) || dirFoldsCase(dbBase);
+	// The database's own directory decides: a mount point's name is looked up in its parent, which can be a
+	// different volume with other rules. Only a directory that cannot be probed falls back to the parent lookup.
+	const dbFolds = dirFolds(dbBase) ?? volumeFoldsCase(dbBase);
 	const foldsCase = logFolds || dbFolds;
 	if (probeLeft !== undefined) throw new Error(`case_probe_not_removed: ${probeLeft} could not be removed; delete it by hand (it sits in the nearest existing ancestor when the database or log directory does not exist yet)`);
 	// APFS (and HFS+) also compare names normalization-insensitively on every volume: NFC and NFD spellings of
@@ -329,12 +335,12 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// equivalent on a case-sensitive database volume.
 	const norm = (s: string): string => {
 		let r = process.platform === "darwin" ? s.normalize("NFC") : s;
-		if (foldsCase) r = r.toLowerCase();
+		if (foldsCase) r = foldCase(r);
 		return r;
 	};
 	const normDb = (s: string): string => {
 		let r = process.platform === "darwin" ? s.normalize("NFC") : s;
-		if (dbFolds) r = r.toLowerCase();
+		if (dbFolds) r = foldCase(r);
 		return r;
 	};
 	const dbReal = resolveDest(db);
@@ -612,7 +618,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// A sibling agent's database (or sidecar) is just as unable to survive lock setup: refuse when the lock
 		// directory or the lock file would occupy it. A sibling database inside the lock directory stays allowed.
 		const lockFileKey = norm(resolveDest(lockFile));
-		if (sibSidecarPaths.some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`) || lockFileKey === k; })) throw new Error("sibling_db_overlaps_lock_dir");
+		if (sibSidecarPaths.some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`) || lockFileKey === k || k.startsWith(`${lockFileKey}/`); })) throw new Error("sibling_db_overlaps_lock_dir");
 	}
 };
 
@@ -1271,6 +1277,12 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 	}
 }
 
+/** Uninstall has no database of its own, but it creates the same lock directory and file before it looks at the label. Run the read-only sibling check with placeholder paths inside the lock directory, so a sibling whose database needs that path is refused before anything is created. */
+export const assertLockClearOfSiblings = (lock: string, plistDest: string): void => {
+	const dir = dirname(lock);
+	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, plistDest, lock);
+};
+
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
 export const installDbPreflight = (o: { db: string; cap?: number; logDir: string }, plistDest: string, lock: string, probe: (db: string, cap: number) => void = assertDbFormatUsable): void => {
 	assertDbFilesUsable(o.db, o.cap ?? 2, false); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
@@ -1706,6 +1718,7 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
 		const uid = process.getuid!();
+		assertLockClearOfSiblings(lockPath(), target); // read-only, before the lock creates anything
 		return withApplyLock(lockPath(), async () => {
 			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
 			if (code === 0) { const warning = await counterpartWarning(label, uid, homedir(), launchctlPrint); if (warning) console.error(`warning: ${warning}`); }
