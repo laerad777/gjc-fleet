@@ -5617,9 +5617,10 @@ test.skipIf(process.platform === "win32")("a linked source directory that resolv
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-// Listed by readdir, then gone before the read: the registration still holds the loaded definition, so its log and
-// database paths stay reserved. Without the reservation the SQLite probe that follows could create sidecars where
-// the loaded job writes. The bplist magic routes the read through the injected converter, which reports the ENOENT.
+// Listed by readdir, read, then gone before the conversion: the registration still holds the loaded definition, so
+// its log and database paths stay reserved. Without the reservation the SQLite probe that follows could create
+// sidecars where the loaded job writes. The bplist magic routes the read through the injected converter, whose real
+// failure result is undefined (plutilXml never throws); the file is gone when the converter reports that failure.
 test.skipIf(process.platform === "win32")("a sibling plist that vanishes after the listing keeps its loaded paths reserved", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-vanish-");
 	try {
@@ -5631,14 +5632,18 @@ test.skipIf(process.platform === "win32")("a sibling plist that vanishes after t
 		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/b.db`, `${d}/logs-b/o.log`, `${d}/logs-b/e.log`, d));
 		const stdoutA = `gui/501/com.example.a = {\n\tpath = ${plistA}\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
 		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: stdoutA } : { status: 113, stdout: "" };
-		const vanish = () => { const e = new Error("gone") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e; };
+		const vanish = () => { rmSync(plistA, { force: true }); return undefined; }; // the converter finds the file gone and reports its one failure result
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] });
 		expect(() => run(`${d}/logs-a/daemon.err.log`)).toThrow("db_overlaps_log");
 		expect(() => run(`${d}/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
 		expect(() => run(`${d}/fine.db`)).not.toThrow();
 		// No registration holds the file: a vanished sibling is simply skipped.
+		writeFileSync(plistA, Buffer.from("bplist00vanished"));
 		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, () => ({ status: 113, stdout: "" }), vanish, { listLoaded: () => [] })).not.toThrow();
+		// A binary plist that still exists but cannot be converted stays a refusal.
+		writeFileSync(plistA, Buffer.from("bplist00corrupt"));
+		expect(() => assertDbSeparateFromLogs(`${d}/fine.db`, `${d}/logs-b`, plistB, lock, true, false, q, () => undefined, { listLoaded: () => [] })).toThrow("sibling_plist_unreadable");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -5808,8 +5813,9 @@ test.skipIf(process.platform === "win32")("a jailed sibling's relative log path 
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${d}/jail/work/logs/err.log`)).toThrow(/db_overlaps_log/);
-		// control: the working directory as spelled is not reserved on the host
+		// An absent jailed sibling cannot write outside its root: the bare spelling of its log destination is free.
 		expect(run(`${d}/work/logs/err.log`)).not.toThrow();
+		expect(run("/work/logs/err.log")).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -5895,4 +5901,46 @@ test.skipIf(process.platform === "win32")("a jailed sibling's storage is reserve
 		expect(run(`${d}/jail/work/logs/err.log`)).toThrow(/db_overlaps_log/);
 		expect(run(`${d}/inner/state/a.db`)).not.toThrow();
 	} finally { rmSync(real, { recursive: true, force: true }); rmSync(link, { force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling's relative --db resolves against its physical working directory inside the jail", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Inside the jail /work is a symlink to /data/child: the job chdir()s to the physical directory and resolves
+		// ../a.db from there, so its database is the host path ${d}/jail/data/a.db, not ${d}/jail/a.db.
+		mkdirSync(`${d}/jail/data/child`, { recursive: true });
+		symlinkSync("/data/child", `${d}/jail/work`);
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "../a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${d}/jail/data/a.db`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail/data/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		// control: the lexical-from-the-spelling path is not the sibling's file
+		expect(run(`${d}/jail/a.db`)).not.toThrow();
+		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling's program and entry point are protected under its RootDirectory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailprotect-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		// The jailed sibling runs ${d}/jail${d}/work/src/cli.ts on the host: that file, not the unjailed spelling, is protected.
+		const agents1 = siblingAgents(plistB);
+		expect(agents1.length).toBe(1);
+		expect(agents1[0]!.entry).toBe(`${d}/jail${d}/work/src/cli.ts`);
+		expect(agents1[0]!.bun).toEqual([`${d}/jail/usr/local/bin/bun`]);
+		const protection = installLogProtection({ bun: `${d}/bun`, repo: `${d}/repo` }, plistB);
+		expect(protection.protectedTrees).toContain(`${d}/jail${d}/work/src`);
+		expect(protection.protectedPaths).toContain(`${d}/jail${d}/work/src/cli.ts`);
+		// control: an unjailed sibling keeps the host spelling
+		writeFileSync(`${agents}/com.example.c.plist`, sibPlist("com.example.c", `${d}/c.db`, `${d}/logs-c/out.log`, `${d}/logs-c/err.log`, d));
+		expect(siblingAgents(plistB).some((a) => a.entry === `${d}/work/src/cli.ts`)).toBe(true);
+	} finally { rmSync(d, { recursive: true, force: true }); }
 });

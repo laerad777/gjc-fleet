@@ -174,7 +174,9 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			const bytes = readRegularFileWithMode(`${agentsDir}/${n}`).bytes;
 			if (bytes.subarray(0, 6).toString("latin1") === "bplist") {
 				const converted = readBinary(`${agentsDir}/${n}`);
-				if (converted === undefined) throw new Error(`sibling_plist_unreadable:${n}`);
+				// The converter reports every failure alike: a file that vanished between the read and the conversion
+				// takes the same path as one gone before the read; one still there is genuinely unreadable.
+				if (converted === undefined) { lstatSync(`${agentsDir}/${n}`); throw new Error(`sibling_plist_unreadable:${n}`); }
 				content = converted;
 			} else content = bytes;
 		} catch (e) { if ((e as Error).message.startsWith("sibling_plist_unreadable:")) throw e; if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw new Error(`sibling_plist_unreadable:${n}`); }
@@ -187,6 +189,12 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const wdm = rootStr(root, "WorkingDirectory", n);
 		const wd = wdm === null ? "/" : decode(wdm[1]);
 		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wd}/${a}`);
+		// A jailed sibling (RootDirectory) runs its program, argv[0] and entry point INSIDE the root, with the working
+		// directory as spelled: resolve them under the root, like the log and database paths, so the protection covers
+		// the tree the job actually loads code from. A component that cannot be inspected refuses the install.
+		const rootM = rootStr(root, "RootDirectory", n);
+		const jail = rootM === null || process.platform === "win32" ? undefined : rootM[1].replace(/\/+$/, "");
+		const resolveProtected = (a: string) => jail === undefined ? resolveArg(a) : resolveJailed(jail, resolveArg(a));
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
 		const entry = args.slice(1).find((a) => a === "cli.ts" || a.endsWith("/cli.ts")); // argv[0] is the executable even when it is named cli.ts
 		if (args.includes("daemon") && args.includes("run") && entry !== undefined) {
@@ -194,7 +202,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
 		const programMatch = rootStr(root, "Program", n);
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
-		out.push({ bun: bunNames.map(resolveArg), entry: resolveArg(entry) });
+		out.push({ bun: bunNames.map(resolveProtected), entry: resolveProtected(entry) });
 		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
@@ -741,9 +749,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			try {
 				const sibBytes = virtualPlists.has(sib) ? Buffer.from(virtualPlists.get(sib)!) : readRegularFileWithMode(sibPath).bytes;
 				if (sibBytes.subarray(0, 6).toString("latin1") === "bplist") {
-					// A binary plist hides its log and database paths from the XML scan: convert it, or refuse.
+					// A binary plist hides its log and database paths from the XML scan: convert it, or refuse. The converter
+					// reports every failure alike: a file that vanished between the read and the conversion takes the same
+					// path as one gone before the read; one still there is genuinely unreadable.
 					const converted = readBinary(sibPath);
-					if (converted === undefined) throw new Error(`sibling_plist_unreadable:${sib}`);
+					if (converted === undefined) { lstatSync(sibPath); throw new Error(`sibling_plist_unreadable:${sib}`); }
 					sibContent = converted;
 				} else sibContent = sibBytes;
 			} catch (e) {
@@ -852,11 +862,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const rootDirMatch = rootStr(sibRoot, "RootDirectory", sib);
 			const jailRoot = rootDirMatch === null || process.platform === "win32" ? undefined : rootDirMatch[1].replace(/\/+$/, "");
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
+			// A jailed sibling's own file destinations are reserved inside the root only: a sibling that is absent can
+			// start only from the current file, which names the root, so it cannot write to the unjailed path.
 			const logEntries: { path: string; wd: string | undefined; jail?: string }[] = [];
 			for (const match of [outMatch, errMatch]) if (match !== null) {
 				const lp = decodeXml(match[1]);
-				logEntries.push({ path: lp, wd: sibWorkDir });
-				if (jailRoot !== undefined) logEntries.push({ path: lp, wd: sibWorkDirRaw, jail: jailRoot }); // inside the jail the working directory resolves as spelled
+				if (jailRoot === undefined) logEntries.push({ path: lp, wd: sibWorkDir });
+				else logEntries.push({ path: lp, wd: sibWorkDirRaw, jail: jailRoot }); // inside the jail the working directory resolves as spelled
 			}
 			for (const rec of loadedSibs) for (const lp of rec.logs) {
 				if (!logEntries.some((e) => e.path === lp && e.wd === rec.wd && e.jail === undefined)) logEntries.push({ path: lp, wd: rec.wd });
@@ -958,12 +970,19 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				for (const { path: sibDbPath, wd: sibDbWd, jail: dbJail } of sibDbCandidates) {
 					// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
 					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
-					// deriving sidecar and result paths.
+					// deriving sidecar and result paths. The process resolves from its PHYSICAL directory: for a
+					// jailed sibling that directory is resolved under the root first, so a symlinked working
+					// directory and a ".." in --db land where the process lands.
 					const sibDbIsRel = process.platform === "win32" ? isRel(sibDbPath) : !sibDbPath.startsWith("/"); // POSIX: only a leading / is absolute
 					const sibDbJoined = sibDbIsRel ? join(sibDbWd ?? "/", sibDbPath) : sibDbPath; // launchd starts a job without WorkingDirectory in /
 					// Fleet applies path.resolve() to --db: a trailing slash or "." segments do not change the file, so derive every
 					// sibling path (sidecars, result store) from the resolved spelling. Win32 keeps its own drive-letter rules.
-					const sibDbAbs = process.platform === "win32" ? sibDbJoined : lexicalResolve(sibDbJoined);
+					let sibDbAbs = process.platform === "win32" ? sibDbJoined : lexicalResolve(sibDbJoined);
+					if (dbJail !== undefined && sibDbIsRel && process.platform !== "win32") {
+						const dbJailBase = resolveDest(dbJail);
+						const inJailWd = resolveJailed(dbJail, sibDbWd ?? "/").slice(dbJailBase.length);
+						sibDbAbs = lexicalResolve(`${inJailWd}/${sibDbPath}`); // in-jail absolute: ".." cannot climb past the root
+					}
 					// A jailed sibling (RootDirectory) runs with its filesystem root moved: its --db, absolute or resolved against
 					// the working directory, names a path INSIDE the jail, so the database, sidecars and result store live on the
 					// host under the root. Map through the root before reserving or comparing, like the log destinations above.
