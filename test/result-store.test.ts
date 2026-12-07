@@ -1680,6 +1680,41 @@ test("fence: unknown features, foreign versions and inconsistent ladder states a
 	}
 });
 
+test("the v2 to v3 step refuses a fleet_meta with unknown columns instead of dropping them", () => {
+	const dir = fixture();
+	const path = join(dir, "fleet.sqlite");
+	new FleetStore(path, 2).close();
+	// A v2 database another tool extended: the extra column opens fine (the startup insert names its
+	// columns), but the format rebuild carries only the pinned three, so the step must refuse before the
+	// old table is dropped.
+	const w = new Database(path);
+	try {
+		w.exec("ALTER TABLE fleet_meta ADD COLUMN note TEXT; UPDATE fleet_meta SET note='keep' WHERE id=1");
+	} finally { w.close(); }
+	const store = new FleetStore(path, 2);
+	try {
+		store.enableResultStore({ actor: "test", reason: "extra column fixture" });
+		const task = store.submit({ schemaVersion: 1, key: "k", caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} });
+		const writer = new Database(path);
+		try {
+			writer.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...task, resultManifest: { patch: "x".repeat(5000) } }), task.id);
+		} finally { writer.close(); }
+		// The step refuses inside the row's write transaction; the migration captures it as a SCHEMA_VERSION
+		// failure and commits nothing.
+		const report = store.migrateResults(true);
+		expect(report.migrated).toBe(0);
+		expect(report.failed.map((f) => f.code)).toEqual(["SCHEMA_VERSION"]);
+	} finally { store.close(); }
+	// The refusal leaves the database untouched: the column and its data survive, the ladder stays at v2,
+	// and the database still opens.
+	const probe = new Database(path, { readonly: true });
+	try {
+		expect(probe.query("SELECT note FROM fleet_meta WHERE id=1").get()).toEqual({ note: "keep" });
+		expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+	} finally { probe.close(); }
+	new FleetStore(path, 2).close();
+});
+
 test("L2: a refused writable open never chmods or converts a DELETE-mode database to WAL", () => {
 	const dir = fixture();
 	const path = join(dir, "fleet.sqlite");

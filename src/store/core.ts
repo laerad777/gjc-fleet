@@ -212,6 +212,7 @@ export abstract class StoreCore {
 				// fenced the database since the snapshot above.
 				const locked = this.inspectFormat();
 				if (locked === LEGACY_VERSION) {
+					this.assertFleetMetaColumns("v1 to v2");
 					this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v1;
 					CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=2), global_cap INTEGER NOT NULL CHECK(global_cap>0));
 					INSERT INTO fleet_meta SELECT id,2,global_cap FROM fleet_meta_v1;
@@ -260,6 +261,21 @@ export abstract class StoreCore {
 	protected secureFiles(path: string): void {
 		for (const file of [path, `${path}-wal`, `${path}-shm`])
 			if (existsSync(file)) chmodSync(file, 0o600);
+	}
+
+	/** The upgrade steps rebuild fleet_meta carrying only the three pinned columns: an unknown extra column
+	 * would be dropped with the old table, so refuse the upgrade before any data loss. */
+	protected assertFleetMetaColumns(stage: string): void {
+		const extra = this.db
+			.query<{ name: string }, []>("PRAGMA table_info(fleet_meta)")
+			.all()
+			.map((c) => c.name)
+			.filter((c) => c !== "id" && c !== "schema_version" && c !== "global_cap");
+		demand(
+			extra.length === 0,
+			"SCHEMA_VERSION",
+			`Unsupported database schemaVersion: fleet_meta carries unknown column ${extra[0]} (${stage})`,
+		);
 	}
 
 	protected validateMetadata(expectedVersion: number): void {

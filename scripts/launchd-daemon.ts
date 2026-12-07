@@ -172,7 +172,7 @@ const rootBool = (root: PlistRoot, key: string, name: string): boolean | null =>
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[] }[] {
+export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[]; configs?: string[] }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	// Exclude (or select) the agent's own entry by filesystem identity, not spelling: on a case-folding
@@ -184,7 +184,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 	try { names = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && samePlistOrigin(`${agentsDir}/${n}`, plistDest) === onlySelf); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
-	const out: { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[] }[] = [];
+	const out: { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[]; configs?: string[] }[] = [];
 	// The loaded job can still run what it was loaded with after the file was edited, or after its on-disk command stopped being a Fleet command.
 	const protectLoaded = (stdout: string, name: string): void => {
 		const lArgs = loadedServiceArguments(stdout);
@@ -215,6 +215,16 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			// relative entry point names no fixed file to protect.
 			const lCwdGlob = bunCwdOperand(lArgs);
 			const lPreloads = bunPreloadOperands(lArgs);
+			// The loaded job's runtime config too: --config=<file> selects it, otherwise the checkout's
+			// bunfig.toml applies. It and its preloads are what the job's next start reads.
+			const lConfigOp = bunConfigOperand(lArgs);
+			const lResolvedEntry = lResolve(lEntry);
+			const lEntryDir = dirname(lResolvedEntry);
+			const lCheckout = basename(lEntry) === "cli.ts" && basename(lEntryDir) === "src" ? dirname(lEntryDir)
+				: basename(lEntry) === "cli.js" && basename(lEntryDir) === "build" && basename(dirname(lEntryDir)) === ".local" ? dirname(dirname(lEntryDir))
+				: undefined;
+			const lConfig = lConfigOp !== undefined ? lResolve(lConfigOp) : lCheckout === undefined ? undefined : `${lCheckout}/bunfig.toml`;
+			const lFigPreloads = lConfig === undefined ? [] : configPreloads(lConfig);
 			if ([lProgram, lArgs[0], lEntry, ...lPreloads].some((a) => a !== undefined && globExpandable(a)) || (lCwdGlob !== undefined && globExpandable(lCwdGlob) && lEntry !== undefined && !lEntry.startsWith("/"))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
 			// The loaded job's --db is protected from the same read: the storage the first pass captured can
 			// predate a reload, and a log redirected to the reloaded agent's live database or its sidecars
@@ -222,7 +232,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			const lDbIdx = lArgs.lastIndexOf("--db");
 			const lDbRaw = lDbIdx >= 0 && lDbIdx + 1 < lArgs.length ? lArgs[lDbIdx + 1]! : ".local/fleet.sqlite";
 			const lDbPath = lDbRaw.startsWith("/") ? lDbRaw : lexicalResolve(`${lWd}/${lDbRaw}`);
-			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolve(lEntry), preloads: lPreloads.map(lResolve), dbs: [lDbPath, `${lDbPath}-wal`, `${lDbPath}-shm`, `${lDbPath}-journal`] });
+			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolvedEntry, preloads: [...lPreloads.map(lResolve), ...lFigPreloads], dbs: [lDbPath, `${lDbPath}-wal`, `${lDbPath}-shm`, `${lDbPath}-journal`], configs: lConfig === undefined ? [] : [lConfig] });
 		}
 	};
 	for (const n of names) {
@@ -287,7 +297,12 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const sibCheckout = basename(entryProtected) === "cli.ts" && basename(entryDir) === "src" ? dirname(entryDir)
 			: basename(entryProtected) === "cli.js" && basename(entryDir) === "build" && basename(dirname(entryDir)) === ".local" ? dirname(dirname(dirname(entryProtected)))
 			: undefined;
-		const figPreloads = jail === undefined && sibCheckout !== undefined ? bunfigPreloads(sibCheckout) : [];
+		// --config=<file> selects the runtime config instead of the checkout's bunfig.toml: protect the selected
+		// file and read ITS preloads. Without it, the checkout's bunfig.toml applies. The config file itself
+		// corrupts like a preload when a log lands on it, so it joins the protected paths.
+		const configOp = jail === undefined ? bunConfigOperand(args) : undefined;
+		const configFile = jail === undefined ? (configOp !== undefined ? resolveProtected(configOp) : sibCheckout !== undefined ? `${sibCheckout}/bunfig.toml` : undefined) : undefined;
+		const figPreloads = configFile !== undefined ? configPreloads(configFile) : [];
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
@@ -299,7 +314,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const cwdGlob = bunCwdOperand(args);
 		const preloads = bunPreloadOperands(args);
 		if (rootBool(root, "EnableGlobbing", n) === true && ([programMatch === null ? undefined : decode(programMatch[1]), args[0], entryProtected, ...preloads].some((a) => a !== undefined && globExpandable(a)) || (cwdGlob !== undefined && globExpandable(cwdGlob) && !entryProtected.startsWith("/")))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
-		out.push({ bun: bunNames.map(resolveExec), entry: entryProtected, jail, preloads: [...preloads.map(resolveProtected), ...figPreloads] });
+		out.push({ bun: bunNames.map(resolveExec), entry: entryProtected, jail, preloads: [...preloads.map(resolveProtected), ...figPreloads], configs: configFile === undefined ? [] : [configFile] });
 		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
@@ -332,21 +347,25 @@ export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistRe
  * start, so it is as corruption-sensitive as the entry itself. Only the top-level preload counts — a
  * [test].preload runs under `bun test`, never in the daemon. A preload the simple form cannot name (a
  * multi-line array) leaves the inventory incomplete: refuse rather than protect a guess. */
-export const bunfigPreloads = (repo: string): string[] => {
+export const bunfigPreloads = (repo: string): string[] => configPreloads(`${repo}/bunfig.toml`);
+/** The top-level preloads of an explicit Bun config file, resolved from the config's own directory like
+ * bunfigPreloads resolves them from the checkout. ENOENT means no config; anything else refuses. */
+const configPreloads = (configPath: string): string[] => {
+	const repo = dirname(configPath);
 	let text: string;
 	// A FIFO or device would block the read while the apply lock is held: open nonblocking and take only a
 	// regular file. Only ENOENT means "no config"; any other failure leaves the preload inventory unchecked,
 	// so it is reported rather than skipped. The descriptor closes on every path.
 	try {
-		const fd = openSync(`${repo}/bunfig.toml`, constants.O_RDONLY | constants.O_NONBLOCK);
+		const fd = openSync(configPath, constants.O_RDONLY | constants.O_NONBLOCK);
 		try {
-			if (!fstatSync(fd).isFile()) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+			if (!fstatSync(fd).isFile()) throw new Error(`bunfig_preload_unclear:${configPath}`);
 			text = readFileSync(fd, "utf8");
 		} finally { closeSync(fd); }
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
 		if ((error as Error).message.startsWith("bunfig_preload_unclear:")) throw error;
-		throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+		throw new Error(`bunfig_preload_unclear:${configPath}`);
 	}
 	const out: string[] = [];
 	// launchd starts the job in the PHYSICAL checkout and Bun resolves a relative entry from there: protect
@@ -358,20 +377,20 @@ export const bunfigPreloads = (repo: string): string[] => {
 		// top-level key Bun reads.
 		const km = line.match(/^\s*(?:preload|"preload"|'preload')\s*=\s*\[([^\]]*)\]\s*(#.*)?$/);
 		if (km === null) {
-			if (/^\s*(?:preload|"preload"|'preload')\s*=/.test(line)) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+			if (/^\s*(?:preload|"preload"|'preload')\s*=/.test(line)) throw new Error(`bunfig_preload_unclear:${configPath}`);
 			continue;
 		}
 		// Entries are whole TOML strings: a comma inside quotes is part of the name, not a separator. Anything
 		// left after removing the string literals, commas and whitespace is not a plain string list: refuse
 		// rather than guess which file Bun loads.
 		const body = km[1]!;
-		if (body.replace(/"((?:[^"\\]|\\.)*)"|'[^']*'/g, "").replace(/[,\s]/g, "") !== "") throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+		if (body.replace(/"((?:[^"\\]|\\.)*)"|'[^']*'/g, "").replace(/[,\s]/g, "") !== "") throw new Error(`bunfig_preload_unclear:${configPath}`);
 		for (const sm of body.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)) {
 			let s: string;
 			if (sm[1] !== undefined) {
 				// Basic-string escapes: only \" and \\ carry path bytes here; any other escape is a spelling
 				// this resolver cannot reproduce, so refuse it like an unreadable entry.
-				if (/\\(?!["\\])/.test(sm[1])) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+				if (/\\(?!["\\])/.test(sm[1])) throw new Error(`bunfig_preload_unclear:${configPath}`);
 				s = sm[1].replace(/\\(["\\])/g, "$1");
 			} else s = sm[2]!;
 			if (s !== "") { out.push(s.startsWith("/") ? s : lexicalResolve(`${repo}/${s}`)); if (!s.startsWith("/")) out.push(lexicalResolve(`${repoPhys}/${s}`)); }
@@ -408,7 +427,7 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 	return {
 		// The config file itself is as corruption-sensitive as the modules it names: daemon output appended to
 	// bunfig.toml breaks every later launch, and the preload inventory alone never covers the config.
-	protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, `${o.repo}/bunfig.toml`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads, ...(a.dbs ?? [])])],
+	protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, `${o.repo}/bunfig.toml`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads, ...(a.dbs ?? []), ...(a.configs ?? [])])],
 		protectedTrees: treeJails.map(([t]) => t),
 		// A sibling tree lives under its RootDirectory: an absolute source link inside it resolves from that root,
 		// so the inode scan needs the jail. This agent's own tree is unjailed (undefined).
@@ -531,7 +550,7 @@ const resolveKernel = (p: string): string => {
     the mapping unverifiable, so the install is refused instead of reserving a guess. */
 /** A RootDirectory spelled with trailing slashes names the same directory without them; "/" itself stays "/". */
 const normalizeRootDir = (r: string): string => { const s = r.replace(/\/+$/, ""); return s === "" ? "/" : s; };
-const resolveJailed = (root: string, p: string): string => {
+const resolveJailed = (root: string, p: string, lstat: typeof lstatSync = lstatSync): string => {
 	// The root itself is a host path: resolve it on the host first, so the result shares the resolved spelling every
 	// other reserved path carries (on macOS /var is a symlink to /private/var, and resolveDest maps it there). A
 	// resolved root of "/" keeps no trailing slash, so the walk below is the host walk with one leading slash.
@@ -544,7 +563,7 @@ const resolveJailed = (root: string, p: string): string => {
 		if (seg === "..") { resolved.pop(); continue; }
 		const cur = `/${[...resolved, seg].join("/")}`;
 		let lst: ReturnType<typeof lstatSync>;
-		try { lst = lstatSync(`${base}${cur}`); }
+		try { lst = lstat(`${base}${cur}`); }
 		catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code !== "ENOENT" && code !== "ENOTDIR") throw new Error(`sibling_state_unclear:${base}${cur}`); // uninspectable: the mapping cannot be established
@@ -738,6 +757,18 @@ export const bunCwdOperand = (args: string[]): string | undefined => {
 	}
 	return cwd;
 };
+/** Bun's --config=<file> selects the runtime config instead of the checkout's bunfig.toml. Only the = form
+ * carries the path: a probe against Bun 1.4.5 shows the separate-token form consumes no value. */
+const bunConfigOperand = (args: string[]): string | undefined => {
+	for (let i = 1; i < args.length; i++) {
+		const a = args[i]!;
+		if (a.startsWith("--config=")) return a.slice("--config=".length);
+		const end = bunOptionEnd(args, i);
+		if (end !== -1) { i = end - 1; continue; }
+		if (isFleetEntryName(a)) break; // the entry point ends Bun's flags: a later --config is the script's own
+	}
+	return undefined;
+};
 /** The Fleet entry point: the first argument after the executable that names a cli.ts or a built cli.js. A --cwd operand names a directory and is never the entry point. */
 const bunEntryOperand = (args: string[]): string | undefined => {
 	for (let i = 1; i < args.length; i++) {
@@ -828,7 +859,10 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (files: string[], resultRoots: string[]) => void; lockDestinationsOnly?: boolean; lockChainOnly?: boolean }): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (files: string[], resultRoots: string[]) => void; lockDestinationsOnly?: boolean; lockChainOnly?: boolean; lstatSync?: typeof lstatSync }): void => {
+	// The jail walk's lookups go through the hookable lstat so tests can inject an inspection failure that a
+	// mode-000 directory cannot guarantee (root and CAP_DAC_OVERRIDE bypass it).
+	const jailResolve = (root: string, pp: string): string => resolveJailed(root, pp, hooks?.lstatSync ?? lstatSync);
 	// One preflight pass asks launchd about each listed job once: the answers (and the listing) are reused by the pre-scan and the sibling fallback.
 	const usesRealLauncher = query === launchctlSiblingQuery;
 	const rawQuery = query;
@@ -922,7 +956,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	};
 	const dirFoldsCase = (dir: string | undefined): boolean => dirFolds(dir) ?? false;
 	const logBase = nearestExistingDir(logDir), dbBase = nearestExistingDir(db);
-	const logFolds = volumeFoldsCase(logBase) || dirFoldsCase(logBase);
+	// The log directory's own rules decide, like the database's below: a mount point's name is looked up in
+	// its parent, which can be a different volume with other rules. Only an inconclusive directory probe
+	// falls back to the parent lookup.
+	const logFolds = dirFolds(logBase) ?? volumeFoldsCase(logBase);
 	// The database's own directory decides: a mount point's name is looked up in its parent, which can be a
 	// different volume with other rules. Only a directory that cannot be probed falls back to the parent lookup.
 	const dbFolds = dirFolds(dbBase) ?? volumeFoldsCase(dbBase);
@@ -1003,7 +1040,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (tag.startsWith("log:") && plistDest !== undefined) {
 			const agentsDir = dirname(plistDest);
 			let siblings: string[] = [];
-			try { siblings = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
+			try { siblings = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && !samePlistOrigin(`${agentsDir}/${n}`, plistDest)); } catch (error) {
 				// Only ENOENT means "no other plists": a listing failure leaves sibling plists unscanned.
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 			}
@@ -1033,7 +1070,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	if (plistDest !== undefined) {
 		const agentsDir = dirname(plistDest);
 		let siblings: string[] = [];
-		try { siblings = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
+		// Exclude the selected plist by filesystem identity, not spelling: on a case-folding volume the
+		// directory can list it under another case (X.plist for x.plist), and a spelled compare would scan the
+		// agent's own file as a sibling and refuse its database as overlapping itself.
+		try { siblings = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && !samePlistOrigin(`${agentsDir}/${n}`, plistDest)); } catch (error) {
 			// Only ENOENT means "no other plists": a listing failure leaves sibling plists unscanned.
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 		}
@@ -1194,13 +1234,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// The sibling's working directory is a directory the job needs on its next start: reserve it against
 			// planned file destinations. A jailed sibling's directory lives under its root (a relative one resolves
 			// against it as spelled, like the log destinations); the loaded job's directory is reserved too.
-			if (sibWorkDirRaw !== undefined) { sibWorkDirs.add(jailRoot === undefined ? sibWorkDir! : resolveJailed(jailRoot, sibWorkDirRaw)); if (jailRoot === undefined) sibWorkDirRaws.push(sibWorkDirRaw); }
-			for (const rec of loadedSibs) if (rec.wd !== undefined) { sibWorkDirs.add(rec.wd); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, rec.wd)); }
+			if (sibWorkDirRaw !== undefined) { sibWorkDirs.add(jailRoot === undefined ? sibWorkDir! : jailResolve(jailRoot, sibWorkDirRaw)); if (jailRoot === undefined) sibWorkDirRaws.push(sibWorkDirRaw); }
+			for (const rec of loadedSibs) if (rec.wd !== undefined) { sibWorkDirs.add(rec.wd); if (jailRoot !== undefined) sibWorkDirs.add(jailResolve(jailRoot, rec.wd)); }
 			// The directory Bun enters through --cwd is needed on the next start as well: reserve it like the
 			// working directory (through the jail root for a jailed sibling). An absolute --cwd needs no base;
 			// a relative one resolves against the loaded working directory, so without one it cannot be reserved
 			// (the file's directory is reserved from the file below).
-			for (const rec of loadedSibs) { if (rec.args === undefined || !((rec.args.includes("daemon") && rec.args.includes("run")) || isBunExe(rec.exe ?? rec.args[0]))) continue; const cwdOp = bunCwdOperand(rec.args); if (cwdOp === undefined || (rec.wd === undefined && !isAbsOperand(cwdOp))) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot === undefined) sibWorkDirRaws.push(effDir); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, effDir)); }
+			for (const rec of loadedSibs) { if (rec.args === undefined || !((rec.args.includes("daemon") && rec.args.includes("run")) || isBunExe(rec.exe ?? rec.args[0]))) continue; const cwdOp = bunCwdOperand(rec.args); if (cwdOp === undefined || (rec.wd === undefined && !isAbsOperand(cwdOp))) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot === undefined) sibWorkDirRaws.push(effDir); if (jailRoot !== undefined) sibWorkDirs.add(jailResolve(jailRoot, effDir)); }
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			// A jailed sibling's own file destinations are reserved inside the root only: a sibling that is absent can
 			// start only from the current file, which names the root, so it cannot write to the unjailed path.
@@ -1219,7 +1259,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// / is absolute; a letter-colon prefix (l:ogs/...) is a relative filename. On Windows a drive
 				// letter is absolute. Inside a jail the whole destination resolves under the root instead.
 				const sibLogIsRel = process.platform === "win32" ? isRel(sibLogPath) : !sibLogPath.startsWith("/");
-				const sibLogAbs = logJail !== undefined ? resolveJailed(logJail, sibLogIsRel ? `${logWd ?? ""}/${sibLogPath}` : sibLogPath) : sibLogIsRel ? `${logWd ?? "/"}/${sibLogPath}` : sibLogPath;
+				const sibLogAbs = logJail !== undefined ? jailResolve(logJail, sibLogIsRel ? `${logWd ?? ""}/${sibLogPath}` : sibLogPath) : sibLogIsRel ? `${logWd ?? "/"}/${sibLogPath}` : sibLogPath;
 				const sibLogReal = logJail !== undefined ? sibLogAbs : resolveDest(sibLogAbs);
 				sibLogPaths.push(sibLogReal);
 				if (logJail === undefined && process.platform !== "win32") sibLogSpelled.push(sibLogAbs);
@@ -1284,8 +1324,12 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// the file drops the key) would leave the jail's database, sidecars and result store unprotected.
 				if ((jailRoot !== undefined && loadedSibs.length > 0) || loadedSibs.some((rec) => rec.rootDir !== undefined)) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
 				// Only infer Fleet's database defaults for a sibling whose ProgramArguments invokes the Fleet
-				// daemon. An unrelated job (e.g., /bin/echo) has no Fleet database to reserve.
-				const isFleetDaemon = sibArgs.some((a) => a === "daemon") && sibArgs.some((a) => a === "run");
+				// daemon. Two bare tokens are not enough: /bin/echo daemon run never opens .local/fleet.sqlite,
+				// and reserving it would refuse a Fleet agent that selects that database. Require a Fleet entry
+				// point (argv[0] can be the entry itself when it is cli-named) or a Bun executable.
+				const sibProgramM = rootStr(sibRoot, "Program", sib);
+				const sibExe = sibProgramM === null ? sibArgs[0] : sibProgramM[1];
+				const isFleetDaemon = sibArgs.includes("daemon") && sibArgs.includes("run") && (isFleetEntryName(sibArgs[0] ?? "") || isBunExe(sibExe) || bunEntryOperand(sibArgs) !== undefined);
 				// The daemon uses the LAST --db when the argument repeats (src/cli.ts assigns on each occurrence).
 				const sibDbIndex = sibArgs.lastIndexOf("--db");
 				// The loaded job resolves its own arguments against its own loaded working directory, which an edit of the plist
@@ -1320,7 +1364,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibCwdOp = bunCwdOperand(sibArgs);
 				const diskWdBase = process.platform === "win32" || sibWorkDirRaw === undefined || sibCwdOp === undefined || isAbsOperand(sibCwdOp) ? sibWorkDirRaw
 					: jailRoot === undefined ? resolveDest(sibWorkDirRaw)
-					: resolveJailed(jailRoot, sibWorkDirRaw).slice(resolveDest(jailRoot).replace(/\/+$/, "").length) || "/";
+					: jailResolve(jailRoot, sibWorkDirRaw).slice(resolveDest(jailRoot).replace(/\/+$/, "").length) || "/";
 				const diskWdRawEff = effBunCwd(sibArgs, diskWdBase);
 				const diskWdEff = jailRoot !== undefined || diskWdRawEff === undefined || process.platform === "win32" ? diskWdRawEff : resolveDest(diskWdRawEff);
 				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, diskWdEff);
@@ -1328,9 +1372,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// The directory Bun enters through --cwd is needed on the next start too: reserve it like the working directory.
 				// The --cwd directory itself is reserved for a Fleet daemon (any executable name) and for a sibling
 				// whose executable is Bun by name; /bin/echo --cwd <dir> moves nothing and reserves nothing.
-				const sibProgramM = rootStr(sibRoot, "Program", sib);
-				const sibExe = sibProgramM === null ? sibArgs[0] : sibProgramM[1];
-				if ((isFleetDaemon || isBunExe(sibExe)) && bunCwdOperand(sibArgs) !== undefined && diskWdRawEff !== undefined) { sibWorkDirs.add(jailRoot === undefined ? diskWdEff! : resolveJailed(jailRoot, diskWdRawEff)); if (jailRoot === undefined) sibWorkDirRaws.push(diskWdRawEff); }
+				if ((isFleetDaemon || isBunExe(sibExe)) && bunCwdOperand(sibArgs) !== undefined && diskWdRawEff !== undefined) { sibWorkDirs.add(jailRoot === undefined ? diskWdEff! : jailResolve(jailRoot, diskWdRawEff)); if (jailRoot === undefined) sibWorkDirRaws.push(diskWdRawEff); }
 				for (const rec of loadedSibs) {
 					// A present-but-unreadable arguments block means the loaded database cannot be established: refuse
 					// rather than reserve nothing. A job loaded with no arguments block has no database to reserve.
@@ -1348,8 +1390,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// The daemon resolves a relative --db from the PHYSICAL directory Bun enters: resolve the
 					// effective directory (a symlinked --cwd included) before folding any ".." in --db.
 					if (loadedWd !== "unknown" && loadedWd !== undefined && process.platform !== "win32") loadedWd = resolveDest(loadedWd);
-					if (loadedWd === "unknown" && rec.args.some((a) => a === "daemon") && (rec.args.lastIndexOf("--db") < 0 || !rec.args[rec.args.lastIndexOf("--db") + 1]!.startsWith("/"))) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
-					const loadedDb = sibDbFromArgs(rec.args, loadedWd === "unknown" ? undefined : loadedWd);
+					// The loaded definition gets the same Fleet test as the file's: an unrelated job that merely
+					// carries the tokens (a loaded /bin/echo daemon run) has no Fleet database to reserve.
+					const loadedFleet = rec.args.includes("daemon") && rec.args.includes("run") && (isFleetEntryName(rec.args[0] ?? "") || isBunExe(rec.exe ?? rec.args[0]) || bunEntryOperand(rec.args) !== undefined);
+					if (loadedFleet && loadedWd === "unknown" && (rec.args.lastIndexOf("--db") < 0 || !rec.args[rec.args.lastIndexOf("--db") + 1]!.startsWith("/"))) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
+					const loadedDb = !loadedFleet ? undefined : sibDbFromArgs(rec.args, loadedWd === "unknown" ? undefined : loadedWd);
 					if (loadedDb === undefined) continue;
 					const candWd = loadedWd === "unknown" ? undefined : loadedWd;
 					if (!sibDbCandidates.some((c) => c.path === loadedDb && c.wd === candWd && c.jail === undefined)) sibDbCandidates.push({ path: loadedDb, wd: candWd });
@@ -1369,7 +1414,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						// The same normalized base resolveJailed walks from: a root of "/" strips to "", and slicing
 						// by the UNSTRIPPED length would drop the leading slash and make the path installer-relative.
 						const dbJailBase = resolveDest(dbJail).replace(/\/+$/, "");
-						const inJailWd = resolveJailed(dbJail, sibDbWd ?? "/").slice(dbJailBase.length);
+						const inJailWd = jailResolve(dbJail, sibDbWd ?? "/").slice(dbJailBase.length);
 						sibDbAbs = lexicalResolve(`${inJailWd}/${sibDbPath}`); // in-jail absolute: ".." cannot climb past the root
 					}
 					// A jailed sibling (RootDirectory) runs with its filesystem root moved: its --db, absolute or resolved against
@@ -1380,11 +1425,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// rather than reserving a guess. For the file's own definition the unjailed spelling is not the sibling's
 					// file: the mapping replaces, it does not add.
 					const sibDbHost = dbJail === undefined ? sibDbAbs : `${dbJail}${sibDbAbs}`;
-					const sibDbReal = dbJail === undefined ? resolveDest(sibDbAbs) : resolveJailed(dbJail, sibDbAbs);
+					const sibDbReal = dbJail === undefined ? resolveDest(sibDbAbs) : jailResolve(dbJail, sibDbAbs);
 					if (dbJail === undefined && process.platform !== "win32") sibDbSpelled.push(sibDbAbs);
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbHost}.results`;
-					const sibResultsReal = dbJail === undefined ? resolveDest(sibResultsPath) : resolveJailed(dbJail, `${sibDbAbs}.results`);
+					const sibResultsReal = dbJail === undefined ? resolveDest(sibResultsPath) : jailResolve(dbJail, `${sibDbAbs}.results`);
 					const sibResultsKey = normDb(sibResultsReal);
 					if (!hooks?.lockDestinationsOnly && dbFiles.some((f) => { const k = normDb(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
 					// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
@@ -1452,7 +1497,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						// backs ".." out of the link's target (skipped for an absolute operand, which never uses the base).
 						const prevCwdBase = process.platform === "win32" || prevWdRaw === undefined || isAbsOperand(prevCwdOp) ? prevWdRaw
 							: prevJail === undefined ? resolveDest(prevWdRaw)
-							: resolveJailed(prevJail, prevWdRaw).slice(resolveDest(prevJail).replace(/\/+$/, "").length) || "/";
+							: jailResolve(prevJail, prevWdRaw).slice(resolveDest(prevJail).replace(/\/+$/, "").length) || "/";
 						prevWdRaw = effBunCwd(prevArgs, prevCwdBase);
 						prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
 					}
@@ -1467,11 +1512,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (prevDb.startsWith("/")) prevAbsJ = lexicalResolve(prevDb);
 						else {
 							const base = resolveDest(prevJail).replace(/\/+$/, ""); // the same normalized base resolveJailed walks from
-							const inJailWd = resolveJailed(prevJail, prevWdRaw ?? "/").slice(base.length);
+							const inJailWd = jailResolve(prevJail, prevWdRaw ?? "/").slice(base.length);
 							prevAbsJ = lexicalResolve(`${inJailWd}/${prevDb}`); // in-jail absolute: ".." cannot climb past the root
 						}
-						prevReal = resolveJailed(prevJail, prevAbsJ);
-						prevResults = resolveJailed(prevJail, `${prevAbsJ}.results`);
+						prevReal = jailResolve(prevJail, prevAbsJ);
+						prevResults = jailResolve(prevJail, `${prevAbsJ}.results`);
 					} else {
 						const prevAbs = process.platform === "win32" || prevDb.startsWith("/") ? prevDb : join(prevWd ?? "/", prevDb);
 						prevReal = resolveDest(process.platform === "win32" ? prevAbs : lexicalResolve(prevAbs));
@@ -1485,7 +1530,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (lm === null) continue;
 						const lpath = un(lm[1]);
 						if (prevJail !== undefined && process.platform !== "win32") {
-							prevLogPaths.push(resolveJailed(prevJail, lpath.startsWith("/") ? lpath : `${prevLogWdRaw ?? ""}/${lpath}`));
+							prevLogPaths.push(jailResolve(prevJail, lpath.startsWith("/") ? lpath : `${prevLogWdRaw ?? ""}/${lpath}`));
 						} else {
 							const labs = process.platform === "win32" ? lpath : lpath.startsWith("/") ? lpath : `${prevLogWd ?? "/"}/${lpath}`;
 							prevLogPaths.push(resolveDest(labs)); // not lexicalResolve first: a ".." right of a symlinked component backs out of the link's target
@@ -2574,6 +2619,16 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	const under = (child: string, tree: string): boolean => { const c = process.platform === "win32" ? child.replace(/\\/g, "/") : child, t = process.platform === "win32" ? tree.replace(/\\/g, "/") : tree; return c === t || c.startsWith(`${t}/`); };
 	const ids = protection.protectedPaths.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
 	const trees = protection.protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return t; } });
+	// A configured dependency that is temporarily absent has no inode to compare: a sibling's executable or
+	// config under a missing /runtime still needs its path. Refuse a proposed database file that IS a
+	// dependency path, or that sits where a directory above one must be created.
+	const depSpell = (x: string): string => canonSpelling(process.platform === "darwin" ? x.normalize("NFC") : x);
+	for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
+		const fReal = (() => { try { return resolveKernel(f); } catch { return f; } })();
+		for (const dep of protection.protectedPaths) {
+			if (under(depSpell(dep), depSpell(f)) || under(depSpell(dep), depSpell(fReal))) throw new Error(`db_overlaps_executable:${dep}`);
+		}
+	}
 	// results gc deletes unreferenced hash-named entries under the result root, recursively: a source tree placed there would be deleted with it.
 	// A SIBLING's result store is gc'd the same way: the new agent's executable, entry point and sources must stay out of those roots too.
 	const resultRoots = [
@@ -3196,8 +3251,11 @@ const launchctlPrint: Printer = async (domain) => {
 	} finally { clearTimeout(timer); }
 };
 
-// One lock for every label: the default label and dev.gjc.fleet-daemon check each other's absence, so they must not run apart. A file held with flock(2).
-export const applyLockPath = (home = homedir()) => join(home, "Library/Application Support/gjc-fleet", "launchd-apply.lock");
+// One lock for every label and every HOME: the default label and dev.gjc.fleet-daemon check each other's
+// absence, so they must not run apart, and two applies by one user with different HOME values bootstrap into
+// the same GUI domain (gui/$UID). The per-user temporary directory is stable for a UID whatever HOME says;
+// an explicit home keeps the historical path for tests and tooling. A file held with flock(2).
+export const applyLockPath = (home?: string) => home !== undefined || process.platform === "win32" ? join(home ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock") : join(tmpdir(), `gjc-fleet-apply-${process.getuid?.() ?? 0}.lock`);
 const lockPath = () => applyLockPath();
 
 export async function main(argv: string[]) {

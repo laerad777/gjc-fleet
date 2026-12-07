@@ -29,6 +29,7 @@ export abstract class StoreResults extends StoreTasks {
 				"Unsupported database schemaVersion: a format fence table below ladder version 3",
 			);
 			this.validateMetadata(ARCHIVE_VERSION);
+			this.assertFleetMetaColumns("v2 to v3");
 			this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v2;
 				CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=3), global_cap INTEGER NOT NULL CHECK(global_cap>0));
 				INSERT INTO fleet_meta SELECT id,3,global_cap FROM fleet_meta_v2;

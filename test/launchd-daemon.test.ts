@@ -51,6 +51,16 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 		if (process.platform !== "win32") expect(existsSync(logDir)).toBe(false); // a dry run must not create the log directory either; on Windows logDir is the drive-root-relative "/l", which can exist for other reasons
 		expect(existsSync(applyLockPath(home))).toBe(false); // a dry run takes no apply lock
 		expect(plistPath("x", home)).toBe(join(home, "Library/LaunchAgents/x.plist"));
+		// A dry-run uninstall over an EXISTING plist keeps it byte for byte: with an empty home the same bug
+		// (remove before the dry-run return) would pass undetected because there is nothing to remove.
+		const target = plistPath("x", home);
+		mkdirSync(dirname(target), { recursive: true });
+		const bytes = plistFor("x");
+		writeFileSync(target, bytes);
+		const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", "uninstall", "--label", "x"], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+		expect(await proc.exited).toBe(0);
+		expect(await new Response(proc.stdout).text()).toContain("dry run");
+		expect(readFileSync(target, "utf8")).toBe(bytes);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -4034,15 +4044,19 @@ test("a valid Fleet database passes the format preflight", () => {
 		expect(() => assertDbFilesUsable(v2Path)).not.toThrow(); // v2 control
 		const dbPath = `${d}/fleet.db`;
 		const store = new FleetStore(dbPath, 2);
-		store.enableResultStore({ actor: "test", reason: "install preflight fixture" });
-		// enableResultStore alone keeps user_version at 2: the v2 -> v3 step commits with the first
-		// externalised row. Write an inline manifest as an older build would have, then migrate it.
-		const task = store.submit({ schemaVersion: 1, key: "k", caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} });
-		const writer = new Database(dbPath);
-		writer.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...task, resultManifest: { patch: "x".repeat(5000) } }), task.id);
-		writer.close();
-		store.migrateResults(true);
-		store.close();
+		// Both handles close on every outcome: a failure here must not hold the file open into the probe or
+		// the fixture cleanup (Windows would fail the delete and hide the original error).
+		try {
+			store.enableResultStore({ actor: "test", reason: "install preflight fixture" });
+			// enableResultStore alone keeps user_version at 2: the v2 -> v3 step commits with the first
+			// externalised row. Write an inline manifest as an older build would have, then migrate it.
+			const task = store.submit({ schemaVersion: 1, key: "k", caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} });
+			const writer = new Database(dbPath);
+			try {
+				writer.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...task, resultManifest: { patch: "x".repeat(5000) } }), task.id);
+			} finally { writer.close(); } // the writer closes before the migration opens its write transaction
+			store.migrateResults(true);
+		} finally { store.close(); }
 		const probe = new Database(dbPath, { readonly: true });
 		try { expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 3 }); } finally { probe.close(); }
 		expect(() => assertDbFilesUsable(dbPath)).not.toThrow();
@@ -5407,8 +5421,14 @@ test("an interrupt after bootstrap returned 0 leaves the plist in place and repo
 		const reports: string[] = [];
 		let booted = false;
 		const printer = async () => { if (booted) { signals.emit("SIGTERM"); return { code: 0, path: target }; } return { code: 113 }; };
-		await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, signals, exit: (c) => { exits.push(c); }, report: (m) => reports.push(m) });
+		// Capture the state at the exit call itself: a real exit(143) prevents any later report, so the
+		// warning and the retained plist must already hold when exit runs, not only after installService returns.
+		let reportsAtExit: string[] = [];
+		let plistAtExit = false;
+		await installService(target, plistFor("x"), async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, signals, exit: (c) => { exits.push(c); reportsAtExit = [...reports]; plistAtExit = existsSync(target); }, report: (m) => reports.push(m) });
 		expect(exits).toEqual([143]);
+		expect(reportsAtExit.join(" ")).toContain("not verified");
+		expect(plistAtExit).toBe(true);
 		expect(existsSync(target)).toBe(true);
 		expect(reports.join(" ")).toContain("not verified");
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -6226,18 +6246,24 @@ test.skipIf(process.platform === "win32")("a jailed sibling's database path is r
 });
 
 test.skipIf(process.platform === "win32")("a jailed sibling whose jail cannot be inspected is refused instead of reserving a guess", () => {
-	if (process.getuid?.() === 0) return; // root bypasses the directory mode
 	const d = mkdtempSync(tmpdir() + "/launchd-jailnoaccess-");
 	try {
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		mkdirSync(`${d}/jail/private`, { recursive: true });
-		chmodSync(`${d}/jail/private`, 0o000); // lstat of anything below it fails EACCES: the mapping cannot be established
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/private/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).toThrow("sibling_state_unclear");
-		chmodSync(`${d}/jail/private`, 0o700);
+		// Inject EACCES at the lookup of the child inside the jail: a mode-000 directory cannot guarantee it
+		// (root and CAP_DAC_OVERRIDE bypass the mode), but the resolver must treat any inspection failure as
+		// unverifiable rather than absence.
+		const denied = (p: string): never => { const e = new Error(`denied: ${p}`) as NodeJS.ErrnoException; e.code = "EACCES"; throw e; };
+		// The resolver walks the PHYSICAL jail spelling (macOS maps /var to /private/var), so match that.
+		const realJail = realpathSync(`${d}/jail`);
+		const injecting: typeof lstatSync = ((p: Parameters<typeof lstatSync>[0]) => (typeof p === "string" && (p === `${realJail}/private` || p.startsWith(`${realJail}/private/`))) ? denied(p) : lstatSync(p)) as typeof lstatSync;
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE, undefined, { lstatSync: injecting })).toThrow("sibling_state_unclear");
+		// Control: the same lookup succeeding (or confirming absence) permits the install.
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE, undefined, { lstatSync: ((p: Parameters<typeof lstatSync>[0]) => lstatSync(p)) as typeof lstatSync })).not.toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -6443,7 +6469,87 @@ test.skipIf(process.platform === "win32")("a stopped sibling's bunfig.toml prelo
 		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
 		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
 		expect(protection.protectedPaths).toContain(`${realpathSync(`${d}/fleet-a`)}/setup.ts`);
+		// The config file itself corrupts like a preload when a log lands on it.
+		expect(protection.protectedPaths).toContain(`${d}/fleet-a/bunfig.toml`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's --config= selects the protected config and its preloads", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibconfig-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/fleet-a/src`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${d}/fleet-a/src/cli.ts`, "// fleet entry");
+		// --config=<file> replaces the checkout's bunfig.toml (the separate-token form consumes no value):
+		// daemon output appended to the selected config breaks the sibling's next start, so the file and
+		// the preloads it names join the protected inventory.
+		writeFileSync(`${d}/agent-a.toml`, `preload = ["./setup.ts"]\n`);
+		writeFileSync(`${d}/setup.ts`, "");
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--config=${xmlEsc(d)}/agent-a.toml</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/agent-a.toml`);
+		expect(protection.protectedPaths).toContain(`${realpathSync(d)}/setup.ts`);
+		// The checkout's bunfig.toml is not read when --config selects another file.
+		expect(protection.protectedPaths).not.toContain(`${d}/fleet-a/bunfig.toml`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("an unrelated job carrying the daemon and run tokens reserves no Fleet database", () => {
+	if (process.platform === "win32") return;
+	const d = mkdtempSync(tmpdir() + "/launchd-echo-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/state/work`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// /bin/echo daemon run never opens a Fleet database: nothing of it is reserved, and a Fleet agent may
+		// take the path the two-token inference would have blocked.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/work</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/work/.local/fleet.sqlite`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a proposed database on a missing dependency's path is refused by spelling, not inode", () => {
+	// The sibling's executable is temporarily absent (an unmounted /runtime): no inode exists to compare,
+	// but the configured path is still the sibling's. A database that IS that path, or that sits where a
+	// directory above it must be created, is refused; a database beside it stays valid.
+	const protection = { protectedPaths: ["/runtime/bin/bun"], protectedTrees: [] as string[] };
+	expect(() => assertDbOutsideSources("/runtime/bin/bun", protection)).toThrow("db_overlaps_executable:/runtime/bin/bun");
+	expect(() => assertDbOutsideSources("/runtime", protection)).toThrow("db_overlaps_executable:/runtime/bin/bun");
+	expect(() => assertDbOutsideSources("/state/b.db", protection)).not.toThrow();
+});
+
+test("the storage scan excludes the selected plist by file origin, not name spelling", () => {
+	if (process.platform === "win32") return;
+	const d = mkdtempSync(tmpdir() + "/launchd-scanfold-");
+	try {
+		// Probe the volume: only where two case spellings name one entry can the directory list the selected
+		// plist under another case (X.plist for a target of x.plist).
+		writeFileSync(`${d}/probe-A.plist`, "");
+		let folds = false;
+		try { folds = statSync(`${d}/probe-A.plist`).ino === statSync(`${d}/probe-a.plist`).ino; } catch { folds = false; }
+		rmSync(`${d}/probe-A.plist`, { force: true });
+		if (!folds) return; // case-sensitive volume: X.plist and x.plist are distinct entries
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/state`, { recursive: true });
+		// The volume stores the selected plist under the upper-case name. A spelled compare would scan it as
+		// a sibling and refuse the reinstall's database as overlapping itself.
+		writeFileSync(`${agents}/X.plist`, sibPlist("x", `${d}/state/x.db`, `${d}/logs-x/out.log`, `${d}/logs-x/err.log`, d));
+		const probe = () => {};
+		expect(() => installDbPreflight({ db: `${d}/state/x.db`, cap: 2, logDir: `${d}/logs-x` }, `${agents}/x.plist`, `${d}/lock/launchd-apply.lock`, probe, NO_SERVICE)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the default apply lock is keyed by the user, not by HOME", () => {
+	if (process.platform === "win32") return;
+	// Two applies by one user with different HOME values bootstrap into the same GUI domain (gui/$UID): the
+	// lock must not move with HOME, or both can register a counterpart label in the same window.
+	expect(applyLockPath()).toBe(join(tmpdir(), `gjc-fleet-apply-${process.getuid?.() ?? 0}.lock`));
+	// An explicit home keeps the historical path for tooling and tests.
+	expect(applyLockPath("/srv/home")).toBe("/srv/home/Library/Application Support/gjc-fleet/launchd-apply.lock");
 });
 
 test.skipIf(process.platform === "win32")("a sibling script alias to a non-regular target is refused, not opened", async () => {
@@ -7843,12 +7949,14 @@ test.skipIf(process.platform === "win32")("a built cli.js entry point ends Bun's
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		// .local/build/cli.js is the build's entry point (package.json "build"). The --cwd AFTER it is the
-		// script's own argument, not Bun's: the daemon's database stays in the launchd WorkingDirectory.
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/wd</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/build/cli.js</string><string>--cwd</string><string>${xmlEsc(d)}/scriptdir</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		// .local/build/cli.js is the build's entry point (package.json "build"). bun cli.js --db a.db daemon run
+		// is a valid invocation: the database lands in the launchd WorkingDirectory and must be reserved.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/wd</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/build/cli.js</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/wd/a.db`, `${d}/logs-b`, plistB)).toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/scriptdir/a.db`, `${d}/logs-b`, plistB)).not.toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// A --cwd AFTER the entry point is the script's own argument, not Bun's: it moves no working directory.
+		expect(bunCwdOperand(["/usr/local/bin/bun", `${d}/build/cli.js`, "--cwd", `${d}/scriptdir`, "--db", "a.db", "daemon", "run"])).toBeUndefined();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
