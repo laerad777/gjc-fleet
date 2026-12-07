@@ -6661,9 +6661,10 @@ test.skipIf(process.platform === "win32")("a sibling whose --cwd launchd expands
 		// no fixed destination.
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/st[a]te</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>live.db</string><string>daemon</string><string>run</string>`, "true"));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
-		// An absolute --db does not resolve against --cwd: accepted.
+		// An absolute --db does not resolve against --cwd, but the globbed --cwd can still expand to several words
+		// and shift every later position: no parsed operand is stable, so the install is refused anyway.
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/st[a]te</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string>`, "true"));
-		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// Globbing disabled: the bracketed --cwd is a literal directory name and stays accepted.
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/st[a]te</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>live.db</string><string>daemon</string><string>run</string>`, "false"));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
@@ -7107,5 +7108,82 @@ test.skipIf(process.platform === "win32")("a sibling with RootDirectory '/' rese
 		expect(run(`${d}/inner/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
 		// A path outside the sibling's database stays allowed.
 		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling whose self-closing <array/> ProgramArguments is the empty array stays installable", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-emptyargs-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// <array/> is the empty array, exactly like <array></array>: no daemon, no --db, nothing to reserve. A
+		// self-closing array is not an unreadable plist.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace(/<key>ProgramArguments<\/key><array>.*<\/array>/, "<key>ProgramArguments</key><array/>"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling whose globbed command word can hide the Fleet daemon has no reservable storage: the install is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-globcmd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const mk = (args: string, glob: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string><key>EnableGlobbing</key><${glob}/><key>ProgramArguments</key><array>${args}</array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		// EnableGlobbing expands EVERY ProgramArguments entry before launch: [d]aemon can expand to daemon — or to
+		// anything else, or to several words shifting every later position — so the parsed --db operand is not the
+		// word the daemon will see and nothing can be reserved.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>[d]aemon</string><string>run</string>`, "true"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// Globbing disabled: [d]aemon is a literal word, the job is no Fleet daemon, and the install proceeds.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>[d]aemon</string><string>run</string>`, "false"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// A globbed command word in the LOADED definition refuses whatever the file's flag says: the loaded
+		// EnableGlobbing state is unreadable.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string>`, "false"));
+		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\t[d]aemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qGlob)).toThrow("sibling_db_glob_uncertain:com.example.a");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling loaded under a root directory whose file dropped RootDirectory is refused: the print still reports the jail", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jaildrop-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		// The job was loaded from a jailed plist and the file's RootDirectory was removed afterwards: the file shows
+		// no jail, but launchctl print still reports the root directory the registration runs under, and the loaded
+		// job's /state/a.db is <root>/state/a.db on the host. No bare-spelling reservation covers that storage.
+		writeFileSync(plistA, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d));
+		const q = (label: string) => label === "com.example.a"
+			? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${plistA}\n\troot directory = ${d}/jail\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` }
+			: { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/jail/state/a.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("sibling_state_unclear:com.example.a");
+		expect(() => assertDbSeparateFromLogs("/state/a.db", `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("sibling_state_unclear:com.example.a");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("sibling_state_unclear:com.example.a");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a same-label reinstall refuses a previous plist whose globbed command word can hide the Fleet daemon", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevcmdglob-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// EnableGlobbing expands EVERY entry (see the sibling scan): [d]aemon can expand to daemon, so the parsed
+		// command is not the word launchd will run and the old job's storage cannot be reserved. Refused.
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<string>daemon</string>", "<string>[d]aemon</string>").replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).toThrow("previous_db_glob_uncertain:com.example.b");
+		// Globbing disabled: [d]aemon is a literal word, the old job is no Fleet daemon, and the reinstall proceeds.
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<string>daemon</string>", "<string>[d]aemon</string>").replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><false/><key>StandardOutPath</key>"));
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).not.toThrow();
+		// The globbed command word in the own label's LOADED definition refuses too: the loaded EnableGlobbing state
+		// is unreadable.
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d));
+		const qGlob = (l: string) => l === "com.example.b" ? { status: 0, stdout: `gui/501/com.example.b = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/old.db\n\t\t[d]aemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB, undefined, true, false, qGlob)).toThrow("previous_db_glob_uncertain:com.example.b");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
