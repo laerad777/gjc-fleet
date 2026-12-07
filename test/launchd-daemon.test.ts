@@ -6692,6 +6692,12 @@ test.skipIf(process.platform === "win32")("a sibling's bun --cwd directory insid
 		// The loaded definition's --cwd directory is reserved too.
 		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tworking directory = ${d}/launch\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\t${d}/state/b.db.results/${hex}\n\t\t${d}/tools/script.ts\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("results_contains_sibling_workdir:");
+		// A loaded job WITHOUT a working directory field still reserves an absolute --cwd: it needs no base.
+		const qNoWd = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\t${d}/state/b.db.results/${hex}\n\t\t${d}/tools/script.ts\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qNoWd)).toThrow("results_contains_sibling_workdir:");
+		// Without the field an absolute --cwd outside the result root stays valid (the separate-directory control).
+		const qNoWdOut = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\t${d}/live\n\t\t${d}/tools/script.ts\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qNoWdOut)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -6982,6 +6988,51 @@ test.skipIf(process.platform === "win32")("the probe fallback refuses when a sid
 		symlinkSync(`${p}-wal`, `${p}-wal`);
 		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
 		expect(() => assertDbFormatUsable(p, 5, open as never)).toThrow("db_probe_failed");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a database whose symlink chain passes through a sibling's result store is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbchain-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// A symlink inside an unreferenced digest directory of A's result store points back out: the chain
+		// /dbdir -> a.db.results/<hex>/link -> /realdb resolves outside the store, but the next results gc
+		// deletes the digest directory and with it the link, stranding B's database on its next start.
+		const hex = "e".repeat(64);
+		mkdirSync(`${d}/state/a.db.results/${hex}`, { recursive: true });
+		mkdirSync(`${d}/realdb`);
+		symlinkSync(`${d}/realdb`, `${d}/state/a.db.results/${hex}/link`);
+		symlinkSync(`${d}/state/a.db.results/${hex}/link`, `${d}/dbdir`);
+		expect(() => assertDbSeparateFromLogs(`${d}/dbdir/b.db`, `${d}/logs-b`, plistB)).toThrow("db_chain_through_sibling_results:");
+		// A symlink chain that stays outside the reserved roots stays valid.
+		mkdirSync(`${d}/realc`);
+		symlinkSync(`${d}/realc`, `${d}/cdir`);
+		expect(() => assertDbSeparateFromLogs(`${d}/cdir/c.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the probe fallback refuses a WAL inspection error before opening a private copy", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-probechain-");
+	try {
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		const { FleetStore } = require("../src/store");
+		new FleetStore(p, 5).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true }); // sidecars confirmed absent on disk
+		const opened: string[] = [];
+		const open = (path: string, readonly: boolean) => { opened.push(path); return path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly }); };
+		// EIO at the -wal inspection boundary while the sidecar is absent is not a confirmed absence.
+		const eio = Object.assign(new Error("i/o error"), { code: "EIO" });
+		const stat = (path: string) => { if (path === `${p}-wal`) throw eio; return statSync(path); };
+		expect(() => assertDbFormatUsable(p, 5, open as never, undefined, undefined, lstatSync, undefined, stat as never)).toThrow("db_probe_failed");
+		expect(opened.some((x) => x.endsWith("/probe.db"))).toBe(false); // refused before opening the private copy
+		// A confirmed absence opens the copy and accepts the unchanged database.
+		opened.length = 0;
+		expect(() => assertDbFormatUsable(p, 5, open as never)).not.toThrow();
+		expect(opened.some((x) => x.endsWith("/probe.db"))).toBe(true);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

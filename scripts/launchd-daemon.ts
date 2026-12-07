@@ -1021,9 +1021,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			if (sibWorkDirRaw !== undefined) sibWorkDirs.add(jailRoot === undefined ? sibWorkDir! : resolveJailed(jailRoot, sibWorkDirRaw));
 			for (const rec of loadedSibs) if (rec.wd !== undefined) { sibWorkDirs.add(rec.wd); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, rec.wd)); }
 			// The directory Bun enters through --cwd is needed on the next start as well: reserve it like the
-			// working directory (through the jail root for a jailed sibling). Only a loaded working directory is a
-			// usable base; the file's directory is reserved from the file below.
-			for (const rec of loadedSibs) { if (rec.args === undefined || rec.wd === undefined || bunCwdOperand(rec.args) === undefined) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, effDir)); }
+			// working directory (through the jail root for a jailed sibling). An absolute --cwd needs no base;
+			// a relative one resolves against the loaded working directory, so without one it cannot be reserved
+			// (the file's directory is reserved from the file below).
+			for (const rec of loadedSibs) { if (rec.args === undefined) continue; const cwdOp = bunCwdOperand(rec.args); if (cwdOp === undefined || (rec.wd === undefined && !isAbsOperand(cwdOp))) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, effDir)); }
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			// A jailed sibling's own file destinations are reserved inside the root only: a sibling that is absent can
 			// start only from the current file, which names the root, so it cannot write to the unjailed path.
@@ -1380,6 +1381,37 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (oldKeys.some((k) => newKeys.some((n) => k.startsWith(`${n}/`)))) throw new Error(`db_above_previous_storage:${o.db}`); // the new file would sit where the old database needs a directory
 		if (dbFiles.some((f) => { const k = norm(canonSpelling(f)); return k === mainKey || k.startsWith(`${mainKey}/`) || slots.has(k) || [...slots].some((sl) => k.startsWith(`${sl}/`)) || k === rk || k.startsWith(`${rk}/`); })) throw new Error(`db_overlaps_previous_storage:${o.db}`);
 	}
+	// The configured --db reaches its file through a symlink chain, and the resolved-location checks above see only
+	// where the chain ENDS. A chain that passes through a sibling's reserved result root still resolves outside it:
+	// the next results gc of that sibling deletes the digest directory holding the link, and this daemon cannot reopen
+	// its database. Walk the configured spelling's existing prefixes and refuse a symlink hop into a reserved root;
+	// chains that stay outside the reserved roots stay valid.
+	if (!hooks?.lockDestinationsOnly && sibResultStorePaths.length > 0 && process.platform !== "win32") {
+		const rootKeys = new Set(sibResultStorePaths.map((r) => normDb(r)));
+		const inRoot = (p: string): boolean => { const k = normDb(p); return [...rootKeys].some((rk) => k === rk || k.startsWith(`${rk}/`)); };
+		let comps = db.split("/").filter((c) => c !== "");
+		let cur = "";
+		let i = 0;
+		while (i < comps.length) {
+			cur = cur === "" ? `/${comps[i]}` : `${cur}/${comps[i]}`;
+			i++;
+			let st: ReturnType<typeof lstatSync>;
+			try { st = lstatSync(cur); } catch { break; } // a missing or unreadable prefix resolves no further hops
+			if (!st.isSymbolicLink()) continue;
+			let target: string;
+			try { target = readlinkSync(cur); } catch { break; }
+			// The link FILE's own location decides: results gc deletes whole digest directories, so a link inside a
+			// reserved root breaks the chain even when the link's target sits outside it. The link's parent is
+			// resolved (not the link itself, which lstat names) so an aliased ancestor still matches the root.
+			const loc = `${resolveDest(dirname(cur))}/${basename(cur)}`;
+			const tAbs = target.startsWith("/") ? target : lexicalResolve(`${dirname(cur)}/${target}`);
+			if (inRoot(loc) || inRoot(tAbs) || inRoot(resolveDest(tAbs))) throw new Error(`db_chain_through_sibling_results:${cur}`);
+			// Follow the hop and re-walk the target's own ancestors component by component.
+			comps = [...tAbs.split("/").filter((c) => c !== ""), ...comps.slice(i)];
+			cur = "";
+			i = 0;
+		}
+	}
 	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
 	hooks?.collectStorage?.([...sibSidecarPaths], [...sibResultStorePaths]);
 	// The log directory must not be a database file's path or below it: creating it would make the file a directory.
@@ -1553,7 +1585,7 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 };
 
 /** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
-export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void, afterFinalSidecarCheck?: () => void, lstat: typeof lstatSync = lstatSync, afterLastSidecarCheck?: () => void): void => {
+export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void, afterFinalSidecarCheck?: () => void, lstat: typeof lstatSync = lstatSync, afterLastSidecarCheck?: () => void, stat: typeof statSync = statSync): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
@@ -1562,7 +1594,7 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 	// directory, a link loop, an I/O error) leaves the WAL's contents unknown: refuse rather than probe a copy
 	// that may miss committed changes.
 	const sidecarState = (p: string): "absent" | "empty" | "content" => {
-		try { return statSync(p).size > 0 ? "content" : "empty"; }
+		try { return stat(p).size > 0 ? "content" : "empty"; }
 		catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
 			throw new Error(`db_probe_failed:${p} could not be inspected (${(error as NodeJS.ErrnoException).code}); fix the file and run install again`);
