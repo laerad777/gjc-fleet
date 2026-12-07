@@ -187,9 +187,13 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		if (lArgs === undefined) { if (loadedServiceArgumentsUnreadable(stdout)) throw new Error(`sibling_state_unclear:${name}`); return; }
 		const lWdRaw = loadedServiceField(stdout, "working directory");
 		const lEntry = bunEntryOperand(lArgs); // argv[0] is the executable even when it is named cli.ts
+		// launchd runs the loaded Program when there is one, whatever argv[0] says: protect both.
+		const lProgram = loadedServiceField(stdout, "program");
+		// A loaded Bun job that runs daemon run through a script alias has no cli-named entry, and its source
+		// tree cannot be established from the printout (the alias cannot be resolved without the job's
+		// filesystem and jail): refuse rather than omit its protection.
+		if (lEntry === undefined && lArgs.includes("daemon") && lArgs.includes("run") && isBunExe(lProgram ?? lArgs[0])) throw new Error(`sibling_state_unclear:${name}`);
 		if (lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
-			// launchd runs the loaded Program when there is one, whatever argv[0] says: protect both.
-			const lProgram = loadedServiceField(stdout, "program");
 			const lWd = effBunCwd(lArgs, lWdRaw) ?? "/";
 			const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
 			// launchd, not Bun, resolves a relative executable (Program or argv[0]): it starts the job in the working
@@ -202,7 +206,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			// relative entry point names no fixed file to protect.
 			const lCwdGlob = bunCwdOperand(lArgs);
 			const lPreloads = bunPreloadOperands(lArgs);
-			if ([lProgram, lArgs[0], lEntry, ...lPreloads].some((a) => a !== undefined && /[*?[]/.test(a)) || (lCwdGlob !== undefined && /[*?[]/.test(lCwdGlob) && lEntry !== undefined && !lEntry.startsWith("/"))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
+			if ([lProgram, lArgs[0], lEntry, ...lPreloads].some((a) => a !== undefined && globExpandable(a)) || (lCwdGlob !== undefined && globExpandable(lCwdGlob) && lEntry !== undefined && !lEntry.startsWith("/"))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
 			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolve(lEntry), preloads: lPreloads.map(lResolve) });
 		}
 	};
@@ -242,7 +246,18 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const resolveExec = (a: string) => { const r = a.startsWith("/") ? a : lexicalResolve(`${wd}/${a}`); return jail === undefined ? r : resolveJailed(jail, r); };
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
 		const entry = bunEntryOperand(args); // argv[0] is the executable even when it is named cli.ts
-		if (args.includes("daemon") && args.includes("run") && entry !== undefined) {
+		// A Bun sibling can reach cli.ts through an alias (a start.ts that forwards to it): daemon+run is then a
+		// Fleet command with no cli-named operand, and skipping the job would omit its source tree from the log
+		// protection. Resolve the script operand through the filesystem; a resolved cli.ts/cli.js names the real
+		// entry, and an entry that cannot be established leaves the job's storage unestablished: refuse.
+		let entryProtected: string | undefined = entry === undefined ? undefined : resolveProtected(entry);
+		if (entry === undefined && args.includes("daemon") && args.includes("run") && isBunExe(programMatch === null ? args[0] : decode(programMatch[1]))) {
+			const script = bunScriptOperand(args);
+			const resolved = script === undefined ? undefined : (() => { try { return realpathSync(resolveProtected(script)); } catch { return undefined; } })();
+			if (resolved === undefined || !isFleetEntryName(resolved)) throw new Error(`sibling_entry_unclear:${n}`);
+			entryProtected = resolved;
+		}
+		if (args.includes("daemon") && args.includes("run") && entryProtected !== undefined) {
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
@@ -253,8 +268,8 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// tree no fixed path protects, like a glob in the entry itself. An absolute entry stays protected.
 		const cwdGlob = bunCwdOperand(args);
 		const preloads = bunPreloadOperands(args);
-		if (rootBool(root, "EnableGlobbing", n) === true && ([programMatch === null ? undefined : decode(programMatch[1]), args[0], entry, ...preloads].some((a) => a !== undefined && /[*?[]/.test(a)) || (cwdGlob !== undefined && /[*?[]/.test(cwdGlob) && !entry.startsWith("/")))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
-		out.push({ bun: bunNames.map(resolveExec), entry: resolveProtected(entry), jail, preloads: preloads.map(resolveProtected) });
+		if (rootBool(root, "EnableGlobbing", n) === true && ([programMatch === null ? undefined : decode(programMatch[1]), args[0], entryProtected, ...preloads].some((a) => a !== undefined && globExpandable(a)) || (cwdGlob !== undefined && globExpandable(cwdGlob) && !entryProtected.startsWith("/")))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
+		out.push({ bun: bunNames.map(resolveExec), entry: entryProtected, jail, preloads: preloads.map(resolveProtected) });
 		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
@@ -606,6 +621,8 @@ const bunOptionEnd = (args: string[], i: number): number => {
 	if (a.includes("=")) return i + 1;
 	return bunValueOptions.has(a) ? Math.min(i + 2, args.length) : i + 1;
 };
+/** A word launchd expands when EnableGlobbing is on: glob metacharacters, or a leading tilde (launchd globs with GLOB_TILDE, so ~ and ~user expand like a pattern). */
+const globExpandable = (a: string): boolean => /[*?[]/.test(a) || a.startsWith("~");
 /** The Fleet entry-point names: the source tree's cli.ts and the build's .local/build/cli.js (package.json "build"). */
 const isFleetEntryName = (a: string): boolean => a === "cli.ts" || a.endsWith("/cli.ts") || a === "cli.js" || a.endsWith("/cli.js");
 export const bunCwdOperand = (args: string[]): string | undefined => {
@@ -636,6 +653,16 @@ const bunEntryOperand = (args: string[]): string | undefined => {
 	}
 	return undefined;
 };
+/** The script Bun runs: the first operand after the executable that no pre-entry option consumes, whatever its name (unlike bunEntryOperand, which requires a cli name). */
+const bunScriptOperand = (args: string[]): string | undefined => {
+	for (let i = 1; i < args.length; i++) {
+		const a = args[i]!;
+		const end = bunOptionEnd(args, i);
+		if (end !== -1) { i = end - 1; continue; }
+		return a;
+	}
+	return undefined;
+};
 const isAbsOperand = (p: string): boolean => process.platform === "win32" ? p.startsWith("/") || /^[A-Za-z]:/.test(p) : p.startsWith("/");
 /** A non-Fleet sibling's --cwd is reserved only when the executable is Bun BY NAME: the name cannot prove a
  * versioned binary is Bun, so a Fleet daemon's --cwd is always applied instead (see the reservation scans). */
@@ -662,8 +689,12 @@ const bunPreloadOperands = (args: string[]): string[] => {
 const effBunCwd = (args: string[], wd: string | undefined): string | undefined => {
 	const c = bunCwdOperand(args);
 	if (c === undefined) return wd;
-	if (isAbsOperand(c)) return c;
-	return `${wd ?? "/"}/${c}`;
+	// Bun normalizes its --cwd operand (".", "..") BEFORE chdir and without following symlinks: --cwd
+	// /state/link/.. enters /state, not the link's target. Fold the operand lexically here; callers then
+	// resolve the result through the filesystem, so a plain --cwd /state/link still lands in the target.
+	// WorkingDirectory and the log paths keep launchd's kernel order (resolveDest, links first).
+	if (isAbsOperand(c)) return process.platform === "win32" ? c : lexicalResolve(c);
+	return process.platform === "win32" ? `${wd ?? "/"}/${c}` : `${wd ?? ""}${lexicalResolve(`/${c}`)}`;
 };
 /** Spell every existing component of an absolute path the way its directory lists it. A component reached through another
  * volume's case rules (a case-sensitive mount below a case-insensitive parent: `/mnt/FLEET` and `/mnt/Fleet`) is the
@@ -1137,7 +1168,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// turn into a different command word, a new option, or several words that shift every later position, so
 				// no parsed command or operand (an absolute --db included) is stable. Nothing in such a sibling's storage
 				// can be reserved: refuse the install. Literal arguments stay accepted, globbing enabled or not.
-				const globArgs = (args: string[] | undefined): boolean => args !== undefined && args.some((arg) => /[*?[]/.test(arg));
+				const globArgs = (args: string[] | undefined): boolean => args !== undefined && args.some((arg) => globExpandable(arg));
 				// The loaded registration keeps the EnableGlobbing state it was loaded with, and launchctl print does
 				// not report it: an edit that disables globbing on disk without a reload changes nothing for the
 				// running job. A glob in the LOADED arguments is therefore refused whatever the file's flag says.
@@ -1278,7 +1309,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// EnableGlobbing expands every entry (see the sibling scan): a glob anywhere in the previous plist's
 				// arguments makes its command and operands unstable, so its storage cannot be reserved. Refuse before
 				// classifying the job.
-				if (rootBool(prevRoot, "EnableGlobbing", "previous") === true && prevArgs.some((arg) => /[*?[]/.test(arg))) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
+				if (rootBool(prevRoot, "EnableGlobbing", "previous") === true && prevArgs.some((arg) => globExpandable(arg))) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
 				if (prevArgs.includes("daemon") && prevArgs.includes("run")) {
 					const wdRaw = rootStr(prevRoot, "WorkingDirectory", "previous");
 					// A previous RootDirectory moved the old job's filesystem root: its database, sidecars, result store
@@ -1348,6 +1379,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const lp = loadedServicePath(printed.stdout ?? "");
 			if (lp === undefined) throw new Error(`sibling_state_unclear:${basename(plistDest, ".plist")}`);
 			if (!samePlistOrigin(lp, plistDest)) throw new Error(`sibling_plist_changed:${basename(plistDest, ".plist")}`); // a foreign job holds this label: refuse before any log directory exists
+			// The loaded job runs in a jail: its database and sidecars live under the reported root, so the bare
+			// spellings reserve nothing, and letting log setup create directories at them plants paths a later
+			// refusal does not remove. Refuse first, like the sibling branch does for a reported loaded jail.
+			if (loadedServiceField(printed.stdout ?? "", "root directory") !== undefined) throw new Error(`sibling_state_unclear:${basename(plistDest, ".plist")}`);
 			{
 				const lArgs = loadedServiceArguments(printed.stdout ?? "");
 				// A present-but-unreadable arguments block leaves this label's loaded database unestablished: refuse.
@@ -1355,7 +1390,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const lWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
 				// The loaded EnableGlobbing state is unreadable: a glob anywhere in the loaded arguments may still be
 				// expanded by the registration, making its command and operands unstable — refuse before classifying.
-				if (lArgs !== undefined && lArgs.some((arg) => /[*?[]/.test(arg))) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
+				if (lArgs !== undefined && lArgs.some((arg) => globExpandable(arg))) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
 				if (lArgs !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
 					const lWd = lWdRaw === undefined ? undefined : process.platform === "win32" ? lWdRaw : resolveDest(lWdRaw);
 					// Bun's --cwd moves where the loaded job's relative or default --db lands. The daemon resolves a
@@ -1688,6 +1723,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			if (header.user_version === 0) {
 				if (header.application_id !== 0) throw new Error("db_unrelated_sqlite");
 				if (!tables.every((t) => NODE_HEALTH_TABLE.test(t.name))) throw new Error("db_unrelated_sqlite");
+				// CREATE TABLE IF NOT EXISTS leaves an existing VIEW of the same name in place, and the startup
+				// trigger over it then fails: a version-zero database carrying a view that blocks a startup
+				// table installs successfully but can never start. Other views stay valid, like an empty file.
+				const startupTables = new Set(["nodes", "tasks", "operations", "receipts", "audit", "fleet_meta", "resource_return_leases", "resource_return_node_blocks", "fleet_features"]);
+				const blockingView = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='view'").all().map((r) => r.name).find((n) => startupTables.has(n));
+				if (blockingView !== undefined) throw new Error(`db_blocking_view:${blockingView}`);
 			} else if (header.user_version !== LEGACY_VERSION && header.user_version !== ARCHIVE_VERSION && header.user_version !== FEATURES_VERSION) {
 				throw new Error("db_unrelated_sqlite");
 			} else if (header.application_id !== 0x47464C54) { // "GFLT"

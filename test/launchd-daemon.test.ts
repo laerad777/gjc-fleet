@@ -20,6 +20,7 @@ test("the plist runs `daemon run` for the given database and restarts it", () =>
 	expect(plist).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);
 	expect(plist).toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/); // restart after a crash, not a clean stop (docs/daemon.md)
 	expect(plist).toMatch(/<key>ExitTimeOut<\/key>\s*<integer>90<\/integer>/); // above the daemon's default 60 s drain (docs/daemon.md)
+	expect(plist).toMatch(/<key>ThrottleInterval<\/key>\s*<integer>30<\/integer>/); // the configured 30 s restart throttle (docs/daemon.md)
 	expect(plist.endsWith("</plist>\n")).toBe(true);
 });
 
@@ -3921,6 +3922,26 @@ test("a versioned database whose tables lack a startup DDL column is refused", (
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a version-zero database with a view that blocks a startup table is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-blockview-");
+	try {
+		const { Database } = require("bun:sqlite");
+		// user_version=0, application_id=0, no tables: the file looks fresh, but CREATE TABLE IF NOT EXISTS
+		// tasks leaves the view in place and the startup trigger over it fails on every start.
+		const dbPath = `${d}/v0view.db`;
+		const db = new Database(dbPath);
+		db.exec("CREATE VIEW tasks AS SELECT 1 AS id");
+		db.close();
+		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_blocking_view:tasks");
+		// A view that blocks nothing stays valid, like an empty database.
+		const okPath = `${d}/v0ok.db`;
+		const ok = new Database(okPath);
+		ok.exec("CREATE VIEW scratch AS SELECT 1 AS id");
+		ok.close();
+		expect(() => assertDbFilesUsable(okPath)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("a valid Fleet database passes the format preflight", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-validfleet-");
 	try {
@@ -7324,6 +7345,85 @@ test.skipIf(process.platform === "win32")("a built cli.js entry point ends Bun's
 		expect(() => assertDbSeparateFromLogs(`${d}/wd/a.db`, `${d}/logs-b`, plistB)).toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/scriptdir/a.db`, `${d}/logs-b`, plistB)).not.toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("Bun normalizes its --cwd operand before the filesystem follows its symlinks", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-cwdnorm-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Bun folds ".." in its --cwd operand BEFORE chdir: --cwd state/link/.. enters state, not the link's
+		// target tree. The sibling's database is state/a.db and must be reserved there.
+		mkdirSync(`${d}/state`, { recursive: true });
+		mkdirSync(`${d}/data/team`, { recursive: true });
+		symlinkSync(`${d}/data/team`, `${d}/state/link`);
+		const mk = (cwd: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(cwd)}</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/state/link/..`));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/a.db-wal`, `${d}/logs-b`, plistB)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/data/a.db-wal`, `${d}/logs-b`, plistB)).not.toThrow();
+		// A plain --cwd through a symlink still lands in the target, like the kernel's chdir.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/state/link`));
+		expect(() => assertDbSeparateFromLogs(`${d}/data/team/a.db-wal`, `${d}/logs-b`, plistB)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's leading-tilde operand is refused when globbing is enabled or unknown, valid when off", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-tilde-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// launchd globs with GLOB_TILDE: --db ~alice/state/a.db opens alice's home directory's state/a.db,
+		// which no literal reservation under the sibling's working directory covers.
+		const mk = (globbing: boolean) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>~alice/state/a.db</string><string>daemon</string><string>run</string></array><key>EnableGlobbing</key><${globbing}/><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		writeFileSync(`${agents}/com.example.a.plist`, mk(true));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// The loaded registration's globbing state is unreadable: a tilde in the loaded arguments is refused too.
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\t~alice/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// Globbing off in the disk definition keeps the literal spelling valid.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(false));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("log setup is refused when the selected registration reports a jail", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-seljail-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The selected label's loaded job runs under a root directory: its storage lives in the jail and the
+		// bare spellings reserve nothing, so directory setup must not run.
+		const q = (l: string) => l === "com.example.b" ? { status: 0, stdout: `gui/501/com.example.b = {\n\tpath = ${plistB}\n\troot directory = /srv/old-jail\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("sibling_state_unclear:com.example.b");
+		// A stopped same-label reinstall (confirmed absent) stays allowed.
+		const qAbsent = () => ({ status: 113, stdout: "" });
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qAbsent)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a Bun sibling that runs Fleet through a script alias protects the resolved source tree", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-alias-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${d}/checkout/src/cli.ts`, "// fleet entry");
+		symlinkSync(`${d}/checkout/src/cli.ts`, `${d}/start.ts`); // the alias "points to" cli.ts
+		const mk = (script: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(script)}</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/start.ts`));
+		// The protection names the resolved entry, so a log hard-linked into the real source tree is refused.
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/checkout/src/cli.ts`);
+		// A Bun daemon whose script resolves to no cli entry leaves its storage unestablished: refuse.
+		writeFileSync(`${d}/server.ts`, "// not fleet");
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/server.ts`));
+		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("sibling_entry_unclear:com.example.a.plist");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
