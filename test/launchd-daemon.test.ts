@@ -7236,12 +7236,32 @@ test.skipIf(process.platform === "win32")("a non-Bun sibling's --cwd argument re
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		// /bin/echo --cwd <dir> moves nothing: --cwd is a Bun option. A database inside that directory stays valid.
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>--cwd</string><string>${xmlEsc(d)}/work</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
-		expect(() => assertDbSeparateFromLogs(`${d}/work/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		const mk = (exe: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>${xmlEsc(exe)}</string><string>--cwd</string><string>${xmlEsc(d)}/work</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		// /bin/echo --cwd <dir> moves nothing: --cwd is a Bun option. The directory path ITSELF stays a valid
+		// database (a reservation of the directory would refuse exactly this path).
+		writeFileSync(`${agents}/com.example.a.plist`, mk("/bin/echo"));
+		expect(() => assertDbSeparateFromLogs(`${d}/work`, `${d}/logs-b`, plistB)).not.toThrow();
 		// The loaded definition's --cwd is just as inert when the loaded executable is not Bun.
 		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/bin/echo\n\t\t--cwd\n\t\t${d}/work\n\t}\n}\n` } : { status: 113, stdout: "" };
-		expect(() => assertDbSeparateFromLogs(`${d}/work/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/work`, `${d}/logs-b`, plistB, undefined, true, false, q)).not.toThrow();
+		// Bun control: a Bun sibling's --cwd IS reserved, and the same path is refused.
+		writeFileSync(`${agents}/com.example.a.plist`, mk("/usr/local/bin/bun"));
+		expect(() => assertDbSeparateFromLogs(`${d}/work`, `${d}/logs-b`, plistB)).toThrow("dest_blocks_sibling_workdir:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a Fleet sibling's --cwd applies whatever its Bun executable is named", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-bunver-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// /opt/bin/bun-1.3 is still Bun: --cwd moves the daemon's database directory, name or no name. The sibling's
+		// real database is /live/a.db, so its WAL must be reserved there — not under the launchd working directory.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/opt/bin/bun-1.3</string><string>--cwd</string><string>${xmlEsc(d)}/live</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/live/a.db-wal`, `${d}/logs-b`, plistB)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/live/a.db`, `${d}/logs-b`, plistB)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

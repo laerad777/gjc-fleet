@@ -190,8 +190,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		if (lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
 			// launchd runs the loaded Program when there is one, whatever argv[0] says: protect both.
 			const lProgram = loadedServiceField(stdout, "program");
-			// --cwd is a Bun option: it moves the directory only when Bun is the executable.
-			const lWd = (isBunExe(lProgram ?? lArgs[0]) ? effBunCwd(lArgs, lWdRaw) : lWdRaw) ?? "/";
+			const lWd = effBunCwd(lArgs, lWdRaw) ?? "/";
 			const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
 			// launchd, not Bun, resolves a relative executable (Program or argv[0]): it starts the job in the working
 			// directory, whatever --cwd later moves for the script.
@@ -228,10 +227,9 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const wdm = rootStr(root, "WorkingDirectory", n);
 		const wd = wdm === null ? "/" : decode(wdm[1]);
 		// Bun's --cwd moves the directory a relative entry point or executable resolves against, like a relative
-		// --db — but only when the executable IS Bun.
+		// --db. A Fleet daemon runs under Bun whatever the executable is named, so this block applies it always.
 		const programMatch = rootStr(root, "Program", n);
-		const exeName = programMatch === null ? args[0] : decode(programMatch[1]);
-		const wdEff = (isBunExe(exeName) ? effBunCwd(args, wd) : wd) ?? wd;
+		const wdEff = effBunCwd(args, wd) ?? wd;
 		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wdEff}/${a}`);
 		// A jailed sibling (RootDirectory) runs its program, argv[0] and entry point INSIDE the root, with the working
 		// directory as spelled: resolve them under the root, like the log and database paths, so the protection covers
@@ -637,8 +635,8 @@ const bunEntryOperand = (args: string[]): string | undefined => {
 	return undefined;
 };
 const isAbsOperand = (p: string): boolean => process.platform === "win32" ? p.startsWith("/") || /^[A-Za-z]:/.test(p) : p.startsWith("/");
-/** --cwd and Bun's other pre-entry options move the process directory only when the executable itself is Bun
- * (a bare name found through PATH included): /bin/echo --cwd /x moves nothing. */
+/** A non-Fleet sibling's --cwd is reserved only when the executable is Bun BY NAME: the name cannot prove a
+ * versioned binary is Bun, so a Fleet daemon's --cwd is always applied instead (see the reservation scans). */
 const isBunExe = (exe: string | undefined): boolean => exe !== undefined && /(^|[\\/])bun(?:\.exe)?$/.test(exe);
 /** Bun's module-preload options: each names a file Bun loads before the entry point, so it is as corruption-
  * sensitive as the executable and the entry script. Both the separate-value and the = forms count; the entry
@@ -1066,7 +1064,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// working directory (through the jail root for a jailed sibling). An absolute --cwd needs no base;
 			// a relative one resolves against the loaded working directory, so without one it cannot be reserved
 			// (the file's directory is reserved from the file below).
-			for (const rec of loadedSibs) { if (rec.args === undefined || !isBunExe(rec.exe ?? rec.args[0])) continue; const cwdOp = bunCwdOperand(rec.args); if (cwdOp === undefined || (rec.wd === undefined && !isAbsOperand(cwdOp))) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, effDir)); }
+			for (const rec of loadedSibs) { if (rec.args === undefined || !((rec.args.includes("daemon") && rec.args.includes("run")) || isBunExe(rec.exe ?? rec.args[0]))) continue; const cwdOp = bunCwdOperand(rec.args); if (cwdOp === undefined || (rec.wd === undefined && !isAbsOperand(cwdOp))) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, effDir)); }
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			// A jailed sibling's own file destinations are reserved inside the root only: a sibling that is absent can
 			// start only from the current file, which names the root, so it cannot write to the unjailed path.
@@ -1173,15 +1171,18 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// Bun's --cwd moves where the file's relative or default --db lands: reserve the EFFECTIVE directory.
 				// The daemon resolves a relative --db from the PHYSICAL directory Bun enters: resolve the effective
 				// directory first (a symlinked --cwd included), then fold a ".." in --db lexically from there.
-				// --cwd is a Bun option: a sibling that does not run Bun has no Bun working directory to reserve.
-				const sibProgramM = rootStr(sibRoot, "Program", sib);
-				const sibExe = sibProgramM === null ? sibArgs[0] : sibProgramM[1];
-				const diskWdRawEff = isBunExe(sibExe) ? effBunCwd(sibArgs, sibWorkDirRaw) : sibWorkDirRaw;
+				// A Fleet daemon runs under Bun whatever the executable is named (a versioned bun-1.3 included), so
+				// its --cwd always moves where the database lands.
+				const diskWdRawEff = effBunCwd(sibArgs, sibWorkDirRaw);
 				const diskWdEff = jailRoot !== undefined || diskWdRawEff === undefined || process.platform === "win32" ? diskWdRawEff : resolveDest(diskWdRawEff);
 				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, diskWdEff);
 				if (diskDb !== undefined) sibDbCandidates.push(jailRoot === undefined ? { path: diskDb, wd: diskWdEff } : { path: diskDb, wd: diskWdEff, jail: jailRoot });
 				// The directory Bun enters through --cwd is needed on the next start too: reserve it like the working directory.
-				if (isBunExe(sibExe) && bunCwdOperand(sibArgs) !== undefined && diskWdRawEff !== undefined) sibWorkDirs.add(jailRoot === undefined ? diskWdEff! : resolveJailed(jailRoot, diskWdRawEff));
+				// The --cwd directory itself is reserved for a Fleet daemon (any executable name) and for a sibling
+				// whose executable is Bun by name; /bin/echo --cwd <dir> moves nothing and reserves nothing.
+				const sibProgramM = rootStr(sibRoot, "Program", sib);
+				const sibExe = sibProgramM === null ? sibArgs[0] : sibProgramM[1];
+				if ((isFleetDaemon || isBunExe(sibExe)) && bunCwdOperand(sibArgs) !== undefined && diskWdRawEff !== undefined) sibWorkDirs.add(jailRoot === undefined ? diskWdEff! : resolveJailed(jailRoot, diskWdRawEff));
 				for (const rec of loadedSibs) {
 					// A present-but-unreadable arguments block means the loaded database cannot be established: refuse
 					// rather than reserve nothing. A job loaded with no arguments block has no database to reserve.
@@ -1189,7 +1190,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					let loadedWd = rec.wd ?? (sibWorkDirRaw === undefined ? undefined : "unknown");
 					// The loaded --cwd decides too: an absolute operand establishes the directory even when the loaded
 					// working directory is unknown; a relative one cannot be established without it.
-					const cwdOp = isBunExe(rec.exe ?? rec.args[0]) ? bunCwdOperand(rec.args) : undefined;
+					const cwdOp = ((rec.args.includes("daemon") && rec.args.includes("run")) || isBunExe(rec.exe ?? rec.args[0])) ? bunCwdOperand(rec.args) : undefined;
 					if (cwdOp !== undefined) {
 						if (isAbsOperand(cwdOp)) loadedWd = cwdOp;
 						else if (loadedWd !== "unknown") loadedWd = `${loadedWd ?? "/"}/${cwdOp}`;
@@ -1289,10 +1290,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// database resolves. Keep the launchd directory for the log loop below.
 					const prevLogWdRaw = prevWdRaw, prevLogWd = prevWd;
 					// Bun's --cwd moved the old job's directory before Fleet opened its database: the previous
-					// relative or default --db resolved against it, not launchd's WorkingDirectory — when the old
-					// executable was Bun.
-					const prevProgramM = rootStr(prevRoot, "Program", "previous");
-					const prevCwdOp = isBunExe(prevProgramM === null ? prevArgs[0] : prevProgramM[1]) ? bunCwdOperand(prevArgs) : undefined;
+					// relative or default --db resolved against it, not launchd's WorkingDirectory.
+					const prevCwdOp = bunCwdOperand(prevArgs);
 					if (prevCwdOp !== undefined) {
 						prevWdRaw = effBunCwd(prevArgs, prevWdRaw);
 						prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
@@ -1360,9 +1359,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// Bun's --cwd moves where the loaded job's relative or default --db lands. The daemon resolves a
 					// relative --db from the PHYSICAL directory Bun enters: resolve it (a symlinked --cwd included)
 					// before folding any ".." in --db.
-					// --cwd is a Bun option: it moved the directory only when the loaded executable was Bun.
-					const lProgram = loadedServiceField(printed.stdout ?? "", "program");
-					const lWdEff0 = isBunExe(lProgram ?? lArgs[0]) ? effBunCwd(lArgs, lWd) : lWd;
+					const lWdEff0 = effBunCwd(lArgs, lWd);
 					const lWdEff = lWdEff0 === undefined || process.platform === "win32" ? lWdEff0 : resolveDest(lWdEff0);
 					const i = lArgs.lastIndexOf("--db");
 					const lDb = i >= 0 && i + 1 < lArgs.length ? lArgs[i + 1]! : `${lWdEff ?? ""}/.local/fleet.sqlite`;
@@ -1632,6 +1629,10 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			let header: { user_version: number; application_id: number };
 			let tables: { name: string }[];
 			try {
+				// One deferred read transaction: every format read below sees the same committed snapshot, so a
+				// migration committing between the header read and the fleet_meta read cannot produce a transient
+				// mismatch (StoreCore inspects the same way at src/store/core.ts:193).
+				probe.query("BEGIN DEFERRED").run();
 				header = probe.query<{ user_version: number; application_id: number }, []>(
 					"SELECT (SELECT user_version FROM pragma_user_version) AS user_version, (SELECT application_id FROM pragma_application_id) AS application_id",
 				).get()!;
@@ -1720,7 +1721,7 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				if (!tables.some((t) => t.name === "fleet_meta")) throw new Error("db_missing_table:fleet_meta");
 				if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM fleet_meta WHERE id=1").get()!.n !== 1) throw new Error("db_meta_row_missing");
 			}
-		} finally { probe.close(); }
+		} finally { try { probe.query("ROLLBACK").run(); } catch { /* a failed BEGIN leaves nothing to roll back; the verdict stands */ } probe.close(); }
 	};
 	// Only ENOENT confirms the database is absent (ENOTDIR proves the same: a parent component is not a directory, so
 	// no file can exist at the path and the ancestor walk in the caller refuses it): any other inspection error (EIO,
