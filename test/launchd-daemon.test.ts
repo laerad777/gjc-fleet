@@ -5746,3 +5746,26 @@ test("uninstall refuses when a replacement plist appears during the stop of a jo
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a jailed sibling's database, sidecars and result store are reserved under its RootDirectory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jaildb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The jailed sibling's in-jail --db /state/a.db names the HOST path ${d}/jail/state/a.db: the SQLite files the
+		// running job writes live under its root, so an install that targets them must be refused...
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		// ...and a relative --db resolves against the jailed WorkingDirectory: on the host, again under the root.
+		writeFileSync(`${agents}/com.example.c.plist`, sibPlist("com.example.c", "rel.db", "/logs-c/out.log", "/logs-c/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail2</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${d}/jail/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail/state/a.db.results`)).toThrow(/db_overlaps_sibling/);
+		expect(run(`${d}/jail2/work/rel.db-shm`)).toThrow("db_overlaps_sibling_sidecar");
+		// The mapping replaces the unjailed spelling instead of adding it: the same in-jail path under another root is free.
+		expect(run(`${d}/other-jail/state/a.db`)).not.toThrow();
+		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});

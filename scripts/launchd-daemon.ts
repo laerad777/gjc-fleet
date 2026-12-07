@@ -901,9 +901,14 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// Fleet applies path.resolve() to --db: a trailing slash or "." segments do not change the file, so derive every
 					// sibling path (sidecars, result store) from the resolved spelling. Win32 keeps its own drive-letter rules.
 					const sibDbAbs = process.platform === "win32" ? sibDbJoined : lexicalResolve(sibDbJoined);
-					const sibDbReal = resolveDest(sibDbAbs);
+					// A jailed sibling (RootDirectory) runs with its filesystem root moved: its --db, absolute or resolved against
+					// the working directory, names a path INSIDE the jail, so the database, sidecars and result store live on the
+					// host under the root. Map through the root before reserving or comparing, like the log destinations above.
+					// The unjailed spelling is not the sibling's file: the mapping replaces, it does not add.
+					const sibDbHost = rootDirMatch === null || process.platform === "win32" ? sibDbAbs : `${rootDirMatch[1].replace(/\/+$/, "")}${sibDbAbs}`;
+					const sibDbReal = resolveDest(sibDbHost);
 					// Result-store conflict: B's database must not be A's result-store path.
-					const sibResultsPath = `${sibDbAbs}.results`;
+					const sibResultsPath = `${sibDbHost}.results`;
 					const sibResultsReal = resolveDest(sibResultsPath);
 					const sibResultsKey = normDb(sibResultsReal);
 					if (dbFiles.some((f) => { const k = normDb(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
@@ -918,7 +923,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
 					}
 					// The plist B publishes must not land on A's database or a sidecar: A cannot open XML as SQLite.
-					if (!removingPlist && plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normPlist(f), pk = normPlist(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbAbs}`);
+					if (!removingPlist && plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normPlist(f), pk = normPlist(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbHost}`);
 					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
 					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
 					// store that would create a directory where A needs a file, or a file where A needs a directory.
