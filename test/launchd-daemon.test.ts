@@ -6363,6 +6363,56 @@ test.skipIf(process.platform === "win32")("a bun --cwd directory named like the 
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a boolean WorkingDirectory or ProgramArguments refuses the install instead of passing as an absent key", () => {
+	// A wrong-type value is not an omitted key: the reservation scan must refuse, not fall back to defaults.
+	const d = mkdtempSync(tmpdir() + "/launchd-boolkey-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const mk = (body: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string>${body}<key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<key>WorkingDirectory</key><true/><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>daemon</string><string>run</string></array>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_plist_unreadable:com.example.a.plist");
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string><key>ProgramArguments</key><false/>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_plist_unreadable:com.example.a.plist");
+		// An absent key is still an omitted key.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<key>ProgramArguments</key><array><string>/bin/echo</string><string>hi</string></array>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a --cwd directory named like the entry point is not protected as the entry", () => {
+	// bun --cwd /tools/cli.ts /work/src/cli.ts daemon run: the directory is the cwd; the script is the entry point.
+	const d = mkdtempSync(tmpdir() + "/launchd-cwdentry-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/tools/cli.ts`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/tools/cli.ts</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		const onDisk = siblingAgents(plistB);
+		expect(onDisk.length).toBe(1);
+		expect(onDisk[0]!.entry).toBe(`${d}/work/src/cli.ts`);
+		// The loaded definition follows the same rule.
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {
+	path = ${agents}/com.example.a.plist
+	working directory = ${d}/launch
+	arguments = {
+		/usr/local/bin/bun
+		--cwd
+		${d}/tools/cli.ts
+		${d}/work/src/cli.ts
+		daemon
+		run
+	}
+}
+` } : { status: 113, stdout: "" };
+		const loaded = siblingAgents(plistB, () => undefined, q);
+		expect(loaded.length).toBe(2);
+		expect(loaded[1]!.entry).toBe(`${d}/work/src/cli.ts`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a sibling working directory inside the proposed result root is caught through a case-alias spelling of the database", () => {
 	// <db>.results is reserved against a sibling working directory inside it; the comparison also runs on the
 	// canonical on-disk spelling so a path reached through a case-folding parent still matches.

@@ -147,12 +147,12 @@ export const plistRoot = (xml: string | Buffer): PlistRoot | undefined => {
 };
 /** One string of the root dict, or null when absent or empty. A value of the wrong type or a repeated key is refused. */
 const rootStr = (root: PlistRoot, key: string, name: string): [string, string] | null => {
-	if (root.dups.has(key) || root.other.has(key) || root.arrays.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
+	if (root.dups.has(key) || root.other.has(key) || root.arrays.has(key) || root.bools.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
 	const v = root.strings.get(key);
 	return v === undefined || v === "" ? null : ["", v];
 };
 const rootArr = (root: PlistRoot, key: string, name: string): string[] | null => {
-	if (root.dups.has(key) || root.other.has(key) || root.strings.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
+	if (root.dups.has(key) || root.other.has(key) || root.strings.has(key) || root.bools.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
 	return root.arrays.get(key) ?? null;
 };
 /** One boolean of the root dict, or null when absent. A value of the wrong type or a repeated key is refused. */
@@ -176,7 +176,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// indent) means the loaded job's database and entry point cannot be established: refuse rather than skip.
 		if (lArgs === undefined) { if (loadedServiceArgumentsUnreadable(stdout)) throw new Error(`sibling_state_unclear:${name}`); return; }
 		const lWdRaw = loadedServiceField(stdout, "working directory");
-		const lEntry = lArgs.slice(1).find((a) => a === "cli.ts" || a.endsWith("/cli.ts")); // argv[0] is the executable even when it is named cli.ts
+		const lEntry = bunEntryOperand(lArgs); // argv[0] is the executable even when it is named cli.ts
 		if (lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
 			const lWd = effBunCwd(lArgs, lWdRaw) ?? "/";
 			const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
@@ -218,7 +218,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const jail = rootM === null || process.platform === "win32" ? undefined : normalizeRootDir(rootM[1]);
 		const resolveProtected = (a: string) => jail === undefined ? resolveArg(a) : resolveJailed(jail, resolveArg(a));
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
-		const entry = args.slice(1).find((a) => a === "cli.ts" || a.endsWith("/cli.ts")); // argv[0] is the executable even when it is named cli.ts
+		const entry = bunEntryOperand(args); // argv[0] is the executable even when it is named cli.ts
 		if (args.includes("daemon") && args.includes("run") && entry !== undefined) {
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
@@ -578,6 +578,16 @@ export const bunCwdOperand = (args: string[]): string | undefined => {
 		if (a === "cli.ts" || a.endsWith("/cli.ts")) break;
 	}
 	return cwd;
+};
+/** The Fleet entry point: the first argument after the executable that names a cli.ts. A --cwd operand names a directory and is never the entry point. */
+const bunEntryOperand = (args: string[]): string | undefined => {
+	for (let i = 1; i < args.length; i++) {
+		const a = args[i]!;
+		if (a === "--cwd") { i++; continue; } // the flag's operand is a directory, even when its name ends in /cli.ts
+		if (a.startsWith("--cwd=")) continue;
+		if (a === "cli.ts" || a.endsWith("/cli.ts")) return a;
+	}
+	return undefined;
 };
 const isAbsOperand = (p: string): boolean => process.platform === "win32" ? p.startsWith("/") || /^[A-Za-z]:/.test(p) : p.startsWith("/");
 /** The directory Fleet actually starts in: the --cwd operand when present (an absolute one wins; a relative one
