@@ -248,9 +248,11 @@ test("install and uninstall reject a Label hidden inside a processing instructio
 		// markup, so their tags never enter the token stream. The real top-level Label is y; the
 		// smuggled one says x. A second XML declaration after the root is not valid anywhere but the
 		// start of a document, so a parser rejects the whole file: that reads as no Label too.
+		// The DOCTYPE case uses a MATCHING root Label: validInternalSubset refuses the ENTITY declaration,
+		// so its refusal proves the declaration was rejected, not that a skipped one exposed a mismatched Label.
 		const spoofs = [
 			decl + `\n<?x <dict><key>Label</key><string>x</string></dict>?>\n` + bodyFor("y"),
-			decl + `\n<!DOCTYPE plist [ <!ENTITY spoof "<dict><key>Label</key><string>x</string></dict>"> ]>\n` + bodyFor("y"),
+			decl + `\n<!DOCTYPE plist [ <!ENTITY spoof "<dict><key>Label</key><string>x</string></dict>"> ]>\n` + bodyFor("x"),
 			`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\t<key>Label</key>\n\t<string>y</string>\n</dict></plist>\n`,
 			plistFor("x") + decl + `\n`, // a declaration after the root element: malformed, not a skipped PI - matching Label, so accepting the declaration would pass the ownership check
 		];
@@ -4277,6 +4279,7 @@ test.skipIf(process.platform === "win32")("a log directory that plans its own lo
 });
 
 test.skipIf(process.platform === "win32")("a cleanly closed WAL database that a read-only connection cannot open is judged on a private copy, cap included", () => {
+	if (process.getuid?.() === 0) return; // root writes despite mode 0555: SQLite opens the original and can leave -wal/-shm behind, so the copy path is not exercised
 	const d = mkdtempSync(tmpdir() + "/launchd-walclosed-");
 	try {
 		const { FleetStore } = require("../src/store");
@@ -5652,7 +5655,9 @@ test.skipIf(process.platform === "win32")("every registration loaded from one si
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const defs: Record<string, { db: string; err: string }> = {
 			"com.example.a": { db: `${d}/state/old.db`, err: `${d}/logs-a/old-err.log` },
-			"com.example.c": { db: `${d}/state/new.db`, err: `${d}/logs-c/new-err.log` },
+			// The loaded definition of the file's current label gets its own database, distinct from the disk plist's:
+			// reserving only the first loaded registration (or only the disk definition) is then visible in the assertions.
+			"com.example.c": { db: `${d}/state/newer.db`, err: `${d}/logs-c/new-err.log` },
 		};
 		const q = (label: string) => {
 			const def = defs[label];
@@ -5664,27 +5669,24 @@ test.skipIf(process.platform === "win32")("every registration loaded from one si
 		expect(() => assertDbSeparateFromLogs(`${d}/state/old.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar");
 		expect(() => assertDbSeparateFromLogs(`${d}/state/old.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar");
 		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/old-err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_log");
-		// The file's current label still reserves its own loaded destinations.
-		expect(() => assertDbSeparateFromLogs(`${d}/state/new.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar");
+		// The file's current label still reserves its own loaded destinations, independently of the disk plist's.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/new.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar"); // the disk plist's database
+		expect(() => assertDbSeparateFromLogs(`${d}/state/newer.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar"); // the loaded registration's database sidecar
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === "win32")("only ENOENT means no database: another inspection error does not skip the format probe", () => {
-	const d = mkdtempSync(tmpdir() + "/launchd-probegate-");
-	try {
-		const db = `${d}/sub/fleet.db`;
-		mkdirSync(`${d}/sub`, { recursive: true });
-		writeFileSync(db, "");
-		chmodSync(`${d}/sub`, 0o000);
-		let statError: NodeJS.ErrnoException | undefined;
-		try { lstatSync(db); } catch (error) { statError = error as NodeJS.ErrnoException; }
-		if (statError === undefined) return; // running as root: no way to make the inspection fail here
-		expect(statError.code).not.toBe("ENOENT");
-		let probed = false;
-		expect(() => assertDbFormatUsable(db, 2, () => { probed = true; throw new Error("unreachable"); })).toThrow();
-		expect(probed).toBe(false); // the inspection error propagates; the probe never runs
-	} finally { try { chmodSync(`${d}/sub`, 0o700); } catch { /* already gone */ } rmSync(d, { recursive: true, force: true }); }
+test("only ENOENT means no database: another inspection error does not skip the format probe", () => {
+	let probed = false;
+	const open = () => { probed = true; throw new Error("unreachable"); };
+	const failing = (code: string) => () => { const e = new Error(`${code}: injected`) as NodeJS.ErrnoException; e.code = code; throw e; };
+	// EACCES propagates; the probe never runs.
+	expect(() => assertDbFormatUsable("/mnt-x/fleet.db", 2, open as never, undefined, undefined, failing("EACCES") as never)).toThrow("EACCES");
+	expect(probed).toBe(false);
+	// ENOENT (and ENOTDIR, which proves no file can exist at the path) is confirmed absence: no probe either.
+	expect(() => assertDbFormatUsable("/mnt-x/fleet.db", 2, open as never, undefined, undefined, failing("ENOENT") as never)).not.toThrow();
+	expect(() => assertDbFormatUsable("/mnt-x/fleet.db", 2, open as never, undefined, undefined, failing("ENOTDIR") as never)).not.toThrow();
+	expect(probed).toBe(false);
 });
 
 test.skipIf(process.platform === "win32")("an executable chain whose intermediate link lies inside the result root is refused", () => {
@@ -5710,15 +5712,37 @@ test("uninstall of a loaded job whose plist is already gone refuses when a plist
 	try {
 		const reasons: string[] = [];
 		let calls = 0;
+		const replacement = plistFor("x", "\t<key>N</key><integer>9</integer>\n");
 		// A writer that does not follow this tool publishes a plist while the stop runs.
-		const run = async (...a: string[]) => { calls++; expect(a[0]).toBe("bootout"); writeFileSync(target, plistFor("x")); return 0; };
-		expect(await uninstallService("x", 501, run, () => {}, home, (r) => reasons.push(r), printer(0, target))).toBe(1);
+		const run = async (...a: string[]) => { calls++; expect(a[0]).toBe("bootout"); writeFileSync(target, replacement); return 0; };
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer(0, target))).toBe(1);
 		expect(calls).toBe(1);
-		expect(existsSync(target)).toBe(true); // the new plist is left in place
+		expect(readFileSync(target, "utf8")).toBe(replacement); // the replacement is left in place, byte for byte
 		expect(reasons.length).toBe(1);
 		expect(reasons[0]).toContain("not a complete uninstall");
 		// When the path stays absent, the stop still succeeds.
 		rmSync(target, { force: true });
-		expect(await uninstallService("x", 501, async () => 0, () => {}, home, () => {}, printer(0, target))).toBe(0);
+		expect(await uninstallService("x", 501, async () => 0, (p) => rmSync(p, { force: true }), home, () => {}, printer(0, target))).toBe(0);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall refuses when a replacement plist appears during the stop of a job whose plist vanished while it was queried", async () => {
+	const { home, target } = mkHome("launchd-vanish-stop-");
+	try {
+		const replacement = plistFor("x", "\t<key>N</key><integer>9</integer>\n");
+		const reasons: string[] = [];
+		writeFileSync(target, plistFor("x"));
+		// The plist disappears while the service is queried, so the second snapshot finds nothing and there is no recovery copy.
+		const vanishing = async () => { rmSync(target, { force: true }); return { code: 0, path: target }; };
+		// A writer that does not follow this tool publishes a replacement during the stop.
+		const run = async (...a: string[]) => { expect(a[0]).toBe("bootout"); writeFileSync(target, replacement); return 0; };
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), vanishing)).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(replacement); // the replacement is left in place, byte for byte
+		expect(reasons.length).toBe(1);
+		expect(reasons[0]).toContain("not a complete uninstall");
+		// When nothing is published, the stop of the vanished plist's job still succeeds.
+		writeFileSync(target, plistFor("x"));
+		expect(await uninstallService("x", 501, async () => 0, (p) => rmSync(p, { force: true }), home, () => {}, vanishing)).toBe(0);
+		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });

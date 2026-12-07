@@ -1180,7 +1180,7 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 };
 
 /** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
-export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void, afterFinalSidecarCheck?: () => void): void => {
+export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void, afterFinalSidecarCheck?: () => void, lstat: typeof lstatSync = lstatSync): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
@@ -1278,7 +1278,7 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 	// Only ENOENT confirms the database is absent (ENOTDIR proves the same: a parent component is not a directory, so
 	// no file can exist at the path and the ancestor walk in the caller refuses it): any other inspection error (EIO,
 	// EACCES, ...) must not skip the format probe, or the install bootstraps an existing database past the check of its stored cap.
-	if ((() => { try { return lstatSync(db); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return undefined; } })() !== undefined) probeFormat(db, true);
+	if ((() => { try { return lstat(db); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return undefined; } })() !== undefined) probeFormat(db, true);
 };
 
 export function renderPlist(input: LaunchdOptions): string {
@@ -2418,11 +2418,14 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			try { code = backup === undefined ? await stopWithoutPlist() : await run("bootout", domain); } catch (error) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); throw error; } // a stop that never ran leaves the service as it was
 			if (code !== 0) { if (putBack() === "retained") refused(`the service could not be stopped and the plist could not be restored${keptWhy}`); return code; } // the service is still running: the plist is back as it was
 		}
-		// Another writer can publish a plist at the live path after this call removed it: report that instead of a finished uninstall (the window only narrows).
-		if (now !== undefined && loginPlistRemains()) {
+		// Another writer can publish a plist at the live path after this call removed it (or after it vanished before the
+		// removal): report that instead of a finished uninstall (the window only narrows).
+		if (loginPlistRemains()) {
 			// Not a finished uninstall, so the operator still needs the original plist and its ACL: keep the recovery copy and name it.
 			keepBackup = true;
-			refused(`the plist at ${target} was published again after this uninstall removed it and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`);
+			refused(now !== undefined
+				? `the plist at ${target} was published again after this uninstall removed it and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`
+				: `a plist was published at ${target} while this uninstall ran and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it`);
 			return 1;
 		}
 		return 0;
