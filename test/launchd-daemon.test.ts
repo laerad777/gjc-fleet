@@ -5875,3 +5875,24 @@ test.skipIf(process.platform === "win32")("a jailed sibling whose loaded definit
 		expect(run(`${d}/b.db`, qSame)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform === "win32")("a jailed sibling's storage is reserved when the jail root is reached through a symlink", () => {
+	// macOS reaches the temporary directory through /var, a symlink to /private/var: the reservation and the checked
+	// path must share the resolved spelling.
+	const real = mkdtempSync(tmpdir() + "/launchd-jailsymlink-");
+	const link = `${real}-link`;
+	symlinkSync(real, link);
+	const d = link; // every path is spelled through the symlink
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${d}/jail/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail/work/logs/err.log`)).toThrow(/db_overlaps_log/);
+		expect(run(`${d}/inner/state/a.db`)).not.toThrow();
+	} finally { rmSync(real, { recursive: true, force: true }); rmSync(link, { force: true }); }
+});

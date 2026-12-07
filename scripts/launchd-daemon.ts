@@ -352,6 +352,9 @@ const resolveKernel = (p: string): string => {
     path inside the jail, not on the host. A component that cannot be inspected for a reason other than absence makes
     the mapping unverifiable, so the install is refused instead of reserving a guess. */
 const resolveJailed = (root: string, p: string): string => {
+	// The root itself is a host path: resolve it on the host first, so the result shares the resolved spelling every
+	// other reserved path carries (on macOS /var is a symlink to /private/var, and resolveDest maps it there).
+	const base = resolveDest(root);
 	let resolved: string[] = [];
 	let queue = p.split("/").filter((s) => s !== "" && s !== ".");
 	let hops = 0;
@@ -360,21 +363,21 @@ const resolveJailed = (root: string, p: string): string => {
 		if (seg === "..") { resolved.pop(); continue; }
 		const cur = `/${[...resolved, seg].join("/")}`;
 		let lst: ReturnType<typeof lstatSync>;
-		try { lst = lstatSync(`${root}${cur}`); }
+		try { lst = lstatSync(`${base}${cur}`); }
 		catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code !== "ENOENT" && code !== "ENOTDIR") throw new Error(`sibling_state_unclear:${root}${cur}`); // uninspectable: the mapping cannot be established
+			if (code !== "ENOENT" && code !== "ENOTDIR") throw new Error(`sibling_state_unclear:${base}${cur}`); // uninspectable: the mapping cannot be established
 			resolved.push(seg); continue; // absent inside the jail: keep the spelling
 		}
 		if (lst.isSymbolicLink() && hops++ < 40) { // the bound only stops a symlink loop
-			const target = readlinkSync(`${root}${cur}`);
+			const target = readlinkSync(`${base}${cur}`);
 			if (target.startsWith("/")) resolved = []; // absolute: inside the jail, not the host root
 			queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
 			continue;
 		}
 		resolved.push(seg);
 	}
-	return `${root}/${resolved.join("/")}`;
+	return `${base}/${resolved.join("/")}`;
 };
 /** resolveKernel, plus every symlink on the resolution chain by the spelling the kernel visits it under: a result-store check must see a link inside the root even when the chain's final destination lies outside. */
 const resolveKernelChain = (p: string): { hops: string[]; dest: string } => {
