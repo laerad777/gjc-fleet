@@ -7396,6 +7396,70 @@ test("a database is refused beside a sibling's rotated log through a case-folded
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("Bun's --origin consumes its URL, so a later --cwd still reserves its directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-origin-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The origin URL ends in /cli.ts: a walk that misses --origin's value stops there and never sees --cwd.
+		const mk = (origin: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string>${origin}<string>--cwd</string><string>${xmlEsc(d)}/live</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>--origin</string><string>https://example.test/cli.ts</string>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/live`, `${d}/logs-b`, plistB)).toThrow("dest_blocks_sibling_workdir:");
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>-u</string><string>https://example.test/cli.ts</string>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/live`, `${d}/logs-b`, plistB)).toThrow("dest_blocks_sibling_workdir:");
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>--origin=https://example.test/cli.ts</string>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/live`, `${d}/logs-b`, plistB)).toThrow("dest_blocks_sibling_workdir:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a relative --cwd joins the sibling's physical working directory before Bun normalizes it", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-cwdphys-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/data/team`, { recursive: true });
+		mkdirSync(`${d}/state`, { recursive: true });
+		symlinkSync(`${d}/data/team`, `${d}/state/link`);
+		const plistB = `${agents}/com.example.b.plist`;
+		// WorkingDirectory is a symlink: the kernel starts the job in /data/team, and Bun joins --cwd ../live
+		// with that physical directory before normalizing: the job runs in /data/live, not /state/live.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/link</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/data/live/a.db-wal`, `${d}/logs-b`, plistB)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/state/live/a.db-wal`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the checkout's bunfig.toml preloads join the protected inventory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-bunfig-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/repo/src`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${d}/repo/bunfig.toml`, `preload = ["./setup.ts", "/opt/shared/boot.ts"]\n[test]\npreload = ["./test-only.ts"]\n`);
+		writeFileSync(`${d}/repo/setup.ts`, "// loaded before the entry");
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/repo/setup.ts`);
+		expect(protection.protectedPaths).toContain("/opt/shared/boot.ts");
+		expect(protection.protectedPaths).not.toContain(`${d}/repo/test-only.ts`); // [test].preload is not the daemon's
+		// A top-level preload the one-line form cannot name leaves the inventory incomplete: refuse.
+		writeFileSync(`${d}/repo/bunfig.toml`, `preload = [\n  "./setup.ts",\n]\n`);
+		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("bunfig_preload_unclear:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a database swapped for a FIFO is refused without blocking the apply lock", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-probefifo-");
+	try {
+		const made = Bun.spawnSync(["mkfifo", `${d}/fleet.db`]);
+		expect(made.exitCode).toBe(0);
+		// The private copy opens the source itself: a FIFO there must refuse, not block on a writerless pipe.
+		const open = () => ({ query: () => { throw new Error("unable to open database file"); }, close: () => {} });
+		expect(() => assertDbFormatUsable(`${d}/fleet.db`, 2, open as never)).toThrow("db_not_regular:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a Fleet sibling's --cwd applies whatever its Bun executable is named", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-bunver-");
 	try {

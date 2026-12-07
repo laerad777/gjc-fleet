@@ -302,6 +302,27 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 }
 export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery): string[] => siblingAgents(plistDest, readBinary, query).map((a) => a.entry);
 
+/** Bun applies the checkout's bunfig.toml: a top-level preload module loads before the entry point on every
+ * start, so it is as corruption-sensitive as the entry itself. Only the top-level preload counts — a
+ * [test].preload runs under `bun test`, never in the daemon. A preload the simple form cannot name (a
+ * multi-line array) leaves the inventory incomplete: refuse rather than protect a guess. */
+export const bunfigPreloads = (repo: string): string[] => {
+	let text: string;
+	try { text = readFileSync(`${repo}/bunfig.toml`, "utf8"); } catch { return []; }
+	const out: string[] = [];
+	for (const line of text.split("\n")) {
+		if (/^\s*\[/.test(line)) break; // top-level keys come before any section; [test].preload is not the daemon's
+		if (!/^\s*preload\s*=/.test(line)) continue;
+		const m = line.match(/^\s*preload\s*=\s*\[([^\]]*)\]\s*(#.*)?$/);
+		if (m === null) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+		for (const q of m[1]!.split(",")) {
+			const s = q.trim().replace(/^["']|["']$/g, "");
+			if (s !== "") out.push(s.startsWith("/") ? s : lexicalResolve(`${repo}/${s}`));
+		}
+	}
+	return out;
+};
+
 /** The protected-file and source-tree lists the install append probe uses: this agent's executable, entrypoint and source, plus every sibling Fleet agent's executable, entrypoint and source directory. */
 export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { protectedPaths: string[]; protectedTrees: string[]; protectedTreeJails: (string | undefined)[] } {
 	const siblings = siblingAgents(plistDest, readBinary, query, listLoaded);
@@ -328,7 +349,7 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 		}
 	}
 	return {
-		protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads])],
+		protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads])],
 		protectedTrees: treeJails.map(([t]) => t),
 		// A sibling tree lives under its RootDirectory: an absolute source link inside it resolves from that root,
 		// so the inode scan needs the jail. This agent's own tree is unjailed (undefined).
@@ -623,7 +644,7 @@ export const loadedServiceArgumentsUnreadable = (stdout: string): boolean => /^(
  * and default --db then resolve against THAT directory, not launchd's WorkingDirectory (bun run --cwd /live ...
  * --db a.db opens /live/a.db). A flag after the entry point is the script's own argument and changes nothing. */
 /** Bun's pre-entry options that consume the following token as their value (--cwd included). */
-const bunValueOptions = new Set(["--cwd", "--env-file", "--preload", "--import", "--require", "--loader", "--conditions", "--define", "--tsconfig-override", "--user-agent", "--title", "--port", "--jsx", "--jsx-factory", "--jsx-fragment", "--jsx-import-source", "--target", "--packages", "--prefer", "--shell", "--dns-order", "--max-http-requests", "--main-fields", "--public-path", "--server-name", "--eval", "--print", "-r", "-C", "-e", "-p"]);
+const bunValueOptions = new Set(["--cwd", "--env-file", "--preload", "--import", "--require", "--loader", "--conditions", "--define", "--tsconfig-override", "--user-agent", "--title", "--port", "--jsx", "--jsx-factory", "--jsx-fragment", "--jsx-import-source", "--target", "--packages", "--prefer", "--shell", "--dns-order", "--max-http-requests", "--main-fields", "--public-path", "--server-name", "--eval", "--print", "--origin", "-r", "-C", "-e", "-p", "-u"]);
 /** The index after one pre-entry token: an --option=value is one token, an option that takes a separate value consumes the next, a boolean option stands alone. -1 when args[i] is not an option token. */
 const bunOptionEnd = (args: string[], i: number): number => {
 	const a = args[i]!;
@@ -1220,7 +1241,12 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// directory first (a symlinked --cwd included), then fold a ".." in --db lexically from there.
 				// A Fleet daemon runs under Bun whatever the executable is named (a versioned bun-1.3 included), so
 				// its --cwd always moves where the database lands.
-				const diskWdRawEff = effBunCwd(sibArgs, sibWorkDirRaw);
+				// Bun joins a relative --cwd with the PHYSICAL working directory and normalizes the result: with
+				// WorkingDirectory /state/link (a link to /data/team), --cwd ../live enters /data/live. Resolve the
+				// spelled directory first so the fold lands where the process lands. A jailed sibling resolves
+				// inside its root instead, and an absolute --cwd ignores the working directory either way.
+				const diskWdBase = jailRoot === undefined && process.platform !== "win32" && sibWorkDirRaw !== undefined ? resolveDest(sibWorkDirRaw) : sibWorkDirRaw;
+				const diskWdRawEff = effBunCwd(sibArgs, diskWdBase);
 				const diskWdEff = jailRoot !== undefined || diskWdRawEff === undefined || process.platform === "win32" ? diskWdRawEff : resolveDest(diskWdRawEff);
 				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, diskWdEff);
 				if (diskDb !== undefined) sibDbCandidates.push(jailRoot === undefined ? { path: diskDb, wd: diskWdEff } : { path: diskDb, wd: diskWdEff, jail: jailRoot });
@@ -1710,7 +1736,14 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						// sidecar checks both miss it. Compare the metadata from before the copy at the end.
 						const dbMeta = (p: string): string => { try { const s = statSync(p); return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`; } catch { return "gone"; } };
 						const metaBefore = dbMeta(db);
-						copyFileSync(db, `${tmp}/probe.db`);
+						// The database can be replaced by a FIFO between the checks above and this copy: a plain
+						// open (copyFileSync included) blocks on a writerless FIFO while the apply lock is held.
+						// Open nonblocking and refuse anything that is not a regular file at the descriptor.
+						const probeFd = openSync(db, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
+						try {
+							if (!fstatSync(probeFd).isFile()) throw new Error(`db_not_regular:${db}`);
+							writeFileSync(`${tmp}/probe.db`, readFileSync(probeFd));
+						} finally { closeSync(probeFd); }
 						afterCopy?.();
 						// A writer that holds the database open can commit to the WAL during the copy; SQLite keeps that out of the main file, so the
 						// copy would read an older state (and an older cap). Look again, and refuse rather than judge a stale copy.
