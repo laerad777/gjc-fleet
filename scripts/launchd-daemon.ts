@@ -175,7 +175,11 @@ const rootBool = (root: PlistRoot, key: string, name: string): boolean | null =>
 export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string; jail?: string; preloads: string[] }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
-	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && (onlySelf ? n === basename(plistDest) : n !== basename(plistDest))); } catch (error) {
+	// Exclude (or select) the agent's own entry by filesystem identity, not spelling: on a case-folding
+	// volume the directory can list it under another case (X.plist for x.plist), and a spelled compare would
+	// treat the agent's own plist as a sibling and refuse its database as sibling storage. Distinct entries
+	// on a case-sensitive volume keep distinct spellings and stay siblings.
+	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && samePlistOrigin(`${agentsDir}/${n}`, plistDest) === onlySelf); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
 	const out: { bun?: string[]; entry: string; jail?: string; preloads: string[] }[] = [];
@@ -665,6 +669,8 @@ const bunScriptOperand = (args: string[]): string | undefined => {
 		const a = args[i]!;
 		const end = bunOptionEnd(args, i);
 		if (end !== -1) { i = end - 1; continue; }
+		// `bun run <script>`: the run subcommand is not the script; the operand after it (and its options) is.
+		if (a === "run") continue;
 		return a;
 	}
 	return undefined;

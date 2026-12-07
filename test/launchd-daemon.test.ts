@@ -7528,6 +7528,48 @@ test.skipIf(process.platform === "win32")("a Bun sibling that runs Fleet through
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a Bun sibling through `bun run` resolves the script alias past the subcommand", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-runalias-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${d}/checkout/src/cli.ts`, "// fleet entry");
+		symlinkSync(`${d}/checkout/src/cli.ts`, `${d}/start.ts`); // the alias "points to" cli.ts
+		const mk = (script: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>run</string><string>${xmlEsc(script)}</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		// bun run start.ts: the subcommand is not the script; the alias still resolves to cli.ts.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/start.ts`));
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(realpathSync(`${d}/checkout/src/cli.ts`));
+		// A run target that resolves to no cli entry is still refused.
+		writeFileSync(`${d}/server.ts`, "// not fleet");
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/server.ts`));
+		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("sibling_entry_unclear:com.example.a.plist");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the selected plist is excluded by filesystem identity, not name spelling", () => {
+	if (process.platform === "win32") return;
+	const d = mkdtempSync(tmpdir() + "/launchd-selfold-");
+	try {
+		// Probe the volume: only where two case spellings name one entry can the directory list the selected
+		// plist under another case.
+		writeFileSync(`${d}/probe-A.plist`, "");
+		let folds = false;
+		try { folds = statSync(`${d}/probe-A.plist`).ino === statSync(`${d}/probe-a.plist`).ino; } catch { folds = false; }
+		rmSync(`${d}/probe-A.plist`, { force: true });
+		if (!folds) return; // case-sensitive volume: X.plist and x.plist are distinct entries
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		// The volume stores the selected plist under the upper-case name: x.plist and X.plist are one entry,
+		// so it is not a sibling of the install that targets x.plist.
+		writeFileSync(`${agents}/X.plist`, sibPlist("x", `${d}/state/x.db`, `${d}/logs-x/out.log`, `${d}/logs-x/err.log`, d));
+		expect(siblingAgents(`${agents}/x.plist`).length).toBe(0);
+		expect(siblingAgents(`${agents}/x.plist`, undefined, undefined, undefined, true).length).toBe(1);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a --db whose symlink chain passes through its own result root is refused", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-ownchain-");
 	try {
