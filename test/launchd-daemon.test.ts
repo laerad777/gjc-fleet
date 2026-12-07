@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path/posix";
-import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbOutsideSources, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, parseLaunchctlServiceLabels, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbNotCreatedSinceProbe, assertDbOutsideSources, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, parseLaunchctlServiceLabels, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -42,14 +42,19 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 		// A POSIX --log-dir is required either way: the default comes from homedir(), which is not a POSIX
 		// path on Windows. On POSIX it lives inside the temporary home so its absence can be asserted.
 		const logDir = process.platform === "win32" ? "/l" : join(home, "logs");
+		// The POSIX child's apply lock is keyed by UID under /tmp and no longer follows TMPDIR: give the child a
+		// fixture-local TMPDIR so a regression to an environment-derived lock path shows up here as a file.
+		const fakeTmp = join(home, "tmp");
+		mkdirSync(fakeTmp);
 		for (const command of [["install", "--bun", "/b", "--repo", "/r", "--db", "/d", "--log-dir", logDir], ["uninstall"]]) {
-			const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+			const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", ...command], { env: { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: fakeTmp }, stdout: "pipe", stderr: "pipe" });
 			expect(await proc.exited).toBe(0);
 			expect(await new Response(proc.stdout).text()).toContain("dry run");
 		}
 		expect(existsSync(join(home, "Library/LaunchAgents"))).toBe(false); // the plist directory, not just "Library": the runtime may create its own caches under HOME
 		if (process.platform !== "win32") expect(existsSync(logDir)).toBe(false); // a dry run must not create the log directory either; on Windows logDir is the drive-root-relative "/l", which can exist for other reasons
 		expect(existsSync(applyLockPath(home))).toBe(false); // a dry run takes no apply lock
+		if (process.platform !== "win32") expect(readdirSync(fakeTmp).filter((f) => f.startsWith("gjc-fleet-apply-"))).toEqual([]); // none under the child's temporary directory either (the shared UID default in /tmp is not asserted: a real install may hold it)
 		expect(plistPath("x", home)).toBe(join(home, "Library/LaunchAgents/x.plist"));
 		// A dry-run uninstall over an EXISTING plist keeps it byte for byte: with an empty home the same bug
 		// (remove before the dry-run return) would pass undetected because there is nothing to remove.
@@ -57,7 +62,7 @@ test("install and uninstall are dry runs by default and write nothing", async ()
 		mkdirSync(dirname(target), { recursive: true });
 		const bytes = plistFor("x");
 		writeFileSync(target, bytes);
-		const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", "uninstall", "--label", "x"], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+		const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", "uninstall", "--label", "x"], { env: { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: fakeTmp }, stdout: "pipe", stderr: "pipe" });
 		expect(await proc.exited).toBe(0);
 		expect(await new Response(proc.stdout).text()).toContain("dry run");
 		expect(readFileSync(target, "utf8")).toBe(bytes);
@@ -1822,9 +1827,11 @@ test("install refuses a log path that is not a regular file before publishing", 
 // ---- #82 maintainer decisions: ACL, same-label ownership, install atomicity, legacy label ----
 const mkHome = (prefix: string) => {
 	const home = mkdtempSync(tmpdir() + `/${prefix}`);
-	const dir = join(home, "Library/LaunchAgents");
-	mkdirSync(dir, { recursive: true });
-	return { home, dir, target: join(dir, "x.plist") };
+	try {
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		return { home, dir, target: join(dir, "x.plist") };
+	} catch (error) { rmSync(home, { recursive: true, force: true }); throw error; } // a failed setup must not leave the temporary home behind; the caller cleans up a ready one
 };
 const printer = (code: number, path?: string) => async () => ({ code, path });
 
@@ -5228,7 +5235,7 @@ test.skipIf(process.platform === "win32")("a WAL commit that lands during the fi
 		const { FleetStore } = require("../src/store");
 		new FleetStore(p, 5).close();
 		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
-		const hook = () => { const w = new Database(p); w.run("PRAGMA wal_autocheckpoint = 0"); w.run("CREATE TABLE zz (x)"); writer = w; };
+		const hook = () => { const w = new Database(p); writer = w; w.run("PRAGMA wal_autocheckpoint = 0"); w.run("CREATE TABLE zz (x)"); }; // assign before the SQL: a failing statement must not leave the connection out of the outer finally
 		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
 		expect(() => assertDbFormatUsable(p, 5, open as never, undefined, hook)).toThrow("db_probe_failed");
 		writer?.close(); writer = undefined; for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
@@ -5247,7 +5254,7 @@ test.skipIf(process.platform === "win32")("a writer that commits, checkpoints an
 		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
 		// The commit lands after the last byte comparison, and closing removes the WAL before the last sidecar
 		// check: both miss it, so the metadata guard from before the copy refuses the install.
-		const hook = () => { const w = new Database(p); w.run("PRAGMA wal_autocheckpoint = 0"); w.run("CREATE TABLE zz (x)"); w.run("PRAGMA wal_checkpoint(TRUNCATE)"); w.close(); };
+		const hook = () => { const w = new Database(p); try { w.run("PRAGMA wal_autocheckpoint = 0"); w.run("CREATE TABLE zz (x)"); w.run("PRAGMA wal_checkpoint(TRUNCATE)"); } finally { w.close(); } }; // a failing statement must not skip the close before the fixture directory is removed
 		expect(() => assertDbFormatUsable(p, 5, open as never, undefined, undefined, lstatSync, hook)).toThrow("db_probe_failed");
 		expect(() => assertDbFormatUsable(p, 5, open as never)).not.toThrow(); // an unchanged database is still accepted
 	} finally { rmSync(d, { recursive: true, force: true }); }
@@ -6543,11 +6550,15 @@ test("the storage scan excludes the selected plist by file origin, not name spel
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("the default apply lock is keyed by the user, not by HOME", () => {
+test("the default apply lock is keyed by the user, not by HOME or TMPDIR", () => {
 	if (process.platform === "win32") return;
-	// Two applies by one user with different HOME values bootstrap into the same GUI domain (gui/$UID): the
-	// lock must not move with HOME, or both can register a counterpart label in the same window.
-	expect(applyLockPath()).toBe(join(tmpdir(), `gjc-fleet-apply-${process.getuid?.() ?? 0}.lock`));
+	// Two applies by one user with different HOME or TMPDIR values bootstrap into the same GUI domain
+	// (gui/$UID): the lock must not move with either, or both can pass the counterpart-label checks in the
+	// same window.
+	const savedTmpdir = process.env.TMPDIR;
+	process.env.TMPDIR = "/state/other-tmp";
+	try { expect(applyLockPath()).toBe(join("/tmp", `gjc-fleet-apply-${process.getuid?.() ?? 0}.lock`)); }
+	finally { if (savedTmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = savedTmpdir; }
 	// An explicit home keeps the historical path for tooling and tests.
 	expect(applyLockPath("/srv/home")).toBe("/srv/home/Library/Application Support/gjc-fleet/launchd-apply.lock");
 });
@@ -8222,5 +8233,135 @@ test.skipIf(process.platform === "win32")("a POSIX database path with a literal 
 		expect(() => assertDbOutsideSources(`${d}/checkout\\src/fleet.db`, { protectedPaths: [], protectedTrees: [`${d}/checkout/src`] })).not.toThrow();
 		// The database actually inside the tree is still refused.
 		expect(() => assertDbOutsideSources(`${d}/checkout/src/fleet.db`, { protectedPaths: [], protectedTrees: [`${d}/checkout/src`] })).toThrow("db_in_source_tree:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a loaded absolute --db is reserved under the spelling Fleet resolves", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadedabs-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// Fleet's CLI applies path.resolve to --db (src/cli.ts): /link/../state/a.db OPENS /state/a.db. The
+		// loaded job's database must be reserved under the resolved spelling, or a log proposed at that path
+		// passes the check and appends output to the sibling's SQLite file.
+		const q = (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/link/../state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const found = siblingAgents(`${agents}/com.example.b.plist`, () => undefined, q);
+		const dbs = found.flatMap((a) => a.dbs ?? []);
+		expect(dbs).toContain(`${d}/state/a.db`);
+		expect(dbs).toContain(`${d}/state/a.db-wal`);
+		expect(dbs).not.toContain(`${d}/link/../state/a.db`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's relative config preload is protected from its working directory too", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-figcwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/fleet-a/src`, { recursive: true });
+		mkdirSync(`${d}/work-a`, { recursive: true });
+		writeFileSync(`${d}/fleet-a/src/cli.ts`, "// fleet entry");
+		writeFileSync(`${d}/agent-a.toml`, `preload = ["./setup.ts"]\n`);
+		const plistB = `${agents}/com.example.b.plist`;
+		// Bun resolves a relative preload from the working directory, not the config's directory
+		// (oven-sh/bun#16289): ./setup.ts here names work-a/setup.ts, and taking THAT path as a database
+		// writes SQLite into the module the sibling loads before its entry on every start.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/work-a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--config=${xmlEsc(d)}/agent-a.toml</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${realpathSync(`${d}/work-a`)}/setup.ts`);
+		expect(protection.protectedPaths).toContain(`${d}/agent-a.toml`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a loaded job's relative config preload is protected from its loaded working directory too", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-figcwdloaded-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/work-a`, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		writeFileSync(`${d}/agent-a.toml`, `preload = ["./setup.ts"]\n`);
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const q = (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\tworking directory = ${d}/work-a\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--config=${d}/agent-a.toml\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const found = siblingAgents(`${agents}/com.example.b.plist`, () => undefined, q);
+		const preloads = found.flatMap((a) => a.preloads);
+		expect(preloads).toContain(`${realpathSync(`${d}/work-a`)}/setup.ts`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling jail root reaching its target through a link inside the proposed result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-rootgclink-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The jail root ends at srv/jail, outside the proposed result root, but the configured path reaches it
+		// through a symlink inside a digest directory below that root: results gc deletes the link and the
+		// sibling cannot enter its jail on restart.
+		const digest = `${d}/state/b.db.results/${"a".repeat(64)}`;
+		mkdirSync(`${d}/srv/jail`, { recursive: true });
+		mkdirSync(digest, { recursive: true });
+		symlinkSync(`${d}/srv/jail`, `${digest}/jail-link`);
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(digest)}/jail-link</string><key>StandardOutPath</key>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir_link:");
+		// A root whose chain stays outside the result store stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/other.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a log directory or database at another label's uppercase .PLIST slot is refused like sibling discovery", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-plistupper-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// launchctl's loader accepts a *.plist name case-insensitively, so B.PLIST is a plist slot even on a
+		// case-sensitive volume: a log directory created below it (or a database at it) blocks that label's
+		// later install, and the next sibling scan would refuse it as an unparseable plist.
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${agents}/B.PLIST/logs`, plistB)).toThrow("log_dir_overlaps_sibling_plist:B.PLIST");
+		expect(() => assertDbSeparateFromLogs(`${agents}/C.PLIST`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_plist:C.PLIST");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a v1 database whose fleet_meta carries an extra column is refused; the same column on v2 installs", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-v1extra-");
+	try {
+		const { Database } = require("bun:sqlite");
+		const { FleetStore } = require("../src/store");
+		const p = `${d}/fleet.db`;
+		new FleetStore(p, 2).close();
+		const w = new Database(p);
+		// A v1 database another tool extended: the daemon's startup v1 -> v2 rebuild carries only the pinned
+		// columns (src/store/core.ts assertFleetMetaColumns), so installing over it would register an agent
+		// that fails on every start.
+		w.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT);INSERT INTO fleet_meta SELECT id,1,global_cap,'keep' FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+		w.close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p, 2)).toThrow("db_extra_column:fleet_meta.note");
+		// v2 keeps its table at open: the same extra nullable column stays installable there.
+		const p2 = `${d}/fleet2.db`;
+		new FleetStore(p2, 2).close();
+		const w2 = new Database(p2);
+		w2.exec(`ALTER TABLE fleet_meta ADD COLUMN note TEXT;PRAGMA journal_mode=DELETE;`);
+		w2.close();
+		for (const f of [`${p2}-wal`, `${p2}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p2, 2)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database created between the format probe and bootstrap is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbrace-");
+	try {
+		const p = `${d}/fleet.db`;
+		expect(() => assertDbNotCreatedSinceProbe(p, true)).not.toThrow();
+		expect(() => assertDbNotCreatedSinceProbe(p, false)).not.toThrow();
+		// A first install probes an absent database without recording a cap: another Fleet process creating it
+		// in the install window picks its own cap, and the installed daemon would refuse it on every start.
+		writeFileSync(p, "x");
+		expect(() => assertDbNotCreatedSinceProbe(p, true)).toThrow("db_created_during_install:");
+		expect(() => assertDbNotCreatedSinceProbe(p, false)).not.toThrow(); // a database seen at the probe keeps its format verdict
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

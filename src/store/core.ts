@@ -190,8 +190,12 @@ export abstract class StoreCore {
 			// this process changes any file (no chmod, no journal-mode change).
 			// L1: one snapshot, so a fence committing concurrently is seen either
 			// entirely or not at all.
-			this.db.transaction(() => this.inspectFormat()).deferred();
+			const initial = this.db.transaction(() => this.inspectFormat()).deferred();
 			if (this.readOnly) return;
+			// A v1 fleet_meta is rebuilt under the write lock below: refuse columns the rebuild cannot carry
+			// BEFORE chmod or the WAL switch change the file (the refused-open guarantee, README.md). The locked
+			// re-check stays: another process can migrate between this snapshot and the write lock.
+			if (initial === LEGACY_VERSION) this.assertFleetMetaColumns("v1 to v2");
 			chmodSync(dbPath, 0o600);
 			// Switching a rollback-journal file (a new or a legacy database) to WAL needs an exclusive lock.
 			// When another process opens the same file at the same time, SQLite returns SQLITE_BUSY at once

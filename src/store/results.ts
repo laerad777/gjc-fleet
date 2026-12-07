@@ -21,27 +21,16 @@ export abstract class StoreResults extends StoreTasks {
 			"STORE_ERROR",
 			"The format fence is set only under the write lock",
 		);
+		this.checkResultStoreFormatStep();
 		const version = this.userVersion();
 		if (version === ARCHIVE_VERSION) {
-			demand(
-				!this.hasFeatureTable(),
-				"SCHEMA_VERSION",
-				"Unsupported database schemaVersion: a format fence table below ladder version 3",
-			);
-			this.validateMetadata(ARCHIVE_VERSION);
-			this.assertFleetMetaColumns("v2 to v3");
 			this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v2;
 				CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=3), global_cap INTEGER NOT NULL CHECK(global_cap>0));
 				INSERT INTO fleet_meta SELECT id,3,global_cap FROM fleet_meta_v2;
 				DROP TABLE fleet_meta_v2;
 				CREATE TABLE fleet_features (name TEXT PRIMARY KEY NOT NULL CHECK(length(name) BETWEEN 1 AND 64)) WITHOUT ROWID;
 				PRAGMA user_version=3;`);
-		} else
-			demand(
-				version === FEATURES_VERSION && this.hasFeatureTable(),
-				"SCHEMA_VERSION",
-				"Unsupported database schemaVersion",
-			);
+		}
 		this.validateMetadata(FEATURES_VERSION);
 		// L2: a row can never hold both forms, whichever process writes it. A
 		// process of older code that opened the database before this step
@@ -50,6 +39,31 @@ export abstract class StoreResults extends StoreTasks {
 		this.db.exec(RESULT_FORM_TRIGGERS);
 		if (!this.validateFeatures().includes(RESULT_STORE_FEATURE))
 			this.db.query("INSERT INTO fleet_features(name) VALUES (?)").run(RESULT_STORE_FEATURE);
+	}
+
+	/**
+	 * The demands of the v2 -> v3 step, checked without taking it. encodeTask runs them under the write lock
+	 * before ResultStore publishes the first blobs: a refused transition then leaves no unreferenced files
+	 * behind (the row stays inline and the format at v2). The step itself repeats them in the same
+	 * transaction before changing anything.
+	 */
+	protected checkResultStoreFormatStep(): void {
+		const version = this.userVersion();
+		if (version !== ARCHIVE_VERSION) {
+			demand(
+				version === FEATURES_VERSION && this.hasFeatureTable(),
+				"SCHEMA_VERSION",
+				"Unsupported database schemaVersion",
+			);
+			return;
+		}
+		demand(
+			!this.hasFeatureTable(),
+			"SCHEMA_VERSION",
+			"Unsupported database schemaVersion: a format fence table below ladder version 3",
+		);
+		this.validateMetadata(ARCHIVE_VERSION);
+		this.assertFleetMetaColumns("v2 to v3");
 	}
 
 	/** The operator switch row, read in the caller's snapshot; undefined = off. */
