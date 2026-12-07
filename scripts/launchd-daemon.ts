@@ -104,22 +104,25 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 
 /** The direct children of a plist's root dict, read with the strict parser (CDATA and numeric references decoded exactly once). `strings`,
  * `arrays` and `bools` hold plain string, string-array and boolean values; a key whose value is any other type is in `other`, a key that appears twice is in `dups`.
+ * launchd matches keys case-insensitively (its import compares with strcasecmp), so `spellings` indexes each key by its folded
+ * spelling and two keys that differ only by case are duplicates.
  * Undefined when the document is malformed: callers refuse rather than guess a destination. A key nested deeper (EnvironmentVariables) is never the job's own. */
-export type PlistRoot = { strings: Map<string, string>; arrays: Map<string, string[]>; bools: Map<string, boolean>; other: Set<string>; dups: Set<string> };
+export type PlistRoot = { strings: Map<string, string>; arrays: Map<string, string[]>; bools: Map<string, boolean>; other: Set<string>; dups: Set<string>; spellings: Map<string, string> };
 export const plistRoot = (xml: string | Buffer): PlistRoot | undefined => {
 	const tokens = plistTokens(xml);
 	if (tokens === undefined) return undefined;
-	const root: PlistRoot = { strings: new Map(), arrays: new Map(), bools: new Map(), other: new Set(), dups: new Set() };
+	const root: PlistRoot = { strings: new Map(), arrays: new Map(), bools: new Map(), other: new Set(), dups: new Set(), spellings: new Map() };
 	const level: string[] = [];
-	const seen = new Set<string>();
 	for (let k = 0; k < tokens.length; k++) {
 		const t = tokens[k]!;
 		if (t.kind === "open") { level.push(t.name); continue; }
 		if (t.kind === "close") { level.pop(); continue; }
 		if (!(t.kind === "elem" && t.name === "key" && level.length === 2 && level[0] === "plist" && level[1] === "dict")) continue;
 		const key = t.text;
-		if (seen.has(key)) root.dups.add(key);
-		seen.add(key);
+		const folded = foldCase(key);
+		const prior = root.spellings.get(folded);
+		if (prior !== undefined) { root.dups.add(key); root.dups.add(prior); } // a repeated key, or two spellings launchd reads as one
+		else root.spellings.set(folded, key);
 		const v = tokens[k + 1];
 		if (v === undefined) { root.other.add(key); continue; }
 		if (v.kind === "elem" && v.name === "string") { root.strings.set(key, v.text); continue; }
@@ -146,19 +149,24 @@ export const plistRoot = (xml: string | Buffer): PlistRoot | undefined => {
 	return root;
 };
 /** One string of the root dict, or null when absent or empty. A value of the wrong type or a repeated key is refused. */
+/** The stored spelling of a root key, matched the way launchd matches keys: case-insensitively. */
+const rootKey = (root: PlistRoot, key: string): string | undefined => root.spellings.get(foldCase(key));
 const rootStr = (root: PlistRoot, key: string, name: string): [string, string] | null => {
-	if (root.dups.has(key) || root.other.has(key) || root.arrays.has(key) || root.bools.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
-	const v = root.strings.get(key);
+	const k = rootKey(root, key);
+	if (k !== undefined && (root.dups.has(k) || root.other.has(k) || root.arrays.has(k) || root.bools.has(k))) throw new Error(`sibling_plist_unreadable:${name}`);
+	const v = k === undefined ? undefined : root.strings.get(k);
 	return v === undefined || v === "" ? null : ["", v];
 };
 const rootArr = (root: PlistRoot, key: string, name: string): string[] | null => {
-	if (root.dups.has(key) || root.other.has(key) || root.strings.has(key) || root.bools.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
-	return root.arrays.get(key) ?? null;
+	const k = rootKey(root, key);
+	if (k !== undefined && (root.dups.has(k) || root.other.has(k) || root.strings.has(k) || root.bools.has(k))) throw new Error(`sibling_plist_unreadable:${name}`);
+	return k === undefined ? null : root.arrays.get(k) ?? null;
 };
 /** One boolean of the root dict, or null when absent. A value of the wrong type or a repeated key is refused. */
 const rootBool = (root: PlistRoot, key: string, name: string): boolean | null => {
-	if (root.dups.has(key) || root.other.has(key) || root.strings.has(key) || root.arrays.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
-	return root.bools.get(key) ?? null;
+	const k = rootKey(root, key);
+	if (k !== undefined && (root.dups.has(k) || root.other.has(k) || root.strings.has(k) || root.arrays.has(k))) throw new Error(`sibling_plist_unreadable:${name}`);
+	return k === undefined ? null : root.bools.get(k) ?? null;
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */

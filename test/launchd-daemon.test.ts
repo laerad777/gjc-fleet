@@ -6381,6 +6381,25 @@ test.skipIf(process.platform === "win32")("a boolean WorkingDirectory or Program
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a sibling's lower-cased standarderrorpath is still reserved, and case-variant keys are duplicates", () => {
+	// launchd matches plist keys case-insensitively (its import compares with strcasecmp): the stderr file is the
+	// sibling's log whatever the spelling, and two spellings of one key make the file unreadable.
+	const d = mkdtempSync(tmpdir() + "/launchd-keycase-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>hi</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>standarderrorpath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		// The new database must not take the sibling's stderr file, whatever the key's case.
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/err.log`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_log:");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-a`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_log:"); // a database above the log blocks its directory
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// Two spellings of one key are duplicates: the plist is unreadable, not a coin flip between them.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>hi</string></array><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string><key>STANDARDERRORPATH</key><string>${xmlEsc(d)}/other/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_plist_unreadable:com.example.a.plist");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a --cwd directory named like the entry point is not protected as the entry", () => {
 	// bun --cwd /tools/cli.ts /work/src/cli.ts daemon run: the directory is the cwd; the script is the entry point.
 	const d = mkdtempSync(tmpdir() + "/launchd-cwdentry-");
