@@ -7344,6 +7344,58 @@ test.skipIf(process.platform === "win32")("a non-Bun sibling's --cwd argument re
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a Bun Program reserves --cwd whatever ProgramArguments[0] is named", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-progcwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The classifier takes the executable from the Program key when present: a custom argv[0] cannot hide Bun.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>Program</key><string>/usr/local/bin/bun</string><key>ProgramArguments</key><array><string>custom-name</string><string>--cwd</string><string>${xmlEsc(d)}/work</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/work`, `${d}/logs-b`, plistB)).toThrow("dest_blocks_sibling_workdir:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a loaded sibling's --cwd folds '..' lexically before links resolve", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadfold-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/data/team`, { recursive: true });
+		mkdirSync(`${d}/state`, { recursive: true });
+		symlinkSync(`${d}/data/team`, `${d}/state/link`);
+		const plistB = `${agents}/com.example.b.plist`;
+		// state/link points at data/team. Bun folds --cwd state/link/.. lexically to state, then resolves:
+		// the job runs in state, not in data. The disk plist names an unrelated database.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/other/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\t${d}/state/link/..\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\ta.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/state/a.db-wal`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${d}/data/a.db-wal`, `${d}/logs-b`, plistB, undefined, true, false, q)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a database is refused beside a sibling's rotated log through a case-folded parent spelling", () => {
+	if (process.platform === "win32") return;
+	const d = mkdtempSync(tmpdir() + "/launchd-rotfold-");
+	try {
+		// Probe the volume: only where two case spellings name one entry can the database name the rotated
+		// log through a differently cased parent.
+		writeFileSync(`${d}/probe-A`, "");
+		let folds = false;
+		try { folds = statSync(`${d}/probe-A`).ino === statSync(`${d}/probe-a`).ino; } catch { folds = false; }
+		rmSync(`${d}/probe-A`, { force: true });
+		if (!folds) return; // case-sensitive volume: the upper-case parent names no directory
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/logs-a`, { recursive: true });
+		writeFileSync(`${d}/logs-a/err.log`, "");
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// The sibling keeps err.log.1 open after rotation; the upper-case parent names the same directory here.
+		expect(() => assertDbSeparateFromLogs(`${d.toUpperCase()}/logs-a/err.log.1`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_rotated_log:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a Fleet sibling's --cwd applies whatever its Bun executable is named", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-bunver-");
 	try {
@@ -7424,8 +7476,14 @@ test.skipIf(process.platform === "win32")("a sibling's leading-tilde operand is 
 		writeFileSync(`${agents}/com.example.a.plist`, mk(true));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// The loaded registration's globbing state is unreadable: a tilde in the loaded arguments is refused too.
+		// The disk plist names a literal database, so only the loaded arguments can trigger this refusal.
+		const mkLit = `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/old/state/a.db</string><string>daemon</string><string>run</string></array><key>EnableGlobbing</key><true/><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		writeFileSync(`${agents}/com.example.a.plist`, mkLit);
 		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\t~alice/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// A literal database in the loaded arguments stays valid against the same disk plist.
+		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\t${d}/old/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qLit)).not.toThrow();
 		// Globbing off in the disk definition keeps the literal spelling valid.
 		writeFileSync(`${agents}/com.example.a.plist`, mk(false));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();

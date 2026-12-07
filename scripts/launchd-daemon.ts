@@ -1157,10 +1157,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
 				// held open by the running sibling. Refuse a database at any such rotated path. Use norm() for
 				// case-insensitive filesystems: DAEMON.ERR.LOG.1 names the same file as daemon.err.log.1.
-				const sibLogDir = norm(dirname(sibLogReal));
+				const sibLogDir = norm(canonSpelling(dirname(sibLogReal)));
 				const sibLogBase = norm(basename(sibLogReal));
 				if (!hooks?.lockDestinationsOnly) for (const dbFile of dbFiles) {
-					const dbDir = norm(dirname(dbFile));
+					const dbDir = norm(canonSpelling(dirname(dbFile)));
 					const dbBase = norm(basename(dbFile));
 					if (dbDir === sibLogDir && dbBase.startsWith(`${sibLogBase}.`)) throw new Error(`db_overlaps_rotated_log:${dbFile}`);
 				}
@@ -1233,8 +1233,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// working directory is unknown; a relative one cannot be established without it.
 					const cwdOp = ((rec.args.includes("daemon") && rec.args.includes("run")) || isBunExe(rec.exe ?? rec.args[0])) ? bunCwdOperand(rec.args) : undefined;
 					if (cwdOp !== undefined) {
-						if (isAbsOperand(cwdOp)) loadedWd = cwdOp;
-						else if (loadedWd !== "unknown") loadedWd = `${loadedWd ?? "/"}/${cwdOp}`;
+						// Bun folds the operand lexically first (a ".." never crosses into a symlink's target),
+						// then the kernel walk resolves links: state/link/.. enters state, not link's target.
+						if (isAbsOperand(cwdOp)) loadedWd = process.platform === "win32" ? cwdOp : lexicalResolve(cwdOp);
+						else if (loadedWd !== "unknown") loadedWd = process.platform === "win32" ? `${loadedWd ?? "/"}/${cwdOp}` : lexicalResolve(`${loadedWd ?? "/"}/${cwdOp}`);
 					}
 					// The daemon resolves a relative --db from the PHYSICAL directory Bun enters: resolve the
 					// effective directory (a symlinked --cwd included) before folding any ".." in --db.
