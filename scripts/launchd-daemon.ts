@@ -1204,6 +1204,12 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			if (wdKeys.some((wk) => k === wk || wk.startsWith(`${k}/`))) throw new Error(`dest_blocks_sibling_workdir:${f}`);
 		}
 	}
+	// A working directory inside the proposed result root dies with the next results gc: reserve it against the
+	// root too. Working directories outside the root, and ordinary files inside them, stay valid.
+	if (!removingPlist && !hooks?.lockDestinationsOnly) {
+		const wdInRoot = [...sibWorkDirs].find((wd) => { const wk = norm(canonSpelling(resolveDest(wd))); return wk === resultsKey || wk.startsWith(`${resultsKey}/`); });
+		if (wdInRoot !== undefined) throw new Error(`results_contains_sibling_workdir:${wdInRoot}`);
+	}
 	// The proposed database (or one of its sidecars) must not be a sidecar slot or result path of the database this label ran before: the old agent
 	// reopening its database would find another file where SQLite expects its WAL. The same database is fine.
 	for (const o of ownStorage) {
@@ -1450,6 +1456,9 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						if (dbMeta(db) !== metaBefore) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						// A commit that stays in the WAL during the comparison leaves the main file unchanged: look at the sidecars again afterwards.
 						if (sidecars()) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); run install again`);
+						// A writer that initialises, checkpoints and closes after the sidecar check leaves no sidecar
+						// behind: the main file's state is the last thing observed, and it must still be what the copy validated.
+						if (dbMeta(db) !== metaBefore) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						return;
 					} finally { rmSync(tmp, { recursive: true, force: true }); }
 				}
@@ -2025,7 +2034,10 @@ const samePlistPath = (loaded: string | undefined, target: string): boolean => {
 	if (loaded === target) return true;
 	// A symlinked LaunchAgents parent stays allowed, but the parent is realpathed only when it resolves to
 	// a directory: realpathSync would open anything else, and a FIFO would block the open on macOS Bun 1.3.x.
-	try { return loaded === join(statSync(dirname(target)).isDirectory() ? realpathSync(dirname(target)) : dirname(target), basename(target)); } catch { return false; }
+	try { if (loaded === join(statSync(dirname(target)).isDirectory() ? realpathSync(dirname(target)) : dirname(target), basename(target))) return true; } catch { return false; }
+	// A case-folding volume can report the same directory under another case spelling: compare the parent
+	// directory by identity, like sibling discovery does. A different directory stays refused.
+	return samePlistOrigin(loaded, target);
 };
 
 /** True when the file carries a macOS ACL: `ls -le` lists its entries as numbered lines. Always false elsewhere, where the ACL model differs. A failed inspection throws: an unknown ACL state is not "no ACL", because a rename would then drop one silently. */

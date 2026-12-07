@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
@@ -1834,6 +1834,26 @@ test("uninstall proves delete permission by removing first, never by a W_OK pref
 		expect(readFileSync(target, "utf8")).toBe(good);
 		if (process.platform !== "win32") expect(statSync(target).mode & 0o777).toBe(0o600);
 		expect(e3).toEqual([]); // a clean restore emits no recovery warning
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("uninstall stops a job whose loaded plist path differs only in directory case", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-unscase-");
+	try {
+		// Probe the volume: only where the two spellings name one entry can launchd report the other.
+		writeFileSync(`${dir}/probe-A.plist`, "");
+		let folds = false;
+		try { folds = statSync(`${dir}/probe-A.plist`).ino === statSync(`${dir}/probe-a.plist`).ino; } catch { folds = false; }
+		rmSync(`${dir}/probe-A.plist`, { force: true });
+		if (!folds) return; // case-sensitive volume: the other spelling names another file
+		writeFileSync(target, plistFor("x"));
+		const otherSpelling = target.replace("/Library/LaunchAgents/", "/LIBRARY/LaunchAgents/");
+		const calls: string[] = [];
+		const run = async (...a: string[]) => { calls.push(a.join(" ")); return 0; };
+		// The registration reports the same file through the upper-case directory spelling: it is still this plist's job.
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, () => {}, printer(0, otherSpelling))).toBe(0);
+		expect(calls).toEqual(["bootout gui/501/x"]);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -3830,13 +3850,30 @@ test("a SQLite database with an unsupported user_version is refused", () => {
 test("ladder v3 without the fence table is refused", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-nofence-");
 	try {
+		const { FleetStore } = require("../src/store");
 		const { Database } = require("bun:sqlite");
-		// user_version 3 (FEATURES) but no fleet_features table: invalid per StoreCore inspectFormat.
-		const dbPath = `${d}/v3nofence.db`;
-		const db = new Database(dbPath);
-		db.exec("PRAGMA user_version = 3; PRAGMA application_id = 1195789396; CREATE TABLE nodes (id TEXT)");
-		db.close();
-		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_unrelated_sqlite");
+		// Start from a valid v3 database (the positive test's fixture) so the fence table is the ONLY missing schema element.
+		const good = `${d}/v3.db`;
+		const store = new FleetStore(good, 2);
+		store.enableResultStore({ actor: "test", reason: "install preflight fixture" });
+		const task = store.submit({ schemaVersion: 1, key: "k", caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} });
+		const writer = new Database(good);
+		writer.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...task, resultManifest: { patch: "x".repeat(5000) } }), task.id);
+		writer.close();
+		store.migrateResults(true);
+		store.close();
+		const probe = new Database(good, { readonly: true });
+		try { expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 3 }); } finally { probe.close(); }
+		// The unchanged v3 database stays the passing control.
+		expect(() => assertDbFilesUsable(good)).not.toThrow();
+		// Removing ONLY the fence table makes it invalid per StoreCore inspectFormat.
+		const noFence = `${d}/v3nofence.db`;
+		copyFileSync(good, noFence);
+		const w = new Database(noFence);
+		w.run("PRAGMA foreign_keys = OFF");
+		w.run("DROP TABLE fleet_features");
+		w.close();
+		expect(() => assertDbFilesUsable(noFence)).toThrow("db_unrelated_sqlite");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -5054,7 +5091,9 @@ test("a bootstrap that returns 0 for a registration that is not this plist is re
 		expect(readFileSync(target, "utf8")).toContain("Other");
 		rmSync(target);
 		const elsewhere = mk({ code: 0, path: "/other/x.plist" });
-		expect(await installService(target, plistFor("x"), elsewhere.run, 501, lstatSync, { printer: elsewhere.printer, hasAcl: () => false })).toBe(1);
+		const proposed = plistFor("x");
+		expect(await installService(target, proposed, elsewhere.run, 501, lstatSync, { printer: elsewhere.printer, hasAcl: () => false })).toBe(1);
+		expect(readFileSync(target, "utf8")).toBe(proposed); // a foreign registration leaves the published plist in place
 		rmSync(target);
 		const good = mk({ code: 0, path: target });
 		expect(await installService(target, plistFor("x"), good.run, 501, lstatSync, { printer: good.printer, hasAcl: () => false })).toBe(0);
@@ -5310,12 +5349,14 @@ test.skipIf(process.platform === "win32")("install does not block or return 0 wh
 	const { home, target } = mkHome("launchd-fifo-");
 	try {
 		// A blocking read of a writerless FIFO would freeze this runner thread, so the install runs in a child with a parent-side watchdog.
+		// Resolve mkfifo from PATH here: the child inherits no PATH lookup for an absolute-only fixture.
+		const mkfifo = Bun.which("mkfifo") ?? "mkfifo";
 		const probe = `import { installService } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
 import { lstatSync, rmSync } from "node:fs";
 const target = ${JSON.stringify(target)};
 let booted = false, fifo = false, made = -1;
 const reports = [];
-const printer = async () => { if (booted) { rmSync(target, { force: true }); made = Bun.spawnSync(["/usr/bin/mkfifo", target]).exitCode; try { fifo = lstatSync(target).isFIFO(); } catch {} return { code: 0, path: target }; } return { code: 113 }; };
+const printer = async () => { if (booted) { rmSync(target, { force: true }); made = Bun.spawnSync([${JSON.stringify(mkfifo)}, target]).exitCode; try { fifo = lstatSync(target).isFIFO(); } catch {} return { code: 0, path: target }; } return { code: 113 }; };
 const code = await installService(target, ${JSON.stringify(plistFor("x"))}, async () => { booted = true; return 0; }, 501, lstatSync, { printer, hasAcl: () => false, report: (m) => reports.push(m) });
 console.log(JSON.stringify({ code, made, fifo, reports }));`;
 		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
@@ -6103,6 +6144,21 @@ test.skipIf(process.platform === "win32")("a sibling plist read through a case-f
 			// A case-sensitive volume: the folded spelling names a different directory, so nothing of that registration is reserved.
 			expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] })).not.toThrow();
 		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling working directory inside the proposed result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-wdgc-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The sibling's working directory sits under another agent's future result root: the next results gc
+		// would delete the unreferenced digest directories below it, stranding the sibling on its next launch.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/b.db.results</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir");
+		// The same working directory is outside another database's result root: valid there.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/other.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
