@@ -6506,6 +6506,127 @@ test.skipIf(process.platform === "win32")("a globbed sibling --cwd with a relati
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("install and uninstall refuse a plist with a case-variant duplicate Label", async () => {
+	// launchd matches keys case-insensitively: a Label/LABEL pair (or a lone lower-case label) reads as an
+	// ambiguous owner, so both directions fail closed without touching the file or calling launchctl.
+	const home = mkdtempSync(tmpdir() + "/launchd-labelfold-");
+	try {
+		mkdirSync(join(home, "Library", "LaunchAgents"), { recursive: true });
+		const target = join(home, "Library", "LaunchAgents", "x.plist");
+		const plistFor = (l: string) => `<?xml version="1.0"?><plist version="1.0"><dict>	<key>Label</key>
+	<string>${l}</string>
+</dict></plist>
+`;
+		const variants = [
+			`<?xml version="1.0"?><plist version="1.0"><dict>	<key>Label</key>
+	<string>x</string>
+	<key>LABEL</key>
+	<string>y</string>
+</dict></plist>
+`,
+			`<?xml version="1.0"?><plist version="1.0"><dict>	<key>label</key>
+	<string>x</string>
+</dict></plist>
+`,
+		];
+		for (const content of variants) {
+			writeFileSync(target, content);
+			let calls = 0;
+			await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+			expect(calls).toBe(0); // refused before any write or bootstrap
+			const runCalls: string[] = [];
+			expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
+			expect(runCalls).toEqual([]); // no print, no bootout
+			expect(readFileSync(target, "utf8")).toBe(content); // untouched
+		}
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's relative executable is protected from its WorkingDirectory, not Bun's --cwd", () => {
+	// launchd starts the job in WorkingDirectory and resolves a relative Program/argv[0] there; Bun's --cwd only
+	// moves the script. The protected executable is the file launchd runs.
+	const d = mkdtempSync(tmpdir() + "/launchd-relexe-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string><key>ProgramArguments</key><array><string>./bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/live</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		const onDisk = siblingAgents(plistB);
+		expect(onDisk.length).toBe(1);
+		expect(onDisk[0]!.bun).toEqual([`${d}/launch/bin/bun`]);
+		expect(onDisk[0]!.entry).toBe(`${d}/work/src/cli.ts`);
+		// The loaded definition follows the same rule.
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {
+	path = ${agents}/com.example.a.plist
+	working directory = ${d}/launch
+	arguments = {
+		./bin/bun
+		--cwd
+		${d}/live
+		${d}/work/src/cli.ts
+		daemon
+		run
+	}
+}
+` } : { status: 113, stdout: "" };
+		const loaded = siblingAgents(plistB, () => undefined, q);
+		expect(loaded[loaded.length - 1]!.bun).toEqual([`${d}/launch/bin/bun`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling log named through a case alias is compared on its canonical spelling", () => {
+	// The log destinations compare canonically, so an aliased parent (a case-folding parent above a volume that
+	// does not fold) cannot hide that both agents append to one file.
+	const d = join(tmpdir(), `launchd-logalias-${process.pid}-${Date.now().toString(36)}`);
+	mkdirSync(d);
+	try {
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })();
+		const dUpper = `${dirname(d)}/${basename(d).toUpperCase()}`;
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>hi</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/daemon.out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/daemon.err.log</string></dict></plist>`);
+		if (ci) {
+			// The alias names the same destination: the shared log is refused.
+			expect(() => assertDbSeparateFromLogs(`${dUpper}/state/b.db`, `${dUpper}/logs-a`, plistB)).toThrow("log_shared_with_sibling:");
+		} else {
+			// Distinct spellings are distinct entries here: the alias names nothing.
+			expect(() => assertDbSeparateFromLogs(`${dUpper}/state/b.db`, `${dUpper}/logs-a`, plistB)).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a previous plist's relative log paths resolve from its WorkingDirectory, not Bun's --cwd", () => {
+	// launchd opens StandardOutPath/StandardErrorPath from WorkingDirectory; Bun's --cwd moves only the database.
+	const d = mkdtempSync(tmpdir() + "/launchd-prevlogwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.b</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/runtime</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>out.log</string><key>StandardErrorPath</key><string>err.log</string></dict></plist>`);
+		// --log-dir /old/err.log/../new-logs plans /old/err.log as a directory: the old agent's stderr slot.
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/old/err.log/../new-logs`, plistB)).toThrow("log_dir_overlaps_sibling_sidecar");
+		// The --cwd directory is not the old agent's log slot: the same shape below it stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/runtime/err.log/../new-logs`, plistB)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a result directory that cannot be inspected is reported, not treated as absent", () => {
+	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
+	const d = mkdtempSync(tmpdir() + "/launchd-reseio-");
+	try {
+		// A directory nobody can search makes lstatSync fail EACCES: the check cannot establish anything about
+		// <db>.results and must say so instead of installing on a guess.
+		mkdirSync(`${d}/locked`);
+		chmodSync(`${d}/locked`, 0o000);
+		expect(() => assertDbFilesUsable(`${d}/locked/x.db`)).toThrow("db_results_unreadable:EACCES");
+		chmodSync(`${d}/locked`, 0o700);
+		// A plain missing directory is still fine.
+		expect(() => assertDbFilesUsable(`${d}/ok/x.db`)).not.toThrow();
+	} finally { chmodSync(`${d}/locked`, 0o700); rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a sibling working directory inside the proposed result root is caught through a case-alias spelling of the database", () => {
 	// <db>.results is reserved against a sibling working directory inside it; the comparison also runs on the
 	// canonical on-disk spelling so a path reached through a case-folding parent still matches.

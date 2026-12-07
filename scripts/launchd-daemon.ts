@@ -188,6 +188,10 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		if (lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
 			const lWd = effBunCwd(lArgs, lWdRaw) ?? "/";
 			const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
+			// launchd, not Bun, resolves a relative executable (Program or argv[0]): it starts the job in the working
+			// directory, whatever --cwd later moves for the script.
+			const lWdLaunch = lWdRaw ?? "/";
+			const lResolveExec = (a: string) => (a.startsWith("/") ? a : lexicalResolve(`${lWdLaunch}/${a}`));
 			// launchd runs the loaded Program when there is one, whatever argv[0] says: protect both.
 			const lProgram = loadedServiceField(stdout, "program");
 			// The loaded EnableGlobbing state is unreadable (launchctl print does not report it): a glob in the loaded
@@ -196,7 +200,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			// relative entry point names no fixed file to protect.
 			const lCwdGlob = bunCwdOperand(lArgs);
 			if ([lProgram, lArgs[0], lEntry].some((a) => a !== undefined && /[*?[]/.test(a)) || (lCwdGlob !== undefined && /[*?[]/.test(lCwdGlob) && lEntry !== undefined && !lEntry.startsWith("/"))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
-			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolve), entry: lResolve(lEntry) });
+			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolve(lEntry) });
 		}
 	};
 	for (const n of names) {
@@ -228,6 +232,9 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const rootM = rootStr(root, "RootDirectory", n);
 		const jail = rootM === null || process.platform === "win32" ? undefined : normalizeRootDir(rootM[1]);
 		const resolveProtected = (a: string) => jail === undefined ? resolveArg(a) : resolveJailed(jail, resolveArg(a));
+		// launchd, not Bun, resolves a relative executable (Program or argv[0]): it starts the job in
+		// WorkingDirectory, whatever --cwd later moves for the script. The jail applies to it the same way.
+		const resolveExec = (a: string) => { const r = a.startsWith("/") ? a : lexicalResolve(`${wd}/${a}`); return jail === undefined ? r : resolveJailed(jail, r); };
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
 		const entry = bunEntryOperand(args); // argv[0] is the executable even when it is named cli.ts
 		if (args.includes("daemon") && args.includes("run") && entry !== undefined) {
@@ -242,7 +249,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// tree no fixed path protects, like a glob in the entry itself. An absolute entry stays protected.
 		const cwdGlob = bunCwdOperand(args);
 		if (rootBool(root, "EnableGlobbing", n) === true && ([programMatch === null ? undefined : decode(programMatch[1]), args[0], entry].some((a) => a !== undefined && /[*?[]/.test(a)) || (cwdGlob !== undefined && /[*?[]/.test(cwdGlob) && !entry.startsWith("/")))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
-		out.push({ bun: bunNames.map(resolveProtected), entry: resolveProtected(entry), jail });
+		out.push({ bun: bunNames.map(resolveExec), entry: resolveProtected(entry), jail });
 		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
@@ -1043,13 +1050,16 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				for (const [ltag, ldest] of dests) {
 					// The lock pre-check passes a placeholder log directory that is never created: a sibling log under it is no conflict.
 					if (!ltag.startsWith("log:") || removingPlist) continue;
-					const same = norm(resolveDest(ldest)) === norm(sibLogReal);
+					// Compare on the canonical spelling too: an aliased parent (a path reached through a case-folding
+					// parent on a volume that does not fold) names the same file under another spelling.
+					const ldReal = resolveDest(ldest);
+					const same = norm(ldReal) === norm(sibLogReal) || norm(canonSpelling(ldReal)) === norm(canonSpelling(sibLogReal));
 					const a = (() => { try { return statSync(ldest); } catch { return undefined; } })();
 					const b = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
 					if (same || (a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino)) throw new Error(`log_shared_with_sibling:${sibLogPath}`);
 					// A new log file that is an ancestor of the sibling's log path would be created as a regular file where
 					// the sibling needs a directory (separator-bounded, so distinct files in one directory stay valid).
-					if (norm(sibLogReal).startsWith(`${norm(resolveDest(ldest))}/`)) throw new Error(`log_overlaps_sibling_log_dir:${sibLogPath}`);
+					if (norm(sibLogReal).startsWith(`${norm(ldReal)}/`) || norm(canonSpelling(sibLogReal)).startsWith(`${norm(canonSpelling(ldReal))}/`)) throw new Error(`log_overlaps_sibling_log_dir:${sibLogPath}`);
 				}
 				// Check ancestor in both directions: a database below the sibling's log file collides directly,
 				// and a database above it blocks the sibling's log directory when the log is absent.
@@ -1237,6 +1247,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const prevJail = prevRootDir === null || process.platform === "win32" ? undefined : normalizeRootDir(prevRootDir[1]);
 					let prevWdRaw = wdRaw === null ? undefined : un(wdRaw[1]);
 					let prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
+					// launchd opens the log destinations from its WorkingDirectory; Bun's --cwd moves only where the
+					// database resolves. Keep the launchd directory for the log loop below.
+					const prevLogWdRaw = prevWdRaw, prevLogWd = prevWd;
 					// Bun's --cwd moved the old job's directory before Fleet opened its database: the previous
 					// relative or default --db resolved against it, not launchd's WorkingDirectory.
 					const prevCwdOp = bunCwdOperand(prevArgs);
@@ -1278,9 +1291,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (lm === null) continue;
 						const lpath = un(lm[1]);
 						if (prevJail !== undefined && process.platform !== "win32") {
-							prevLogPaths.push(resolveJailed(prevJail, lpath.startsWith("/") ? lpath : `${prevWdRaw ?? ""}/${lpath}`));
+							prevLogPaths.push(resolveJailed(prevJail, lpath.startsWith("/") ? lpath : `${prevLogWdRaw ?? ""}/${lpath}`));
 						} else {
-							const labs = process.platform === "win32" ? lpath : lpath.startsWith("/") ? lpath : `${prevWd ?? "/"}/${lpath}`;
+							const labs = process.platform === "win32" ? lpath : lpath.startsWith("/") ? lpath : `${prevLogWd ?? "/"}/${lpath}`;
 							prevLogPaths.push(resolveDest(labs)); // not lexicalResolve first: a ".." right of a symlinked component backs out of the link's target
 						}
 					}
@@ -1487,15 +1500,18 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 	// are enabled and a blob is stored: refuse it now instead of failing after install reported success. Also check
 	// that the GUI user can search the directory and create staging subdirectories (ResultStore.put uses mkdtempSync
 	// inside it): a mode-0500 directory passes lstatSync but fails on first blob store.
-	try {
-		const rs = lstatSync(`${db}.results`);
+	// Inspect once: ENOENT means missing; any other inspection error (EIO, EACCES, ...) establishes nothing
+	// about the directory and is reported, not treated as absence or as a successful check. ENOTDIR means a
+	// parent of the database is a file: the ancestor walk below refuses that as db_dir_not_creatable.
+	let anyMissing = false;
+	let rs: ReturnType<typeof lstatSync> | undefined;
+	try { rs = lstatSync(`${db}.results`); }
+	catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code === "ENOENT" || code === "ENOTDIR") anyMissing = true; else throw new Error(`db_results_unreadable:${code ?? (error as Error).message}`); }
+	if (rs !== undefined) {
 		if (rs.isSymbolicLink() || !rs.isDirectory()) throw new Error("db_results_not_directory");
 		try { accessSync(`${db}.results`, constants.R_OK | constants.W_OK | constants.X_OK); } catch { throw new Error("db_results_not_writable"); }
 	}
-	catch (error) { const msg = (error as Error).message; if (msg === "db_results_not_directory" || msg === "db_results_not_writable") throw error; }
-	let anyMissing = false;
 	// A missing <db>.results directory also needs a writable parent for creation.
-	try { lstatSync(`${db}.results`); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") anyMissing = true; }
 	for (const p of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
 		let st: ReturnType<typeof lstatSync> | undefined;
 		try { st = lstatSync(p); } catch (error) {
@@ -2095,9 +2111,10 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
 		const t = tokens[k]!;
 		if (t.kind === "open") level.push(t.name);
 		else if (t.kind === "close") level.pop();
-		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key" && t.text === "Label") {
-			// Text is already decoded, so a reference-spelled key (&#76;abel) is Label here too.
-			if (label !== undefined) return undefined; // duplicate top-level Label: ownership is ambiguous, fail closed
+		else if (t.kind === "elem" && level.length === 2 && level[0] === "plist" && level[1] === "dict" && t.name === "key" && foldCase(t.text) === "label") {
+			// Text is already decoded, so a reference-spelled key (&#76;abel) is Label here too. launchd matches keys
+			// case-insensitively: a second spelling is a duplicate, and a non-canonical spelling is not trusted.
+			if (label !== undefined || t.text !== "Label") return undefined; // ambiguous Label: ownership is unclear, fail closed
 			const v = tokens[k + 1];
 			if (v?.kind !== "elem" || v.name !== "string") return undefined;
 			label = v.text;
