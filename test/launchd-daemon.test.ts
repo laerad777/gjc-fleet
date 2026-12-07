@@ -5776,6 +5776,43 @@ test.skipIf(process.platform === "win32")("an executable or sources under a sibl
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a registration that reports the sibling plist through another case spelling still reserves its destinations", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-casereg-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		// Probe the volume: only where the two spellings name one entry can a registration report the other.
+		writeFileSync(`${agents}/probe-A.plist`, "");
+		let folds = false;
+		try { folds = statSync(`${agents}/probe-A.plist`).ino === statSync(`${agents}/probe-a.plist`).ino; } catch { folds = false; }
+		rmSync(`${agents}/probe-A.plist`, { force: true });
+		if (!folds) return; // case-sensitive volume: the other spelling names another file
+		const plistB = `${agents}/com.example.b.plist`;
+		const plistC = `${agents}/com.example.c.plist`;
+		writeFileSync(plistC, sibPlist("com.example.c", `${d}/state/new.db`, `${d}/logs-c/new-out.log`, `${d}/logs-c/new-err.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		// The older job reports the plist through the upper-case directory spelling; on this volume both name one file.
+		const otherSpelling = `${d}/LIBRARY/LaunchAgents/com.example.c.plist`;
+		const defs: Record<string, { db: string; err: string; path: string }> = {
+			"com.example.a": { db: `${d}/state/old.db`, err: `${d}/logs-a/old-err.log`, path: otherSpelling },
+			"com.example.c": { db: `${d}/state/newer.db`, err: `${d}/logs-c/loaded-err.log`, path: plistC },
+		};
+		const q = (label: string) => {
+			const def = defs[label];
+			if (def === undefined) return { status: 113, stdout: "" };
+			return { status: 0, stdout: `gui/501/${label} = {\n\tpath = ${def.path}\n\tstderr path = ${def.err}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${def.db}\n\t\tdaemon\n\t\trun\n\t}\n}\n` };
+		};
+		const hooks = { listLoaded: () => ["com.example.a", "com.example.c"] };
+		// The older job's database sidecar and stderr stay reserved even though its reported spelling differs in case.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/old.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/old-err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_log");
+		// The current label's loaded destinations stay reserved as well.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/newer.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-c/loaded-err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_log");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("every registration loaded from one sibling file reserves its destinations, not just the label the file names now", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-twojobs-");
 	try {
@@ -6069,6 +6106,33 @@ test.skipIf(process.platform === "win32")("a sibling plist read through a case-f
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a planned file at or above a sibling's working directory is refused; a file inside it stays valid", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const wdPlist = (label: string, wd: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>${label}</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/w/${wd}</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/${label}.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-${label}/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-${label}/err.log</string></dict></plist>`;
+		writeFileSync(`${agents}/com.example.a.plist`, wdPlist("com.example.a", "disk"));
+		// The loaded definition names a DIFFERENT working directory (the file was edited after the load).
+		const q = (label: string) => label === "com.example.a"
+			? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tworking directory = ${d}/w/loaded\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/com.example.a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` }
+			: { status: 113, stdout: "" };
+		// A new database AT a sibling's working directory would leave a regular file where the job needs a directory.
+		expect(() => assertDbSeparateFromLogs(`${d}/w/disk`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("dest_blocks_sibling_workdir");
+		expect(() => assertDbSeparateFromLogs(`${d}/w/loaded`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("dest_blocks_sibling_workdir");
+		// A new database ABOVE the working directory blocks creating it the same way.
+		expect(() => assertDbSeparateFromLogs(`${d}/w`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("dest_blocks_sibling_workdir");
+		// A database INSIDE the working directory conflicts with nothing.
+		expect(() => assertDbSeparateFromLogs(`${d}/w/disk/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).not.toThrow();
+		// A log FILE at the working directory is a file destination too (the directory is absent during maintenance).
+		writeFileSync(`${agents}/com.example.c.plist`, wdPlist("com.example.c", "logfile/daemon.out.log")); // the working directory names the very file the new install plans to log to
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/w/logfile`, plistB, undefined, true, false, q)).toThrow("dest_blocks_sibling_workdir");
+		// A log directory elsewhere, and a database clear of every working directory, stay valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a sibling whose --db launchd expands by globbing has no reservable storage destination: the install is refused", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-globdb-");
 	try {
@@ -6088,7 +6152,27 @@ test.skipIf(process.platform === "win32")("a sibling whose --db launchd expands 
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qLit)).not.toThrow();
 		// Globbing disabled: the bracketed operand is a literal path and stays accepted (reserved literally).
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/[a].db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// The literal reservation includes the sidecar slots: selecting one names the sibling's WAL.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/[a].db-wal`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a loaded relative --db that begins with a tab keeps its tab", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-tabdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/work`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// launchctl prints two tabs of indentation, then the value: a value that itself begins with a tab shows
+		// three. Only the indentation is the dump's; dropping the value's tab reserves the wrong database.
+		const q = (label: string) => label === "com.example.a"
+			? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tworking directory = ${d}/work\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t\tx.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` }
+			: { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/work/\tx.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("db_overlaps_sibling_sidecar");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -6122,7 +6206,8 @@ test.skipIf(process.platform === "win32")("a sibling whose entry point launchd e
 		expect(() => installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB)).not.toThrow();
 		// Globbing disabled: the bracketed operand is a literal path and stays accepted (protected literally).
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("/work/src/cli.ts", "/work/sr[c]/cli.ts"));
-		expect(() => installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB)).not.toThrow();
+		const protLit = installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB);
+		expect(protLit.protectedPaths).toContain(`${d}/work/sr[c]/cli.ts`); // the literal entrypoint is protected, not dropped
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

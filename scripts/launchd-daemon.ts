@@ -537,8 +537,21 @@ const plutilXml: BinaryPlistReader = (path) => { const r = spawnSync("/usr/bin/p
 /** A service-level `name = value` line of `launchctl print` (one tab or up to four spaces of indent; nested ones are deeper). */
 export const loadedServiceField = (stdout: string, name: string): string | undefined => new RegExp(`^(?:\\t|[ ]{1,4})${name} = (.+)$`, "m").exec(stdout)?.[1]; // verbatim: a path may end in a space
 export const loadedServiceArguments = (stdout: string): string[] | undefined => {
-	const m = /^(?:\t|[ ]{1,4})arguments = \{\r?\n([\s\S]*?)^(?:\t|[ ]{1,4})\}/m.exec(stdout);
-	return m === null ? undefined : m[1]!.split(/\r?\n/).map((l) => l.replace(/^(?:\t+|[ ]+)/, "")).filter((l) => l.trim() !== ""); // only the indentation goes: a --db value may end in a space
+	const m = /^(\t|[ ]{1,4})arguments = \{\r?\n([\s\S]*?)^\1\}/m.exec(stdout);
+	if (m === null) return undefined;
+	const indent = m[1]!;
+	// launchctl prints each argument one level deeper than the "arguments =" line: another tab for a tab, the
+	// same spaces again for spaces. Remove exactly that: a value may begin with a tab or a space of its own,
+	// and only the dump's indentation goes. A line without it is not this dump's argument list: refuse the
+	// dump rather than reserve a shortened name.
+	const itemIndent = indent === "\t" ? "\t\t" : indent + indent;
+	const out: string[] = [];
+	for (const l of m[2]!.split(/\r?\n/)) {
+		if (l === "") continue; // the split leaves one empty piece for the newline before the closing brace
+		if (!l.startsWith(itemIndent)) return undefined;
+		out.push(l.slice(itemIndent.length));
+	}
+	return out;
 };
 /** Spell every existing component of an absolute path the way its directory lists it. A component reached through another
  * volume's case rules (a case-sensitive mount below a case-insensitive parent: `/mnt/FLEET` and `/mnt/Fleet`) is the
@@ -754,6 +767,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const sibSidecarPaths: string[] = [];
 	const sibResultStorePaths: string[] = [];
 	const sibLogPaths: string[] = [];
+	const sibWorkDirs = new Set<string>(); // sibling working directories, from the files and the loaded definitions
 	const ownStorage: { db: string; files: string[]; results: string }[] = []; // the selected label's previous and loaded databases, for the proposed database's own overlap check
 	const prevLogPaths: string[] = []; // the previous plist's own log destinations: reserved against planned directories only (a reinstall may reuse the files)
 	if (plistDest !== undefined) {
@@ -884,7 +898,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (pr.status === 113) continue; // confirmed absent
 						if (pr.status !== 0) throw new Error(`sibling_state_unclear:${other}`);
 						const lp = loadedServicePath(pr.stdout ?? "");
-						if (lp !== undefined && resolveDest(lp) === resolveDest(sibPath)) applyLoaded(other, pr.stdout ?? "");
+						if (lp !== undefined && samePlistOrigin(lp, sibPath)) applyLoaded(other, pr.stdout ?? "");
 					}
 				}
 				// The file's Label can have been edited after another job was loaded from this same file, and that job keeps running
@@ -893,7 +907,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// are skipped); a read-only pass cached nothing and finds nothing more.
 				for (const reg of loadedRegsByFile.get(sib) ?? []) {
 					const regPath = loadedServicePath(reg.stdout);
-					if (regPath === undefined || resolveDest(regPath) !== resolveDest(sibPath)) continue; // re-pointed elsewhere: it holds nothing of this file
+					if (regPath === undefined || !samePlistOrigin(regPath, sibPath)) continue; // re-pointed elsewhere: it holds nothing of this file
 					applyLoaded(reg.label, reg.stdout);
 				}
 			}
@@ -913,6 +927,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// component under it, so a symlink inside the jail is followed from the root, not the host.
 			const rootDirMatch = rootStr(sibRoot, "RootDirectory", sib);
 			const jailRoot = rootDirMatch === null || process.platform === "win32" ? undefined : normalizeRootDir(rootDirMatch[1]);
+			// The sibling's working directory is a directory the job needs on its next start: reserve it against
+			// planned file destinations. A jailed sibling's directory lives under its root (a relative one resolves
+			// against it as spelled, like the log destinations); the loaded job's directory is reserved too.
+			if (sibWorkDirRaw !== undefined) sibWorkDirs.add(jailRoot === undefined ? sibWorkDir! : resolveJailed(jailRoot, sibWorkDirRaw));
+			for (const rec of loadedSibs) if (rec.wd !== undefined) { sibWorkDirs.add(rec.wd); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, rec.wd)); }
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			// A jailed sibling's own file destinations are reserved inside the root only: a sibling that is absent can
 			// start only from the current file, which names the root, so it cannot write to the unjailed path.
@@ -1170,6 +1189,19 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					}
 				}
 			}
+		}
+	}
+	// A sibling's WorkingDirectory is a directory that job needs on its next start: a planned FILE at that path, or
+	// above it where the file would block creating the directory, strands the sibling. A file inside the working
+	// directory conflicts with nothing, and a directory creation at the path stays valid.
+	if (sibWorkDirs.size > 0) {
+		const wdKeys = [...sibWorkDirs].map((wd) => norm(canonSpelling(resolveDest(wd))));
+		const fileDests: [tag: string, path: string][] = [...dests];
+		if (!hooks?.lockDestinationsOnly) for (const f of dbFiles) fileDests.push(["db", f]);
+		for (const [tag, f] of fileDests) {
+			if ((tag.startsWith("log:") || tag === "plist") && (removingPlist || hooks?.lockDestinationsOnly)) continue; // the lock pre-check's placeholders are never created
+			const k = norm(canonSpelling(resolveDest(f)));
+			if (wdKeys.some((wk) => k === wk || wk.startsWith(`${k}/`))) throw new Error(`dest_blocks_sibling_workdir:${f}`);
 		}
 	}
 	// The proposed database (or one of its sidecars) must not be a sidecar slot or result path of the database this label ran before: the old agent
