@@ -3,8 +3,8 @@ import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, ls
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path/posix";
-import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbOutsideSources, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { basename, dirname, join } from "node:path/posix";
+import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbOutsideSources, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -6338,6 +6338,51 @@ test.skipIf(process.platform === "win32")("a sibling's bun --cwd moves where its
 		// A relative --cwd with an unloaded working directory cannot be established: refuse.
 		const qUnknown = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\tlive\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\ta.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qUnknown)).toThrow("sibling_state_unclear:com.example.a");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a bun --cwd directory named like the entry point still counts as the working directory", () => {
+	// The flag's operand is never the entry point, even when its name ends in /cli.ts.
+	expect(bunCwdOperand(["bun", "run", "--cwd", "/state/cli.ts", "/fleet/src/cli.ts", "--db", "a.db"])).toBe("/state/cli.ts");
+	expect(bunCwdOperand(["bun", "--cwd=/state/cli.ts", "/fleet/src/cli.ts", "daemon", "run"])).toBe("/state/cli.ts");
+	expect(bunCwdOperand(["bun", "/fleet/src/cli.ts", "--cwd", "/state/cli.ts"])).toBeUndefined(); // the script's own flag
+	const d = mkdtempSync(tmpdir() + "/launchd-cwddir-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/tools/cli.ts`, { recursive: true }); // a directory can be named that
+		const plistB = `${agents}/com.example.b.plist`;
+		const mk = (args: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string><key>ProgramArguments</key><array>${args}</array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		// --cwd <directory named cli.ts> ... --db a.db: the database opens inside the --cwd directory.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/tools/cli.ts</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/tools/cli.ts/a.db-wal`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${d}/launch/a.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// The = form reads it too.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd=${xmlEsc(d)}/tools/cli.ts</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>daemon</string><string>run</string>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/tools/cli.ts/.local/fleet.sqlite`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling working directory inside the proposed result root is caught through a case-alias spelling of the database", () => {
+	// <db>.results is reserved against a sibling working directory inside it; the comparison also runs on the
+	// canonical on-disk spelling so a path reached through a case-folding parent still matches.
+	const d = join(tmpdir(), `launchd-aliaswd-${process.pid}-${Date.now().toString(36)}`);
+	mkdirSync(d);
+	try {
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })();
+		const dUpper = `${dirname(d)}/${basename(d).toUpperCase()}`;
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const hex = "e".repeat(64);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/b.db.results/${hex}</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>hi</string></array></dict></plist>`);
+		if (ci) {
+			// The database spelled through the upper-cased leaf names the same directory: the canonical key catches it.
+			expect(() => assertDbSeparateFromLogs(`${dUpper}/state/b.db`, `${dUpper}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir:");
+		} else {
+			// Distinct spellings are distinct entries here: the alias names nothing.
+			expect(() => assertDbSeparateFromLogs(`${dUpper}/state/b.db`, `${dUpper}/logs-b`, plistB)).not.toThrow();
+		}
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

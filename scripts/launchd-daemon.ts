@@ -567,13 +567,15 @@ export const loadedServiceArgumentsUnreadable = (stdout: string): boolean => /^(
  * and default --db then resolve against THAT directory, not launchd's WorkingDirectory (bun run --cwd /live ...
  * --db a.db opens /live/a.db). A flag after the entry point is the script's own argument and changes nothing. */
 export const bunCwdOperand = (args: string[]): string | undefined => {
-	const entryIdx = args.findIndex((a, i) => i > 0 && (a === "cli.ts" || a.endsWith("/cli.ts")));
-	const limit = entryIdx < 0 ? args.length : entryIdx;
 	let cwd: string | undefined;
-	for (let i = 1; i < limit; i++) {
+	for (let i = 1; i < args.length; i++) {
 		const a = args[i]!;
-		if (a === "--cwd" && i + 1 < limit) cwd = args[++i];
-		else if (a.startsWith("--cwd=")) cwd = a.slice("--cwd=".length);
+		// The flag's own operand is never the entry point, even when its name ends in /cli.ts (a directory may
+		// be called that): skip both the two-token and the = form before looking for the script.
+		if (a === "--cwd") { if (i + 1 < args.length) cwd = args[++i]; continue; }
+		if (a.startsWith("--cwd=")) { cwd = a.slice("--cwd=".length); continue; }
+		// The entry point ends Bun's flags: a later --cwd is the script's own argument.
+		if (a === "cli.ts" || a.endsWith("/cli.ts")) break;
 	}
 	return cwd;
 };
@@ -749,6 +751,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// output appended by launchd, and a corrupt WAL can lose committed transactions.
 	const dbFiles = [dbReal, `${dbReal}-wal`, `${dbReal}-shm`, `${dbReal}-journal`]; // SQLite's rollback journal when WAL is not active
 	const resultsKey = norm(resolveDest(`${db}.results`)); // ResultStore keeps its content-addressed blobs under <db>.results; appending to one breaks every read of it
+	// The same root through the on-disk spelling: a mount or directory case alias (a path reached through a
+	// case-folding parent while this volume does not fold) names the same entry under another spelling.
+	const resultsKeyC = norm(canonSpelling(resolveDest(`${db}.results`)));
 	const dbResultsKey = normDb(resolveDest(`${db}.results`)); // the result directory sits on the database volume
 	const dbTargets = [db, `${db}-wal`, `${db}-shm`, `${db}-journal`].map((p) => { try { return statSync(p); } catch { return undefined; } }); // what the daemon would open
 	const dests: [tag: string, path: string][] = [["log:daemon.out.log", `${logDir}/daemon.out.log`], ["log:daemon.err.log", `${logDir}/daemon.err.log`]]; // the same textual suffixes renderPlist publishes, so the check matches the plist
@@ -764,7 +769,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// Existing ancestors are compared through their on-disk spelling (a mount or directory case alias names the same entry); leaves keep theirs.
 		const destKeyC = norm(canonSpelling(destReal));
 		if (dbFiles.some((f) => { const k = norm(f), kc = norm(canonSpelling(f)); return k === destKey || k.startsWith(`${destKey}/`) || kc === destKeyC || kc.startsWith(`${destKeyC}/`); })) throw new Error(`db_overlaps_${tag}`);
-		if (tag.startsWith("log:") && (destKey === resultsKey || destKey.startsWith(`${resultsKey}/`))) throw new Error(`results_overlaps_${tag}`);
+		if (tag.startsWith("log:") && (destKey === resultsKey || destKey.startsWith(`${resultsKey}/`) || destKeyC === resultsKeyC || destKeyC.startsWith(`${resultsKeyC}/`))) throw new Error(`results_overlaps_${tag}`);
 		// lstat would compare the symlink itself; the daemon's and launchd's opens follow it, so compare the entries the opens reach.
 		const target = (() => { try { return statSync(dest); } catch { return undefined; } })();
 		if (target !== undefined && dbTargets.some((t) => t !== undefined && t.dev === target.dev && t.ino === target.ino)) throw new Error(`db_overlaps_${tag}`);
@@ -1013,7 +1018,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (!hooks?.lockDestinationsOnly && dbFiles.some((f) => { const k = norm(f), kc = norm(canonSpelling(f)), l = norm(sibLogReal), lc = norm(canonSpelling(sibLogReal)); return k === l || k.startsWith(`${l}/`) || l.startsWith(`${k}/`) || kc === lc || kc.startsWith(`${lc}/`) || lc.startsWith(`${kc}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// The sibling's log destination must not be the new result directory or below it: the sibling
 				// creates a regular file there, and the new daemon then cannot store externalised results.
-				{ const k = norm(sibLogReal); if (!hooks?.lockDestinationsOnly && (k === resultsKey || k.startsWith(`${resultsKey}/`))) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
+				{ const k = norm(sibLogReal), kc = norm(canonSpelling(sibLogReal)); if (!hooks?.lockDestinationsOnly && (k === resultsKey || k.startsWith(`${resultsKey}/`) || kc === resultsKeyC || kc.startsWith(`${resultsKeyC}/`))) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
 				// A sibling's log destination must not name the managed plist: launchd would append the sibling's
 				// output to the plist file, damaging it for the next install or uninstall.
 				if (!removingPlist && plistReal !== undefined && (normAgents(sibLogReal) === normAgents(plistReal) || normAgents(sibLogReal).startsWith(`${normAgents(plistReal)}/`))) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
@@ -1307,7 +1312,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// A working directory inside the proposed result root dies with the next results gc: reserve it against the
 	// root too. Working directories outside the root, and ordinary files inside them, stay valid.
 	if (!removingPlist && !hooks?.lockDestinationsOnly) {
-		const wdInRoot = [...sibWorkDirs].find((wd) => { const wk = norm(canonSpelling(resolveDest(wd))); return wk === resultsKey || wk.startsWith(`${resultsKey}/`); });
+		const wdInRoot = [...sibWorkDirs].find((wd) => { const wk = norm(canonSpelling(resolveDest(wd))); return wk === resultsKey || wk.startsWith(`${resultsKey}/`) || wk === resultsKeyC || wk.startsWith(`${resultsKeyC}/`); });
 		if (wdInRoot !== undefined) throw new Error(`results_contains_sibling_workdir:${wdInRoot}`);
 	}
 	// The proposed database (or one of its sidecars) must not be a sidecar slot or result path of the database this label ran before: the old agent
