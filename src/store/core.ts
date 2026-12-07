@@ -268,10 +268,11 @@ export abstract class StoreCore {
 	}
 
 	/** The upgrade steps rebuild fleet_meta carrying only the three pinned columns: an unknown extra column
-	 * would be dropped with the old table, so refuse the upgrade before any data loss. */
+	 * would be dropped with the old table, so refuse the upgrade before any data loss. table_xinfo, not
+	 * table_info: a GENERATED column is hidden from table_info and is dropped by the rebuild the same. */
 	protected assertFleetMetaColumns(stage: string): void {
 		const extra = this.db
-			.query<{ name: string }, []>("PRAGMA table_info(fleet_meta)")
+			.query<{ name: string }, []>("PRAGMA table_xinfo(fleet_meta)")
 			.all()
 			.map((c) => c.name)
 			.filter((c) => c !== "id" && c !== "schema_version" && c !== "global_cap");

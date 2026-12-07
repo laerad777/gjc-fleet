@@ -1763,6 +1763,15 @@ test("a v1 database with an extra fleet_meta column is refused before chmod or t
 		expect(probe.query("SELECT note FROM fleet_meta WHERE id=1").get()).toEqual({ note: "keep" });
 	} finally { probe.close(); }
 	expect(existsSync(`${path}-wal`)).toBe(false);
+	// A GENERATED column is hidden from PRAGMA table_info but the v1 -> v2 rebuild drops it the same: the
+	// refusal reads table_xinfo (bun:sqlite marks generated columns hidden=2/3 only there).
+	const dirGen = fixture();
+	const pathGen = join(dirGen, "fleet.sqlite");
+	new FleetStore(pathGen, 2).close();
+	const legacyGen = new Database(pathGen);
+	legacyGen.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT GENERATED ALWAYS AS ('x') VIRTUAL);INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	legacyGen.close();
+	expect(() => new FleetStore(pathGen, 2)).toThrow(/unknown column/);
 });
 
 test("L2: a refused writable open never chmods or converts a DELETE-mode database to WAL", () => {

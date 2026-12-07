@@ -6,7 +6,7 @@
 import { accessSync, chmodSync, closeSync, constants, copyFileSync, mkdtempSync, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, statSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as lexicalResolve } from "node:path/posix"; // macOS paths: POSIX rules on every host
 import { Database } from "bun:sqlite";
 import { ARCHIVE_VERSION, FEATURES_VERSION, KNOWN_FEATURES, LEGACY_VERSION, RESULT_STORE_FEATURE } from "../src/store/shared";
@@ -409,9 +409,9 @@ const configPreloads = (configPath: string, cwd?: string): string[] => {
 export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { protectedPaths: string[]; protectedTrees: string[]; protectedTreeJails: (string | undefined)[] } {
 	const siblings = siblingAgents(plistDest, readBinary, query, listLoaded);
 	// The previous plist of this label: its executable and checkout can be another place than the proposed ones, and a log landing on them would corrupt the old agent.
-	let previousSelf: { bun?: string[]; entry: string; preloads: string[] }[] = [];
-	try { previousSelf = siblingAgents(plistDest, readBinary, query, listLoaded, true); } catch { /* an unreadable previous plist is refused where it is read for the install */ }
-	siblings.push(...previousSelf);
+	// Errors propagate: an inventory error (an unreadable multiline preload, an unclear entry) must not
+	// discard the previous checkout's protection. Confirmed absence returns an empty list, never a throw.
+	siblings.push(...siblingAgents(plistDest, readBinary, query, listLoaded, true));
 	// Every plist in the agents directory (this agent's own included): a log redirected to one would get the startup record appended to it.
 	// plistDest belongs on the list even before it exists (a first install): a successful listing does not name it,
 	// and publishing it inside an unreferenced result digest directory would lose it to the next results gc.
@@ -707,7 +707,8 @@ const sameBytes = (a: string, b: string): boolean => {
 const launchctlSiblingQuery: SiblingQuery = (label) => spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${label}`], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
 /** launchd also loads binary property lists. Convert one to XML so its paths can be read; undefined when it cannot be converted. */
 export type BinaryPlistReader = (path: string) => string | undefined;
-const plutilXml: BinaryPlistReader = (path) => { const r = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path], { encoding: "utf8", timeout: 10_000 }); return r.status === 0 && typeof r.stdout === "string" && r.stdout.length > 0 ? r.stdout : undefined; };
+// The timeout alone sends SIGTERM, and a child that does not exit on it would hold the apply lock for good: kill it outright at the deadline, like launchctlSiblingQuery does.
+const plutilXml: BinaryPlistReader = (path) => { const r = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" }); return r.status === 0 && typeof r.stdout === "string" && r.stdout.length > 0 ? r.stdout : undefined; };
 /** The service-level `arguments = { ... }` block of `launchctl print`: the ProgramArguments the job was loaded with. */
 /** A service-level `name = value` line of `launchctl print` (one tab or up to four spaces of indent; nested ones are deeper). */
 export const loadedServiceField = (stdout: string, name: string): string | undefined => new RegExp(`^(?:\\t|[ ]{1,4})${name} = (.+)$`, "m").exec(stdout)?.[1]; // verbatim: a path may end in a space
@@ -1963,11 +1964,13 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				const startupTables = new Set(["nodes", "tasks", "operations", "receipts", "audit", "fleet_meta", "resource_return_leases", "resource_return_node_blocks", "fleet_features"]);
 				// SQLite shares one schema namespace across tables, views and indexes: CREATE TABLE IF NOT EXISTS
 				// tasks also fails with "there is already an index named tasks", and the store rolls back and never
-				// starts. Startup also runs CREATE INDEX IF NOT EXISTS audit_global_kind, so a view or table
-				// occupying a startup INDEX name blocks it the same way. Identifier names compare ASCII
-				// case-insensitively: a view named TASKS still blocks the tasks table.
-				const startupNames = new Set([...startupTables, "audit_global_kind"].map((n) => n.toLowerCase()));
-				const blockingSchema = probe.query<{ name: string; type: string }, []>("SELECT name, type FROM sqlite_master WHERE type IN ('view', 'index')").all().find((r) => startupNames.has(r.name.toLowerCase()));
+				// starts. CREATE INDEX IF NOT EXISTS audit_global_kind, however, skips an existing INDEX of that
+				// name (verified against bun:sqlite): only a view or table occupying it blocks startup. So an index
+				// is checked against the startup TABLE names, a view against those and the startup index name.
+				// Identifier names compare ASCII case-insensitively: a view named TASKS still blocks the tasks table.
+				const startupTableNames = new Set([...startupTables].map((n) => n.toLowerCase()));
+				const startupNames = new Set([...startupTableNames, "audit_global_kind"]);
+				const blockingSchema = probe.query<{ name: string; type: string }, []>("SELECT name, type FROM sqlite_master WHERE type IN ('view', 'index')").all().find((r) => r.type === "index" ? startupTableNames.has(r.name.toLowerCase()) : startupNames.has(r.name.toLowerCase()));
 				if (blockingSchema !== undefined) throw new Error(blockingSchema.type === "index" ? `db_blocking_index:${blockingSchema.name}` : `db_blocking_view:${blockingSchema.name}`);
 			} else if (header.user_version !== LEGACY_VERSION && header.user_version !== ARCHIVE_VERSION && header.user_version !== FEATURES_VERSION) {
 				throw new Error("db_unrelated_sqlite");
@@ -1998,7 +2001,9 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			// A present table can still lack a column the startup DDL needs: StoreCore creates an index on
 			// audit(kind) WHERE task_id IS NULL and a trigger over tasks.data (src/store/core.ts:227-231).
 			// The name checks below accept such a database; the daemon then fails on every start.
-			const colsOf = (table: string): Set<string> => new Set(probe.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}')`).all().map((r) => r.name));
+			// table_xinfo, not table_info: a GENERATED column is hidden from table_info (bun:sqlite marks it
+			// hidden=2/3 only in xinfo), and the startup rebuild drops it from fleet_meta the same as any extra.
+			const colsOf = (table: string): Set<string> => new Set(probe.query<{ name: string }, []>(`SELECT name FROM pragma_table_xinfo('${table}')`).all().map((r) => r.name));
 			if (header.user_version !== 0) {
 				for (const required of ["nodes", "tasks", "operations", "receipts", "audit"]) if (!tables.some((t) => t.name === required)) throw new Error(`db_missing_table:${required}`);
 				for (const [table, col] of [["audit", "kind"], ["audit", "task_id"], ["tasks", "data"]] as const) if (!colsOf(table).has(col)) throw new Error(`db_missing_column:${table}.${col}`);
@@ -2747,20 +2752,63 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	}
 };
 
-export const installDbPreflight = (o: { db: string; cap?: number; logDir: string }, plistDest: string, lock: string, probe: (db: string, cap: number) => void = assertDbFormatUsable, query?: SiblingQuery): void => {
+/** Planned log mkdir destinations must not occupy a protected file: ensureDirWritable creates the log
+ * directory and every missing ancestor through its LEXICAL spelling, so a ".." leg ("--log-dir
+ * /runtime/bin/bun/../fleet-logs") creates /runtime/bin/bun as a DIRECTORY when that sibling executable is
+ * temporarily absent, and the append probe only ever checks the two log files. Refuse a planned destination
+ * that lands on a protected path before anything is created. */
+export const assertLogDirsClearOfProtected = (logDir: string, protectedPaths: string[]): void => {
+	// The same walk ensureDirWritable performs: the log directory and each missing ancestor, in raw spelling.
+	const planned: string[] = [];
+	for (let d = logDir; ;) {
+		let exists = true;
+		try { statSync(d); } catch { exists = false; }
+		if (exists) break;
+		planned.push(d);
+		const parent = dirname(d);
+		if (parent === d) break;
+		d = parent;
+	}
+	// Compare through the kernel resolution of both spellings (the house reaches() rule: on POSIX only the
+	// resolved form is what creation reaches; on Windows the Win32 layer folds ".." lexically, so the raw and
+	// joined spellings reach too), case-folded where the platform folds.
+	const fold = (s: string): string => process.platform === "win32" ? foldCase(s) : s;
+	const keys = new Set(protectedPaths.map((p) => fold(resolveDest(p))));
+	for (const p of planned) {
+		if (keys.has(fold(resolveDest(p))) || (process.platform === "win32" && (keys.has(fold(p)) || keys.has(fold(join(p)))))) throw new Error(`log_dir_overlaps_protected:${p}; a directory created there would occupy a protected executable or source path`);
+	}
+};
+
+/** The database file's identity for the install race checks: device, inode, size and modification times, or
+ * undefined when the path is confirmed absent. Any change means the file the format probe validated is not
+ * the file the daemon would open. */
+export const dbInstallIdentity = (db: string, lstat: typeof lstatSync = lstatSync): string | undefined => {
+	try { const s = lstat(db); return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`; } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return undefined; }
+};
+
+/** Returns the probed database's identity at the format probe (undefined = confirmed absent). The caller
+ * re-checks that identity just before bootstrap: a database created or replaced after its probe never had
+ * its cap and format validated for the state the daemon will open. */
+export const installDbPreflight = (o: { db: string; cap?: number; logDir: string }, plistDest: string, lock: string, probe: (db: string, cap: number) => void = assertDbFormatUsable, query?: SiblingQuery): string | undefined => {
 	assertDbFilesUsable(o.db, o.cap ?? 2, false); // repeat under the lock: a concurrent apply can have created a directory at this path since the pre-lock check
 	assertDbSeparateFromLogs(o.db, o.logDir, plistDest, lock, true, false, query); // under the apply lock, before any service file is created or the plist is published
+	const identity = dbInstallIdentity(o.db); // BEFORE the probe: a creation after this stat is caught by the caller's pre-bootstrap check even when the probe then validates the new file
 	probe(o.db, o.cap ?? 2); // only now: the database overlaps nothing, so a read-only open may create its sidecars
+	return identity;
 };
 
 /** First-install race: the format probe skips an absent database without recording a cap, and the apply lock
  * excludes only other applies. A Fleet process that opens the path before bootstrap creates the database with
- * its own cap, and the installed daemon refuses it on every start. Refuse a database that appears after the
- * probe instead of bootstrapping onto it. */
-export const assertDbNotCreatedSinceProbe = (db: string, absentAtProbe: boolean, lstat: typeof lstatSync = lstatSync): void => {
-	if (!absentAtProbe) return;
-	try { lstat(db); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return; }
-	throw new Error(`db_created_during_install:${db}; another process created it after the format probe: check its cap and format, then run install again`);
+ * its own cap, and the installed daemon refuses it on every start; one that REPLACES a probed database swaps
+ * in a file whose cap and format were never checked. Refuse any change of identity since the probe instead of
+ * bootstrapping onto it. Run this with nothing awaited between it and the bootstrap. */
+export const assertDbSameSinceProbe = (db: string, identityAtProbe: string | undefined, lstat: typeof lstatSync = lstatSync): void => {
+	const now = dbInstallIdentity(db, lstat);
+	if (identityAtProbe === undefined) {
+		if (now !== undefined) throw new Error(`db_created_during_install:${db}; another process created it after the format probe: check its cap and format, then run install again`);
+		return;
+	}
+	if (now !== identityAtProbe) throw new Error(`db_replaced_during_install:${db}; the database changed after its format probe: check its cap and format, then run install again`);
 };
 
 export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
@@ -3278,12 +3326,17 @@ const launchctlPrint: Printer = async (domain) => {
 
 // One lock for every label and every HOME: the default label and dev.gjc.fleet-daemon check each other's
 // absence, so they must not run apart, and two applies by one user with different HOME values bootstrap into
-// the same GUI domain (gui/$UID). The per-user temporary directory is stable for a UID whatever HOME says;
-// an explicit home keeps the historical path for tests and tooling. A file held with flock(2).
+// the same GUI domain (gui/$UID). An explicit home keeps the historical path for tests and tooling. A file
+// held with flock(2).
 // Every apply by one UID must take the SAME lock file: a path derived from TMPDIR or HOME moves with the
 // caller's environment, and two applies holding different locks can both pass the counterpart-label checks.
-// /tmp is the one per-host temporary directory no environment variable moves.
-export const applyLockPath = (home?: string) => home !== undefined || process.platform === "win32" ? join(home ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock") : join("/tmp", `gjc-fleet-apply-${process.getuid?.() ?? 0}.lock`);
+// And a predictable name in a SHARED directory (/tmp) can be occupied by another local account before the
+// first apply, refusing every install and uninstall for this UID (the symlink and hard-link checks keep the
+// file safe but cannot reserve the name). The account's recorded home (getpwuid, not $HOME) is the one
+// per-user place another account cannot write to; only an account with no passwd entry falls back to
+// homedir().
+const recordedHome = (): string | undefined => { try { return userInfo().homedir; } catch { return undefined; } };
+export const applyLockPath = (home?: string) => home !== undefined || process.platform === "win32" ? join(home ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock") : join(recordedHome() ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock");
 const lockPath = () => applyLockPath();
 
 export async function main(argv: string[]) {
@@ -3317,21 +3370,24 @@ export async function main(argv: string[]) {
 		return withApplyLock(lock, async () => {
 			const legacy = await legacyRegistration(label, uid, homedir(), launchctlPrint);
 			if (legacy) throw new Error(`counterpart_label_registered: ${legacy}; uninstall it first (--label ${counterpartLabel(label)} --apply) or keep using it`);
-			assertDbOutsideSources(o.db, installLogProtection(o, target, undefined, launchctlSiblingQuery));
-			installDbPreflight(o, target, lock);
-			// The format probe skips an absent database without recording a cap, and the apply lock excludes only
-			// other applies: a Fleet process opening this path before bootstrap creates the database with its own
-			// cap, and the installed daemon then refuses it on every start. Remember the absence so the check just
-			// before bootstrap can refuse instead of registering an agent that cannot start.
-			const dbAbsentAtProbe = (() => { try { lstatSync(o.db); return false; } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return true; } })();
+			const protection = installLogProtection(o, target, undefined, launchctlSiblingQuery);
+			assertDbOutsideSources(o.db, protection);
+			// The probed identity is checked again just before bootstrap: a database created or replaced after
+			// the probe never had its cap and format validated for the state the daemon will open.
+			const probeIdentity = installDbPreflight(o, target, lock);
+			// Planned log mkdir destinations are created before the append probe, which only ever checks the two
+			// log files: a sibling executable that is temporarily absent would be created as a directory.
+			assertLogDirsClearOfProtected(o.logDir, protection.protectedPaths);
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			let siblingStorage: string[] = [];
 			let siblingResultRoots: string[] = [];
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true, false, undefined, undefined, { collectStorage: (files, roots) => { siblingStorage = files; siblingResultRoots = roots; } }); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
-			const protection = installLogProtection(o, target, undefined, launchctlSiblingQuery);
-			assertDbOutsideSources(o.db, protection, siblingResultRoots); // a sibling's result store is gc'd like the agent's own: the new agent's executable and sources must stay out of it
-			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db, undefined, siblingResultRoots, siblingStorage, protection.protectedTreeJails); // a log that is another agent's database or sidecar (by inode, read when the log is checked) is refused like the executables; a log resolving to the executable or the entrypoint would corrupt the agent itself
-			assertDbNotCreatedSinceProbe(o.db, dbAbsentAtProbe);
+			const protectionAfterMkdir = installLogProtection(o, target, undefined, launchctlSiblingQuery);
+			assertDbOutsideSources(o.db, protectionAfterMkdir, siblingResultRoots); // a sibling's result store is gc'd like the agent's own: the new agent's executable and sources must stay out of it
+			checkLogFiles(o.logDir, protectionAfterMkdir.protectedPaths, `${o.db}.results`, protectionAfterMkdir.protectedTrees, o.db, undefined, siblingResultRoots, siblingStorage, protectionAfterMkdir.protectedTreeJails); // a log that is another agent's database or sidecar (by inode, read when the log is checked) is refused like the executables; a log resolving to the executable or the entrypoint would corrupt the agent itself
+			// Nothing is awaited between this check and the bootstrap in installService: the database the daemon
+			// opens is the one the probe validated, or install refuses instead of registering an agent that cannot start.
+			assertDbSameSinceProbe(o.db, probeIdentity);
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}

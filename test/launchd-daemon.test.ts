@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path/posix";
-import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbNotCreatedSinceProbe, assertDbOutsideSources, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, parseLaunchctlServiceLabels, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbSameSinceProbe, dbInstallIdentity, assertLogDirsClearOfProtected, assertDbOutsideSources, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, parseLaunchctlServiceLabels, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -239,11 +239,13 @@ test("uninstall refuses to remove a plist whose embedded Label belongs to anothe
 
 // Root (or CAP_DAC_OVERRIDE) bypasses the mode-000 denial, so the unreadable path cannot be exercised there.
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("uninstall leaves the service untouched when the plist is unreadable", async () => {
-	const home = mkdtempSync(tmpdir() + "/launchd-unreadable-");
-	const dir = join(home, "Library/LaunchAgents");
-	mkdirSync(dir, { recursive: true });
-	const target = join(dir, "x.plist");
+	// Setup inside the guarded block: a failure while creating the temporary home must not leak it.
+	let home: string | undefined;
 	try {
+		home = mkdtempSync(tmpdir() + "/launchd-unreadable-");
+		const dir = join(home, "Library/LaunchAgents");
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, "x.plist");
 		writeFileSync(target, `<?xml version="1.0"?><plist version="1.0"><dict>\t<key>Label</key>\n\t<string>x</string>\n</dict></plist>\n`);
 		chmodSync(target, 0o000); // exists, but cannot be read
 		const calls: string[] = [];
@@ -251,7 +253,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("uninstall
 		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home)).toBe(1);
 		expect(calls).toEqual([]); // refused before any print or bootout
 		expect(existsSync(target)).toBe(true); // file kept
-	} finally { if (existsSync(target)) chmodSync(target, 0o600); rmSync(home, { recursive: true, force: true }); }
+	} finally { if (home !== undefined) { const t = join(home, "Library/LaunchAgents/x.plist"); if (existsSync(t)) chmodSync(t, 0o600); rmSync(home, { recursive: true, force: true }); } }
 });
 
 test("install and uninstall reject a Label hidden inside a processing instruction or DOCTYPE", async () => {
@@ -2404,16 +2406,22 @@ test.serial("the apply lock file stays reopenable after a restrictive umask", as
 
 test.serial("install creates a missing LaunchAgents directory writable under a restrictive umask", async () => {
 	if (process.platform === "win32") return;
-	const home = mkdtempSync(tmpdir() + "/launchd-la-umask-");
-	mkdirSync(join(home, "Library")); // only Library exists; LaunchAgents is missing
-	const target = join(home, "Library/LaunchAgents/x.plist");
-	const old = process.umask(0o277);
+	// Setup inside the guarded block: a failure while creating the temporary home must not leak it. Library
+	// is created with the ORIGINAL umask (installService must be able to write LaunchAgents into it); the
+	// restrictive umask covers only what installService creates.
+	let home: string | undefined;
+	let old: number | undefined;
 	try {
+		home = mkdtempSync(tmpdir() + "/launchd-la-umask-");
+		mkdirSync(join(home, "Library")); // only Library exists; LaunchAgents is missing
+		const target = join(home, "Library/LaunchAgents/x.plist");
+		old = process.umask(0o277);
 		expect(await installService(target, plistFor("x"), async () => 0, 501)).toBe(0);
 		process.umask(old);
+		old = undefined;
 		expect(statSync(join(home, "Library/LaunchAgents")).mode & 0o777).toBe(0o755);
 		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
-	} finally { process.umask(old); rmSync(home, { recursive: true, force: true }); }
+	} finally { if (old !== undefined) process.umask(old); if (home !== undefined) rmSync(home, { recursive: true, force: true }); }
 });
 
 test("a publish whose identity cannot be recorded is rolled back and reported", async () => {
@@ -4029,6 +4037,15 @@ test("a version-zero database is refused on a blocking name under another case o
 		db.exec("CREATE VIEW audit_global_kind AS SELECT 1 AS kind");
 		db.close();
 		expect(() => assertDbFilesUsable(idxPath)).toThrow("db_blocking_view:audit_global_kind");
+		// An INDEX named audit_global_kind blocks nothing: startup's CREATE INDEX IF NOT EXISTS
+		// audit_global_kind skips an existing index of that name (verified against bun:sqlite), so the
+		// database stays installable.
+		const okIdx = `${d}/v0okidx.db`;
+		db = new Database(okIdx);
+		db.exec("CREATE TABLE node_health_rows (id TEXT)");
+		db.exec("CREATE INDEX audit_global_kind ON node_health_rows (id)");
+		db.close();
+		expect(() => assertDbFilesUsable(okIdx)).not.toThrow();
 		// An unrelated view stays valid.
 		const okPath = `${d}/v0ok.db`;
 		db = new Database(okPath);
@@ -6550,15 +6567,57 @@ test("the storage scan excludes the selected plist by file origin, not name spel
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("an inventory error in the previous plist refuses the log protection instead of dropping the old checkout", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevunclear-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/fleet-a/src`, { recursive: true });
+		writeFileSync(`${d}/fleet-a/src/cli.ts`, "// fleet entry");
+		// A basic-string escape this resolver cannot reproduce (\t): configPreloads refuses the inventory.
+		// Swallowing that error would silently drop the previous checkout's executables from the protection,
+		// so a log could land on them; confirmed absence (no previous plist) is the only skipped case.
+		writeFileSync(`${d}/fleet-a/bunfig.toml`, `preload = ["./a\\tb.ts"]\n`);
+		writeFileSync(`${agents}/x.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>x</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, `${agents}/x.plist`)).toThrow("bunfig_preload_unclear:");
+		// No previous plist at all (a fresh, empty agents directory): confirmed absence, nothing to protect.
+		const empty = join(d, "empty", "LaunchAgents");
+		mkdirSync(empty, { recursive: true });
+		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, `${empty}/y.plist`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a planned log directory on a protected path is refused before anything is created", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-plannedexec-");
+	try {
+		mkdirSync(`${d}/runtime/bin`, { recursive: true });
+		// The sibling's bun is temporarily absent: mkdir -p through the ".." spelling would create
+		// runtime/bin/bun as a DIRECTORY, and the append probe only ever checks the two log files.
+		expect(() => assertLogDirsClearOfProtected(`${d}/runtime/bin/bun/../fleet-logs`, [`${d}/runtime/bin/bun`])).toThrow("log_dir_overlaps_protected:");
+		// A log directory that plans no directory at a protected path stays valid.
+		expect(() => assertLogDirsClearOfProtected(`${d}/runtime/fleet-logs`, [`${d}/runtime/bin/bun`])).not.toThrow();
+		// Everything already existing plans nothing.
+		mkdirSync(`${d}/runtime/fleet-logs`);
+		expect(() => assertLogDirsClearOfProtected(`${d}/runtime/fleet-logs`, [`${d}/runtime/bin/bun`])).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("the default apply lock is keyed by the user, not by HOME or TMPDIR", () => {
 	if (process.platform === "win32") return;
 	// Two applies by one user with different HOME or TMPDIR values bootstrap into the same GUI domain
 	// (gui/$UID): the lock must not move with either, or both can pass the counterpart-label checks in the
-	// same window.
+	// same window. A shared directory (/tmp) is not allowed either: another local account could occupy a
+	// predictable name there before the first apply and refuse every install and uninstall for this UID.
+	// The lock lives under the account's RECORDED home (getpwuid), not $HOME or TMPDIR.
 	const savedTmpdir = process.env.TMPDIR;
+	const savedHome = process.env.HOME;
 	process.env.TMPDIR = "/state/other-tmp";
-	try { expect(applyLockPath()).toBe(join("/tmp", `gjc-fleet-apply-${process.getuid?.() ?? 0}.lock`)); }
-	finally { if (savedTmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = savedTmpdir; }
+	process.env.HOME = "/state/other-home";
+	try { expect(applyLockPath()).toBe(join(userInfo().homedir ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock")); }
+	finally {
+		if (savedTmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = savedTmpdir;
+		if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+	}
 	// An explicit home keeps the historical path for tooling and tests.
 	expect(applyLockPath("/srv/home")).toBe("/srv/home/Library/Application Support/gjc-fleet/launchd-apply.lock");
 });
@@ -8106,7 +8165,7 @@ test.skipIf(process.platform === "win32")("the previous-agent reservation joins 
 		// The stopped agent at the destination ran with WorkingDirectory a symlink: it started in /data/team, so
 		// its --cwd ../live put its database at /data/live/a.db. Reserving /state/live would miss it, and a
 		// same-label reinstall could take the old database's WAL slot as its own database path.
-		writeFileSync(plistB, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.b</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/link</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		writeFileSync(plistB, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.b</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/link</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/data/live/a.db-wal`, `${d}/logs-b`, plistB, undefined, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -8122,7 +8181,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's relative --cwd joi
 		// WorkingDirectory /work is a symlink inside the jail to /data/team: the sibling starts in
 		// <jail>/data/team, so --cwd ../live puts its database at <jail>/data/live/a.db. Folding /work/../live
 		// lexically would reserve <jail>/live instead and miss the WAL slot the sibling uses.
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>/logs-a/out.log</string><key>StandardErrorPath</key><string>/logs-a/err.log</string></dict></plist>`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>/work/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>/logs-a/out.log</string><key>StandardErrorPath</key><string>/logs-a/err.log</string></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/jail/data/live/a.db-wal`, `${d}/logs-b`, plistB, undefined, false, false, NO_SERVICE)).toThrow("db_overlaps_sibling_sidecar:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -8138,7 +8197,7 @@ test.skipIf(process.platform === "win32")("the previous-agent reservation joins 
 		// The stopped jailed agent at the destination started in <jail>/data/team (WorkingDirectory /work is a
 		// symlink to /data/team inside the jail), so its --cwd ../live put its database at <jail>/data/live/a.db.
 		// A lexical fold of /work/../live would reserve <jail>/live and miss it.
-		writeFileSync(plistB, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.b</string><key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>/logs-a/out.log</string><key>StandardErrorPath</key><string>/logs-a/err.log</string></dict></plist>`);
+		writeFileSync(plistB, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.b</string><key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>/work/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>/logs-a/out.log</string><key>StandardErrorPath</key><string>/logs-a/err.log</string></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/jail/data/live/a.db-wal`, `${d}/logs-b`, plistB, undefined, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -8341,6 +8400,15 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		w.close();
 		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p, 2)).toThrow("db_extra_column:fleet_meta.note");
+		// A GENERATED column is hidden from pragma_table_info (bun:sqlite marks it hidden=2/3 only in
+		// table_xinfo) but the v1 -> v2 rebuild drops it the same: the probe reads table_xinfo.
+		const pg = `${d}/fleet-gen.db`;
+		new FleetStore(pg, 2).close();
+		const wg = new Database(pg);
+		wg.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT GENERATED ALWAYS AS ('x') VIRTUAL);INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+		wg.close();
+		for (const f of [`${pg}-wal`, `${pg}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(pg, 2)).toThrow("db_extra_column:fleet_meta.note");
 		// v2 keeps its table at open: the same extra nullable column stays installable there.
 		const p2 = `${d}/fleet2.db`;
 		new FleetStore(p2, 2).close();
@@ -8352,16 +8420,24 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("a database created between the format probe and bootstrap is refused", () => {
+test("a database created or replaced between the format probe and bootstrap is refused", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbrace-");
 	try {
 		const p = `${d}/fleet.db`;
-		expect(() => assertDbNotCreatedSinceProbe(p, true)).not.toThrow();
-		expect(() => assertDbNotCreatedSinceProbe(p, false)).not.toThrow();
+		expect(() => assertDbSameSinceProbe(p, undefined)).not.toThrow(); // absent at probe, still absent
 		// A first install probes an absent database without recording a cap: another Fleet process creating it
 		// in the install window picks its own cap, and the installed daemon would refuse it on every start.
 		writeFileSync(p, "x");
-		expect(() => assertDbNotCreatedSinceProbe(p, true)).toThrow("db_created_during_install:");
-		expect(() => assertDbNotCreatedSinceProbe(p, false)).not.toThrow(); // a database seen at the probe keeps its format verdict
+		const id1 = dbInstallIdentity(p);
+		expect(id1).not.toBeUndefined();
+		expect(() => assertDbSameSinceProbe(p, undefined)).toThrow("db_created_during_install:");
+		// The database the probe validated reaches bootstrap unchanged.
+		expect(() => assertDbSameSinceProbe(p, id1)).not.toThrow();
+		// A REPLACEMENT swaps in a file whose cap and format were never checked: the identity no longer matches.
+		writeFileSync(p, "yy");
+		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_replaced_during_install:");
+		// Removed outright reads the same: whatever appears at bootstrap was never probed.
+		rmSync(p);
+		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_replaced_during_install:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
