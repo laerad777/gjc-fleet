@@ -172,7 +172,7 @@ const rootBool = (root: PlistRoot, key: string, name: string): boolean | null =>
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string; jail?: string; preloads: string[] }[] {
+export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[] }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	// Exclude (or select) the agent's own entry by filesystem identity, not spelling: on a case-folding
@@ -182,7 +182,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && samePlistOrigin(`${agentsDir}/${n}`, plistDest) === onlySelf); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
-	const out: { bun?: string[]; entry: string; jail?: string; preloads: string[] }[] = [];
+	const out: { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[] }[] = [];
 	// The loaded job can still run what it was loaded with after the file was edited, or after its on-disk command stopped being a Fleet command.
 	const protectLoaded = (stdout: string, name: string): void => {
 		const lArgs = loadedServiceArguments(stdout);
@@ -214,7 +214,13 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			const lCwdGlob = bunCwdOperand(lArgs);
 			const lPreloads = bunPreloadOperands(lArgs);
 			if ([lProgram, lArgs[0], lEntry, ...lPreloads].some((a) => a !== undefined && globExpandable(a)) || (lCwdGlob !== undefined && globExpandable(lCwdGlob) && lEntry !== undefined && !lEntry.startsWith("/"))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
-			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolve(lEntry), preloads: lPreloads.map(lResolve) });
+			// The loaded job's --db is protected from the same read: the storage the first pass captured can
+			// predate a reload, and a log redirected to the reloaded agent's live database or its sidecars
+			// damages it. A relative --db resolves from the physical directory Bun enters, like the entry point.
+			const lDbIdx = lArgs.lastIndexOf("--db");
+			const lDbRaw = lDbIdx >= 0 && lDbIdx + 1 < lArgs.length ? lArgs[lDbIdx + 1]! : ".local/fleet.sqlite";
+			const lDbPath = lDbRaw.startsWith("/") ? lDbRaw : lexicalResolve(`${lWd}/${lDbRaw}`);
+			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolve(lEntry), preloads: lPreloads.map(lResolve), dbs: [lDbPath, `${lDbPath}-wal`, `${lDbPath}-shm`, `${lDbPath}-journal`] });
 		}
 	};
 	for (const n of names) {
@@ -315,8 +321,24 @@ export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistRe
  * multi-line array) leaves the inventory incomplete: refuse rather than protect a guess. */
 export const bunfigPreloads = (repo: string): string[] => {
 	let text: string;
-	try { text = readFileSync(`${repo}/bunfig.toml`, "utf8"); } catch { return []; }
+	// A FIFO or device would block the read while the apply lock is held: open nonblocking and take only a
+	// regular file. Only ENOENT means "no config"; any other failure leaves the preload inventory unchecked,
+	// so it is reported rather than skipped. The descriptor closes on every path.
+	try {
+		const fd = openSync(`${repo}/bunfig.toml`, constants.O_RDONLY | constants.O_NONBLOCK);
+		try {
+			if (!fstatSync(fd).isFile()) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+			text = readFileSync(fd, "utf8");
+		} finally { closeSync(fd); }
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		if ((error as Error).message.startsWith("bunfig_preload_unclear:")) throw error;
+		throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+	}
 	const out: string[] = [];
+	// launchd starts the job in the PHYSICAL checkout and Bun resolves a relative entry from there: protect
+	// the physical spelling as well when a symlinked --repo reaches the checkout.
+	const repoPhys = process.platform === "win32" ? repo : resolveDest(repo);
 	for (const line of text.split("\n")) {
 		if (/^\s*\[/.test(line)) break; // top-level keys come before any section; [test].preload is not the daemon's
 		// TOML accepts the key bare or as a quoted string: "preload" = [...] and 'preload' = [...] name the same
@@ -339,7 +361,7 @@ export const bunfigPreloads = (repo: string): string[] => {
 				if (/\\(?!["\\])/.test(sm[1])) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
 				s = sm[1].replace(/\\(["\\])/g, "$1");
 			} else s = sm[2]!;
-			if (s !== "") out.push(s.startsWith("/") ? s : lexicalResolve(`${repo}/${s}`));
+			if (s !== "") { out.push(s.startsWith("/") ? s : lexicalResolve(`${repo}/${s}`)); if (!s.startsWith("/")) out.push(lexicalResolve(`${repoPhys}/${s}`)); }
 		}
 	}
 	return out;
@@ -371,7 +393,7 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 		}
 	}
 	return {
-		protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads])],
+		protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads, ...(a.dbs ?? [])])],
 		protectedTrees: treeJails.map(([t]) => t),
 		// A sibling tree lives under its RootDirectory: an absolute source link inside it resolves from that root,
 		// so the inode scan needs the jail. This agent's own tree is unjailed (undefined).
@@ -989,6 +1011,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const sibLogPaths: string[] = [];
 	const sibWorkDirs = new Set<string>(); // sibling working directories, from the files and the loaded definitions
 	const sibWorkDirRaws: string[] = []; // the same directories as SPELLED (unjailed only): the result-root check needs their symlink hops, which the resolved set no longer shows
+	const sibDbSpelled: string[] = []; // sibling database paths as SPELLED (unjailed only): a chain through the proposed result root loses its link to results gc even though the resolved file survives
 	const ownStorage: { db: string; files: string[]; results: string }[] = []; // the selected label's previous and loaded databases, for the proposed database's own overlap check
 	const prevLogPaths: string[] = []; // the previous plist's own log destinations: reserved against planned directories only (a reinstall may reuse the files)
 	if (plistDest !== undefined) {
@@ -1341,6 +1364,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// file: the mapping replaces, it does not add.
 					const sibDbHost = dbJail === undefined ? sibDbAbs : `${dbJail}${sibDbAbs}`;
 					const sibDbReal = dbJail === undefined ? resolveDest(sibDbAbs) : resolveJailed(dbJail, sibDbAbs);
+					if (dbJail === undefined && process.platform !== "win32") sibDbSpelled.push(sibDbAbs);
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbHost}.results`;
 					const sibResultsReal = dbJail === undefined ? resolveDest(sibResultsPath) : resolveJailed(dbJail, `${sibDbAbs}.results`);
@@ -1530,6 +1554,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (wdChain.hops.length >= 40) throw new Error(`sibling_workdir_chain_unresolved:${wd}`);
 				const hopInRoot = wdChain.hops.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
 				if (hopInRoot !== undefined) throw new Error(`results_contains_sibling_workdir_link:${hopInRoot}`);
+			}
+			// A sibling's SPELLED database path is exposed the same way: its resolved file survives results gc,
+			// but a link hop inside the proposed result root is deleted, and the sibling cannot reopen its
+			// database through the configured path on its next start.
+			for (const sp of sibDbSpelled) {
+				const spChain = resolveKernelChain(sp);
+				if (spChain.hops.length >= 40) throw new Error(`sibling_db_chain_unresolved:${sp}`);
+				const hopInRoot = spChain.hops.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
+				if (hopInRoot !== undefined) throw new Error(`results_contains_sibling_db_link:${hopInRoot}`);
 			}
 		}
 	}

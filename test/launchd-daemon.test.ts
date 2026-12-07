@@ -4593,6 +4593,23 @@ test.skipIf(process.platform === "win32")("the loaded sibling's executable and s
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("the loaded sibling's database and sidecars are protected from the same loaded read", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-loadeddbprot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		// The plist on disk names an old database; the job was reloaded with another. A log check that only
+		// sees the first pass's storage would accept a log at the reloaded database.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const q = () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/old/bin/bun\n\t\t/old/src/cli.ts\n\t\t--db\n\t\t${d}/reloaded.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const prot = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`, undefined, q);
+		expect(prot.protectedPaths).toContain(`${d}/reloaded.db`);
+		expect(prot.protectedPaths).toContain(`${d}/reloaded.db-wal`);
+		expect(prot.protectedPaths).toContain(`${d}/reloaded.db-shm`);
+		expect(prot.protectedPaths).toContain(`${d}/reloaded.db-journal`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("the lock pre-check ignores a sibling log under its never-created placeholder log directory", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-placeholder-");
 	try {
@@ -6339,6 +6356,26 @@ test.skipIf(process.platform === "win32")("a sibling working directory reaching 
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a sibling database path reaching its file through a link inside the proposed result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibdblink-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The sibling's --db resolves to a file outside the proposed result root, but reaches it through a
+		// symlink inside a digest directory below that root: results gc deletes the link and the sibling
+		// cannot reopen its database through the configured path.
+		const digest = `${d}/state/b.db.results/${"a".repeat(64)}`;
+		mkdirSync(`${d}/disk-a`, { recursive: true });
+		mkdirSync(digest, { recursive: true });
+		symlinkSync(`${d}/disk-a`, `${digest}/link`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(digest)}/link/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_db_link:");
+		// The resolved file is outside the root: another database's install stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/other.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a planned file at or above a sibling's working directory is refused; a file inside it stays valid", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-sibwd-");
 	try {
@@ -7552,6 +7589,38 @@ test.skipIf(process.platform === "win32")("bunfig.toml preloads parse as TOML: q
 		// A non-string entry is not a plain preload list: refuse rather than guess which file Bun loads.
 		writeFileSync(`${d}/repo/bunfig.toml`, `preload = ["./setup.ts", 42]\n`);
 		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("bunfig_preload_unclear:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a FIFO bunfig.toml is refused without blocking the read", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-bunfigfifo-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/repo/src`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// A writerless FIFO blocks a plain read forever, and install reads the config under the apply lock:
+		// the inventory check must refuse it instead of waiting.
+		const made = Bun.spawnSync(["mkfifo", `${d}/repo/bunfig.toml`]);
+		if (made.exitCode !== 0) throw new Error(`mkfifo failed (${made.exitCode}): ${made.stderr}`);
+		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("bunfig_preload_unclear:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a bunfig preload is protected at the checkout's physical path as well", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-bunfigphys-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/checkouts/repo/src`, { recursive: true });
+		// --repo names a symlink: launchd starts the job in the physical checkout, and Bun resolves a
+		// relative preload from there. Both spellings need protection.
+		symlinkSync(`${d}/checkouts/repo`, `${d}/repo-link`);
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${d}/checkouts/repo/bunfig.toml`, `preload = ["./setup.ts"]\n`);
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo-link` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/repo-link/setup.ts`);
+		expect(protection.protectedPaths).toContain(`${d}/checkouts/repo/setup.ts`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

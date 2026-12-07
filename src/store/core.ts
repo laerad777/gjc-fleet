@@ -232,7 +232,9 @@ export abstract class StoreCore {
           CREATE TABLE IF NOT EXISTS resource_return_node_blocks (node_id TEXT PRIMARY KEY, data TEXT NOT NULL);
         `);
 				this.db
-					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)")
+					// An explicit column list: a database whose fleet_meta carries an extra nullable column still
+					// accepts the startup row (a positional insert would fail its arity check on every open).
+					.query("INSERT OR IGNORE INTO fleet_meta (id, schema_version, global_cap) VALUES (1,2,?)")
 					.run(globalCap);
 				// Opening only ever reaches ladder v2; v3 is never set here.
 				const target = locked === FEATURES_VERSION ? FEATURES_VERSION : ARCHIVE_VERSION;
