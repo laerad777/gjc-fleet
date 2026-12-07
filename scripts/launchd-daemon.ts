@@ -198,7 +198,10 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// filesystem and jail): refuse rather than omit its protection.
 		if (lEntry === undefined && lArgs.includes("daemon") && lArgs.includes("run") && isBunExe(lProgram ?? lArgs[0])) throw new Error(`sibling_state_unclear:${name}`);
 		if (lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
-			const lWd = effBunCwd(lArgs, lWdRaw) ?? "/";
+			// The loaded job's --cwd also joins the PHYSICAL working directory: a loaded registration whose
+			// recorded directory is a symlink resolves the operand from the link's target.
+			const lWdBase = lWdRaw === undefined || process.platform === "win32" ? lWdRaw : resolveDest(lWdRaw);
+			const lWd = effBunCwd(lArgs, lWdBase) ?? "/";
 			const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
 			// launchd, not Bun, resolves a relative executable (Program or argv[0]): it starts the job in the working
 			// directory, whatever --cwd later moves for the script.
@@ -237,13 +240,17 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// Bun's --cwd moves the directory a relative entry point or executable resolves against, like a relative
 		// --db. A Fleet daemon runs under Bun whatever the executable is named, so this block applies it always.
 		const programMatch = rootStr(root, "Program", n);
-		const wdEff = effBunCwd(args, wd) ?? wd;
-		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wdEff}/${a}`);
 		// A jailed sibling (RootDirectory) runs its program, argv[0] and entry point INSIDE the root, with the working
 		// directory as spelled: resolve them under the root, like the log and database paths, so the protection covers
 		// the tree the job actually loads code from. A component that cannot be inspected refuses the install.
 		const rootM = rootStr(root, "RootDirectory", n);
 		const jail = rootM === null || process.platform === "win32" ? undefined : normalizeRootDir(rootM[1]);
+		// Bun joins a relative --cwd with the PHYSICAL working directory before normalizing (a symlinked
+		// WorkingDirectory resolves first), and a relative entry resolves from the directory it enters.
+		// A jailed job keeps the spelled base: its paths resolve under the root instead.
+		const wdSrcBase = jail === undefined && process.platform !== "win32" ? resolveDest(wd) : wd;
+		const wdEff = effBunCwd(args, wdSrcBase) ?? wd;
+		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wdEff}/${a}`);
 		const resolveProtected = (a: string) => jail === undefined ? resolveArg(a) : resolveJailed(jail, resolveArg(a));
 		// launchd, not Bun, resolves a relative executable (Program or argv[0]): it starts the job in
 		// WorkingDirectory, whatever --cwd later moves for the script. The jail applies to it the same way.
@@ -1512,6 +1519,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		const logChain = resolveKernelChain(logDir);
 		if (logChain.hops.length >= 40) throw new Error(`log_chain_unresolved:${logDir}`);
 		for (const hop of logChain.hops) if (inRoot(hop)) throw new Error(`log_chain_through_sibling_results:${hop}`);
+		// The apply lock is exposed the same way: results gc removes unreferenced entries under a result
+		// root, and a lock file it deletes mid-apply lets a second apply lock a fresh file and run
+		// alongside the first (a HOME inside the result store would place it there).
+		if (lockFile !== undefined) {
+			const lockChain = resolveKernelChain(lockFile);
+			if (lockChain.hops.length >= 40) throw new Error(`apply_lock_chain_unresolved:${lockFile}`);
+			if (inRoot(lockChain.dest)) throw new Error(`apply_lock_chain_through_results:${lockChain.dest}`);
+			for (const hop of lockChain.hops) if (inRoot(hop)) throw new Error(`apply_lock_chain_through_results:${hop}`);
+		}
 	}
 	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
 	hooks?.collectStorage?.([...sibSidecarPaths], [...sibResultStorePaths]);
@@ -1742,7 +1758,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						const probeFd = openSync(db, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
 						try {
 							if (!fstatSync(probeFd).isFile()) throw new Error(`db_not_regular:${db}`);
-							writeFileSync(`${tmp}/probe.db`, readFileSync(probeFd));
+							// Copy in bounded chunks: a healthy database can exceed what one buffer may allocate.
+							const probeOut = openSync(`${tmp}/probe.db`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+							try {
+								const chunk = Buffer.allocUnsafe(8 * 1024 * 1024);
+								for (;;) { const n = readSync(probeFd, chunk, 0, chunk.length, null); if (n === 0) break; writeSync(probeOut, chunk, 0, n); }
+							} finally { closeSync(probeOut); }
 						} finally { closeSync(probeFd); }
 						afterCopy?.();
 						// A writer that holds the database open can commit to the WAL during the copy; SQLite keeps that out of the main file, so the

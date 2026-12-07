@@ -7099,6 +7099,9 @@ test.skipIf(process.platform === "win32")("a --db through a pivot/../ symlink ch
 		mkdirSync(`${d}/other/live`);
 		symlinkSync(`${d}/other/child`, `${d}/state/pivot`);
 		symlinkSync("pivot/../live", `${d}/state/live`);
+		// A sibling whose database sits at the PHYSICAL destination: only a resolver that lands in other/live
+		// sees the overlap, so "pass" alone can no longer hide a wrong, nonconflicting resolution.
+		writeFileSync(`${agents}/com.example.c.plist`, sibPlist("com.example.c", `${d}/other/live/b.db`, `${d}/logs-c/out.log`, `${d}/logs-c/err.log`, d));
 		// A symlink loop can never resolve: the walk must stop at the kernel's 40-link bound and refuse.
 		symlinkSync("loopy", `${d}/loopx`);
 		symlinkSync("loopx", `${d}/loopy`);
@@ -7108,6 +7111,7 @@ test.skipIf(process.platform === "win32")("a --db through a pivot/../ symlink ch
 const d = ${JSON.stringify(d)}, plistB = ${JSON.stringify(plistB)};
 const out = {};
 try { assertDbSeparateFromLogs(d + "/state/live/b.db", d + "/logs-b", plistB); out.pivot = "pass"; } catch (e) { out.pivot = String(e); }
+try { assertDbSeparateFromLogs(d + "/state/live/c.db", d + "/logs-b", plistB); out.safe = "pass"; } catch (e) { out.safe = String(e); }
 try { assertDbSeparateFromLogs(d + "/loopx/b.db", d + "/logs-b", plistB); out.loop = "pass"; } catch (e) { out.loop = String(e); }
 console.log(JSON.stringify(out));`;
 		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
@@ -7120,7 +7124,8 @@ console.log(JSON.stringify(out));`;
 		} finally { clearTimeout(timer); }
 		if (blocked) throw new Error("the symlink-chain walk restarted at the same link and hung");
 		const r = JSON.parse(stdout);
-		expect(r.pivot).toBe("pass"); // the physical pivot resolves like the kernel
+		expect(r.pivot).toContain("db_overlaps_sibling_sidecar:"); // the physical pivot lands in other/live, on the sibling's database
+		expect(r.safe).toBe("pass"); // a destination beside it stays valid
 		expect(r.loop).toContain("db_chain_unresolved:"); // the actual loop refuses at the link bound
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -7449,14 +7454,45 @@ test.skipIf(process.platform === "win32")("the checkout's bunfig.toml preloads j
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === "win32")("a database swapped for a FIFO is refused without blocking the apply lock", () => {
+test.skipIf(process.platform === "win32")("a database swapped for a FIFO is refused without blocking the apply lock", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-probefifo-");
 	try {
 		const made = Bun.spawnSync(["mkfifo", `${d}/fleet.db`]);
 		expect(made.exitCode).toBe(0);
 		// The private copy opens the source itself: a FIFO there must refuse, not block on a writerless pipe.
-		const open = () => ({ query: () => { throw new Error("unable to open database file"); }, close: () => {} });
-		expect(() => assertDbFormatUsable(`${d}/fleet.db`, 2, open as never)).toThrow("db_not_regular:");
+		// If the nonblocking open is lost, that open hangs the probing thread past any test deadline, so the
+		// probe runs in a child with a parent-side watchdog, like the symlink-chain probes.
+		const probe = `import { assertDbFormatUsable } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const open = () => ({ query: () => { throw new Error("unable to open database file"); }, close: () => {} });
+const out = {};
+try { assertDbFormatUsable(${JSON.stringify(`${d}/fleet.db`)}, 2, open); out.r = "pass"; } catch (e) { out.r = String(e); }
+console.log(JSON.stringify(out));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let stdout = "";
+		try {
+			stdout = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("the private copy opened the FIFO without O_NONBLOCK and hung");
+		const r = JSON.parse(stdout);
+		expect(r.r).toContain("db_not_regular:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("an apply lock whose chain passes through a reserved result root is refused like a log", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lockroot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// results gc removes unreferenced digest entries: a lock file it deletes mid-apply lets a second apply
+		// lock a fresh file and run alongside the first.
+		const hex = "f".repeat(64);
+		mkdirSync(`${d}/state/b.db.results/${hex}`, { recursive: true });
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, `${d}/state/b.db.results/${hex}/launchd-apply.lock`)).toThrow("apply_lock_chain_through_results:");
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, `${d}/locks/launchd-apply.lock`)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -7589,6 +7625,24 @@ test.skipIf(process.platform === "win32")("a Bun sibling that runs Fleet through
 		writeFileSync(`${d}/server.ts`, "// not fleet");
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/server.ts`));
 		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("sibling_entry_unclear:com.example.a.plist");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the source scan joins a relative --cwd with the sibling's physical working directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-srcphys-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/data/team`, { recursive: true });
+		mkdirSync(`${d}/state`, { recursive: true });
+		symlinkSync(`${d}/data/team`, `${d}/state/link`);
+		const plistB = `${agents}/com.example.b.plist`;
+		// WorkingDirectory is a symlink: the job starts in /data/team, so --cwd ../live moves it to /data/live,
+		// and a relative entry point runs from there. Protecting /state/live would miss the module.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/link</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/data/live/cli.ts`);
+		expect(protection.protectedPaths).not.toContain(`${d}/state/live/cli.ts`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
