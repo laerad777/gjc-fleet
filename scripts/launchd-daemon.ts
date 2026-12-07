@@ -58,7 +58,7 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
-export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map(), readdir: typeof readdirSync = readdirSync, scan?: { incomplete: boolean }): boolean => {
+export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map(), readdir: typeof readdirSync = readdirSync, scan?: { incomplete: boolean }, jail?: string): boolean => {
 	// Cycle detection: a symlinked directory can point back into the tree. Track the depth at which each
 	// directory was fully traversed; a directory reached again at a shallower depth is re-traversed so a
 	// depth-limited first pass does not hide files beneath it.
@@ -79,17 +79,22 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	for (const n of names) {
 		let e: ReturnType<typeof lstatSync>;
 		try { e = lstatSync(`${dir}/${n}`); } catch { continue; }
-		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir, scan)) return true; }
+		if (e.isDirectory()) { if (sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir, scan, jail)) return true; }
 		// A symlink's own inode is not the file it reaches: resolve it so a log pointing at the same
-		// underlying file is detected (launchd follows the symlink when it appends).
+		// underlying file is detected (launchd follows the symlink when it appends). In a jailed tree an
+		// ABSOLUTE target resolves from the sibling's root, not the host's: re-root it before comparing.
 		else if (e.isSymbolicLink()) {
+			let link = `${dir}/${n}`;
+			if (jail !== undefined) {
+				try { const raw = readlinkSync(link); if (raw.startsWith("/")) link = resolveJailed(jail, raw); } catch { /* unreadable: compare what the host sees */ }
+			}
 			let r: ReturnType<typeof statSync> | undefined;
-			try { r = statSync(`${dir}/${n}`); } catch { /* broken or unreadable: not a match */ }
+			try { r = statSync(link); } catch { /* broken or unreadable: not a match */ }
 			if (r !== undefined) {
 				if (r.dev === st.dev && r.ino === st.ino) return true;
 				// A symlink to a directory: traverse it so source files beneath are compared. A listing failure
 				// below propagates: an incomplete scan must refuse, not pass.
-				if (r.isDirectory() && sharesInode(`${dir}/${n}`, st, depth + 1, visited, readdir, scan)) return true;
+				if (r.isDirectory() && sharesInode(link, st, depth + 1, visited, readdir, scan, jail)) return true;
 			}
 		}
 		else if (e.dev === st.dev && e.ino === st.ino) return true;
@@ -148,13 +153,13 @@ const rootArr = (root: PlistRoot, key: string, name: string): string[] | null =>
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string }[] {
+export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string; jail?: string }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && (onlySelf ? n === basename(plistDest) : n !== basename(plistDest))); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
-	const out: { bun?: string[]; entry: string }[] = [];
+	const out: { bun?: string[]; entry: string; jail?: string }[] = [];
 	// The loaded job can still run what it was loaded with after the file was edited, or after its on-disk command stopped being a Fleet command.
 	const protectLoaded = (stdout: string): void => {
 		const lArgs = loadedServiceArguments(stdout);
@@ -193,7 +198,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// directory as spelled: resolve them under the root, like the log and database paths, so the protection covers
 		// the tree the job actually loads code from. A component that cannot be inspected refuses the install.
 		const rootM = rootStr(root, "RootDirectory", n);
-		const jail = rootM === null || process.platform === "win32" ? undefined : rootM[1].replace(/\/+$/, "");
+		const jail = rootM === null || process.platform === "win32" ? undefined : normalizeRootDir(rootM[1]);
 		const resolveProtected = (a: string) => jail === undefined ? resolveArg(a) : resolveJailed(jail, resolveArg(a));
 		// A bare "cli.ts" runs the file in WorkingDirectory; an absolute or relative path runs that path.
 		const entry = args.slice(1).find((a) => a === "cli.ts" || a.endsWith("/cli.ts")); // argv[0] is the executable even when it is named cli.ts
@@ -202,7 +207,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
 		const programMatch = rootStr(root, "Program", n);
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
-		out.push({ bun: bunNames.map(resolveProtected), entry: resolveProtected(entry) });
+		out.push({ bun: bunNames.map(resolveProtected), entry: resolveProtected(entry), jail });
 		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
@@ -232,7 +237,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 export const siblingEntrypoints = (plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery): string[] => siblingAgents(plistDest, readBinary, query).map((a) => a.entry);
 
 /** The protected-file and source-tree lists the install append probe uses: this agent's executable, entrypoint and source, plus every sibling Fleet agent's executable, entrypoint and source directory. */
-export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { protectedPaths: string[]; protectedTrees: string[] } {
+export function installLogProtection(o: { bun: string; repo: string }, plistDest: string, readBinary?: BinaryPlistReader, query?: SiblingQuery, listLoaded?: LoadedLabelLister): { protectedPaths: string[]; protectedTrees: string[]; protectedTreeJails: (string | undefined)[] } {
 	const siblings = siblingAgents(plistDest, readBinary, query, listLoaded);
 	// The previous plist of this label: its executable and checkout can be another place than the proposed ones, and a log landing on them would corrupt the old agent.
 	let previousSelf: { bun?: string[]; entry: string }[] = [];
@@ -244,19 +249,22 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 	return {
 		protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry])],
 		protectedTrees: [`${o.repo}/src`, ...siblings.map((a) => dirname(a.entry))],
+		// A sibling tree lives under its RootDirectory: an absolute source link inside it resolves from that root,
+		// so the inode scan needs the jail. This agent's own tree is unjailed (undefined).
+		protectedTreeJails: [undefined, ...siblings.map((a) => a.jail)],
 	};
 }
 
 /** The configured stdout and stderr log paths: one that is not a regular file (a directory, say) or not writable would leave launchd unable to open it, so refuse before publishing. Symlinks to regular files stay allowed, except one resolving to a protected path (the Bun executable or the entrypoint script): launchd's appends would corrupt the file the agent itself runs. A missing file is created by launchd. */
-export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync; beforeAppendOpen?: (path: string) => void }, siblingResultRoots: string[] = [], siblingFiles: string[] = []): void {
+export function checkLogFiles(logDir: string, protectedPaths: string[] = [], resultsDir?: string, protectedTrees: string[] = [], db?: string, testHooks?: { readdirSync?: typeof readdirSync; beforeAppendOpen?: (path: string) => void }, siblingResultRoots: string[] = [], siblingFiles: string[] = [], protectedTreeJails: (string | undefined)[] = []): void {
 	const readdir = testHooks?.readdirSync ?? readdirSync;
 	const resultRoots = [resultsDir, ...siblingResultRoots].filter((r): r is string => r !== undefined);
 	// Identities of the reserved sibling SQLite files are read when the log is checked, not once up front: a file can appear in between.
 	const siblingIds = (): ({ dev: number | bigint; ino: number | bigint } | undefined)[] => siblingFiles.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
 	// A scan that stopped at the depth limit without finding a match cannot show the log is separate from the files under the tree: refuse.
-	const inTree = (t: string, id: { dev: number | bigint; ino: number | bigint }): boolean => {
+	const inTree = (t: string, id: { dev: number | bigint; ino: number | bigint }, jail?: string): boolean => {
 		const scan = { incomplete: false };
-		const found = sharesInode(t, id, 0, new Map(), readdir, scan);
+		const found = sharesInode(t, id, 0, new Map(), readdir, scan, jail);
 		if (!found && scan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
 		return found;
 	};
@@ -297,7 +305,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			// Compared by inode against the source tree's files, from metadata only: realpath would open the path and
 			// can block on a FIFO swapped in here while the apply lock is held. This also catches a hard link or
 			// a symlink to any file Bun loads (src/daemon.ts, say), not just the entrypoint.
-			if (protectedTrees.some((t) => inTree(t, st))) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (protectedTrees.some((t, i) => inTree(t, st, protectedTreeJails[i]))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A hard link to a result blob shares its inode and passes any path comparison: appending to it breaks
 			// the blob's SHA-256 on every read. Only a multiply-linked file can be one, so scan the tree just then.
 			if ((st.nlink > 1 || viaSymlink(`${logDir}/${name}`)) && resultRoots.some((r) => sharesInode(r, st, 0, new Map(), readdir))) throw new Error(`log_path_is_result_blob:${name}`);
@@ -324,7 +332,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			const ofd = fstatSync(fd);
 			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
 			if ([...protectedIds, ...siblingIds()].some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
-			if (protectedTrees.some((t) => inTree(t, ofd))) throw new Error(`log_path_is_entrypoint:${name}`);
+			if (protectedTrees.some((t, i) => inTree(t, ofd, protectedTreeJails[i]))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A swap between the stat and the open can replace the checked entry with a symlink to a result blob;
 			// the blob can have nlink === 1, so check the opened identity whenever it differs from the checked one.
 			const swapped = (st !== undefined && (st.dev !== ofd.dev || st.ino !== ofd.ino)) || (created !== undefined && (created.dev !== ofd.dev || created.ino !== ofd.ino));
@@ -359,10 +367,13 @@ const resolveKernel = (p: string): string => {
 /** resolveKernel rooted at a jail: every component is looked up under the root, and an absolute symlink target names a
     path inside the jail, not on the host. A component that cannot be inspected for a reason other than absence makes
     the mapping unverifiable, so the install is refused instead of reserving a guess. */
+/** A RootDirectory spelled with trailing slashes names the same directory without them; "/" itself stays "/". */
+const normalizeRootDir = (r: string): string => { const s = r.replace(/\/+$/, ""); return s === "" ? "/" : s; };
 const resolveJailed = (root: string, p: string): string => {
 	// The root itself is a host path: resolve it on the host first, so the result shares the resolved spelling every
-	// other reserved path carries (on macOS /var is a symlink to /private/var, and resolveDest maps it there).
-	const base = resolveDest(root);
+	// other reserved path carries (on macOS /var is a symlink to /private/var, and resolveDest maps it there). A
+	// resolved root of "/" keeps no trailing slash, so the walk below is the host walk with one leading slash.
+	const base = resolveDest(root).replace(/\/+$/, "");
 	let resolved: string[] = [];
 	let queue = p.split("/").filter((s) => s !== "" && s !== ".");
 	let hops = 0;
@@ -860,7 +871,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// before the root was set still writes to; the jailed entries carry the root, and resolveJailed walks every
 			// component under it, so a symlink inside the jail is followed from the root, not the host.
 			const rootDirMatch = rootStr(sibRoot, "RootDirectory", sib);
-			const jailRoot = rootDirMatch === null || process.platform === "win32" ? undefined : rootDirMatch[1].replace(/\/+$/, "");
+			const jailRoot = rootDirMatch === null || process.platform === "win32" ? undefined : normalizeRootDir(rootDirMatch[1]);
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			// A jailed sibling's own file destinations are reserved inside the root only: a sibling that is absent can
 			// start only from the current file, which names the root, so it cannot write to the unjailed path.
@@ -1036,20 +1047,45 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const prevArgs = prevArgsRaw.map(un);
 				if (prevArgs.includes("daemon") && prevArgs.includes("run")) {
 					const wdRaw = rootStr(prevRoot, "WorkingDirectory", "previous");
-					const prevWd = wdRaw === null ? undefined : (process.platform === "win32" ? un(wdRaw[1]) : resolveDest(un(wdRaw[1])));
+					// A previous RootDirectory moved the old job's filesystem root: its database, sidecars, result store
+					// and log destinations lived under the root, so map them through it like a sibling's before reserving
+					// them. A relative --db resolved against the PHYSICAL in-jail working directory first.
+					const prevRootDir = rootStr(prevRoot, "RootDirectory", "previous");
+					const prevJail = prevRootDir === null || process.platform === "win32" ? undefined : normalizeRootDir(prevRootDir[1]);
+					const prevWdRaw = wdRaw === null ? undefined : un(wdRaw[1]);
+					const prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
 					const i = prevArgs.lastIndexOf("--db");
 					const prevDb = i >= 0 && i + 1 < prevArgs.length ? prevArgs[i + 1]! : `${prevWd ?? ""}/.local/fleet.sqlite`;
-					const prevAbs = process.platform === "win32" || prevDb.startsWith("/") ? prevDb : join(prevWd ?? "/", prevDb);
-					const prevReal = resolveDest(process.platform === "win32" ? prevAbs : lexicalResolve(prevAbs));
+					let prevReal: string;
+					let prevResults: string;
+					if (prevJail !== undefined && process.platform !== "win32") {
+						let prevAbsJ: string;
+						if (prevDb.startsWith("/")) prevAbsJ = lexicalResolve(prevDb);
+						else {
+							const base = resolveDest(prevJail);
+							const inJailWd = resolveJailed(prevJail, prevWdRaw ?? "/").slice(base.length);
+							prevAbsJ = lexicalResolve(`${inJailWd}/${prevDb}`); // in-jail absolute: ".." cannot climb past the root
+						}
+						prevReal = resolveJailed(prevJail, prevAbsJ);
+						prevResults = resolveJailed(prevJail, `${prevAbsJ}.results`);
+					} else {
+						const prevAbs = process.platform === "win32" || prevDb.startsWith("/") ? prevDb : join(prevWd ?? "/", prevDb);
+						prevReal = resolveDest(process.platform === "win32" ? prevAbs : lexicalResolve(prevAbs));
+						prevResults = resolveDest(`${prevReal}.results`);
+					}
 					sibSidecarPaths.push(prevReal, `${prevReal}-wal`, `${prevReal}-shm`, `${prevReal}-journal`);
-					sibResultStorePaths.push(resolveDest(`${prevReal}.results`));
-					ownStorage.push({ db: prevReal, files: [`${prevReal}-wal`, `${prevReal}-shm`, `${prevReal}-journal`], results: resolveDest(`${prevReal}.results`) });
+					sibResultStorePaths.push(prevResults);
+					ownStorage.push({ db: prevReal, files: [`${prevReal}-wal`, `${prevReal}-shm`, `${prevReal}-journal`], results: prevResults });
 					for (const key of ["StandardOutPath", "StandardErrorPath"]) {
 						const lm = rootStr(prevRoot, key, "previous");
 						if (lm === null) continue;
 						const lpath = un(lm[1]);
-						const labs = process.platform === "win32" ? lpath : lpath.startsWith("/") ? lpath : `${prevWd ?? "/"}/${lpath}`;
-						prevLogPaths.push(resolveDest(labs)); // not lexicalResolve first: a ".." right of a symlinked component backs out of the link's target
+						if (prevJail !== undefined && process.platform !== "win32") {
+							prevLogPaths.push(resolveJailed(prevJail, lpath.startsWith("/") ? lpath : `${prevWdRaw ?? ""}/${lpath}`));
+						} else {
+							const labs = process.platform === "win32" ? lpath : lpath.startsWith("/") ? lpath : `${prevWd ?? "/"}/${lpath}`;
+							prevLogPaths.push(resolveDest(labs)); // not lexicalResolve first: a ".." right of a symlinked component backs out of the link's target
+						}
 					}
 				}
 			}
@@ -1270,7 +1306,7 @@ export const assertDbFilesUsable = (db: string, cap = 2, probeFormat = true): vo
 };
 
 /** Opens an existing database read-only and checks its format. Separate from the file checks because a read-only open of a WAL database can create -wal and -shm files: install runs it only after the overlap checks have passed. */
-export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void, afterFinalSidecarCheck?: () => void, lstat: typeof lstatSync = lstatSync): void => {
+export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, readonly: boolean) => Database = (path, readonly) => new Database(path, { readonly }), afterCopy?: () => void, afterFinalSidecarCheck?: () => void, lstat: typeof lstatSync = lstatSync, afterLastSidecarCheck?: () => void): void => {
 	// Verify the SQLite format when the database file itself exists (sidecars may still be missing).
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
@@ -1300,6 +1336,11 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				if (readonly && (message.includes("unable to open database file") || message.includes("attempt to write a readonly database")) && !existsSync(`${db}-journal`) && !hasContent(`${db}-wal`)) {
 					const tmp = mkdtempSync(join(tmpdir(), "gjc-probe-"));
 					try {
+						// A writer that commits, checkpoints and closes during the byte comparisons changes the
+						// main file and then loses its WAL: a comparison that already passed those bytes and the
+						// sidecar checks both miss it. Compare the metadata from before the copy at the end.
+						const dbMeta = (p: string): string => { try { const s = statSync(p); return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`; } catch { return "gone"; } };
+						const metaBefore = dbMeta(db);
 						copyFileSync(db, `${tmp}/probe.db`);
 						afterCopy?.();
 						// A writer that holds the database open can commit to the WAL during the copy; SQLite keeps that out of the main file, so the
@@ -1314,6 +1355,8 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						if (!sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						// A commit that stays in the WAL during the comparison leaves the main file unchanged: look at the sidecars again afterwards.
 						if (sidecars()) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); run install again`);
+						afterLastSidecarCheck?.();
+						if (dbMeta(db) !== metaBefore) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						return;
 					} finally { rmSync(tmp, { recursive: true, force: true }); }
 				}
@@ -2623,7 +2666,7 @@ export async function main(argv: string[]) {
 			let siblingResultRoots: string[] = [];
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true, false, undefined, undefined, { collectStorage: (files, roots) => { siblingStorage = files; siblingResultRoots = roots; } }); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			const protection = installLogProtection(o, target, undefined, launchctlSiblingQuery);
-			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db, undefined, siblingResultRoots, siblingStorage); // a log that is another agent's database or sidecar (by inode, read when the log is checked) is refused like the executables; a log resolving to the executable or the entrypoint would corrupt the agent itself
+			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db, undefined, siblingResultRoots, siblingStorage, protection.protectedTreeJails); // a log that is another agent's database or sidecar (by inode, read when the log is checked) is refused like the executables; a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});
 	}

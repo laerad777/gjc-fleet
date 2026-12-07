@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
@@ -4984,6 +4984,23 @@ test.skipIf(process.platform === "win32")("a WAL commit that lands during the fi
 	} finally { writer?.close(); rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a writer that commits, checkpoints and closes during the final checks is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-probemeta-");
+	try {
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		const { FleetStore } = require("../src/store");
+		new FleetStore(p, 5).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
+		// The commit lands after the last byte comparison, and closing removes the WAL before the last sidecar
+		// check: both miss it, so the metadata guard from before the copy refuses the install.
+		const hook = () => { const w = new Database(p); w.run("PRAGMA wal_autocheckpoint = 0"); w.run("CREATE TABLE zz (x)"); w.run("PRAGMA wal_checkpoint(TRUNCATE)"); w.close(); };
+		expect(() => assertDbFormatUsable(p, 5, open as never, undefined, undefined, lstatSync, hook)).toThrow("db_probe_failed");
+		expect(() => assertDbFormatUsable(p, 5, open as never)).not.toThrow(); // an unchanged database is still accepted
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("a bootstrap that returns 0 for a registration that is not this plist is reported as a failed install, and nothing is touched", async () => {
 	const { home, target } = mkHome("launchd-bootverify-");
 	try {
@@ -5931,16 +5948,82 @@ test.skipIf(process.platform === "win32")("a jailed sibling's program and entry 
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
-		// The jailed sibling runs ${d}/jail${d}/work/src/cli.ts on the host: that file, not the unjailed spelling, is protected.
+		// The jailed sibling runs ${d}/jail${d}/work/src/cli.ts on the host: that file, not the unjailed spelling, is
+		// protected. Reserved paths carry the resolved jail spelling, so compare against the real path (on macOS /tmp
+		// resolves under /private).
+		const rd = realpathSync(d);
 		const agents1 = siblingAgents(plistB);
 		expect(agents1.length).toBe(1);
-		expect(agents1[0]!.entry).toBe(`${d}/jail${d}/work/src/cli.ts`);
-		expect(agents1[0]!.bun).toEqual([`${d}/jail/usr/local/bin/bun`]);
+		expect(agents1[0]!.entry).toBe(`${rd}/jail${d}/work/src/cli.ts`);
+		expect(agents1[0]!.bun).toEqual([`${rd}/jail/usr/local/bin/bun`]);
 		const protection = installLogProtection({ bun: `${d}/bun`, repo: `${d}/repo` }, plistB);
-		expect(protection.protectedTrees).toContain(`${d}/jail${d}/work/src`);
-		expect(protection.protectedPaths).toContain(`${d}/jail${d}/work/src/cli.ts`);
+		expect(protection.protectedTrees).toContain(`${rd}/jail${d}/work/src`);
+		expect(protection.protectedPaths).toContain(`${rd}/jail${d}/work/src/cli.ts`);
 		// control: an unjailed sibling keeps the host spelling
 		writeFileSync(`${agents}/com.example.c.plist`, sibPlist("com.example.c", `${d}/c.db`, `${d}/logs-c/out.log`, `${d}/logs-c/err.log`, d));
 		expect(siblingAgents(plistB).some((a) => a.entry === `${d}/work/src/cli.ts`)).toBe(true);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a log matching a jailed sibling's module behind an absolute source link is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jaillink-");
+	try {
+		const jail = `${d}/jail`;
+		// The sibling's module lives under its root; its source tree reaches it through an ABSOLUTE link, which
+		// launchd resolves from the root, not the host's.
+		mkdirSync(`${jail}/modules`, { recursive: true });
+		writeFileSync(`${jail}/modules/worker.ts`, "x");
+		mkdirSync(`${jail}/fleet/src`, { recursive: true });
+		symlinkSync("/modules/worker.ts", `${jail}/fleet/src/worker.ts`);
+		const logs = `${d}/logs`;
+		mkdirSync(logs, { recursive: true });
+		linkSync(`${jail}/modules/worker.ts`, `${logs}/daemon.out.log`);
+		expect(() => checkLogFiles(logs, [], undefined, [`${jail}/fleet/src`], undefined, undefined, [], [], [jail])).toThrow("log_path_is_entrypoint:daemon.out.log");
+		// control: without the jail context the absolute link resolves from the host root and the match is missed
+		checkLogFiles(logs, [], undefined, [`${jail}/fleet/src`], undefined, undefined, [], [], [undefined]);
+		// control: a clean directory's logs are allowed with the jail context
+		mkdirSync(`${logs}/clean`, { recursive: true });
+		checkLogFiles(`${logs}/clean`, [], undefined, [`${jail}/fleet/src`], undefined, undefined, [], [], [jail]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a previous plist's database is reserved under its RootDirectory on reinstall", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevjail-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The stopped agent ran jailed: its database and WAL slot live on the host under ${d}/jail.
+		writeFileSync(plistB, sibPlist("com.example.b", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		// The old WAL slot is under the root: a same-label reinstall must not initialize its new database there.
+		expect(run(`${d}/jail/state/a.db-wal`)).toThrow("db_overlaps_previous_storage");
+		expect(run(`${d}/jail/state/a.db-shm`)).toThrow("db_overlaps_previous_storage");
+		// The bare in-jail spelling is not the old database's host path: it stays allowed.
+		expect(run(`${d}/state/a.db-wal`)).not.toThrow();
+		// A reinstall keeping the same effective database still passes.
+		expect(run(`${d}/jail/state/a.db`)).not.toThrow();
+		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling with RootDirectory '/' reserves the same host paths", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-rootjail-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// A root of "/" is the host: the sibling's --db and sidecars name these same host paths, so they are reserved.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", "<key>RootDirectory</key><string>/</string><key>StandardOutPath</key>"));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${d}/inner/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/inner/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		// A trailing-slash spelling of the root names the same directory.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", "<key>RootDirectory</key><string>//</string><key>StandardOutPath</key>"));
+		expect(run(`${d}/inner/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
+		// A path outside the sibling's database stays allowed.
+		expect(run(`${d}/b.db`)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
