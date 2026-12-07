@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path/posix";
-import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbOutsideSources, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbOutsideSources, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, parseLaunchctlServiceLabels, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -7185,5 +7185,95 @@ test.skipIf(process.platform === "win32")("a same-label reinstall refuses a prev
 		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d));
 		const qGlob = (l: string) => l === "com.example.b" ? { status: 0, stdout: `gui/501/com.example.b = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/old.db\n\t\t[d]aemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB, undefined, true, false, qGlob)).toThrow("previous_db_glob_uncertain:com.example.b");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's preload modules are protected like its entry point", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-preload-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Bun loads --preload/-r/--import/--require modules before the entry point: a new database that overwrites
+		// one breaks the sibling's next start just like overwriting its entry script.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d)
+			.replace("<string>/usr/local/bin/bun</string>", `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/first.js</string><string>-r</string><string>${xmlEsc(d)}/mods/second.js</string><string>--import=${xmlEsc(d)}/mods/third.js</string>`));
+		const found = siblingAgents(plistB);
+		expect(found[0]!.preloads).toEqual([`${d}/mods/first.js`, `${d}/mods/second.js`, `${d}/mods/third.js`]);
+		const protection = installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/mods/first.js`);
+		expect(protection.protectedPaths).toContain(`${d}/mods/second.js`);
+		expect(protection.protectedPaths).toContain(`${d}/mods/third.js`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("launchctl service label rows keep a label with spaces whole, and an unreadable row is unclear", () => {
+	// <pid> <status> [(token)] <label>: the label is the rest of the line after the status column.
+	expect(parseLaunchctlServiceLabels("gui/501 = {\n\tservices = {\n\t\t123\t0\tcom.example my job\n\t\t-\t-\tcom.example.other\n\t\t45\t0 (pe)\tcom.example.pe\n\t}\n}\n")).toEqual(["com.example my job", "com.example.other", "com.example.pe"]);
+	// A row that matches no known shape makes the listing unclear, never absent.
+	expect(parseLaunchctlServiceLabels("gui/501 = {\n\tservices = {\n\t\tnonsense row\n\t}\n}\n")).toBeUndefined();
+});
+
+test.skipIf(process.platform === "win32" || process.platform === "darwin")("two hard links under two case spellings do not make the volume case-folding", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-hardfold-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		mkdirSync(`${d}/state`, { recursive: true });
+		// probe and PROBE are two hard links to one inode on this case-sensitive volume: a device/inode match
+		// between them is not folding, so A.db and a.db stay distinct database slots.
+		writeFileSync(`${d}/state/probe`, "");
+		linkSync(`${d}/state/probe`, `${d}/state/PROBE`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/A.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a non-Bun sibling's --cwd argument reserves no working directory, on disk or loaded", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-echocwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// /bin/echo --cwd <dir> moves nothing: --cwd is a Bun option. A database inside that directory stays valid.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>--cwd</string><string>${xmlEsc(d)}/work</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/work/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// The loaded definition's --cwd is just as inert when the loaded executable is not Bun.
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/bin/echo\n\t\t--cwd\n\t\t${d}/work\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/work/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a log directory whose symlink chain passes through a sibling's result store is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logchain-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// A symlink inside an unreferenced digest directory of A's result store points back out: the next results
+		// gc deletes the digest directory and with it the link, so launchd cannot reopen the logs on restart.
+		const hex = "e".repeat(64);
+		mkdirSync(`${d}/state/a.db.results/${hex}`, { recursive: true });
+		mkdirSync(`${d}/reallogs`);
+		symlinkSync(`${d}/reallogs`, `${d}/state/a.db.results/${hex}/link`);
+		symlinkSync(`${d}/state/a.db.results/${hex}/link`, `${d}/logdir`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logdir`, plistB)).toThrow("log_chain_through_sibling_results:");
+		// A symlink chain that stays outside the reserved roots stays valid.
+		mkdirSync(`${d}/realok`);
+		symlinkSync(`${d}/realok`, `${d}/okdir`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/okdir`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a POSIX database path with a literal backslash is not below a source tree", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-backslash-");
+	try {
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		// On POSIX the backslash is a literal name character: checkout\src is not checkout/src.
+		expect(() => assertDbOutsideSources(`${d}/checkout\\src/fleet.db`, { protectedPaths: [], protectedTrees: [`${d}/checkout/src`] })).not.toThrow();
+		// The database actually inside the tree is still refused.
+		expect(() => assertDbOutsideSources(`${d}/checkout/src/fleet.db`, { protectedPaths: [], protectedTrees: [`${d}/checkout/src`] })).toThrow("db_in_source_tree:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
