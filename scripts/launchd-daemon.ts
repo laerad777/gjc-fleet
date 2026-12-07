@@ -179,7 +179,9 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 	// volume the directory can list it under another case (X.plist for x.plist), and a spelled compare would
 	// treat the agent's own plist as a sibling and refuse its database as sibling storage. Distinct entries
 	// on a case-sensitive volume keep distinct spellings and stay siblings.
-	try { names = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && samePlistOrigin(`${agentsDir}/${n}`, plistDest) === onlySelf); } catch (error) {
+	// launchctl's loader accepts a *.plist name case-insensitively: an A.PLIST the scan skipped can still load
+	// and take a database the scan never reserved. Match the suffix folded, like the loader.
+	try { names = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && samePlistOrigin(`${agentsDir}/${n}`, plistDest) === onlySelf); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
 	const out: { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[] }[] = [];
@@ -270,11 +272,22 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		let entryProtected: string | undefined = entry === undefined ? undefined : resolveProtected(entry);
 		if (entry === undefined && args.includes("daemon") && args.includes("run") && isBunExe(programMatch === null ? args[0] : decode(programMatch[1]))) {
 			const script = bunScriptOperand(args);
-			const resolved = script === undefined ? undefined : (() => { try { return realpathSync(resolveProtected(script)); } catch { return undefined; } })();
+			// Resolve the alias by metadata only: realpathSync opens the target, and on macOS that open can block
+			// on a writerless FIFO while the apply lock is held. A non-regular target is not a Fleet entry.
+			const resolved = script === undefined ? undefined : (() => { try { const meta = process.platform === "win32" ? realpathSync(resolveProtected(script)) : resolveKernel(resolveProtected(script)); return statSync(meta).isFile() ? meta : undefined; } catch { return undefined; } })();
 			if (resolved === undefined || !isFleetEntryName(resolved)) throw new Error(`sibling_entry_unclear:${n}`);
 			entryProtected = resolved;
 		}
 		if (args.includes("daemon") && args.includes("run") && entryProtected !== undefined) {
+		// Bun applies the SIBLING's checkout bunfig.toml too: its top-level preloads load before the entry point
+		// on every start, so they need the same protection as the command-line ones. The checkout is the entry's
+		// source root (src/cli.ts) or build root (.local/build/cli.js). A jailed entry reads its config inside
+		// the root; the unjailed reader cannot follow that, so jailed siblings contribute no project preloads.
+		const entryDir = dirname(entryProtected);
+		const sibCheckout = basename(entryProtected) === "cli.ts" && basename(entryDir) === "src" ? dirname(entryDir)
+			: basename(entryProtected) === "cli.js" && basename(entryDir) === "build" && basename(dirname(entryDir)) === ".local" ? dirname(dirname(dirname(entryProtected)))
+			: undefined;
+		const figPreloads = jail === undefined && sibCheckout !== undefined ? bunfigPreloads(sibCheckout) : [];
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
@@ -286,7 +299,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const cwdGlob = bunCwdOperand(args);
 		const preloads = bunPreloadOperands(args);
 		if (rootBool(root, "EnableGlobbing", n) === true && ([programMatch === null ? undefined : decode(programMatch[1]), args[0], entryProtected, ...preloads].some((a) => a !== undefined && globExpandable(a)) || (cwdGlob !== undefined && globExpandable(cwdGlob) && !entryProtected.startsWith("/")))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
-		out.push({ bun: bunNames.map(resolveExec), entry: entryProtected, jail, preloads: preloads.map(resolveProtected) });
+		out.push({ bun: bunNames.map(resolveExec), entry: entryProtected, jail, preloads: [...preloads.map(resolveProtected), ...figPreloads] });
 		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
@@ -378,7 +391,7 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 	// plistDest belongs on the list even before it exists (a first install): a successful listing does not name it,
 	// and publishing it inside an unreferenced result digest directory would lose it to the next results gc.
 	let plists: string[] = [plistDest];
-	try { plists = [plistDest, ...readdirSync(dirname(plistDest)).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)).map((n) => `${dirname(plistDest)}/${n}`)]; } catch { /* siblingAgents already refused an unlistable directory */ }
+	try { plists = [plistDest, ...readdirSync(dirname(plistDest)).filter((n) => foldCase(n).endsWith(".plist") && n !== basename(plistDest)).map((n) => `${dirname(plistDest)}/${n}`)]; } catch { /* siblingAgents already refused an unlistable directory */ }
 	// Bun loads a sibling's relative imports from the directory its entry RESOLVES to: when the entry is a
 	// symlink, the target's directory needs the same protection as the link's. A jailed entry is already the
 	// resolved spelling under its root.
@@ -393,7 +406,9 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 		}
 	}
 	return {
-		protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads, ...(a.dbs ?? [])])],
+		// The config file itself is as corruption-sensitive as the modules it names: daemon output appended to
+	// bunfig.toml breaks every later launch, and the preload inventory alone never covers the config.
+	protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, `${o.repo}/bunfig.toml`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads, ...(a.dbs ?? [])])],
 		protectedTrees: treeJails.map(([t]) => t),
 		// A sibling tree lives under its RootDirectory: an absolute source link inside it resolves from that root,
 		// so the inode scan needs the jail. This agent's own tree is unjailed (undefined).
@@ -988,7 +1003,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (tag.startsWith("log:") && plistDest !== undefined) {
 			const agentsDir = dirname(plistDest);
 			let siblings: string[] = [];
-			try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
+			try { siblings = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
 				// Only ENOENT means "no other plists": a listing failure leaves sibling plists unscanned.
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 			}
@@ -1012,12 +1027,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const sibWorkDirs = new Set<string>(); // sibling working directories, from the files and the loaded definitions
 	const sibWorkDirRaws: string[] = []; // the same directories as SPELLED (unjailed only): the result-root check needs their symlink hops, which the resolved set no longer shows
 	const sibDbSpelled: string[] = []; // sibling database paths as SPELLED (unjailed only): a chain through the proposed result root loses its link to results gc even though the resolved file survives
+	const sibLogSpelled: string[] = []; // sibling log destinations as SPELLED (unjailed only): launchd reopens the configured path on every start, and a link hop inside the proposed result root dies with results gc
 	const ownStorage: { db: string; files: string[]; results: string }[] = []; // the selected label's previous and loaded databases, for the proposed database's own overlap check
 	const prevLogPaths: string[] = []; // the previous plist's own log destinations: reserved against planned directories only (a reinstall may reuse the files)
 	if (plistDest !== undefined) {
 		const agentsDir = dirname(plistDest);
 		let siblings: string[] = [];
-		try { siblings = readdirSync(agentsDir).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
+		try { siblings = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && n !== basename(plistDest)); } catch (error) {
 			// Only ENOENT means "no other plists": a listing failure leaves sibling plists unscanned.
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 		}
@@ -1206,6 +1222,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibLogAbs = logJail !== undefined ? resolveJailed(logJail, sibLogIsRel ? `${logWd ?? ""}/${sibLogPath}` : sibLogPath) : sibLogIsRel ? `${logWd ?? "/"}/${sibLogPath}` : sibLogPath;
 				const sibLogReal = logJail !== undefined ? sibLogAbs : resolveDest(sibLogAbs);
 				sibLogPaths.push(sibLogReal);
+				if (logJail === undefined && process.platform !== "win32") sibLogSpelled.push(sibLogAbs);
 				// Two agents appending to one log file make every diagnostic ambiguous: refuse a new log that is the
 				// sibling's log by resolved path or, for existing files, by device and inode.
 				for (const [ltag, ldest] of dests) {
@@ -1563,6 +1580,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (spChain.hops.length >= 40) throw new Error(`sibling_db_chain_unresolved:${sp}`);
 				const hopInRoot = spChain.hops.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
 				if (hopInRoot !== undefined) throw new Error(`results_contains_sibling_db_link:${hopInRoot}`);
+			}
+			// A sibling's SPELLED log destination is exposed the same way: the file survives results gc, but a
+			// link hop inside the proposed result root is deleted and launchd cannot reopen the log through the
+			// configured path when the sibling starts. Chains staying outside the root stay valid.
+			for (const lp of sibLogSpelled) {
+				const lpChain = resolveKernelChain(lp);
+				if (lpChain.hops.length >= 40) throw new Error(`sibling_log_chain_unresolved:${lp}`);
+				const hopInRoot = lpChain.hops.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
+				if (hopInRoot !== undefined) throw new Error(`results_contains_sibling_log_link:${hopInRoot}`);
 			}
 		}
 	}

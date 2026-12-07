@@ -6376,6 +6376,109 @@ test.skipIf(process.platform === "win32")("a sibling database path reaching its 
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a sibling log path reaching its file through a link inside the proposed result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibloglink-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The sibling's stderr resolves to a file outside the proposed result root, but reaches it through a
+		// symlink inside a digest directory below that root: results gc deletes the link and launchd cannot
+		// reopen the log through the configured path when the sibling starts.
+		const digest = `${d}/state/b.db.results/${"a".repeat(64)}`;
+		mkdirSync(`${d}/disk-a`, { recursive: true });
+		mkdirSync(digest, { recursive: true });
+		symlinkSync(`${d}/disk-a`, `${digest}/link`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(digest)}/link/a.err</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_log_link:");
+		// A chain that stays outside the proposed result root stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/other.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("an unloaded sibling plist named with an uppercase suffix still reserves its database", () => {
+	if (process.platform === "win32") return;
+	const d = mkdtempSync(tmpdir() + "/launchd-upperplist-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// launchctl's loader accepts a *.plist name case-insensitively: A.PLIST can load even though a
+		// lowercase-only suffix test would skip it. Its declared storage must be reserved either way.
+		writeFileSync(`${agents}/com.example.a.PLIST`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/a.db-wal`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a log redirected to the checkout's bunfig.toml is refused like a preload", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logbunfig-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/repo/src`, { recursive: true });
+		mkdirSync(`${d}/logs-b`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Daemon output appended to the config breaks every later launch, and the preload inventory never
+		// names the config file itself: the protected list covers it directly.
+		writeFileSync(`${d}/repo/bunfig.toml`, `preload = ["./setup.ts"]\n`);
+		symlinkSync(`${d}/repo/bunfig.toml`, `${d}/logs-b/daemon.out.log`);
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/repo/bunfig.toml`);
+		expect(() => checkLogFiles(`${d}/logs-b`, protection.protectedPaths, `${d}/state/b.db.results`, protection.protectedTrees, `${d}/state/b.db`, undefined, [], [], protection.protectedTreeJails)).toThrow("log_path_is_entrypoint:daemon.out.log");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a stopped sibling's bunfig.toml preloads join the protected inventory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibfig-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/fleet-a/src`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${d}/fleet-a/src/cli.ts`, "// fleet entry");
+		// An empty setup.ts outside src still loads before the sibling's entry on every start: taking it as a
+		// database would write SQLite into the module the sibling preloads.
+		writeFileSync(`${d}/fleet-a/bunfig.toml`, `preload = ["./setup.ts"]\n`);
+		writeFileSync(`${d}/fleet-a/setup.ts`, "");
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${realpathSync(`${d}/fleet-a`)}/setup.ts`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling script alias to a non-regular target is refused, not opened", async () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-aliasfifo-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The alias resolves to a FIFO NAMED cli.ts: realpathSync would open it and can block on a writerless
+		// FIFO (macOS) while the apply lock is held, and even where it cannot block, a pipe is not a Fleet
+		// entry. The resolver must stay metadata-only and refuse. Run it in a child with a parent-side
+		// watchdog so a blocking regression hangs the child, never the runner.
+		const made = Bun.spawnSync(["mkfifo", `${d}/checkout/src/cli.ts`]);
+		expect(made.exitCode).toBe(0);
+		symlinkSync(`${d}/checkout/src/cli.ts`, `${d}/start.ts`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/start.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		const probe = `import { installLogProtection } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const out = {};
+try { installLogProtection({ bun: "/usr/local/bin/bun", repo: ${JSON.stringify(`${d}/repo`)} }, ${JSON.stringify(plistB)}); out.r = "pass"; } catch (e) { out.r = String(e); }
+console.log(JSON.stringify(out));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let stdout = "";
+		try {
+			stdout = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("the alias resolution opened the FIFO and hung");
+		const r = JSON.parse(stdout);
+		expect(r.r).toContain("sibling_entry_unclear:com.example.a.plist");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a planned file at or above a sibling's working directory is refused; a file inside it stays valid", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-sibwd-");
 	try {
@@ -7592,7 +7695,7 @@ test.skipIf(process.platform === "win32")("bunfig.toml preloads parse as TOML: q
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === "win32")("a FIFO bunfig.toml is refused without blocking the read", () => {
+test.skipIf(process.platform === "win32")("a FIFO bunfig.toml is refused without blocking the read", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-bunfigfifo-");
 	try {
 		const agents = join(d, "Library", "LaunchAgents");
@@ -7600,10 +7703,26 @@ test.skipIf(process.platform === "win32")("a FIFO bunfig.toml is refused without
 		mkdirSync(`${d}/repo/src`, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		// A writerless FIFO blocks a plain read forever, and install reads the config under the apply lock:
-		// the inventory check must refuse it instead of waiting.
+		// the inventory check must refuse it instead of waiting. If the nonblocking open is lost this
+		// synchronous call hangs the test runner past any deadline, so it runs in a child with a
+		// parent-side watchdog, like the private-copy probe.
 		const made = Bun.spawnSync(["mkfifo", `${d}/repo/bunfig.toml`]);
 		if (made.exitCode !== 0) throw new Error(`mkfifo failed (${made.exitCode}): ${made.stderr}`);
-		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("bunfig_preload_unclear:");
+		const probe = `import { installLogProtection } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const out = {};
+try { installLogProtection({ bun: "/usr/local/bin/bun", repo: ${JSON.stringify(`${d}/repo`)} }, ${JSON.stringify(plistB)}); out.r = "pass"; } catch (e) { out.r = String(e); }
+console.log(JSON.stringify(out));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let stdout = "";
+		try {
+			stdout = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("the config read opened the FIFO without O_NONBLOCK and hung");
+		const r = JSON.parse(stdout);
+		expect(r.r).toContain("bunfig_preload_unclear:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -7620,7 +7739,8 @@ test.skipIf(process.platform === "win32")("a bunfig preload is protected at the 
 		writeFileSync(`${d}/checkouts/repo/bunfig.toml`, `preload = ["./setup.ts"]\n`);
 		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo-link` }, plistB);
 		expect(protection.protectedPaths).toContain(`${d}/repo-link/setup.ts`);
-		expect(protection.protectedPaths).toContain(`${d}/checkouts/repo/setup.ts`);
+		// TMPDIR can sit behind a symlink (macOS): compare the physical spelling bunfigPreloads returns.
+		expect(protection.protectedPaths).toContain(`${realpathSync(`${d}/checkouts/repo`)}/setup.ts`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
