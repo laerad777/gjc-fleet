@@ -170,7 +170,9 @@ test("a failed bootstrap restores the previous plist, or removes the new one", a
 });
 
 // File mode bits are not enforced on Windows; the repo gates permission tests the same way.
-test.skipIf(process.platform === "win32")("install keeps an existing plist's mode on success and on rollback, under a restrictive umask", async () => {
+// Serial: the umask is process-wide, and restoring it in finally cannot undo files a concurrent test created under it.
+test.serial("install keeps an existing plist's mode on success and on rollback, under a restrictive umask", async () => {
+	if (process.platform === "win32") return;
 	const dir = mkdtempSync(tmpdir() + "/launchd-mode-");
 	const oldUmask = process.umask(0o077);
 	try {
@@ -3897,6 +3899,28 @@ test("ladder v3 without the fence table is refused", () => {
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a versioned database whose tables lack a startup DDL column is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-nocol-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		// A complete v2 database stays the passing control: every required table AND column is present.
+		const good = `${d}/v2.db`;
+		const store = new FleetStore(good, 2);
+		store.close();
+		expect(() => assertDbFilesUsable(good)).not.toThrow();
+		// Removing ONLY audit.kind leaves every required table in place, but StoreCore's startup index on
+		// audit(kind) cannot be created (src/store/core.ts:227): the daemon would fail on every start.
+		const broken = `${d}/v2nocol.db`;
+		copyFileSync(good, broken);
+		const w = new Database(broken);
+		w.run("DROP INDEX IF EXISTS audit_global_kind");
+		w.run("ALTER TABLE audit DROP COLUMN kind");
+		w.close();
+		expect(() => assertDbFilesUsable(broken)).toThrow("db_missing_column:audit.kind");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("a valid Fleet database passes the format preflight", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-validfleet-");
 	try {
@@ -5337,15 +5361,20 @@ test("an interrupt during the stop after the plist vanished while the service wa
 
 test.skipIf(process.platform === "win32")("a staging name that is already taken is refused without deleting the file that holds it", async () => {
 	const { home, dir, target } = mkHome("launchd-staging-");
-	const realRandom = Math.random;
 	try {
-		Math.random = () => 0.5; // "0.5" in base 36 is "0.i": the staging name becomes predictable
-		const taken = join(dir, `.${target.split("/").pop()}.tmp-${process.pid}-i`);
+		// The injected suffix names the staging file deterministically: the refusal must name the collision
+		// itself, not any error an install can hit before it stages.
+		const taken = join(dir, `.${target.split("/").pop()}.tmp-${process.pid}-occupied`);
 		writeFileSync(taken, "someone else's file");
-		await expect(installService(target, plistFor("x"), async () => 0, 501, lstatSync, { hasAcl: () => false })).rejects.toThrow();
+		const opts = { hasAcl: () => false, testHooks: { stagingSuffix: "occupied" } };
+		await expect(installService(target, plistFor("x"), async () => 0, 501, lstatSync, opts)).rejects.toThrow("EEXIST");
 		expect(readFileSync(taken, "utf8")).toBe("someone else's file");
 		expect(existsSync(target)).toBe(false);
-	} finally { Math.random = realRandom; rmSync(home, { recursive: true, force: true }); }
+		// With the blocker removed, the same install succeeds: the collision was the only obstacle.
+		rmSync(taken);
+		expect(await installService(target, plistFor("x"), async () => 0, 501, lstatSync, opts)).toBe(0);
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x"));
+	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test.skipIf(process.platform === "win32")("install returns 1 when the published plist is removed while launchctl print runs, and 0 when it is unchanged", async () => {
@@ -7015,7 +7044,7 @@ test.skipIf(process.platform === "win32")("a database whose symlink chain passes
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === "win32")("a --db through a pivot/../ symlink chain resolves like the kernel and does not hang", () => {
+test.skipIf(process.platform === "win32")("a --db through a pivot/../ symlink chain resolves like the kernel and does not hang", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-dbpivot-");
 	try {
 		const agents = join(d, "Library", "LaunchAgents");
@@ -7029,11 +7058,29 @@ test.skipIf(process.platform === "win32")("a --db through a pivot/../ symlink ch
 		mkdirSync(`${d}/other/live`);
 		symlinkSync(`${d}/other/child`, `${d}/state/pivot`);
 		symlinkSync("pivot/../live", `${d}/state/live`);
-		expect(() => assertDbSeparateFromLogs(`${d}/state/live/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
-		// A symlink loop can never resolve: the walk stops at the kernel's 40-link bound and refuses.
+		// A symlink loop can never resolve: the walk must stop at the kernel's 40-link bound and refuse.
 		symlinkSync("loopy", `${d}/loopx`);
 		symlinkSync("loopx", `${d}/loopy`);
-		expect(() => assertDbSeparateFromLogs(`${d}/loopx/b.db`, `${d}/logs-b`, plistB)).toThrow("db_chain_unresolved:");
+		// A resolver regression that restarts at the same symlink would freeze this runner thread and defeat
+		// the per-test timeout, so the probes run in a child with a parent-side watchdog, like the FIFO probes.
+		const probe = `import { assertDbSeparateFromLogs } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+const d = ${JSON.stringify(d)}, plistB = ${JSON.stringify(plistB)};
+const out = {};
+try { assertDbSeparateFromLogs(d + "/state/live/b.db", d + "/logs-b", plistB); out.pivot = "pass"; } catch (e) { out.pivot = String(e); }
+try { assertDbSeparateFromLogs(d + "/loopx/b.db", d + "/logs-b", plistB); out.loop = "pass"; } catch (e) { out.loop = String(e); }
+console.log(JSON.stringify(out));`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		let blocked = false;
+		const timer = setTimeout(() => { blocked = true; child.kill(9); }, 3_000); // fires before the 5 s per-test deadline
+		let stdout = "";
+		try {
+			stdout = await new Response(child.stdout).text();
+			await child.exited;
+		} finally { clearTimeout(timer); }
+		if (blocked) throw new Error("the symlink-chain walk restarted at the same link and hung");
+		const r = JSON.parse(stdout);
+		expect(r.pivot).toBe("pass"); // the physical pivot resolves like the kernel
+		expect(r.loop).toContain("db_chain_unresolved:"); // the actual loop refuses at the link bound
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -7262,6 +7309,39 @@ test.skipIf(process.platform === "win32")("a Fleet sibling's --cwd applies whate
 		expect(() => assertDbSeparateFromLogs(`${d}/live/a.db-wal`, `${d}/logs-b`, plistB)).toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/live/a.db`, `${d}/logs-b`, plistB)).toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a built cli.js entry point ends Bun's flags and marks the sibling Fleet", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-clijs-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// .local/build/cli.js is the build's entry point (package.json "build"). The --cwd AFTER it is the
+		// script's own argument, not Bun's: the daemon's database stays in the launchd WorkingDirectory.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/wd</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/build/cli.js</string><string>--cwd</string><string>${xmlEsc(d)}/scriptdir</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/wd/a.db`, `${d}/logs-b`, plistB)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/scriptdir/a.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a --db whose symlink chain passes through its own result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-ownchain-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// No sibling reserves anything: results gc of THIS database still removes unreferenced digest
+		// directories, so a chain hop inside `${db}.results` is deleted by the next gc --apply and the
+		// daemon cannot reopen its database on restart.
+		const hex = "f".repeat(64);
+		mkdirSync(`${d}/fleet.db.results/${hex}`, { recursive: true });
+		writeFileSync(`${d}/real.db`, "");
+		symlinkSync(`${d}/real.db`, `${d}/fleet.db.results/${hex}/link`);
+		symlinkSync(`${d}/fleet.db.results/${hex}/link`, `${d}/fleet.db`);
+		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).toThrow("db_chain_through_sibling_results:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

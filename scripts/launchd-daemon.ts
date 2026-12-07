@@ -606,6 +606,8 @@ const bunOptionEnd = (args: string[], i: number): number => {
 	if (a.includes("=")) return i + 1;
 	return bunValueOptions.has(a) ? Math.min(i + 2, args.length) : i + 1;
 };
+/** The Fleet entry-point names: the source tree's cli.ts and the build's .local/build/cli.js (package.json "build"). */
+const isFleetEntryName = (a: string): boolean => a === "cli.ts" || a.endsWith("/cli.ts") || a === "cli.js" || a.endsWith("/cli.js");
 export const bunCwdOperand = (args: string[]): string | undefined => {
 	let cwd: string | undefined;
 	for (let i = 1; i < args.length; i++) {
@@ -619,18 +621,18 @@ export const bunCwdOperand = (args: string[]): string | undefined => {
 		const end = bunOptionEnd(args, i);
 		if (end !== -1) { i = end - 1; continue; }
 		// The entry point ends Bun's flags: a later --cwd is the script's own argument.
-		if (a === "cli.ts" || a.endsWith("/cli.ts")) break;
+		if (isFleetEntryName(a)) break;
 	}
 	return cwd;
 };
-/** The Fleet entry point: the first argument after the executable that names a cli.ts. A --cwd operand names a directory and is never the entry point. */
+/** The Fleet entry point: the first argument after the executable that names a cli.ts or a built cli.js. A --cwd operand names a directory and is never the entry point. */
 const bunEntryOperand = (args: string[]): string | undefined => {
 	for (let i = 1; i < args.length; i++) {
 		const a = args[i]!;
 		// Skip Bun's pre-entry options (including --cwd and its operand) before testing for the script.
 		const end = bunOptionEnd(args, i);
 		if (end !== -1) { i = end - 1; continue; }
-		if (a === "cli.ts" || a.endsWith("/cli.ts")) return a;
+		if (isFleetEntryName(a)) return a;
 	}
 	return undefined;
 };
@@ -650,7 +652,7 @@ const bunPreloadOperands = (args: string[]): string[] => {
 		if (eq !== undefined) { out.push(a.slice(eq.length)); continue; }
 		const end = bunOptionEnd(args, i);
 		if (end !== -1) { i = end - 1; continue; }
-		if (a === "cli.ts" || a.endsWith("/cli.ts")) break;
+		if (isFleetEntryName(a)) break;
 	}
 	return out;
 };
@@ -1417,8 +1419,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// the next results gc of that sibling deletes the digest directory holding the link, and this daemon cannot reopen
 	// its database. resolveKernelChain follows each link the way the kernel does and reports every hop, so a link FILE
 	// inside a reserved root refuses even when the chain's destination lies outside; chains staying outside stay valid.
-	if (!hooks?.lockDestinationsOnly && sibResultStorePaths.length > 0 && process.platform !== "win32") {
-		const rootKeys = new Set(sibResultStorePaths.map((r) => normDb(r)));
+	if (!hooks?.lockDestinationsOnly && process.platform !== "win32") {
+		// The database's own result root is checked the same way: results gc removes unreferenced digest
+		// directories, so a chain hop inside one is deleted by the next `results gc --apply` even when no
+		// sibling reserves anything, and the daemon cannot reopen its database on restart.
+		const rootKeys = new Set([...sibResultStorePaths, resolveDest(`${db}.results`)].map((r) => normDb(r)));
 		const inRoot = (p: string): boolean => { const k = normDb(p); return [...rootKeys].some((rk) => k === rk || k.startsWith(`${rk}/`)); };
 		const chain = resolveKernelChain(db);
 		// The helper stops following links at the kernel's 40-link bound without an error: a chain there is half-followed.
@@ -1709,10 +1714,16 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			// fleet_meta row (schema_version and cap) before any migration, so a v1 database needs the row too.
 			// StoreCore (src/store/core.ts inspectFormat) also requires, from v1, the tables nodes, tasks, operations, receipts and audit, and from v1 a
 			// fleet_meta row whose schema_version equals the file's user_version: a database missing them is refused on every start.
+			// A present table can still lack a column the startup DDL needs: StoreCore creates an index on
+			// audit(kind) WHERE task_id IS NULL and a trigger over tasks.data (src/store/core.ts:227-231).
+			// The name checks below accept such a database; the daemon then fails on every start.
+			const colsOf = (table: string): Set<string> => new Set(probe.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}')`).all().map((r) => r.name));
 			if (header.user_version !== 0) {
 				for (const required of ["nodes", "tasks", "operations", "receipts", "audit"]) if (!tables.some((t) => t.name === required)) throw new Error(`db_missing_table:${required}`);
+				for (const [table, col] of [["audit", "kind"], ["audit", "task_id"], ["tasks", "data"]] as const) if (!colsOf(table).has(col)) throw new Error(`db_missing_column:${table}.${col}`);
 			}
 			if (tables.some((t) => t.name === "fleet_meta")) {
+				for (const col of ["id", "schema_version", "global_cap"]) if (!colsOf("fleet_meta").has(col)) throw new Error(`db_missing_column:fleet_meta.${col}`);
 				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
 				if (meta && meta.schema_version !== header.user_version) throw new Error(`db_meta_version_mismatch:meta=${meta.schema_version},file=${header.user_version}`);
@@ -2182,8 +2193,8 @@ const topLevelLabel = (plist: string | Buffer): string | undefined => {
  * already exists, so a target created between the absence check and the write is never clobbered - the
  * race a plain rename would lose. Used for a first install only; replacements go through rename.
  */
-function writeFileAtomicNoClobber(target: string, content: string | Buffer, mode?: number): void {
-	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+function writeFileAtomicNoClobber(target: string, content: string | Buffer, mode?: number, stagingSuffix?: string): void {
+	const temp = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${stagingSuffix ?? Math.random().toString(36).slice(2, 10)}`);
 	let created = false; // only a staging file this call created is removed: an occupied name was refused before it was ours
 	try {
 		const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode ?? 0o644);
@@ -2500,6 +2511,7 @@ export type InstallOptions = {
 	signals?: { on(name: string, handler: () => void): unknown; off(name: string, handler: () => void): unknown };
 	exit?: (code: number) => void;
 	report?: (message: string) => void;
+	testHooks?: { stagingSuffix?: string }; // tests pin the staging name instead of stubbing Math.random across an await
 };
 const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const;
 
@@ -2593,7 +2605,7 @@ export async function installService(target: string, plist: string, run: Launchc
 		} else {
 			// A first install publishes without replacing: the absence was checked before this write, and a
 			// rename would silently take over a file another tool created in between, ownership unread.
-			writeFileAtomicNoClobber(target, plist);
+			writeFileAtomicNoClobber(target, plist, undefined, options.testHooks?.stagingSuffix);
 		}
 		// Record the published inode so the rollback never removes or overwrites a byte-identical replacement.
 		try { const pst = inspect(target); published = { dev: pst.dev, ino: pst.ino }; }
