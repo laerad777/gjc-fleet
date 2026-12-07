@@ -970,6 +970,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// against it as spelled, like the log destinations); the loaded job's directory is reserved too.
 			if (sibWorkDirRaw !== undefined) sibWorkDirs.add(jailRoot === undefined ? sibWorkDir! : resolveJailed(jailRoot, sibWorkDirRaw));
 			for (const rec of loadedSibs) if (rec.wd !== undefined) { sibWorkDirs.add(rec.wd); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, rec.wd)); }
+			// The directory Bun enters through --cwd is needed on the next start as well: reserve it like the
+			// working directory (through the jail root for a jailed sibling). Only a loaded working directory is a
+			// usable base; the file's directory is reserved from the file below.
+			for (const rec of loadedSibs) { if (rec.args === undefined || rec.wd === undefined || bunCwdOperand(rec.args) === undefined) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, effDir)); }
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			// A jailed sibling's own file destinations are reserved inside the root only: a sibling that is absent can
 			// start only from the current file, which names the root, so it cannot write to the unjailed path.
@@ -1041,10 +1045,19 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const i = args.lastIndexOf("--db");
 					return i >= 0 && i + 1 < args.length && /[*?[]/.test(args[i + 1]!);
 				};
+				// A globbed --cwd moves the directory itself when globbing applies: a relative or default --db then
+				// names no fixed destination either. An absolute --db does not resolve against --cwd and stays valid.
+				const globCwd = (args: string[] | undefined): boolean => {
+					if (args === undefined) return false;
+					const c = bunCwdOperand(args);
+					if (c === undefined || !/[*?[]/.test(c)) return false;
+					const i = args.lastIndexOf("--db");
+					return i < 0 || i + 1 >= args.length || !isAbsOperand(args[i + 1]!);
+				};
 				// The loaded registration keeps the EnableGlobbing state it was loaded with, and launchctl print does
 				// not report it: an edit that disables globbing on disk without a reload changes nothing for the
 				// running job. A glob in the LOADED arguments is therefore refused whatever the file's flag says.
-				if ((rootBool(sibRoot, "EnableGlobbing", sib) === true && globDb(sibArgs)) || loadedSibs.some((rec) => globDb(rec.args))) throw new Error(`sibling_db_glob_uncertain:${sibLabelForErrors}`);
+				if ((rootBool(sibRoot, "EnableGlobbing", sib) === true && (globDb(sibArgs) || globCwd(sibArgs))) || loadedSibs.some((rec) => globDb(rec.args) || globCwd(rec.args))) throw new Error(`sibling_db_glob_uncertain:${sibLabelForErrors}`);
 				// launchctl print does not report the root a loaded job was registered with, and a RootDirectory-only
 				// edit of the plist file after the load changes none of the readable fields: the loaded job may still run
 				// under a root that is nowhere on disk, and reserving under the file's root would leave that root's
@@ -1074,9 +1087,14 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// one of the two is what the running job uses. A root that was itself replaced is nowhere on disk any more;
 				// an edit that shows in the arguments, working directory or logs is refused above instead.
 				// Bun's --cwd moves where the file's relative or default --db lands: reserve the EFFECTIVE directory.
-				const diskWdEff = effBunCwd(sibArgs, jailRoot === undefined ? sibWorkDir : sibWorkDirRaw);
+				// The daemon resolves a relative --db from the PHYSICAL directory Bun enters: resolve the effective
+				// directory first (a symlinked --cwd included), then fold a ".." in --db lexically from there.
+				const diskWdRawEff = effBunCwd(sibArgs, sibWorkDirRaw);
+				const diskWdEff = jailRoot !== undefined || diskWdRawEff === undefined || process.platform === "win32" ? diskWdRawEff : resolveDest(diskWdRawEff);
 				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, diskWdEff);
 				if (diskDb !== undefined) sibDbCandidates.push(jailRoot === undefined ? { path: diskDb, wd: diskWdEff } : { path: diskDb, wd: diskWdEff, jail: jailRoot });
+				// The directory Bun enters through --cwd is needed on the next start too: reserve it like the working directory.
+				if (bunCwdOperand(sibArgs) !== undefined && diskWdRawEff !== undefined) sibWorkDirs.add(jailRoot === undefined ? diskWdEff! : resolveJailed(jailRoot, diskWdRawEff));
 				for (const rec of loadedSibs) {
 					// A present-but-unreadable arguments block means the loaded database cannot be established: refuse
 					// rather than reserve nothing. A job loaded with no arguments block has no database to reserve.
@@ -1089,6 +1107,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						if (isAbsOperand(cwdOp)) loadedWd = cwdOp;
 						else if (loadedWd !== "unknown") loadedWd = `${loadedWd ?? "/"}/${cwdOp}`;
 					}
+					// The daemon resolves a relative --db from the PHYSICAL directory Bun enters: resolve the
+					// effective directory (a symlinked --cwd included) before folding any ".." in --db.
+					if (loadedWd !== "unknown" && loadedWd !== undefined && process.platform !== "win32") loadedWd = resolveDest(loadedWd);
 					if (loadedWd === "unknown" && rec.args.some((a) => a === "daemon") && (rec.args.lastIndexOf("--db") < 0 || !rec.args[rec.args.lastIndexOf("--db") + 1]!.startsWith("/"))) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
 					const loadedDb = sibDbFromArgs(rec.args, loadedWd === "unknown" ? undefined : loadedWd);
 					if (loadedDb === undefined) continue;
@@ -1186,7 +1207,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const prevDb = i >= 0 && i + 1 < prevArgs.length ? prevArgs[i + 1]! : (process.platform === "win32" ? `${prevWd ?? ""}/.local/fleet.sqlite` : ".local/fleet.sqlite");
 					// EnableGlobbing makes launchd expand the operand on every launch (see the sibling scan): the old
 					// job's real database is then not its literal spelling, and reserving that spelling protects nothing.
-					if (rootBool(prevRoot, "EnableGlobbing", "previous") === true && /[*?[]/.test(prevDb)) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
+					// A globbed --cwd moves the directory a relative or default --db resolves against: same refusal.
+					const prevCwdGlob = prevCwdOp !== undefined && /[*?[]/.test(prevCwdOp) && (i < 0 || i + 1 >= prevArgs.length || !isAbsOperand(prevDb));
+					if (rootBool(prevRoot, "EnableGlobbing", "previous") === true && (/[*?[]/.test(prevDb) || prevCwdGlob)) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
 					let prevReal: string;
 					let prevResults: string;
 					if (prevJail !== undefined && process.platform !== "win32") {
@@ -1240,13 +1263,18 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const lWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
 				if (lArgs !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
 					const lWd = lWdRaw === undefined ? undefined : process.platform === "win32" ? lWdRaw : resolveDest(lWdRaw);
-					// Bun's --cwd moves where the loaded job's relative or default --db lands.
-					const lWdEff = effBunCwd(lArgs, lWd);
+					// Bun's --cwd moves where the loaded job's relative or default --db lands. The daemon resolves a
+					// relative --db from the PHYSICAL directory Bun enters: resolve it (a symlinked --cwd included)
+					// before folding any ".." in --db.
+					const lWdEff0 = effBunCwd(lArgs, lWd);
+					const lWdEff = lWdEff0 === undefined || process.platform === "win32" ? lWdEff0 : resolveDest(lWdEff0);
 					const i = lArgs.lastIndexOf("--db");
 					const lDb = i >= 0 && i + 1 < lArgs.length ? lArgs[i + 1]! : `${lWdEff ?? ""}/.local/fleet.sqlite`;
 					// The loaded EnableGlobbing state is unreadable: a glob operand in the loaded arguments may
 					// still be expanded by the registration, so its literal spelling reserves nothing. Refuse.
-					if (/[*?[]/.test(lDb)) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
+					// A globbed --cwd moves the directory a relative or default --db resolves against: same refusal.
+					const lCwdOp = bunCwdOperand(lArgs);
+					if (/[*?[]/.test(lDb) || (lCwdOp !== undefined && /[*?[]/.test(lCwdOp) && (i < 0 || i + 1 >= lArgs.length || !isAbsOperand(lDb)))) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
 					const lAbs = process.platform === "win32" || lDb.startsWith("/") ? lDb : join(lWdEff ?? "/", lDb);
 					const lReal = resolveDest(process.platform === "win32" ? lAbs : lexicalResolve(lAbs));
 					sibSidecarPaths.push(lReal, `${lReal}-wal`, `${lReal}-shm`, `${lReal}-journal`);

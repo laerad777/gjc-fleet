@@ -433,6 +433,11 @@ test("install and uninstall reject a Label hidden in a comment inside the DOCTYP
 		expect(await uninstallService("x", 501, async (...a: string[]) => { runCalls.push(a[0]!); return 0; }, (p) => rmSync(p, { force: true }), home)).toBe(1);
 		expect(runCalls).toEqual([]); // no print, no bootout
 		expect(readFileSync(target, "utf8")).toBe(spoofed); // y's plist untouched
+		// Control under the same DOCTYPE and comment: a matching top-level Label uninstalls and removes the file,
+		// so a scanner that ends the subset at the ]> inside the comment is caught here, not only by the refusals.
+		writeFileSync(target, `<!DOCTYPE plist [<!-- ]> <dict><key>Label</key><string>z</string></dict> -->]>\n<plist><dict><key>Label</key><string>x</string></dict></plist>\n`);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
+		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -2050,6 +2055,21 @@ test("only one apply runs per label: the lock is held by the OS and released on 
 		// A lock file left behind by a dead process (stale pid text inside) is no lock at all: ownership is the OS lock, not file contents.
 		writeFileSync(lock, "2147483646");
 		expect(await withApplyLock(lock, async () => "took over")).toBe("took over");
+		// Exclusion is between PROCESSES: a child holding the flock locks this process out, and its exit frees it.
+		const probe = `import { withApplyLock } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
+await withApplyLock(${JSON.stringify(lock)}, async () => { console.log("ACQUIRED"); await new Promise((r) => setTimeout(r, 30000)); });`;
+		const child = Bun.spawn([process.execPath, "-e", probe], { stdout: "pipe", stderr: "pipe" });
+		try {
+			const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+			let buf = "";
+			while (!buf.includes("ACQUIRED")) {
+				const step = await Promise.race([reader.read(), new Promise<never>((_, rej) => setTimeout(() => rej(new Error("child did not acquire the lock in time")), 10_000))]);
+				if (step.done) throw new Error("child exited before acquiring the lock");
+				buf += new TextDecoder().decode(step.value);
+			}
+			await expect(withApplyLock(lock, async () => "second process")).rejects.toThrow("apply_in_progress");
+		} finally { child.kill(); await child.exited; }
+		expect(await withApplyLock(lock, async () => "free after child")).toBe("free after child");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -6318,6 +6338,67 @@ test.skipIf(process.platform === "win32")("a sibling's bun --cwd moves where its
 		// A relative --cwd with an unloaded working directory cannot be established: refuse.
 		const qUnknown = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\tlive\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\ta.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qUnknown)).toThrow("sibling_state_unclear:com.example.a");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling whose --cwd launchd expands by globbing has no reservable database directory: the install is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-gcwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const mk = (args: string, glob: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string><key>EnableGlobbing</key><${glob}/><key>ProgramArguments</key><array>${args}</array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		// EnableGlobbing expands --cwd too: /st[a]te is not the sibling's real directory, so its relative --db has
+		// no fixed destination.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/st[a]te</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>live.db</string><string>daemon</string><string>run</string>`, "true"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// An absolute --db does not resolve against --cwd: accepted.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/st[a]te</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string>`, "true"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// Globbing disabled: the bracketed --cwd is a literal directory name and stays accepted.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/st[a]te</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>live.db</string><string>daemon</string><string>run</string>`, "false"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// A globbed --cwd in the LOADED definition refuses whatever the file's flag says (the loaded flag is unreadable).
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/state</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>live.db</string><string>daemon</string><string>run</string>`, "false"));
+		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\t${d}/st[a]te\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\tlive.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qGlob)).toThrow("sibling_db_glob_uncertain:com.example.a");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's bun --cwd directory inside the proposed result root is refused; outside it stays valid", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-cwdresv-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const hex = "d".repeat(64);
+		// A stopped sibling whose working directory lies elsewhere but which Bun starts inside an unreferenced
+		// digest directory: the next results gc would delete that directory and the sibling could not start.
+		const mk = (cwd: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(cwd)}</string><string>${xmlEsc(d)}/tools/script.ts</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/state/b.db.results/${hex}`));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir:");
+		// A --cwd directory outside the result store stays valid.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/live`));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// The loaded definition's --cwd directory is reserved too.
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tworking directory = ${d}/launch\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\t${d}/state/b.db.results/${hex}\n\t\t${d}/tools/script.ts\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("results_contains_sibling_workdir:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a symlinked --cwd with a relative --db reserves the physical database path", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-symcwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/data/child`, { recursive: true });
+		symlinkSync(`${d}/data/child`, `${d}/live`);
+		const plistB = `${agents}/com.example.b.plist`;
+		// Bun chdirs through the symlink, so the daemon resolves ../a.db from the PHYSICAL directory: it opens
+		// data/a.db, not the a.db that folding ".." against the spelled --cwd would name.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/live</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>../a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/data/a.db-wal`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
