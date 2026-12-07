@@ -1845,7 +1845,7 @@ test("a service loaded from another path is never stopped, replaced or removed",
 		// uninstall: plist present, loaded from elsewhere
 		writeFileSync(target, good);
 		let calls: string[] = [];
-		const run = async (...a: string[]) => { calls.push(a[0]!); return 0; };
+		const run = async (...a: string[]) => { calls.push(a.join(" ")); return 0; };
 		const reasons: string[] = [];
 		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer(0, other))).toBe(1);
 		expect(calls).toEqual([]); expect(readFileSync(target, "utf8")).toBe(good); expect(reasons.length).toBe(1);
@@ -1858,7 +1858,7 @@ test("a service loaded from another path is never stopped, replaced or removed",
 		expect(calls).toEqual([]);
 		// plist absent but loaded from this very path: stopped
 		expect(await uninstallService("x", 501, run, () => {}, home, () => {}, printer(0, target))).toBe(0);
-		expect(calls).toEqual(["bootout"]);
+		expect(calls).toEqual(["bootout gui/501/x"]);
 		// install: loaded from another path refuses before publishing; from this path proceeds; unclear refuses
 		calls = [];
 		await expect(installService(target, good, run, 501, lstatSync, { printer: printer(0, other) })).rejects.toThrow("label_loaded_from_another_path");
@@ -1866,7 +1866,7 @@ test("a service loaded from another path is never stopped, replaced or removed",
 		await expect(installService(target, good, run, 501, lstatSync, { printer: printer(5) })).rejects.toThrow("service_state_unclear:5");
 		expect(existsSync(target)).toBe(false); expect(calls).toEqual([]);
 		expect(await installService(target, good, run, 501, lstatSync, { printer: printer(0, target) })).toBe(0);
-		expect(calls).toEqual(["bootstrap"]);
+		expect(calls).toEqual([`bootstrap gui/501 ${target}`]);
 		expect(readdirSync(dir)).toEqual(["x.plist"]);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -1920,10 +1920,13 @@ test("an interrupt between publish and bootstrap rolls the plist back before exi
 		// first install: the plist must not stay behind
 		let signals = new EventEmitter();
 		const exits: number[] = [];
-		const opts = () => ({ signals, exit: (c: number) => { exits.push(c); }, report: (m: string) => reports.push(m) });
+		const atExit: (string | null)[] = [];
+		const noteExit = () => { atExit.push(existsSync(target) ? readFileSync(target, "utf8") : null); };
+		const opts = () => ({ signals, exit: (c: number) => { exits.push(c); noteExit(); }, report: (m: string) => reports.push(m) });
 		const hang = () => { signals.emit("SIGINT"); return Promise.resolve(0); };
 		await installService(target, next, hang, 501, lstatSync, opts());
 		expect(exits).toEqual([130]);
+		expect(atExit).toEqual([null]); // the first-install plist is already gone when exit is called
 		expect(existsSync(target)).toBe(false);
 		expect(reports[0]).toContain("SIGINT");
 		expect(signals.listenerCount("SIGINT") + signals.listenerCount("SIGTERM") + signals.listenerCount("SIGHUP")).toBe(0); // handlers removed afterwards
@@ -1933,12 +1936,14 @@ test("an interrupt between publish and bootstrap rolls the plist back before exi
 		signals = new EventEmitter(); exits.length = 0;
 		await installService(target, next, () => { signals.emit("SIGTERM"); return Promise.resolve(0); }, 501, lstatSync, opts());
 		expect(exits).toEqual([143]);
+		expect(atExit[1]).toBe(old); // the previous plist is already restored when exit is called
 		expect(readFileSync(target, "utf8")).toBe(old);
 		// The rollback runs even when no reporter is configured.
 		rmSync(target);
 		signals = new EventEmitter(); exits.length = 0;
-		await installService(target, next, () => { signals.emit("SIGHUP"); return Promise.resolve(0); }, 501, lstatSync, { signals, exit: (c) => { exits.push(c); } });
+		await installService(target, next, () => { signals.emit("SIGHUP"); return Promise.resolve(0); }, 501, lstatSync, { signals, exit: (c) => { exits.push(c); noteExit(); } });
 		expect(exits).toEqual([129]);
+		expect(atExit[2]).toBe(null);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -2368,8 +2373,10 @@ test("an interrupted uninstall puts the plist back and says the stop may have ha
 		const signals = new EventEmitter();
 		const exits: number[] = [];
 		const reasons: string[] = [];
-		await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") signals.emit("SIGTERM"); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, { signals, exit: (c) => { exits.push(c); } });
+		const inoAtExit: (number | null)[] = [];
+		await uninstallService("x", 501, async (...a: string[]) => { if (a[0] === "bootout") signals.emit("SIGTERM"); return 0; }, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), undefined, { signals, exit: (c) => { exits.push(c); try { inoAtExit.push(statSync(target).ino); } catch { inoAtExit.push(null); } } });
 		expect(exits).toEqual([143]);
+		expect(inoAtExit).toEqual([ino]); // the live plist is already restored when exit is called
 		expect(statSync(target).ino).toBe(ino); // the same file is back
 		expect(readdirSync(dir)).toEqual(["x.plist"]);
 		expect(reasons.join(" ")).toContain("may or may not have been stopped");
@@ -3914,7 +3921,7 @@ test("a database stored under a different cap is refused, and matching cap passe
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("a non-default cap is passed through to the agent arguments", () => {
+test("a non-default cap is passed through to the agent arguments", async () => {
 	const plist = renderPlist({ ...options, cap: 5 });
 	const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)![1]!;
 	expect([...args.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual(["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "--cap", "5", "daemon", "run"]);
@@ -3923,6 +3930,17 @@ test("a non-default cap is passed through to the agent arguments", () => {
 	expect([...def.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual(["/opt/homebrew/bin/bun", "/srv/fleet/src/cli.ts", "--db", "/srv/fleet/.local/fleet.sqlite", "daemon", "run"]);
 	expect(() => renderPlist({ ...options, cap: 0 })).toThrow("cap_must_be_a_positive_integer");
 	expect(() => renderPlist({ ...options, cap: 1.5 })).toThrow("cap_must_be_a_positive_integer");
+	if (process.platform !== "win32") {
+		// The CLI passes --cap through to the rendered arguments as well (main() must not drop it).
+		const home = mkdtempSync(tmpdir() + "/launchd-caprender-");
+		try {
+			const proc = Bun.spawn([process.execPath, "scripts/launchd-daemon.ts", "render", "--bun", "/b", "--repo", "/r", "--db", "/d", "--cap", "5"], { env: { ...process.env, HOME: home, USERPROFILE: home }, stdout: "pipe", stderr: "pipe" });
+			expect(await proc.exited).toBe(0);
+			const out = await new Response(proc.stdout).text();
+			const cliArgs = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(out)![1]!;
+			expect([...cliArgs.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual(["/b", "/r/src/cli.ts", "--db", "/d", "--cap", "5", "daemon", "run"]);
+		} finally { rmSync(home, { recursive: true, force: true }); }
+	}
 });
 
 test.skipIf(process.platform === "win32")("a sibling --db with a letter-colon prefix resolves from its WorkingDirectory", () => {
@@ -4660,6 +4678,23 @@ test("the WAL fallback refuses when a write-ahead log appears during the copy", 
 		expect(() => assertDbFormatUsable(p, 5, open, () => writeFileSync(`${p}-wal`, "committed after the copy"))).toThrow("db_probe_failed");
 		rmSync(`${p}-wal`);
 		expect(() => assertDbFormatUsable(p, 5, open)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("the WAL fallback refuses when a write-ahead log appears after the last sidecar check", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-wallate-");
+	try {
+		const { FleetStore } = require("../src/store");
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		new FleetStore(p, 5).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
+		// The WAL commit lands between the last sidecar check and the end of the probe: the main file's metadata
+		// is unchanged, so only a sidecar recheck AFTER the metadata comparison sees it.
+		expect(() => assertDbFormatUsable(p, 5, open, undefined, undefined, lstatSync, () => writeFileSync(`${p}-wal`, "x"))).toThrow("db_probe_failed");
+		rmSync(`${p}-wal`);
+		expect(() => assertDbFormatUsable(p, 5, open, undefined, undefined, lstatSync, () => {})).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -5427,6 +5462,22 @@ test.skipIf(process.platform === "win32")("a database whose result root contains
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a jailed source tree's absolute link into a result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailres-");
+	try {
+		const jail = `${d}/srv/jail`;
+		const hex = "b".repeat(64);
+		mkdirSync(`${jail}/src`, { recursive: true });
+		mkdirSync(`${jail}/state/b.db.results/${hex}`, { recursive: true });
+		writeFileSync(`${jail}/state/b.db.results/${hex}/worker.ts`, "// module");
+		// The link target is absolute from the SIBLING's root: in-jail /state/... is host <jail>/state/....
+		symlinkSync(`/state/b.db.results/${hex}/worker.ts`, `${jail}/src/worker.ts`);
+		const protection = { protectedPaths: [] as string[], protectedTrees: [`${jail}/src`], protectedTreeJails: [jail] };
+		expect(() => assertDbOutsideSources(`${jail}/state/b.db`, protection)).toThrow("result_root_contains_source");
+		expect(() => assertDbOutsideSources(`${jail}/state/other.db`, protection)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("storage of a job loaded from the selected plist under another label stays reserved, a same-label reinstall does not", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-relabel-");
 	try {
@@ -6038,6 +6089,40 @@ test.skipIf(process.platform === "win32")("a sibling whose --db launchd expands 
 		// Globbing disabled: the bracketed operand is a literal path and stays accepted (reserved literally).
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/[a].db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a paired <true></true> EnableGlobbing element is read like <true/>", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-pairedbool-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The tokenizer captures <true></true> as ONE scalar element; it must still be read as the boolean true.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/[a].db", `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true></true><key>StandardOutPath</key>"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// The paired false form is read as false: a bracketed operand is a literal path and stays accepted.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/[a].db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><false></false><key>StandardOutPath</key>"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling whose entry point launchd expands by globbing has no fixed file to protect: the install is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-globexec-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// EnableGlobbing makes launchd expand the operand before every launch: /work/sr[c]/cli.ts names no fixed
+		// entry point, so protecting its literal spelling protects nothing.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("/work/src/cli.ts", "/work/sr[c]/cli.ts").replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		expect(() => installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB)).toThrow("sibling_exec_glob_uncertain:com.example.a");
+		// A literal entry point with globbing enabled names a fixed file and stays accepted.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		expect(() => installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB)).not.toThrow();
+		// Globbing disabled: the bracketed operand is a literal path and stays accepted (protected literally).
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("/work/src/cli.ts", "/work/sr[c]/cli.ts"));
+		expect(() => installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

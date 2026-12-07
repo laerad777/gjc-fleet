@@ -138,7 +138,9 @@ export const plistRoot = (xml: string | Buffer): PlistRoot | undefined => {
 			continue;
 		}
 		if (v.kind === "selfclose" && (v.name === "true" || v.name === "false")) { root.bools.set(key, v.name === "true"); continue; }
-		if (v.kind === "open" && (v.name === "true" || v.name === "false") && tokens[k + 2] !== undefined && tokens[k + 2]!.kind === "close" && tokens[k + 2]!.name === v.name) { root.bools.set(key, v.name === "true"); continue; } // <true></true>, accepted like <true/>
+		// <true></true> reaches here as ONE scalar element (the tokenizer captures scalars whole); a boolean
+		// holds nothing, so only an empty body is one. Content stays rejected: it lands in other.
+		if (v.kind === "elem" && (v.name === "true" || v.name === "false") && xmlTrim(v.text) === "") { root.bools.set(key, v.name === "true"); continue; } // <true></true>, accepted like <true/>
 		root.other.add(key);
 	}
 	return root;
@@ -214,6 +216,10 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
 		const programMatch = rootStr(root, "Program", n);
 		const bunNames = [programMatch === null ? undefined : decode(programMatch[1]), args[0]].filter((x): x is string => x !== undefined && x.includes("/"));
+		// EnableGlobbing makes launchd expand glob patterns in the arguments before EVERY launch (launchd.plist.5),
+		// so a pattern in the program or the entry point names no fixed file to protect: an expansion at install time
+		// would not guarantee the same match at the next launch. Refuse rather than protect the literal spelling.
+		if (rootBool(root, "EnableGlobbing", n) === true && [programMatch === null ? undefined : decode(programMatch[1]), args[0], entry].some((a) => a !== undefined && /[*?[]/.test(a))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
 		out.push({ bun: bunNames.map(resolveProtected), entry: resolveProtected(entry), jail });
 		}
 		if (query !== undefined && labelM !== null) {
@@ -1408,10 +1414,10 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						if (sidecars()) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						afterFinalSidecarCheck?.();
 						if (!sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
-						// A commit that stays in the WAL during the comparison leaves the main file unchanged: look at the sidecars again afterwards.
-						if (sidecars()) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); run install again`);
 						afterLastSidecarCheck?.();
 						if (dbMeta(db) !== metaBefore) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
+						// A commit that stays in the WAL during the comparison leaves the main file unchanged: look at the sidecars again afterwards.
+						if (sidecars()) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); run install again`);
 						return;
 					} finally { rmSync(tmp, { recursive: true, force: true }); }
 				}
@@ -2091,7 +2097,7 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	// lies outside is not safe either: an intermediate link inside the root disappears with its digest directory and
 	// the chain stops resolving. Check every link on the chain, and the destination, by spelling and by identity.
 	// Same walk discipline as sharesInode: cycle-safe, depth-capped, and a listing failure refuses through the caller.
-	const linkIntoResultRoot = (dir: string, depth: number, visited: Map<string, number>, scan: { incomplete: boolean }): void => {
+	const linkIntoResultRoot = (dir: string, depth: number, visited: Map<string, number>, scan: { incomplete: boolean }, jail?: string): void => {
 		let dirKey: string;
 		try { dirKey = realpathSync(dir); } catch { dirKey = dir; }
 		const prev = visited.get(dirKey);
@@ -2108,18 +2114,24 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 			let e: ReturnType<typeof lstatSync>;
 			try { e = lstatSync(entry); } catch { continue; }
 			if (e.isSymbolicLink()) {
+				// In a jailed tree an ABSOLUTE target resolves from the sibling's root, not the host's: re-root it
+				// before resolving the chain, like the inode scan's walk, or the result-root comparison misses the module.
+				let resolvedEntry = entry;
+				if (jail !== undefined) {
+					try { const raw = readlinkSync(entry); if (raw.startsWith("/")) resolvedEntry = resolveJailed(jail, raw); } catch { /* unreadable: resolve what the host sees */ }
+				}
 				let chain: ReturnType<typeof resolveKernelChain>;
-				try { chain = resolveKernelChain(entry); } catch { continue; }
+				try { chain = resolveKernelChain(resolvedEntry); } catch { continue; }
 				for (const hop of [...chain.hops, chain.dest]) for (const { root, stat, srcErr } of resultRoots) if (containsPath(root, stat, hop)) throw new Error(`${srcErr}:${entry}`);
 				let r: ReturnType<typeof statSync> | undefined;
-				try { r = statSync(entry); } catch { /* a broken link reaches nothing */ }
-				if (r !== undefined && r.isDirectory()) linkIntoResultRoot(entry, depth + 1, visited, scan); // a linked module directory: what is beneath it resolves through it
-			} else if (e.isDirectory()) linkIntoResultRoot(entry, depth + 1, visited, scan);
+				try { r = statSync(resolvedEntry); } catch { /* a broken link reaches nothing */ }
+				if (r !== undefined && r.isDirectory()) linkIntoResultRoot(resolvedEntry, depth + 1, visited, scan, jail); // a linked module directory: what is beneath it resolves through it
+			} else if (e.isDirectory()) linkIntoResultRoot(entry, depth + 1, visited, scan, jail);
 		}
 	};
-	for (const t of protection.protectedTrees) {
+	for (const [i, t] of protection.protectedTrees.entries()) {
 		const linkScan = { incomplete: false };
-		linkIntoResultRoot(t, 0, new Map(), linkScan);
+		linkIntoResultRoot(t, 0, new Map(), linkScan, protection.protectedTreeJails?.[i]);
 		if (linkScan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
 	}
 	// The agent's own executables must survive that cleanup too: both the configured spelling and the resolved destination.
