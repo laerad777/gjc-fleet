@@ -244,12 +244,16 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 	try { previousSelf = siblingAgents(plistDest, readBinary, query, listLoaded, true); } catch { /* an unreadable previous plist is refused where it is read for the install */ }
 	siblings.push(...previousSelf);
 	// Every plist in the agents directory (this agent's own included): a log redirected to one would get the startup record appended to it.
+	// plistDest belongs on the list even before it exists (a first install): a successful listing does not name it,
+	// and publishing it inside an unreferenced result digest directory would lose it to the next results gc.
 	let plists: string[] = [plistDest];
-	try { plists = readdirSync(dirname(plistDest)).filter((n) => n.endsWith(".plist")).map((n) => `${dirname(plistDest)}/${n}`); } catch { /* siblingAgents already refused an unlistable directory */ }
+	try { plists = [plistDest, ...readdirSync(dirname(plistDest)).filter((n) => n.endsWith(".plist") && n !== basename(plistDest)).map((n) => `${dirname(plistDest)}/${n}`)]; } catch { /* siblingAgents already refused an unlistable directory */ }
 	// Bun loads a sibling's relative imports from the directory its entry RESOLVES to: when the entry is a
 	// symlink, the target's directory needs the same protection as the link's. A jailed entry is already the
 	// resolved spelling under its root.
 	const treeJails: [string, string | undefined][] = [[`${o.repo}/src`, undefined]];
+	// The proposed entry may be a symlink into another checkout: Bun loads its relative imports from the resolved directory.
+	try { const real = dirname(resolveKernel(`${o.repo}/src/cli.ts`)); if (real !== `${o.repo}/src`) treeJails.push([real, undefined]); } catch { /* keep the spelled directory */ }
 	for (const a of siblings) {
 		const spelled = dirname(a.entry);
 		treeJails.push([spelled, a.jail]);
@@ -2036,22 +2040,27 @@ export const uninstallLockPrecheck = (lock: string, plistDest: string, query?: S
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
 /** The database and its sidecars must not be a file an agent runs: an empty writable module under a source tree passes the empty-database check, and SQLite would initialize it in place. */
-export const assertDbOutsideSources = (db: string, protection: { protectedPaths: string[]; protectedTrees: string[]; protectedTreeJails?: (string | undefined)[] }): void => {
+export const assertDbOutsideSources = (db: string, protection: { protectedPaths: string[]; protectedTrees: string[]; protectedTreeJails?: (string | undefined)[] }, siblingResultRoots: string[] = []): void => {
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
 	const ids = protection.protectedPaths.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
 	const trees = protection.protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return t; } });
 	// results gc deletes unreferenced hash-named entries under the result root, recursively: a source tree placed there would be deleted with it.
-	const resultRoot = (() => { try { return resolveKernel(`${db}.results`); } catch { return `${db}.results`; } })();
-	if (trees.some((t) => under(t, resultRoot))) throw new Error(`result_root_contains_source:${db}.results`);
-	const resultRootStat = (() => { try { return statSync(`${db}.results`); } catch { return undefined; } })();
+	// A SIBLING's result store is gc'd the same way: the new agent's executable, entry point and sources must stay out of those roots too.
+	const resultRoots = [
+		// The spelled root and its resolution: a database path through a symlink spells the root differently.
+		{ root: `${db}.results`, srcErr: "result_root_contains_source", exeErr: "result_root_contains_executable" },
+		{ root: (() => { try { return resolveKernel(`${db}.results`); } catch { return `${db}.results`; } })(), srcErr: "result_root_contains_source", exeErr: "result_root_contains_executable" },
+		...siblingResultRoots.map((r) => ({ root: (() => { try { return resolveKernel(r); } catch { return r; } })(), srcErr: "sibling_result_root_contains_source", exeErr: "sibling_result_root_contains_executable" })),
+	].map((r) => ({ ...r, stat: (() => { try { const s = statSync(r.root); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } })() }));
+	for (const { root, srcErr } of resultRoots) if (trees.some((t) => under(t, root))) throw new Error(`${srcErr}:${root}`);
 	// Case-only spellings (a case-insensitive volume) name the same result root differently: compare by identity too.
-	const containsSourcePath = (spelling: string): boolean => {
-		if (under(spelling, resultRoot)) return true;
-		if (resultRootStat === undefined) return false;
+	const containsPath = (root: string, rootStat: { dev: number | bigint; ino: number | bigint } | undefined, spelling: string): boolean => {
+		if (under(spelling, root)) return true;
+		if (rootStat === undefined) return false;
 		for (let a = spelling, prev = ""; a !== prev; prev = a, a = dirname(a)) {
 			let st: ReturnType<typeof statSync> | undefined;
 			try { st = statSync(a); } catch { continue; }
-			if (st.dev === resultRootStat.dev && st.ino === resultRootStat.ino) return true;
+			if (st.dev === rootStat.dev && st.ino === rootStat.ino) return true;
 		}
 		return false;
 	};
@@ -2080,7 +2089,7 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 			if (e.isSymbolicLink()) {
 				let chain: ReturnType<typeof resolveKernelChain>;
 				try { chain = resolveKernelChain(entry); } catch { continue; }
-				for (const hop of [...chain.hops, chain.dest]) if (containsSourcePath(hop)) throw new Error(`result_root_contains_source:${entry}`);
+				for (const hop of [...chain.hops, chain.dest]) for (const { root, stat, srcErr } of resultRoots) if (containsPath(root, stat, hop)) throw new Error(`${srcErr}:${entry}`);
 				let r: ReturnType<typeof statSync> | undefined;
 				try { r = statSync(entry); } catch { /* a broken link reaches nothing */ }
 				if (r !== undefined && r.isDirectory()) linkIntoResultRoot(entry, depth + 1, visited, scan); // a linked module directory: what is beneath it resolves through it
@@ -2096,26 +2105,18 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	for (const e of protection.protectedPaths) {
 		let r = e;
 		try { r = resolveKernel(e); } catch { /* keep the spelling */ }
-		for (const root of new Set([`${db}.results`, resultRoot])) if (under(e, root) || under(r, root)) throw new Error(`result_root_contains_executable:${e}`);
+		for (const { root, exeErr } of resultRoots) if (under(e, root) || under(r, root)) throw new Error(`${exeErr}:${e}`);
 		// The endpoints are not enough: an intermediate symlink hop inside the result root dies with its digest directory at
 		// the next results gc, and the configured path stops resolving even though both endpoints lie outside. Refuse a chain
 		// that passes through the root, by spelling and by identity (a case-folding volume names the root differently).
 		const chain = resolveKernelChain(e);
-		for (const hop of [...chain.hops, chain.dest]) if (containsSourcePath(hop)) throw new Error(`result_root_contains_executable:${e}`);
-	}
-	// Case-only spellings (a case-insensitive volume) and links name the same directory differently: compare by identity too. An executable is inside the
-	// result root when one of its ancestors is the root itself, or when its resolved path is.
-	const rootStat = resultRootStat;
-	if (rootStat !== undefined) {
-		for (const e of protection.protectedPaths) {
-			let r = e;
-			try { r = resolveKernel(e); } catch { /* keep the spelling */ }
-			for (const spelling of new Set([e, r])) {
-				for (let a = dirname(spelling), prev = ""; a !== prev; prev = a, a = dirname(a)) {
-					let st: ReturnType<typeof statSync> | undefined;
-					try { st = statSync(a); } catch { continue; }
-					if (st.dev === rootStat.dev && st.ino === rootStat.ino) throw new Error(`result_root_contains_executable:${e}`);
-				}
+		for (const hop of [...chain.hops, chain.dest]) for (const { root, stat, exeErr } of resultRoots) if (containsPath(root, stat, hop)) throw new Error(`${exeErr}:${e}`);
+		// An executable is inside the result root when one of its ancestors is the root itself, or when its resolved path is.
+		for (const spelling of new Set([e, r])) {
+			for (let a = dirname(spelling), prev = ""; a !== prev; prev = a, a = dirname(a)) {
+				let st: ReturnType<typeof statSync> | undefined;
+				try { st = statSync(a); } catch { continue; }
+				for (const { stat, exeErr } of resultRoots) if (stat !== undefined && st.dev === stat.dev && st.ino === stat.ino) throw new Error(`${exeErr}:${e}`);
 			}
 		}
 	}
@@ -2697,6 +2698,7 @@ export async function main(argv: string[]) {
 			let siblingResultRoots: string[] = [];
 			assertDbSeparateFromLogs(o.db, o.logDir, target, lock, true, false, undefined, undefined, { collectStorage: (files, roots) => { siblingStorage = files; siblingResultRoots = roots; } }); // again with the log directory present: file identities hidden behind missing components can now be compared by inode
 			const protection = installLogProtection(o, target, undefined, launchctlSiblingQuery);
+			assertDbOutsideSources(o.db, protection, siblingResultRoots); // a sibling's result store is gc'd like the agent's own: the new agent's executable and sources must stay out of it
 			checkLogFiles(o.logDir, protection.protectedPaths, `${o.db}.results`, protection.protectedTrees, o.db, undefined, siblingResultRoots, siblingStorage, protection.protectedTreeJails); // a log that is another agent's database or sidecar (by inode, read when the log is checked) is refused like the executables; a log resolving to the executable or the entrypoint would corrupt the agent itself
 			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
 		});

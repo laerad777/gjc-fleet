@@ -5649,18 +5649,77 @@ test.skipIf(process.platform === "win32")("a sibling plist that vanishes after t
 		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/b.db`, `${d}/logs-b/o.log`, `${d}/logs-b/e.log`, d));
 		const stdoutA = `gui/501/com.example.a = {\n\tpath = ${plistA}\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
 		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: stdoutA } : { status: 113, stdout: "" };
-		const vanish = () => { rmSync(plistA, { force: true }); return undefined; }; // the converter finds the file gone and reports its one failure result
+		let conversions = 0;
+		const vanish = () => { conversions++; rmSync(plistA, { force: true }); return undefined; }; // the converter finds the file gone and reports its one failure result
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] });
+		// Each conversion-time disappearance check starts with the binary plist present again, and the converter must run.
+		writeFileSync(plistA, Buffer.from("bplist00vanished"));
 		expect(() => run(`${d}/logs-a/daemon.err.log`)).toThrow("db_overlaps_log");
+		writeFileSync(plistA, Buffer.from("bplist00vanished"));
 		expect(() => run(`${d}/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		writeFileSync(plistA, Buffer.from("bplist00vanished"));
 		expect(() => run(`${d}/fine.db`)).not.toThrow();
+		expect(conversions).toBe(3);
+		// Absent at listing time instead: no converter run, and the loaded registration still reserves its paths.
+		expect(() => run(`${d}/logs-a/daemon.err.log`)).toThrow("db_overlaps_log");
+		expect(conversions).toBe(3);
 		// No registration holds the file: a vanished sibling is simply skipped.
 		writeFileSync(plistA, Buffer.from("bplist00vanished"));
 		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, () => ({ status: 113, stdout: "" }), vanish, { listLoaded: () => [] })).not.toThrow();
 		// A binary plist that still exists but cannot be converted stays a refusal.
 		writeFileSync(plistA, Buffer.from("bplist00corrupt"));
 		expect(() => assertDbSeparateFromLogs(`${d}/fine.db`, `${d}/logs-b`, plistB, lock, true, false, q, () => undefined, { listLoaded: () => [] })).toThrow("sibling_plist_unreadable");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("protection keeps the proposed plist on the list before it exists (a first install with a successful listing)", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-firstinstall-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		// The directory lists fine but names no b.plist yet: the listing must not replace the proposed plist on the
+		// protected list, or an executable or source sitting on that path would not be refused before it is published.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		mkdirSync(`${d}/b/src`, { recursive: true }); writeFileSync(`${d}/b/src/cli.ts`, "//\n"); writeFileSync(`${d}/bun`, "#!/bin/sh\n");
+		const prot = installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`);
+		expect(prot.protectedPaths).toContain(`${agents}/com.example.b.plist`);
+		expect(prot.protectedPaths).toContain(`${agents}/com.example.a.plist`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a symlinked proposed entry protects the resolved module directory, not only the spelled one", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-ownlink-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/real/src`, { recursive: true }); writeFileSync(`${d}/real/src/cli.ts`, "//\n");
+		mkdirSync(`${d}/b/src`, { recursive: true });
+		symlinkSync(`${d}/real/src/cli.ts`, `${d}/b/src/cli.ts`);
+		writeFileSync(`${d}/bun`, "#!/bin/sh\n");
+		const prot = installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, `${agents}/com.example.b.plist`);
+		// Bun loads the entry's relative imports from the resolved directory (on macOS /tmp also resolves under /private).
+		const rd = realpathSync(d);
+		const i = prot.protectedTrees.indexOf(`${rd}/real/src`);
+		expect(i).toBeGreaterThanOrEqual(0);
+		expect(prot.protectedTreeJails[i]).toBe(undefined);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("an executable or sources under a sibling agent's results root still refuse the database", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-sibresults-");
+	try {
+		const hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+		// The sibling results gc deletes unreferenced entries the same way as the agent's own: neither the executable nor the sources may sit under it.
+		expect(() => assertDbOutsideSources(`${d}/fine.db`, { protectedPaths: [`${d}/sib.db.results/${hex}/bun`], protectedTrees: [] }, [`${d}/sib.db.results`])).toThrow("sibling_result_root_contains_executable");
+		expect(() => assertDbOutsideSources(`${d}/fine.db`, { protectedPaths: [], protectedTrees: [`${d}/sib.db.results/${hex}/work/src`] }, [`${d}/sib.db.results`])).toThrow("sibling_result_root_contains_source");
+		// A symlink living outside whose target sits inside the sibling's root is refused the same way.
+		mkdirSync(`${d}/sib.db.results/${hex}`, { recursive: true }); writeFileSync(`${d}/sib.db.results/${hex}/bun`, "#!/bin/sh\n");
+		symlinkSync(`${d}/sib.db.results/${hex}/bun`, `${d}/linked-bun`);
+		expect(() => assertDbOutsideSources(`${d}/fine.db`, { protectedPaths: [`${d}/linked-bun`], protectedTrees: [] }, [`${d}/sib.db.results`])).toThrow("sibling_result_root_contains_executable");
+		// The agent's own root keeps its own codes.
+		expect(() => assertDbOutsideSources(`${d}/fine.db`, { protectedPaths: [`${d}/fine.db.results/${hex}/bun`], protectedTrees: [] }, [`${d}/sib.db.results`])).toThrow("result_root_contains_executable");
+		expect(() => assertDbOutsideSources(`${d}/fine.db`, { protectedPaths: [], protectedTrees: [`${d}/work/src`] }, [`${d}/sib.db.results`])).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
