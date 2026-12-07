@@ -4241,7 +4241,10 @@ test.skipIf(process.platform === "win32")("the sibling's loaded plist path decid
 		expect(() => installDbPreflight(o, plistB, lock, probe, (label: string) => { if (label === "com.example.b") return { status: 113, stdout: "" }; expect(label).toBe("com.example.a"); return { status: 1, stdout: "" }; })).toThrow("sibling_state_unclear:com.example.a");
 		expect(() => installDbPreflight(o, plistB, lock, probe, loaded())).toThrow("sibling_state_unclear:com.example.a");
 		expect(probed).toBe(0);
-		expect(() => installDbPreflight(o, plistB, lock, probe, loaded(plistA))).not.toThrow();
+		// The passing control carries a complete loaded Fleet definition with an absolute --db: preflight advances
+		// only after it can account for both the on-disk and the loaded destinations, not just a matching path.
+		const loadedFull = (label: string) => { if (label === "com.example.b") return { status: 113, stdout: "" }; expect(label).toBe("com.example.a"); return { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` }; };
+		expect(() => installDbPreflight(o, plistB, lock, probe, loadedFull)).not.toThrow();
 		expect(probed).toBe(1);
 		expect(() => installDbPreflight(o, plistB, lock, probe, (label: string) => { if (label === "com.example.b") return { status: 113, stdout: "" }; expect(label).toBe("com.example.a"); return { status: 113, stdout: "" }; })).not.toThrow(); // confirmed absence
 	} finally { rmSync(d, { recursive: true, force: true }); }
@@ -6258,6 +6261,66 @@ test.skipIf(process.platform === "win32")("a same-label reinstall refuses a prev
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a sibling jail root inside the proposed result root is refused; a jail root outside it stays valid", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailroot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const hex = "c".repeat(64);
+		// A stopped non-Fleet sibling whose whole filesystem root is an unreferenced digest directory: the next
+		// results gc would delete the jail and the sibling could not start. No working directory or log path needed.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>RootDirectory</key><string>${xmlEsc(d)}/state/b.db.results/${hex}</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>hi</string></array></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir:");
+		// A jail root outside the result store stays valid.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>ProgramArguments</key><array><string>/bin/echo</string><string>hi</string></array></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a loaded sibling whose arguments cannot be read refuses the install", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-badargs-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// A loaded argument with a line break prints without the item indent: the argument list cannot be read and
+		// the loaded database would go unreserved. Refuse rather than skip the record.
+		const qBad = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\tBADLINE\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qBad)).toThrow("sibling_state_unclear:com.example.a");
+		// A loaded job with no arguments block at all has no Fleet database to reserve: the install proceeds.
+		const qNone = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstate = running\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qNone)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's bun --cwd moves where its relative and default --db resolve", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-buncwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const mk = (wd: string, args: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(wd)}</string><key>ProgramArguments</key><array>${args}</array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		// bun run --cwd /live ... --db a.db: Fleet opens /live/a.db, not <WorkingDirectory>/a.db.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/launch`, `<string>/usr/local/bin/bun</string><string>run</string><string>--cwd</string><string>${xmlEsc(d)}/live</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/live/a.db-wal`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// A relative --cwd resolves against the working directory; the default database lands under it too.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/state`, `<string>/usr/local/bin/bun</string><string>--cwd=live</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>daemon</string><string>run</string>`));
+		expect(() => assertDbSeparateFromLogs(`${d}/state/live/.local/fleet.sqlite`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${d}/state/.local/fleet.sqlite`, `${d}/logs-b`, plistB)).not.toThrow();
+		// The loaded definition's --cwd decides too: the file names the launch directory, the loaded job moved.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/launch`, `<string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string>`));
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tworking directory = ${d}/launch\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\t${d}/live\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\ta.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/live/a.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, q)).not.toThrow();
+		// A relative --cwd with an unloaded working directory cannot be established: refuse.
+		const qUnknown = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t--cwd\n\t\tlive\n\t\t${d}/fleet/src/cli.ts\n\t\t--db\n\t\ta.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qUnknown)).toThrow("sibling_state_unclear:com.example.a");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a loaded relative --db that begins with a tab keeps its tab", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-tabdb-");
 	try {
@@ -6288,6 +6351,24 @@ test.skipIf(process.platform === "win32")("a paired <true></true> EnableGlobbing
 		// The paired false form is read as false: a bracketed operand is a literal path and stays accepted.
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/[a].db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><false></false><key>StandardOutPath</key>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a loaded sibling whose entry point launchd expands by globbing is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lgex-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The file was edited after the load: it names another entry point now, but the loaded job still runs the
+		// glob operand with its unreadable loaded EnableGlobbing state. No fixed file to protect: refuse.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/sr[c]/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		const o = { bun: "/usr/local/bin/bun", repo: `${d}/checkout-b` };
+		expect(() => installLogProtection(o, plistB, undefined, q)).toThrow("sibling_exec_glob_uncertain:com.example.a");
+		// A loaded literal entry point stays protected, not refused.
+		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(installLogProtection(o, plistB, undefined, qLit).protectedPaths).toContain(`${d}/work/src/cli.ts`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

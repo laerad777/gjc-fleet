@@ -170,15 +170,21 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 	}
 	const out: { bun?: string[]; entry: string; jail?: string }[] = [];
 	// The loaded job can still run what it was loaded with after the file was edited, or after its on-disk command stopped being a Fleet command.
-	const protectLoaded = (stdout: string): void => {
+	const protectLoaded = (stdout: string, name: string): void => {
 		const lArgs = loadedServiceArguments(stdout);
+		// A present-but-unreadable arguments block (a loaded argument with a line break prints without the item
+		// indent) means the loaded job's database and entry point cannot be established: refuse rather than skip.
+		if (lArgs === undefined) { if (loadedServiceArgumentsUnreadable(stdout)) throw new Error(`sibling_state_unclear:${name}`); return; }
 		const lWdRaw = loadedServiceField(stdout, "working directory");
-		const lEntry = lArgs?.slice(1).find((a) => a === "cli.ts" || a.endsWith("/cli.ts")); // argv[0] is the executable even when it is named cli.ts
-		if (lArgs !== undefined && lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
-			const lWd = lWdRaw ?? "/";
+		const lEntry = lArgs.slice(1).find((a) => a === "cli.ts" || a.endsWith("/cli.ts")); // argv[0] is the executable even when it is named cli.ts
+		if (lEntry !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
+			const lWd = effBunCwd(lArgs, lWdRaw) ?? "/";
 			const lResolve = (a: string) => (a.startsWith("/") ? a : `${lWd}/${a}`);
 			// launchd runs the loaded Program when there is one, whatever argv[0] says: protect both.
 			const lProgram = loadedServiceField(stdout, "program");
+			// The loaded EnableGlobbing state is unreadable (launchctl print does not report it): a glob in the loaded
+			// program or entry point may still expand on every launch, and no fixed file can be protected. Refuse.
+			if ([lProgram, lArgs[0], lEntry].some((a) => a !== undefined && /[*?[]/.test(a))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
 			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolve), entry: lResolve(lEntry) });
 		}
 	};
@@ -202,7 +208,9 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const labelM = rootStr(root, "Label", n);
 		const wdm = rootStr(root, "WorkingDirectory", n);
 		const wd = wdm === null ? "/" : decode(wdm[1]);
-		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wd}/${a}`);
+		// Bun's --cwd moves the directory a relative entry point or executable resolves against, like a relative --db.
+		const wdEff = effBunCwd(args, wd) ?? wd;
+		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wdEff}/${a}`);
 		// A jailed sibling (RootDirectory) runs its program, argv[0] and entry point INSIDE the root, with the working
 		// directory as spelled: resolve them under the root, like the log and database paths, so the protection covers
 		// the tree the job actually loads code from. A component that cannot be inspected refuses the install.
@@ -224,7 +232,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
-			if (printed.status === 0) protectLoaded(printed.stdout ?? "");
+			if (printed.status === 0) protectLoaded(printed.stdout ?? "", decode(labelM[1]));
 		}
 	}
 	// Jobs still registered from a plist that is no longer on disk.
@@ -242,7 +250,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			const lpReal = resolveDest(lp);
 			const name = basename(lpReal);
 			if (!sameDirectoryIdentity(dirname(lpReal), agentsReal) || (name === basename(plistDest) && label === basename(plistDest, ".plist"))) continue; // the selected file is exempt only under the selected label
-			protectLoaded(printed.stdout ?? "");
+			protectLoaded(printed.stdout ?? "", label);
 		}
 	}
 	return out;
@@ -553,6 +561,32 @@ export const loadedServiceArguments = (stdout: string): string[] | undefined => 
 	}
 	return out;
 };
+/** The dump HAS an arguments block but a line in it lacks the item indent: the loaded arguments cannot be read. */
+export const loadedServiceArgumentsUnreadable = (stdout: string): boolean => /^(\t|[ ]{1,4})arguments = \{\r?\n/m.test(stdout) && loadedServiceArguments(stdout) === undefined;
+/** Bun's --cwd flag (before the entry point) moves the process directory before the script runs: Fleet's relative
+ * and default --db then resolve against THAT directory, not launchd's WorkingDirectory (bun run --cwd /live ...
+ * --db a.db opens /live/a.db). A flag after the entry point is the script's own argument and changes nothing. */
+export const bunCwdOperand = (args: string[]): string | undefined => {
+	const entryIdx = args.findIndex((a, i) => i > 0 && (a === "cli.ts" || a.endsWith("/cli.ts")));
+	const limit = entryIdx < 0 ? args.length : entryIdx;
+	let cwd: string | undefined;
+	for (let i = 1; i < limit; i++) {
+		const a = args[i]!;
+		if (a === "--cwd" && i + 1 < limit) cwd = args[++i];
+		else if (a.startsWith("--cwd=")) cwd = a.slice("--cwd=".length);
+	}
+	return cwd;
+};
+const isAbsOperand = (p: string): boolean => process.platform === "win32" ? p.startsWith("/") || /^[A-Za-z]:/.test(p) : p.startsWith("/");
+/** The directory Fleet actually starts in: the --cwd operand when present (an absolute one wins; a relative one
+ * resolves against the job's working directory). Spelled, not resolved: a jailed caller maps it through the root,
+ * a physical caller's base is resolved already. launchd starts a job without WorkingDirectory in /. */
+const effBunCwd = (args: string[], wd: string | undefined): string | undefined => {
+	const c = bunCwdOperand(args);
+	if (c === undefined) return wd;
+	if (isAbsOperand(c)) return c;
+	return `${wd ?? "/"}/${c}`;
+};
 /** Spell every existing component of an absolute path the way its directory lists it. A component reached through another
  * volume's case rules (a case-sensitive mount below a case-insensitive parent: `/mnt/FLEET` and `/mnt/Fleet`) is the
  * same entry under two spellings, and a plain string compare cannot tell: matching by device and inode can. A name that the directory
@@ -855,7 +889,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// loaded and the loaded plist path differs from this on-disk path, refuse: the on-disk content
 			// does not reflect what the sibling actually uses.
 			let sibLabelForErrors = sib;
-			const loadedSibs: { args: string[] | undefined; wd: string | undefined; logs: string[] }[] = [];
+			const loadedSibs: { args: string[] | undefined; argsUnreadable: boolean; wd: string | undefined; logs: string[]; label: string }[] = [];
 			const labelMatch = rootStr(sibRoot, "Label", sib);
 			// The locked passes treat an unclear answer as a refusal. The read-only lock pre-check does too when lock setup is about to create
 			// the lock directory (a registered sibling may need that path as a database file); where nothing would be created, an unclear answer is ignored.
@@ -867,7 +901,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				appliedLabels.add(label);
 				// The same pathname does not prove the same content: the plist can be edited without a reload. Reserve what
 				// the loaded job will use as well as what the file on disk says.
-				const rec: { args: string[] | undefined; wd: string | undefined; logs: string[] } = { args: loadedServiceArguments(stdout), wd: undefined, logs: [] };
+				const rec: { args: string[] | undefined; argsUnreadable: boolean; wd: string | undefined; logs: string[]; label: string } = { args: loadedServiceArguments(stdout), argsUnreadable: loadedServiceArgumentsUnreadable(stdout), wd: undefined, logs: [], label };
 				const loadedWdRaw = loadedServiceField(stdout, "working directory");
 				for (const field of ["stdout path", "stderr path"]) { const v = loadedServiceField(stdout, field); if (v !== undefined) rec.logs.push(v); }
 				rec.wd = loadedWdRaw === undefined ? undefined : process.platform === "win32" ? loadedWdRaw : resolveDest(loadedWdRaw);
@@ -927,6 +961,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// component under it, so a symlink inside the jail is followed from the root, not the host.
 			const rootDirMatch = rootStr(sibRoot, "RootDirectory", sib);
 			const jailRoot = rootDirMatch === null || process.platform === "win32" ? undefined : normalizeRootDir(rootDirMatch[1]);
+			// The jail root itself is a directory the sibling needs on its next start, even when the plist names no
+			// working directory or log destinations: a results gc that deletes it strands the sibling. Reserve it
+			// like a working directory (jail roots outside the proposed result store stay valid).
+			if (jailRoot !== undefined) sibWorkDirs.add(resolveDest(jailRoot));
 			// The sibling's working directory is a directory the job needs on its next start: reserve it against
 			// planned file destinations. A jailed sibling's directory lives under its root (a relative one resolves
 			// against it as spelled, like the log destinations); the loaded job's directory is reserved too.
@@ -1035,11 +1073,22 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// report the root it was registered with, so its storage is reserved under the root AND at the bare spelling:
 				// one of the two is what the running job uses. A root that was itself replaced is nowhere on disk any more;
 				// an edit that shows in the arguments, working directory or logs is refused above instead.
-				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, jailRoot === undefined ? sibWorkDir : sibWorkDirRaw);
-				if (diskDb !== undefined) sibDbCandidates.push(jailRoot === undefined ? { path: diskDb, wd: sibWorkDir } : { path: diskDb, wd: sibWorkDirRaw, jail: jailRoot });
+				// Bun's --cwd moves where the file's relative or default --db lands: reserve the EFFECTIVE directory.
+				const diskWdEff = effBunCwd(sibArgs, jailRoot === undefined ? sibWorkDir : sibWorkDirRaw);
+				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, diskWdEff);
+				if (diskDb !== undefined) sibDbCandidates.push(jailRoot === undefined ? { path: diskDb, wd: diskWdEff } : { path: diskDb, wd: diskWdEff, jail: jailRoot });
 				for (const rec of loadedSibs) {
-					if (rec.args === undefined) continue;
-					const loadedWd = rec.wd ?? (sibWorkDirRaw === undefined ? undefined : "unknown");
+					// A present-but-unreadable arguments block means the loaded database cannot be established: refuse
+					// rather than reserve nothing. A job loaded with no arguments block has no database to reserve.
+					if (rec.args === undefined) { if (rec.argsUnreadable) throw new Error(`sibling_state_unclear:${rec.label}`); continue; }
+					let loadedWd = rec.wd ?? (sibWorkDirRaw === undefined ? undefined : "unknown");
+					// The loaded --cwd decides too: an absolute operand establishes the directory even when the loaded
+					// working directory is unknown; a relative one cannot be established without it.
+					const cwdOp = bunCwdOperand(rec.args);
+					if (cwdOp !== undefined) {
+						if (isAbsOperand(cwdOp)) loadedWd = cwdOp;
+						else if (loadedWd !== "unknown") loadedWd = `${loadedWd ?? "/"}/${cwdOp}`;
+					}
 					if (loadedWd === "unknown" && rec.args.some((a) => a === "daemon") && (rec.args.lastIndexOf("--db") < 0 || !rec.args[rec.args.lastIndexOf("--db") + 1]!.startsWith("/"))) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
 					const loadedDb = sibDbFromArgs(rec.args, loadedWd === "unknown" ? undefined : loadedWd);
 					if (loadedDb === undefined) continue;
@@ -1122,8 +1171,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// them. A relative --db resolved against the PHYSICAL in-jail working directory first.
 					const prevRootDir = rootStr(prevRoot, "RootDirectory", "previous");
 					const prevJail = prevRootDir === null || process.platform === "win32" ? undefined : normalizeRootDir(prevRootDir[1]);
-					const prevWdRaw = wdRaw === null ? undefined : un(wdRaw[1]);
-					const prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
+					let prevWdRaw = wdRaw === null ? undefined : un(wdRaw[1]);
+					let prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
+					// Bun's --cwd moved the old job's directory before Fleet opened its database: the previous
+					// relative or default --db resolved against it, not launchd's WorkingDirectory.
+					const prevCwdOp = bunCwdOperand(prevArgs);
+					if (prevCwdOp !== undefined) {
+						prevWdRaw = effBunCwd(prevArgs, prevWdRaw);
+						prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
+					}
 					const i = prevArgs.lastIndexOf("--db");
 					// The default is relative to the working directory (see the sibling scan): it takes the relative
 					// branch so a jailed working directory resolves physically inside the root first.
@@ -1179,15 +1235,19 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			if (!samePlistOrigin(lp, plistDest)) throw new Error(`sibling_plist_changed:${basename(plistDest, ".plist")}`); // a foreign job holds this label: refuse before any log directory exists
 			{
 				const lArgs = loadedServiceArguments(printed.stdout ?? "");
+				// A present-but-unreadable arguments block leaves this label's loaded database unestablished: refuse.
+				if (lArgs === undefined && loadedServiceArgumentsUnreadable(printed.stdout ?? "")) throw new Error(`sibling_state_unclear:${basename(plistDest, ".plist")}`);
 				const lWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
 				if (lArgs !== undefined && lArgs.includes("daemon") && lArgs.includes("run")) {
 					const lWd = lWdRaw === undefined ? undefined : process.platform === "win32" ? lWdRaw : resolveDest(lWdRaw);
+					// Bun's --cwd moves where the loaded job's relative or default --db lands.
+					const lWdEff = effBunCwd(lArgs, lWd);
 					const i = lArgs.lastIndexOf("--db");
-					const lDb = i >= 0 && i + 1 < lArgs.length ? lArgs[i + 1]! : `${lWd ?? ""}/.local/fleet.sqlite`;
+					const lDb = i >= 0 && i + 1 < lArgs.length ? lArgs[i + 1]! : `${lWdEff ?? ""}/.local/fleet.sqlite`;
 					// The loaded EnableGlobbing state is unreadable: a glob operand in the loaded arguments may
 					// still be expanded by the registration, so its literal spelling reserves nothing. Refuse.
 					if (/[*?[]/.test(lDb)) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
-					const lAbs = process.platform === "win32" || lDb.startsWith("/") ? lDb : join(lWd ?? "/", lDb);
+					const lAbs = process.platform === "win32" || lDb.startsWith("/") ? lDb : join(lWdEff ?? "/", lDb);
 					const lReal = resolveDest(process.platform === "win32" ? lAbs : lexicalResolve(lAbs));
 					sibSidecarPaths.push(lReal, `${lReal}-wal`, `${lReal}-shm`, `${lReal}-journal`);
 					sibResultStorePaths.push(resolveDest(`${lReal}.results`));
