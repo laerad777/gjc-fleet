@@ -770,7 +770,7 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (files: string[], resultRoots: string[]) => void; lockDestinationsOnly?: boolean }): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (files: string[], resultRoots: string[]) => void; lockDestinationsOnly?: boolean; lockChainOnly?: boolean }): void => {
 	// One preflight pass asks launchd about each listed job once: the answers (and the listing) are reused by the pre-scan and the sibling fallback.
 	const usesRealLauncher = query === launchctlSiblingQuery;
 	const rawQuery = query;
@@ -1375,7 +1375,12 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// relative or default --db resolved against it, not launchd's WorkingDirectory.
 					const prevCwdOp = bunCwdOperand(prevArgs);
 					if (prevCwdOp !== undefined) {
-						prevWdRaw = effBunCwd(prevArgs, prevWdRaw);
+						// Bun joins a relative --cwd with the PHYSICAL working directory and normalizes the result, exactly
+						// like the sibling scan: with WorkingDirectory /state/link (a link to /data/team), --cwd ../live
+						// enters /data/live. Resolve the spelled directory first so the fold lands where the process
+						// landed. A jailed job resolves inside its root instead, and an absolute --cwd ignores the base.
+						const prevCwdBase = prevJail === undefined && process.platform !== "win32" && prevWdRaw !== undefined ? resolveDest(prevWdRaw) : prevWdRaw;
+						prevWdRaw = effBunCwd(prevArgs, prevCwdBase);
 						prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
 					}
 					const i = prevArgs.lastIndexOf("--db");
@@ -1503,25 +1508,27 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// the next results gc of that sibling deletes the digest directory holding the link, and this daemon cannot reopen
 	// its database. resolveKernelChain follows each link the way the kernel does and reports every hop, so a link FILE
 	// inside a reserved root refuses even when the chain's destination lies outside; chains staying outside stay valid.
-	if (!hooks?.lockDestinationsOnly && process.platform !== "win32") {
+	if (process.platform !== "win32" && (!hooks?.lockDestinationsOnly || lockFile !== undefined)) {
 		// The database's own result root is checked the same way: results gc removes unreferenced digest
 		// directories, so a chain hop inside one is deleted by the next `results gc --apply` even when no
 		// sibling reserves anything, and the daemon cannot reopen its database on restart.
 		const rootKeys = new Set([...sibResultStorePaths, resolveDest(`${db}.results`)].map((r) => normDb(r)));
 		const inRoot = (p: string): boolean => { const k = normDb(p); return [...rootKeys].some((rk) => k === rk || k.startsWith(`${rk}/`)); };
-		const chain = resolveKernelChain(db);
-		// The helper stops following links at the kernel's 40-link bound without an error: a chain there is half-followed.
-		if (chain.hops.length >= 40) throw new Error(`db_chain_unresolved:${db}`);
-		for (const hop of chain.hops) if (inRoot(hop)) throw new Error(`db_chain_through_sibling_results:${hop}`);
-		// The configured log directory is exposed the same way: a symlink anywhere in its resolution chain that
-		// lives in a reserved result root is deleted by the next results gc, and launchd cannot reopen the logs on
-		// restart. Chains staying outside stay valid.
-		const logChain = resolveKernelChain(logDir);
-		if (logChain.hops.length >= 40) throw new Error(`log_chain_unresolved:${logDir}`);
-		for (const hop of logChain.hops) if (inRoot(hop)) throw new Error(`log_chain_through_sibling_results:${hop}`);
-		// The apply lock is exposed the same way: results gc removes unreferenced entries under a result
-		// root, and a lock file it deletes mid-apply lets a second apply lock a fresh file and run
-		// alongside the first (a HOME inside the result store would place it there).
+		if (!hooks?.lockDestinationsOnly) {
+			const chain = resolveKernelChain(db);
+			// The helper stops following links at the kernel's 40-link bound without an error: a chain there is half-followed.
+			if (chain.hops.length >= 40) throw new Error(`db_chain_unresolved:${db}`);
+			for (const hop of chain.hops) if (inRoot(hop)) throw new Error(`db_chain_through_sibling_results:${hop}`);
+			// The configured log directory is exposed the same way: a symlink anywhere in its resolution chain that
+			// lives in a reserved result root is deleted by the next results gc, and launchd cannot reopen the logs on
+			// restart. Chains staying outside stay valid.
+			const logChain = resolveKernelChain(logDir);
+			if (logChain.hops.length >= 40) throw new Error(`log_chain_unresolved:${logDir}`);
+			for (const hop of logChain.hops) if (inRoot(hop)) throw new Error(`log_chain_through_sibling_results:${hop}`);
+		}
+		// The apply lock is exposed the same way, for install and for uninstall's lock-only precheck alike: results
+		// gc removes unreferenced entries under a result root, and a lock file it deletes mid-apply lets a second
+		// apply lock a fresh file and run alongside the first (a HOME inside the result store would place it there).
 		if (lockFile !== undefined) {
 			const lockChain = resolveKernelChain(lockFile);
 			if (lockChain.hops.length >= 40) throw new Error(`apply_lock_chain_unresolved:${lockFile}`);
@@ -1630,9 +1637,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// installService publishes the plist, which every later install then rejects as target_not_regular_file.
 		if (logDirKey === norm(plistReal) || logDirKey.startsWith(`${norm(plistReal)}/`)) throw new Error("log_dir_overlaps_plist");
 	}
-	if (lockFile !== undefined) {
+	if (lockFile !== undefined && !hooks?.lockChainOnly) {
 		// withApplyLock creates the lock directory before this check runs: no database file's path may be that
-		// directory (or a missing ancestor of it), or lock setup would create the path as a directory.
+		// directory (or a missing ancestor of it), or lock setup would create the path as a directory. The
+		// lockChainOnly pass skips these destination comparisons: the lock already exists, so nothing is created.
 		const lockDirReal = resolveDest(dirname(lockFile));
 		const lockDirKey = norm(lockDirReal);
 		if (dbFiles.some((f) => { const k = norm(f); return lockDirKey === k || lockDirKey.startsWith(`${k}/`); })) throw new Error("db_overlaps_lock_dir");
@@ -2435,15 +2443,18 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 }
 
 /** Uninstall has no database of its own, but it creates the same lock directory and file before it looks at the label. Run the read-only sibling check with placeholder paths inside the lock directory, so a sibling whose database needs that path is refused before anything is created. */
-export const assertLockClearOfSiblings = (lock: string, plistDest: string, query?: SiblingQuery): void => {
+export const assertLockClearOfSiblings = (lock: string, plistDest: string, query?: SiblingQuery, lockChainOnly = false): void => {
 	const dir = dirname(lock);
 	// A placeholder plist slot in the same directory makes every real plist, including the one being removed, count as
 	// a scanned agent: its storage is just as unable to survive lock setup.
-	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true, query, undefined, { readLoaded: true, lockDestinationsOnly: true }); // the plist is being removed, not published: sibling discovery runs, but only lock-destination comparisons apply: the placeholder database and logs are never created, so a sibling log at one of them is no conflict
+	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true, query, undefined, { readLoaded: true, lockDestinationsOnly: true, lockChainOnly }); // the plist is being removed, not published: sibling discovery runs, but only lock-destination comparisons apply: the placeholder database and logs are never created, so a sibling log at one of them is no conflict
 };
 
-/** Uninstall's read-only pre-check: sibling plists matter only when lock setup must create the lock file or its directory. An existing lock needs nothing created, so unrelated plists are not opened. */
-export const uninstallLockPrecheck = (lock: string, plistDest: string, query?: SiblingQuery): void => { if (!existsSync(lock)) assertLockClearOfSiblings(lock, plistDest, query); };
+/** Uninstall's read-only pre-check. A missing lock means lock setup must create the file and its directory, so the full lock-only sibling check runs. An existing lock needs nothing created, so the lock-destination comparisons stay skipped, but the result-root refusal still applies to it: results gc can delete the directory holding the lock mid-uninstall, and the next apply would lock a fresh file and run alongside the first callback. */
+export const uninstallLockPrecheck = (lock: string, plistDest: string, query?: SiblingQuery): void => {
+	if (!existsSync(lock)) { assertLockClearOfSiblings(lock, plistDest, query); return; }
+	assertLockClearOfSiblings(lock, plistDest, query, true);
+};
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
 /** The database and its sidecars must not be a file an agent runs: an empty writable module under a source tree passes the empty-database check, and SQLite would initialize it in place. */
@@ -3123,7 +3134,7 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
 		const uid = process.getuid!();
-		uninstallLockPrecheck(lockPath(), target); // read-only, before the lock creates anything; skipped when the lock already exists
+		uninstallLockPrecheck(lockPath(), target); // read-only, before the lock creates anything; an existing lock skips the destination comparisons but keeps the result-root refusal
 		return withApplyLock(lockPath(), async () => {
 			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
 			if (code === 0) { const warning = await counterpartWarning(label, uid, homedir(), launchctlPrint); if (warning) console.error(`warning: ${warning}`); }

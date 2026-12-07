@@ -7396,8 +7396,9 @@ test("a database is refused beside a sibling's rotated log through a case-folded
 		writeFileSync(`${d}/logs-a/err.log`, "");
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
-		// The sibling keeps err.log.1 open after rotation; the upper-case parent names the same directory here.
-		expect(() => assertDbSeparateFromLogs(`${d.toUpperCase()}/logs-a/err.log.1`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_rotated_log:");
+		// The sibling keeps err.log.1 open after rotation; the upper-cased fixture directory names the same directory here.
+		// Only the basename is case-swapped: the probe checked the volume d lives on, not its ancestors.
+		expect(() => assertDbSeparateFromLogs(`${join(dirname(d), basename(d).toUpperCase())}/logs-a/err.log.1`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_rotated_log:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -7493,6 +7494,25 @@ test.skipIf(process.platform === "win32")("an apply lock whose chain passes thro
 		mkdirSync(`${d}/state/b.db.results/${hex}`, { recursive: true });
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, `${d}/state/b.db.results/${hex}/launchd-apply.lock`)).toThrow("apply_lock_chain_through_results:");
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, `${d}/locks/launchd-apply.lock`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("uninstall refuses an apply lock inside a result root, missing or existing", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-unlockroot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// results gc removes unreferenced digest entries under a.db.results: a lock file it deletes
+		// mid-uninstall lets a second apply lock a fresh file and run alongside the first.
+		const lock = `${d}/state/a.db.results/${"f".repeat(64)}/launchd-apply.lock`;
+		expect(() => uninstallLockPrecheck(lock, plistB, NO_SERVICE)).toThrow("apply_lock_chain_through_results:");
+		// The same refusal applies when the lock file already exists: the destination comparisons stay
+		// skipped, but the chain through the result root is still refused.
+		mkdirSync(dirname(lock), { recursive: true });
+		writeFileSync(lock, "");
+		expect(() => uninstallLockPrecheck(lock, plistB, NO_SERVICE)).toThrow("apply_lock_chain_through_results:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -7641,8 +7661,28 @@ test.skipIf(process.platform === "win32")("the source scan joins a relative --cw
 		// and a relative entry point runs from there. Protecting /state/live would miss the module.
 		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/link</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
 		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
-		expect(protection.protectedPaths).toContain(`${d}/data/live/cli.ts`);
-		expect(protection.protectedPaths).not.toContain(`${d}/state/live/cli.ts`);
+		// The protected path is the physical one: where tmpdir() itself contains a symlink (macOS /var), the
+		// resolved prefix differs from the spelled one, so compare against the resolved fixture directory.
+		const real = realpathSync(d);
+		expect(protection.protectedPaths).toContain(`${real}/data/live/cli.ts`);
+		expect(protection.protectedPaths).not.toContain(`${real}/state/live/cli.ts`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the previous-agent reservation joins a relative --cwd with the physical working directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevphys-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/data/team`, { recursive: true });
+		mkdirSync(`${d}/state`, { recursive: true });
+		symlinkSync(`${d}/data/team`, `${d}/state/link`);
+		const plistB = `${agents}/com.example.b.plist`;
+		// The stopped agent at the destination ran with WorkingDirectory a symlink: it started in /data/team, so
+		// its --cwd ../live put its database at /data/live/a.db. Reserving /state/live would miss it, and a
+		// same-label reinstall could take the old database's WAL slot as its own database path.
+		writeFileSync(plistB, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.b</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/link</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/data/live/a.db-wal`, `${d}/logs-b`, plistB, undefined, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
