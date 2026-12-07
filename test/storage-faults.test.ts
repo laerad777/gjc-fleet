@@ -386,7 +386,7 @@ test("constructor preserves native CHECK auto-abort error identity and closes th
 			const describe = (error) => error ? { name: error.name, code: error.code, errno: error.errno, native: error instanceof SQLiteError } : null;
 			try {
 				Database.prototype.query = function(sql, ...args) {
-					if (hits === 0 && sql === "INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)") {
+					if (hits === 0 && sql === "INSERT OR IGNORE INTO fleet_meta (id, schema_version, global_cap) VALUES (1,2,?)") {
 						hits++;
 						faultDatabase = this;
 						try {
