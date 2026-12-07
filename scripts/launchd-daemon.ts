@@ -1003,7 +1003,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const i = args.lastIndexOf("--db");
 					return i >= 0 && i + 1 < args.length && /[*?[]/.test(args[i + 1]!);
 				};
-				if (rootBool(sibRoot, "EnableGlobbing", sib) === true && (globDb(sibArgs) || loadedSibs.some((rec) => globDb(rec.args)))) throw new Error(`sibling_db_glob_uncertain:${sibLabelForErrors}`);
+				// The loaded registration keeps the EnableGlobbing state it was loaded with, and launchctl print does
+				// not report it: an edit that disables globbing on disk without a reload changes nothing for the
+				// running job. A glob in the LOADED arguments is therefore refused whatever the file's flag says.
+				if ((rootBool(sibRoot, "EnableGlobbing", sib) === true && globDb(sibArgs)) || loadedSibs.some((rec) => globDb(rec.args))) throw new Error(`sibling_db_glob_uncertain:${sibLabelForErrors}`);
 				// launchctl print does not report the root a loaded job was registered with, and a RootDirectory-only
 				// edit of the plist file after the load changes none of the readable fields: the loaded job may still run
 				// under a root that is nowhere on disk, and reserving under the file's root would leave that root's
@@ -1125,6 +1128,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// The default is relative to the working directory (see the sibling scan): it takes the relative
 					// branch so a jailed working directory resolves physically inside the root first.
 					const prevDb = i >= 0 && i + 1 < prevArgs.length ? prevArgs[i + 1]! : (process.platform === "win32" ? `${prevWd ?? ""}/.local/fleet.sqlite` : ".local/fleet.sqlite");
+					// EnableGlobbing makes launchd expand the operand on every launch (see the sibling scan): the old
+					// job's real database is then not its literal spelling, and reserving that spelling protects nothing.
+					if (rootBool(prevRoot, "EnableGlobbing", "previous") === true && /[*?[]/.test(prevDb)) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
 					let prevReal: string;
 					let prevResults: string;
 					if (prevJail !== undefined && process.platform !== "win32") {
@@ -1158,7 +1164,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					}
 				}
 			}
-		} catch { /* no previous plist, or one that cannot be read: nothing of the old configuration to protect */ }
+		} catch (error) {
+			if (error instanceof Error && error.message.startsWith("previous_db_glob_uncertain:")) throw error;
+			/* no previous plist, or one that cannot be read: nothing of the old configuration to protect */
+		}
 	}
 	// The selected label's LOADED job keeps the database it was loaded with, even when the plist file on disk names another: reserve it too.
 	if (plistDest !== undefined && !removingPlist && mayProbe) {
@@ -1175,6 +1184,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const lWd = lWdRaw === undefined ? undefined : process.platform === "win32" ? lWdRaw : resolveDest(lWdRaw);
 					const i = lArgs.lastIndexOf("--db");
 					const lDb = i >= 0 && i + 1 < lArgs.length ? lArgs[i + 1]! : `${lWd ?? ""}/.local/fleet.sqlite`;
+					// The loaded EnableGlobbing state is unreadable: a glob operand in the loaded arguments may
+					// still be expanded by the registration, so its literal spelling reserves nothing. Refuse.
+					if (/[*?[]/.test(lDb)) throw new Error(`previous_db_glob_uncertain:${basename(plistDest, ".plist")}`);
 					const lAbs = process.platform === "win32" || lDb.startsWith("/") ? lDb : join(lWd ?? "/", lDb);
 					const lReal = resolveDest(process.platform === "win32" ? lAbs : lexicalResolve(lAbs));
 					sibSidecarPaths.push(lReal, `${lReal}-wal`, `${lReal}-shm`, `${lReal}-journal`);

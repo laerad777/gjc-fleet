@@ -3504,8 +3504,8 @@ test("a missing database under an uncreatable directory is refused", () => {
 test("an upper-cased log spelling through a missing component names the database on a case-insensitive volume", () => {
 	// mkdtemp's random suffix can contain uppercase, and the probe this regresses against only missed
 	// all-lowercase names: pick a deterministic lowercase name so the old probe misses here every time.
-	const d = join(process.platform === "win32" ? tmpdir() : "/tmp", `launchd-casefold-${process.pid}-${Date.now().toString(36)}`);
-	mkdirSync(d, { recursive: true });
+	const d = join(tmpdir(), `launchd-casefold-${process.pid}-${Date.now().toString(36)}`);
+	mkdirSync(d); // non-recursive: an existing entry must fail here rather than merge with a leftover fixture
 	try {
 		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })(); // looked up inside the fixture directory, which is what the volume's rule decides
 		if (ci) {
@@ -5408,6 +5408,11 @@ test.skipIf(process.platform === "win32")("a database or sidecar that is a sourc
 		expect(() => assertDbOutsideSources(`${d}/alias.db`, protection)).toThrow("db_is_executable");
 		writeFileSync(`${d}/fleet.db`, "");
 		expect(() => assertDbOutsideSources(`${d}/fleet.db`, protection)).not.toThrow();
+		// An entry point hard-linked as the WAL sidecar of an ordinary database is caught by its sidecar
+		// spelling too: the refusal names the sidecar path.
+		writeFileSync(`${d}/side.db`, "");
+		linkSync(`${d}/entry.ts`, `${d}/side.db-wal`);
+		expect(() => assertDbOutsideSources(`${d}/side.db`, protection)).toThrow(`db_is_executable:${d}/side.db-wal`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -6153,9 +6158,9 @@ test.skipIf(process.platform === "win32")("a sibling working directory inside th
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		// The sibling's working directory sits under another agent's future result root: the next results gc
-		// would delete the unreferenced digest directories below it, stranding the sibling on its next launch.
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/b.db.results</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		// The sibling's working directory sits inside another agent's future result root, below a digest
+		// directory: the next results gc would delete the unreferenced digest above it, stranding the sibling.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/b.db.results/${"a".repeat(64)}/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir");
 		// The same working directory is outside another database's result root: valid there.
 		expect(() => assertDbSeparateFromLogs(`${d}/state/other.db`, `${d}/logs-b`, plistB)).not.toThrow();
@@ -6211,6 +6216,45 @@ test.skipIf(process.platform === "win32")("a sibling whose --db launchd expands 
 		// The literal reservation includes the sidecar slots: selecting one names the sibling's WAL.
 		expect(() => assertDbSeparateFromLogs(`${d}/state/[a].db-wal`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling whose loaded --db globs is refused even when the file's EnableGlobbing was edited to false", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-gloaded-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The file was edited after the load without a reload: its flag now says false and its --db is literal, but
+		// the loaded registration still carries the glob operand with its unreadable loaded flag. The loaded job wins.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/lit.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><false/><key>StandardOutPath</key>"));
+		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/[a].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qGlob)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// A loaded LITERAL --db with globbing edited off stays accepted: nothing may expand.
+		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/lit.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qLit)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a same-label reinstall refuses a previous plist whose --db launchd expands by globbing", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevglob-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// EnableGlobbing makes launchd expand the operand on every launch (see the sibling scan): the old job's real
+		// database is not the literal spelling, so reserving that spelling protects nothing and the reinstall is refused.
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/[o].db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).toThrow("previous_db_glob_uncertain:com.example.b");
+		// The same glob in the own label's LOADED definition refuses too: the loaded EnableGlobbing state is unreadable.
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d));
+		const qGlob = (l: string) => l === "com.example.b" ? { status: 0, stdout: `gui/501/com.example.b = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/[o].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB, undefined, true, false, qGlob)).toThrow("previous_db_glob_uncertain:com.example.b");
+		// A literal previous --db under EnableGlobbing, on disk and loaded, stays an ordinary reinstall.
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		const qLit = (l: string) => l === "com.example.b" ? { status: 0, stdout: `gui/501/com.example.b = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/old.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB, undefined, true, false, qLit)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
