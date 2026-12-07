@@ -533,7 +533,11 @@ const sameDirectoryIdentity = (a: string, b: string): boolean => {
 /** Two spellings of one plist file: the file itself can be gone (a registration outlives it), so compare the directory by identity and the name by spelling. */
 const samePlistOrigin = (a: string, b: string): boolean => {
 	const ra = resolveDest(a), rb = resolveDest(b);
-	return basename(ra) === basename(rb) && sameDirectoryIdentity(dirname(ra), dirname(rb));
+	if (basename(ra) === basename(rb) && sameDirectoryIdentity(dirname(ra), dirname(rb))) return true;
+	// A case-folding volume carries one plist entry under two case spellings (X.plist vs x.plist): the canon
+	// spelling of an existing entry is the name its directory lists, so both spellings fold to it. On a
+	// case-sensitive volume each name keeps its own spelling, and a different entry stays refused.
+	return process.platform !== "win32" && canonSpelling(ra) === canonSpelling(rb);
 };
 
 /** Case-insensitive volumes fold more than toLowerCase does: final sigma U+03C2 and sigma U+03C3 name the same entry. */
@@ -560,7 +564,7 @@ export const parseLaunchctlServiceLabels = (stdout: string): string[] | undefine
 	return labels;
 };
 const launchctlListLabels: LoadedLabelLister = () => {
-	const r = spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}`], { encoding: "utf8", timeout: 10_000 });
+	const r = spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}`], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
 	if (r.status !== 0 || typeof r.stdout !== "string") return undefined;
 	return parseLaunchctlServiceLabels(r.stdout);
 };
@@ -583,7 +587,9 @@ const sameBytes = (a: string, b: string): boolean => {
 		} finally { closeSync(fb); }
 	} finally { closeSync(fa); }
 };
-const launchctlSiblingQuery: SiblingQuery = (label) => spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${label}`], { encoding: "utf8", timeout: 10_000 });
+// The timeout alone sends SIGTERM, and a child that does not exit on it would hold the apply lock for good:
+// kill it outright at the deadline, like launchctlPrint does.
+const launchctlSiblingQuery: SiblingQuery = (label) => spawnSync("/bin/launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${label}`], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
 /** launchd also loads binary property lists. Convert one to XML so its paths can be read; undefined when it cannot be converted. */
 export type BinaryPlistReader = (path: string) => string | undefined;
 const plutilXml: BinaryPlistReader = (path) => { const r = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path], { encoding: "utf8", timeout: 10_000 }); return r.status === 0 && typeof r.stdout === "string" && r.stdout.length > 0 ? r.stdout : undefined; };
@@ -694,7 +700,9 @@ const effBunCwd = (args: string[], wd: string | undefined): string | undefined =
 	// resolve the result through the filesystem, so a plain --cwd /state/link still lands in the target.
 	// WorkingDirectory and the log paths keep launchd's kernel order (resolveDest, links first).
 	if (isAbsOperand(c)) return process.platform === "win32" ? c : lexicalResolve(c);
-	return process.platform === "win32" ? `${wd ?? "/"}/${c}` : `${wd ?? ""}${lexicalResolve(`/${c}`)}`;
+	// Bun joins a relative operand with the process working directory (which launchd sets to WorkingDirectory)
+	// and normalizes the RESULT: --cwd ../live from /state/team enters /state/live, not /state/team/live.
+	return process.platform === "win32" ? `${wd ?? "/"}/${c}` : lexicalResolve(`${wd ?? "/"}/${c}`);
 };
 /** Spell every existing component of an absolute path the way its directory lists it. A component reached through another
  * volume's case rules (a case-sensitive mount below a case-insensitive parent: `/mnt/FLEET` and `/mnt/Fleet`) is the

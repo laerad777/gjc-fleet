@@ -1865,6 +1865,26 @@ test("uninstall stops a job whose loaded plist path differs only in directory ca
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("uninstall stops a job whose loaded plist path differs only in the file's case spelling", async () => {
+	if (process.platform === "win32") return;
+	const { home, dir, target } = mkHome("launchd-unscasebase-");
+	try {
+		// Probe the volume: only where X.plist and x.plist name one entry can launchd report the other spelling.
+		writeFileSync(`${dir}/probe-A.plist`, "");
+		let folds = false;
+		try { folds = statSync(`${dir}/probe-A.plist`).ino === statSync(`${dir}/probe-a.plist`).ino; } catch { folds = false; }
+		rmSync(`${dir}/probe-A.plist`, { force: true });
+		if (!folds) return; // case-sensitive volume: the other spelling names another file
+		writeFileSync(target, plistFor("x"));
+		const otherSpelling = join(dir, "X.plist");
+		const calls: string[] = [];
+		const run = async (...a: string[]) => { calls.push(a.join(" ")); return 0; };
+		// The registration reports the same entry under the upper-case basename: it is still this plist's job.
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, () => {}, printer(0, otherSpelling))).toBe(0);
+		expect(calls).toEqual(["bootout gui/501/x"]);
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("a service loaded from another path is never stopped, replaced or removed", async () => {
 	const { home, dir, target } = mkHome("launchd-own-");
 	try {
@@ -7285,6 +7305,12 @@ test("launchctl service label rows keep a label with spaces whole, and an unread
 test.skipIf(process.platform === "win32" || process.platform === "darwin")("two hard links under two case spellings do not make the volume case-folding", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-hardfold-");
 	try {
+		// The platform guard admits Linux on a case-folding TMPDIR: there PROBE already names probe and the
+		// linkSync fails before preflight runs. The two-entry assertion needs a case-sensitive volume.
+		writeFileSync(`${d}/casefold-probe`, "");
+		let folds = false;
+		try { folds = statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { folds = false; }
+		if (folds) return; // the case-folding branches have their own tests
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
@@ -7370,6 +7396,22 @@ test.skipIf(process.platform === "win32")("Bun normalizes its --cwd operand befo
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a relative --cwd operand joins the working directory before Bun normalizes it", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-cwdrel-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/state/team`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Bun joins a relative --cwd with the process working directory (launchd's WorkingDirectory) and
+		// normalizes the result: --cwd ../live from /state/team enters /state/live, not /state/team/live.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/team</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>${xmlEsc(d)}/fleet/src/cli.ts</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/live/a.db-wal`, `${d}/logs-b`, plistB)).toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/state/team/live/a.db-wal`, `${d}/logs-b`, plistB)).not.toThrow();
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a sibling's leading-tilde operand is refused when globbing is enabled or unknown, valid when off", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-tilde-");
 	try {
@@ -7418,8 +7460,9 @@ test.skipIf(process.platform === "win32")("a Bun sibling that runs Fleet through
 		const mk = (script: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(script)}</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/start.ts`));
 		// The protection names the resolved entry, so a log hard-linked into the real source tree is refused.
+		// (macOS spelling: realpath maps /var/... to /private/var/... — compare the resolved spelling.)
 		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
-		expect(protection.protectedPaths).toContain(`${d}/checkout/src/cli.ts`);
+		expect(protection.protectedPaths).toContain(realpathSync(`${d}/checkout/src/cli.ts`));
 		// A Bun daemon whose script resolves to no cli entry leaves its storage unestablished: refuse.
 		writeFileSync(`${d}/server.ts`, "// not fleet");
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/server.ts`));
