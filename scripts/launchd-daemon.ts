@@ -319,11 +319,26 @@ export const bunfigPreloads = (repo: string): string[] => {
 	const out: string[] = [];
 	for (const line of text.split("\n")) {
 		if (/^\s*\[/.test(line)) break; // top-level keys come before any section; [test].preload is not the daemon's
-		if (!/^\s*preload\s*=/.test(line)) continue;
-		const m = line.match(/^\s*preload\s*=\s*\[([^\]]*)\]\s*(#.*)?$/);
-		if (m === null) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
-		for (const q of m[1]!.split(",")) {
-			const s = q.trim().replace(/^["']|["']$/g, "");
+		// TOML accepts the key bare or as a quoted string: "preload" = [...] and 'preload' = [...] name the same
+		// top-level key Bun reads.
+		const km = line.match(/^\s*(?:preload|"preload"|'preload')\s*=\s*\[([^\]]*)\]\s*(#.*)?$/);
+		if (km === null) {
+			if (/^\s*(?:preload|"preload"|'preload')\s*=/.test(line)) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+			continue;
+		}
+		// Entries are whole TOML strings: a comma inside quotes is part of the name, not a separator. Anything
+		// left after removing the string literals, commas and whitespace is not a plain string list: refuse
+		// rather than guess which file Bun loads.
+		const body = km[1]!;
+		if (body.replace(/"((?:[^"\\]|\\.)*)"|'[^']*'/g, "").replace(/[,\s]/g, "") !== "") throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+		for (const sm of body.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)) {
+			let s: string;
+			if (sm[1] !== undefined) {
+				// Basic-string escapes: only \" and \\ carry path bytes here; any other escape is a spelling
+				// this resolver cannot reproduce, so refuse it like an unreadable entry.
+				if (/\\(?!["\\])/.test(sm[1])) throw new Error(`bunfig_preload_unclear:${repo}/bunfig.toml`);
+				s = sm[1].replace(/\\(["\\])/g, "$1");
+			} else s = sm[2]!;
 			if (s !== "") out.push(s.startsWith("/") ? s : lexicalResolve(`${repo}/${s}`));
 		}
 	}
@@ -564,12 +579,18 @@ const sameDirectoryIdentity = (a: string, b: string): boolean => {
 };
 /** Two spellings of one plist file: the file itself can be gone (a registration outlives it), so compare the directory by identity and the name by spelling. */
 const samePlistOrigin = (a: string, b: string): boolean => {
-	const ra = resolveDest(a), rb = resolveDest(b);
-	if (basename(ra) === basename(rb) && sameDirectoryIdentity(dirname(ra), dirname(rb))) return true;
+	// The final component is compared as a NAME and never followed: launchd can report an origin whose leaf a
+	// configuration manager replaced with a symlink to the user's plist after the job loaded, and following
+	// that link would treat the foreign job's origin as this plist. The directory portion still resolves, so a
+	// spelling of the same directory through a link or a case variant keeps matching.
+	const da = resolveDest(dirname(a)), db = resolveDest(dirname(b));
+	if (!sameDirectoryIdentity(da, db)) return false;
+	const la = basename(a), lb = basename(b);
+	if (la === lb) return true;
 	// A case-folding volume carries one plist entry under two case spellings (X.plist vs x.plist): the canon
 	// spelling of an existing entry is the name its directory lists, so both spellings fold to it. On a
 	// case-sensitive volume each name keeps its own spelling, and a different entry stays refused.
-	return process.platform !== "win32" && canonSpelling(ra) === canonSpelling(rb);
+	return process.platform !== "win32" && canonSpelling(`${da}/${la}`) === canonSpelling(`${db}/${lb}`);
 };
 
 /** Case-insensitive volumes fold more than toLowerCase does: final sigma U+03C2 and sigma U+03C3 name the same entry. */
@@ -967,6 +988,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	const sibResultStorePaths: string[] = [];
 	const sibLogPaths: string[] = [];
 	const sibWorkDirs = new Set<string>(); // sibling working directories, from the files and the loaded definitions
+	const sibWorkDirRaws: string[] = []; // the same directories as SPELLED (unjailed only): the result-root check needs their symlink hops, which the resolved set no longer shows
 	const ownStorage: { db: string; files: string[]; results: string }[] = []; // the selected label's previous and loaded databases, for the proposed database's own overlap check
 	const prevLogPaths: string[] = []; // the previous plist's own log destinations: reserved against planned directories only (a reinstall may reuse the files)
 	if (plistDest !== undefined) {
@@ -1133,13 +1155,13 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// The sibling's working directory is a directory the job needs on its next start: reserve it against
 			// planned file destinations. A jailed sibling's directory lives under its root (a relative one resolves
 			// against it as spelled, like the log destinations); the loaded job's directory is reserved too.
-			if (sibWorkDirRaw !== undefined) sibWorkDirs.add(jailRoot === undefined ? sibWorkDir! : resolveJailed(jailRoot, sibWorkDirRaw));
+			if (sibWorkDirRaw !== undefined) { sibWorkDirs.add(jailRoot === undefined ? sibWorkDir! : resolveJailed(jailRoot, sibWorkDirRaw)); if (jailRoot === undefined) sibWorkDirRaws.push(sibWorkDirRaw); }
 			for (const rec of loadedSibs) if (rec.wd !== undefined) { sibWorkDirs.add(rec.wd); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, rec.wd)); }
 			// The directory Bun enters through --cwd is needed on the next start as well: reserve it like the
 			// working directory (through the jail root for a jailed sibling). An absolute --cwd needs no base;
 			// a relative one resolves against the loaded working directory, so without one it cannot be reserved
 			// (the file's directory is reserved from the file below).
-			for (const rec of loadedSibs) { if (rec.args === undefined || !((rec.args.includes("daemon") && rec.args.includes("run")) || isBunExe(rec.exe ?? rec.args[0]))) continue; const cwdOp = bunCwdOperand(rec.args); if (cwdOp === undefined || (rec.wd === undefined && !isAbsOperand(cwdOp))) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, effDir)); }
+			for (const rec of loadedSibs) { if (rec.args === undefined || !((rec.args.includes("daemon") && rec.args.includes("run")) || isBunExe(rec.exe ?? rec.args[0]))) continue; const cwdOp = bunCwdOperand(rec.args); if (cwdOp === undefined || (rec.wd === undefined && !isAbsOperand(cwdOp))) continue; const effDir = effBunCwd(rec.args, rec.wd)!; sibWorkDirs.add(process.platform === "win32" ? effDir : resolveDest(effDir)); if (jailRoot === undefined) sibWorkDirRaws.push(effDir); if (jailRoot !== undefined) sibWorkDirs.add(resolveJailed(jailRoot, effDir)); }
 			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
 			// A jailed sibling's own file destinations are reserved inside the root only: a sibling that is absent can
 			// start only from the current file, which names the root, so it cannot write to the unjailed path.
@@ -1268,7 +1290,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// whose executable is Bun by name; /bin/echo --cwd <dir> moves nothing and reserves nothing.
 				const sibProgramM = rootStr(sibRoot, "Program", sib);
 				const sibExe = sibProgramM === null ? sibArgs[0] : sibProgramM[1];
-				if ((isFleetDaemon || isBunExe(sibExe)) && bunCwdOperand(sibArgs) !== undefined && diskWdRawEff !== undefined) sibWorkDirs.add(jailRoot === undefined ? diskWdEff! : resolveJailed(jailRoot, diskWdRawEff));
+				if ((isFleetDaemon || isBunExe(sibExe)) && bunCwdOperand(sibArgs) !== undefined && diskWdRawEff !== undefined) { sibWorkDirs.add(jailRoot === undefined ? diskWdEff! : resolveJailed(jailRoot, diskWdRawEff)); if (jailRoot === undefined) sibWorkDirRaws.push(diskWdRawEff); }
 				for (const rec of loadedSibs) {
 					// A present-but-unreadable arguments block means the loaded database cannot be established: refuse
 					// rather than reserve nothing. A job loaded with no arguments block has no database to reserve.
@@ -1498,6 +1520,18 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	if (!removingPlist && !hooks?.lockDestinationsOnly) {
 		const wdInRoot = [...sibWorkDirs].find((wd) => { const wk = norm(canonSpelling(resolveDest(wd))); return wk === resultsKey || wk.startsWith(`${resultsKey}/`) || wk === resultsKeyC || wk.startsWith(`${resultsKeyC}/`); });
 		if (wdInRoot !== undefined) throw new Error(`results_contains_sibling_workdir:${wdInRoot}`);
+		// The resolved directory is only where the chain ENDS: a WorkingDirectory that reaches it through a
+		// symlink hop inside the proposed result root keeps its destination across results gc, but launchd can
+		// no longer enter it through the configured path once gc deletes the link. Check the spelled chains'
+		// hops against the same root; chains staying outside stay valid.
+		if (process.platform !== "win32") {
+			for (const wd of sibWorkDirRaws) {
+				const wdChain = resolveKernelChain(wd);
+				if (wdChain.hops.length >= 40) throw new Error(`sibling_workdir_chain_unresolved:${wd}`);
+				const hopInRoot = wdChain.hops.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
+				if (hopInRoot !== undefined) throw new Error(`results_contains_sibling_workdir_link:${hopInRoot}`);
+			}
+		}
 	}
 	// The proposed database (or one of its sidecars) must not be a sidecar slot or result path of the database this label ran before: the old agent
 	// reopening its database would find another file where SQLite expects its WAL. The same database is fine.
@@ -1817,8 +1851,11 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				const startupTables = new Set(["nodes", "tasks", "operations", "receipts", "audit", "fleet_meta", "resource_return_leases", "resource_return_node_blocks", "fleet_features"]);
 				// SQLite shares one schema namespace across tables, views and indexes: CREATE TABLE IF NOT EXISTS
 				// tasks also fails with "there is already an index named tasks", and the store rolls back and never
-				// starts. Refuse an index on a startup table name like a blocking view.
-				const blockingSchema = probe.query<{ name: string; type: string }, []>("SELECT name, type FROM sqlite_master WHERE type IN ('view', 'index')").all().find((r) => startupTables.has(r.name));
+				// starts. Startup also runs CREATE INDEX IF NOT EXISTS audit_global_kind, so a view or table
+				// occupying a startup INDEX name blocks it the same way. Identifier names compare ASCII
+				// case-insensitively: a view named TASKS still blocks the tasks table.
+				const startupNames = new Set([...startupTables, "audit_global_kind"].map((n) => n.toLowerCase()));
+				const blockingSchema = probe.query<{ name: string; type: string }, []>("SELECT name, type FROM sqlite_master WHERE type IN ('view', 'index')").all().find((r) => startupNames.has(r.name.toLowerCase()));
 				if (blockingSchema !== undefined) throw new Error(blockingSchema.type === "index" ? `db_blocking_index:${blockingSchema.name}` : `db_blocking_view:${blockingSchema.name}`);
 			} else if (header.user_version !== LEGACY_VERSION && header.user_version !== ARCHIVE_VERSION && header.user_version !== FEATURES_VERSION) {
 				throw new Error("db_unrelated_sqlite");

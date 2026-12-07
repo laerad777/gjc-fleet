@@ -1919,6 +1919,23 @@ test("a service loaded from another path is never stopped, replaced or removed",
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("uninstall refuses a loaded origin whose leaf is a symlink to the local plist", async () => {
+	const { home, dir, target } = mkHome("launchd-unlinkorigin-");
+	try {
+		writeFileSync(target, plistFor("x"));
+		// launchd loaded the job from another directory, whose entry a configuration manager later replaced
+		// with a symlink to this plist. Following the leaf would treat the foreign job as this plist's.
+		mkdirSync(`${home}/foreign`, { recursive: true });
+		const foreignLink = `${home}/foreign/x.plist`;
+		symlinkSync(target, foreignLink);
+		const calls: string[] = [];
+		const run = async (...a: string[]) => { calls.push(a.join(" ")); return 0; };
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, () => {}, printer(0, foreignLink))).toBe(1);
+		expect(calls).toEqual([]); // the foreign job is never stopped
+		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // and the local plist stays
+	} finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("the loaded plist path comes from the service-level path line of launchctl print", () => {
 	const dump = "gui/501/x = {\n\tactive count = 1\n\tpath = /srv/a b/Library/LaunchAgents/x.plist\n\ttype = LaunchAgent\n\tendpoints = {\n\t\tpath = /nested\n\t}\n}\n";
 	expect(loadedServicePath(dump)).toBe("/srv/a b/Library/LaunchAgents/x.plist");
@@ -3975,6 +3992,32 @@ test("a version-zero database with an index that blocks a startup table is refus
 		db.exec("CREATE INDEX tasks ON node_health_rows (id)");
 		db.close();
 		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_blocking_index:tasks");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("a version-zero database is refused on a blocking name under another case or on the startup index name", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-blockcase-");
+	try {
+		const { Database } = require("bun:sqlite");
+		// SQLite folds identifier names ASCII case-insensitively: a view named TASKS still blocks
+		// CREATE TABLE IF NOT EXISTS tasks.
+		const casePath = `${d}/v0case.db`;
+		let db = new Database(casePath);
+		db.exec("CREATE VIEW TASKS AS SELECT 1 AS data");
+		db.close();
+		expect(() => assertDbFilesUsable(casePath)).toThrow("db_blocking_view:TASKS");
+		// Startup also runs CREATE INDEX IF NOT EXISTS audit_global_kind: a view occupying that name blocks it.
+		const idxPath = `${d}/v0idxname.db`;
+		db = new Database(idxPath);
+		db.exec("CREATE VIEW audit_global_kind AS SELECT 1 AS kind");
+		db.close();
+		expect(() => assertDbFilesUsable(idxPath)).toThrow("db_blocking_view:audit_global_kind");
+		// An unrelated view stays valid.
+		const okPath = `${d}/v0ok.db`;
+		db = new Database(okPath);
+		db.exec("CREATE VIEW scratch AS SELECT 1 AS id");
+		db.close();
+		expect(() => assertDbFilesUsable(okPath)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -6276,6 +6319,26 @@ test.skipIf(process.platform === "win32")("a sibling working directory inside th
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a sibling working directory reaching its target through a link inside the proposed result root is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-wdgclink-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// The sibling's working directory ends at real-work, outside the proposed result root, but reaches it
+		// through a symlink inside a digest directory below that root: the next results gc deletes the link and
+		// launchd can no longer enter the configured path.
+		const digest = `${d}/state/b.db.results/${"a".repeat(64)}`;
+		mkdirSync(`${d}/real-work`, { recursive: true });
+		mkdirSync(digest, { recursive: true });
+		symlinkSync(`${d}/real-work`, `${digest}/link`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(digest)}/link</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/real-work/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir_link:");
+		// The destination itself is outside the root: another database's install stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/other.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a planned file at or above a sibling's working directory is refused; a file inside it stays valid", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-sibwd-");
 	try {
@@ -7467,6 +7530,27 @@ test.skipIf(process.platform === "win32")("the checkout's bunfig.toml preloads j
 		expect(protection.protectedPaths).not.toContain(`${d}/repo/test-only.ts`); // [test].preload is not the daemon's
 		// A top-level preload the one-line form cannot name leaves the inventory incomplete: refuse.
 		writeFileSync(`${d}/repo/bunfig.toml`, `preload = [\n  "./setup.ts",\n]\n`);
+		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("bunfig_preload_unclear:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("bunfig.toml preloads parse as TOML: quoted keys and commas inside names", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-bunfigtoml-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/repo/src`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Bun reads "preload" (a quoted key) as the same top-level key.
+		writeFileSync(`${d}/repo/bunfig.toml`, `"preload" = ["./setup.ts"]\n`);
+		let protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/repo/setup.ts`);
+		// A comma inside the quotes is part of the name, not a separator.
+		writeFileSync(`${d}/repo/bunfig.toml`, `preload = ["./setup,local.ts"]\n`);
+		protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${d}/repo/setup,local.ts`);
+		// A non-string entry is not a plain preload list: refuse rather than guess which file Bun loads.
+		writeFileSync(`${d}/repo/bunfig.toml`, `preload = ["./setup.ts", 42]\n`);
 		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("bunfig_preload_unclear:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
