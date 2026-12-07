@@ -5726,6 +5726,32 @@ test("uninstall of a loaded job whose plist is already gone refuses when a plist
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("uninstall reports an unverifiable plist path instead of a finished uninstall", async () => {
+	if (process.getuid?.() === 0) return; // root bypasses the directory mode
+	const { home, dir, target } = mkHome("launchd-unverifiable-");
+	try {
+		// The plist is already gone and the job is loaded from that path: after the stop the path cannot be checked
+		// (the directory is unsearchable), so this is not a complete uninstall.
+		const reasonsA: string[] = [];
+		const stop = async () => { chmodSync(dir, 0o000); return 0; };
+		expect(await uninstallService("x", 501, stop, (p) => rmSync(p, { force: true }), home, (r) => reasonsA.push(r), printer(0, target))).toBe(1);
+		expect(reasonsA.length).toBe(1);
+		expect(reasonsA[0]).toContain("could not be checked");
+		chmodSync(dir, 0o700);
+		// The plist is removed and the path cannot be checked afterwards either.
+		writeFileSync(target, plistFor("x"));
+		const reasonsB: string[] = [];
+		const remove = (p: string) => { rmSync(p, { force: true }); chmodSync(dir, 0o000); };
+		expect(await uninstallService("x", 501, async () => 0, remove, home, (r) => reasonsB.push(r), printer(113))).toBe(1);
+		expect(reasonsB.length).toBe(1);
+		expect(reasonsB[0]).toContain("could not be checked");
+		// An inspectable absent path still completes.
+		chmodSync(dir, 0o700);
+		writeFileSync(target, plistFor("x"));
+		expect(await uninstallService("x", 501, async () => 0, (p) => rmSync(p, { force: true }), home, () => {}, printer(113))).toBe(0);
+	} finally { try { chmodSync(dir, 0o700); } catch { /* already gone */ } rmSync(home, { recursive: true, force: true }); }
+});
+
 test("uninstall refuses when a replacement plist appears during the stop of a job whose plist vanished while it was queried", async () => {
 	const { home, target } = mkHome("launchd-vanish-stop-");
 	try {
@@ -5753,19 +5779,99 @@ test.skipIf(process.platform === "win32")("a jailed sibling's database, sidecars
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		// The jailed sibling's in-jail --db /state/a.db names the HOST path ${d}/jail/state/a.db: the SQLite files the
-		// running job writes live under its root, so an install that targets them must be refused...
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		// The jailed sibling's in-jail --db ${d}/inner/state/a.db names the HOST path ${d}/jail${d}/inner/state/a.db: the
+		// SQLite files the running job writes live under its root, so an install that targets them must be refused...
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		// ...and a relative --db resolves against the jailed WorkingDirectory: on the host, again under the root.
 		writeFileSync(`${agents}/com.example.c.plist`, sibPlist("com.example.c", "rel.db", "/logs-c/out.log", "/logs-c/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail2</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
-		expect(run(`${d}/jail/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
-		expect(run(`${d}/jail/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
-		expect(run(`${d}/jail/state/a.db.results`)).toThrow(/db_overlaps_sibling/);
+		expect(run(`${d}/jail${d}/inner/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail${d}/inner/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail${d}/inner/state/a.db.results`)).toThrow(/db_overlaps_sibling/);
 		expect(run(`${d}/jail2/work/rel.db-shm`)).toThrow("db_overlaps_sibling_sidecar");
-		// The mapping replaces the unjailed spelling instead of adding it: the same in-jail path under another root is free.
-		expect(run(`${d}/other-jail/state/a.db`)).not.toThrow();
+		// The exact unjailed path is the passing control: the mapping replaces it instead of adding it.
+		expect(run(`${d}/inner/state/a.db`)).not.toThrow();
 		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling's relative log path is reserved under its RootDirectory and working directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailrellog-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// launchd opens a relative StandardErrorPath after changing to the working directory inside the jail: on the
+		// host the destination lives under the root.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${d}/jail/work/logs/err.log`)).toThrow(/db_overlaps_log/);
+		// control: the working directory as spelled is not reserved on the host
+		expect(run(`${d}/work/logs/err.log`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling's database path is resolved inside the jail, following symlinks from the root", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailsym-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Inside the jail /state is a symlink to /data: both name paths inside the jail, so the host files live under
+		// ${d}/jail/data. resolveDest alone would follow the target from the HOST root and reserve /data instead.
+		mkdirSync(`${d}/jail/data`, { recursive: true });
+		symlinkSync("/data", `${d}/jail/state`);
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${d}/jail/data/a.db`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail/data/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/jail/data/a.db.results`)).toThrow(/db_overlaps_sibling/);
+		// control: an ordinary directory inside the jail stays free
+		expect(run(`${d}/jail/other/a.db`)).not.toThrow();
+		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling whose jail cannot be inspected is refused instead of reserving a guess", () => {
+	if (process.getuid?.() === 0) return; // root bypasses the directory mode
+	const d = mkdtempSync(tmpdir() + "/launchd-jailnoaccess-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		mkdirSync(`${d}/jail/private`, { recursive: true });
+		chmodSync(`${d}/jail/private`, 0o000); // lstat of anything below it fails EACCES: the mapping cannot be established
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/private/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).toThrow("sibling_state_unclear");
+		chmodSync(`${d}/jail/private`, 0o700);
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling whose loaded definition disagrees with its plist is refused: the loaded root cannot be established", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailedit-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		const lock = `${d}/lock/launchd-apply.lock`;
+		writeFileSync(plistA, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		const printOut = (db: string) => `gui/501/x = {\n\tpath = ${plistA}\n\tstdout path = /logs/out.log\n\tstderr path = /logs/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${db}\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
+		const run = (db: string, q: (label: string) => { status: number; stdout: string }) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, q);
+		// The loaded definition names a different database than the file: the RootDirectory may have been edited as
+		// well, and launchctl print does not report the loaded job's root, so nothing can be reserved safely.
+		const qEdited = (label: string) => label === "com.example.a" ? { status: 0, stdout: printOut("/state/old.db") } : { status: 113, stdout: "" };
+		expect(run(`${d}/b.db`, qEdited)).toThrow("sibling_state_unclear:com.example.a");
+		// The loaded definition matches the file: the file was not edited after the load, so the root applies to the
+		// loaded job as well, and its storage is reserved under the root AND at the bare spelling.
+		const qSame = (label: string) => label === "com.example.a" ? { status: 0, stdout: printOut("/state/a.db") } : { status: 113, stdout: "" };
+		expect(run(`${d}/jail/state/a.db`, qSame)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run("/state/a.db", qSame)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/b.db`, qSame)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

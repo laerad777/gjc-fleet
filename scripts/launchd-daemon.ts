@@ -348,6 +348,34 @@ const resolveKernel = (p: string): string => {
 	}
 	return `/${resolved.join("/")}`;
 };
+/** resolveKernel rooted at a jail: every component is looked up under the root, and an absolute symlink target names a
+    path inside the jail, not on the host. A component that cannot be inspected for a reason other than absence makes
+    the mapping unverifiable, so the install is refused instead of reserving a guess. */
+const resolveJailed = (root: string, p: string): string => {
+	let resolved: string[] = [];
+	let queue = p.split("/").filter((s) => s !== "" && s !== ".");
+	let hops = 0;
+	while (queue.length > 0) {
+		const seg = queue.shift()!;
+		if (seg === "..") { resolved.pop(); continue; }
+		const cur = `/${[...resolved, seg].join("/")}`;
+		let lst: ReturnType<typeof lstatSync>;
+		try { lst = lstatSync(`${root}${cur}`); }
+		catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") throw new Error(`sibling_state_unclear:${root}${cur}`); // uninspectable: the mapping cannot be established
+			resolved.push(seg); continue; // absent inside the jail: keep the spelling
+		}
+		if (lst.isSymbolicLink() && hops++ < 40) { // the bound only stops a symlink loop
+			const target = readlinkSync(`${root}${cur}`);
+			if (target.startsWith("/")) resolved = []; // absolute: inside the jail, not the host root
+			queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
+			continue;
+		}
+		resolved.push(seg);
+	}
+	return `${root}/${resolved.join("/")}`;
+};
 /** resolveKernel, plus every symlink on the resolution chain by the spelling the kernel visits it under: a result-store check must see a link inside the root even when the chain's final destination lies outside. */
 const resolveKernelChain = (p: string): { hops: string[]; dest: string } => {
 	if (!p.startsWith("/")) return { hops: [], dest: join(p) };
@@ -814,20 +842,30 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
 			const outMatch = rootStr(sibRoot, "StandardOutPath", sib);
 			const errMatch = rootStr(sibRoot, "StandardErrorPath", sib);
-			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
-			const logEntries: { path: string; wd: string | undefined }[] = [];
-			for (const match of [outMatch, errMatch]) if (match !== null) logEntries.push({ path: decodeXml(match[1]), wd: sibWorkDir });
-			for (const rec of loadedSibs) for (const lp of rec.logs) if (!logEntries.some((e) => e.path === lp && e.wd === rec.wd)) logEntries.push({ path: lp, wd: rec.wd });
-			// A jailed sibling (RootDirectory) opens an absolute log path below its root: reserve the bare path and the path under the root.
+			// A jailed sibling (RootDirectory) opens every log destination inside its root: an absolute path below the
+			// root, a relative one below the working directory in the jail. The bare entries reserve what a job loaded
+			// before the root was set still writes to; the jailed entries carry the root, and resolveJailed walks every
+			// component under it, so a symlink inside the jail is followed from the root, not the host.
 			const rootDirMatch = rootStr(sibRoot, "RootDirectory", sib);
-			if (rootDirMatch !== null && process.platform !== "win32") for (const e of [...logEntries]) if (e.path.startsWith("/")) logEntries.push({ path: `${rootDirMatch[1].replace(/\/+$/, "")}${e.path}`, wd: e.wd });
-			for (const { path: sibLogPath, wd: logWd } of logEntries) {
+			const jailRoot = rootDirMatch === null || process.platform === "win32" ? undefined : rootDirMatch[1].replace(/\/+$/, "");
+			// The loaded job keeps the log destinations it was loaded with, even after an ordinary edit of the plist file: reserve those too.
+			const logEntries: { path: string; wd: string | undefined; jail?: string }[] = [];
+			for (const match of [outMatch, errMatch]) if (match !== null) {
+				const lp = decodeXml(match[1]);
+				logEntries.push({ path: lp, wd: sibWorkDir });
+				if (jailRoot !== undefined) logEntries.push({ path: lp, wd: sibWorkDirRaw, jail: jailRoot }); // inside the jail the working directory resolves as spelled
+			}
+			for (const rec of loadedSibs) for (const lp of rec.logs) {
+				if (!logEntries.some((e) => e.path === lp && e.wd === rec.wd && e.jail === undefined)) logEntries.push({ path: lp, wd: rec.wd });
+				if (jailRoot !== undefined) logEntries.push({ path: lp, wd: rec.wd, jail: jailRoot });
+			}
+			for (const { path: sibLogPath, wd: logWd, jail: logJail } of logEntries) {
 				// launchd opens relative log paths after changing to WorkingDirectory. On POSIX only a leading
 				// / is absolute; a letter-colon prefix (l:ogs/...) is a relative filename. On Windows a drive
-				// letter is absolute.
+				// letter is absolute. Inside a jail the whole destination resolves under the root instead.
 				const sibLogIsRel = process.platform === "win32" ? isRel(sibLogPath) : !sibLogPath.startsWith("/");
-				const sibLogAbs = sibLogIsRel ? `${logWd ?? "/"}/${sibLogPath}` : sibLogPath;
-				const sibLogReal = resolveDest(sibLogAbs);
+				const sibLogAbs = logJail !== undefined ? resolveJailed(logJail, sibLogIsRel ? `${logWd ?? ""}/${sibLogPath}` : sibLogPath) : sibLogIsRel ? `${logWd ?? "/"}/${sibLogPath}` : sibLogPath;
+				const sibLogReal = logJail !== undefined ? sibLogAbs : resolveDest(sibLogAbs);
 				sibLogPaths.push(sibLogReal);
 				// Two agents appending to one log file make every diagnostic ambiguous: refuse a new log that is the
 				// sibling's log by resolved path or, for existing files, by device and inode.
@@ -870,6 +908,20 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// <array> and <array >) and take the value right after "--db", like the plist itself encodes it.
 				const argsMatch = rootArr(sibRoot, "ProgramArguments", sib);
 				const sibArgs = argsMatch === null ? [] : argsMatch.map((x) => decodeXml(x));
+				// launchctl print does not report the root a loaded job was registered with, and an edit of the plist
+				// file does not change the running job. When the loaded definition and the file disagree on arguments,
+				// working directory or log destinations, the RootDirectory may have been edited as well and the loaded
+				// job's root cannot be established: refuse rather than reserve the wrong storage. Matching fields are
+				// evidence the file was not edited after the load, so the root applies to the loaded job as well.
+				if (jailRoot !== undefined) {
+					const diskLogs = [outMatch, errMatch].flatMap((m) => m === null ? [] : [decodeXml(m[1])]);
+					for (const rec of loadedSibs) {
+						const sameArgs = rec.args !== undefined && rec.args.length === sibArgs.length && rec.args.every((a, i) => a === sibArgs[i]);
+						const sameWd = rec.wd === (sibWorkDirRaw === undefined || process.platform === "win32" ? sibWorkDirRaw : resolveDest(sibWorkDirRaw));
+						const sameLogs = rec.logs.length === diskLogs.length && rec.logs.every((l) => diskLogs.includes(l));
+						if (!sameArgs || !sameWd || !sameLogs) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
+					}
+				}
 				// Only infer Fleet's database defaults for a sibling whose ProgramArguments invokes the Fleet
 				// daemon. An unrelated job (e.g., /bin/echo) has no Fleet database to reserve.
 				const isFleetDaemon = sibArgs.some((a) => a === "daemon") && sibArgs.some((a) => a === "run");
@@ -882,17 +934,25 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const i = args.lastIndexOf("--db");
 					return i >= 0 && i + 1 < args.length ? args[i + 1]! : `${wd ?? ""}/.local/fleet.sqlite`; // no WorkingDirectory: launchd starts the job in /
 				};
-				const sibDbCandidates: { path: string; wd: string | undefined }[] = [];
-				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, sibWorkDir);
-				if (diskDb !== undefined) sibDbCandidates.push({ path: diskDb, wd: sibWorkDir });
+				const sibDbCandidates: { path: string; wd: string | undefined; jail?: string }[] = [];
+				// The file's definition runs jailed: its database lives under the root and its working directory resolves as
+				// spelled, inside the jail. A loaded registration predates any edit of the file, and launchctl print does not
+				// report the root it was registered with, so its storage is reserved under the root AND at the bare spelling:
+				// one of the two is what the running job uses. A root that was itself replaced is nowhere on disk any more;
+				// an edit that shows in the arguments, working directory or logs is refused above instead.
+				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, jailRoot === undefined ? sibWorkDir : sibWorkDirRaw);
+				if (diskDb !== undefined) sibDbCandidates.push(jailRoot === undefined ? { path: diskDb, wd: sibWorkDir } : { path: diskDb, wd: sibWorkDirRaw, jail: jailRoot });
 				for (const rec of loadedSibs) {
 					if (rec.args === undefined) continue;
 					const loadedWd = rec.wd ?? (sibWorkDirRaw === undefined ? undefined : "unknown");
 					if (loadedWd === "unknown" && rec.args.some((a) => a === "daemon") && (rec.args.lastIndexOf("--db") < 0 || !rec.args[rec.args.lastIndexOf("--db") + 1]!.startsWith("/"))) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
 					const loadedDb = sibDbFromArgs(rec.args, loadedWd === "unknown" ? undefined : loadedWd);
-					if (loadedDb !== undefined && !sibDbCandidates.some((c) => c.path === loadedDb && c.wd === (loadedWd === "unknown" ? undefined : loadedWd))) sibDbCandidates.push({ path: loadedDb, wd: loadedWd === "unknown" ? undefined : loadedWd });
+					if (loadedDb === undefined) continue;
+					const candWd = loadedWd === "unknown" ? undefined : loadedWd;
+					if (!sibDbCandidates.some((c) => c.path === loadedDb && c.wd === candWd && c.jail === undefined)) sibDbCandidates.push({ path: loadedDb, wd: candWd });
+					if (jailRoot !== undefined && !sibDbCandidates.some((c) => c.path === loadedDb && c.wd === candWd && c.jail === jailRoot)) sibDbCandidates.push({ path: loadedDb, wd: candWd, jail: jailRoot });
 				}
-				for (const { path: sibDbPath, wd: sibDbWd } of sibDbCandidates) {
+				for (const { path: sibDbPath, wd: sibDbWd, jail: dbJail } of sibDbCandidates) {
 					// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
 					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
 					// deriving sidecar and result paths.
@@ -904,12 +964,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// A jailed sibling (RootDirectory) runs with its filesystem root moved: its --db, absolute or resolved against
 					// the working directory, names a path INSIDE the jail, so the database, sidecars and result store live on the
 					// host under the root. Map through the root before reserving or comparing, like the log destinations above.
-					// The unjailed spelling is not the sibling's file: the mapping replaces, it does not add.
-					const sibDbHost = rootDirMatch === null || process.platform === "win32" ? sibDbAbs : `${rootDirMatch[1].replace(/\/+$/, "")}${sibDbAbs}`;
-					const sibDbReal = resolveDest(sibDbHost);
+					// A jailed candidate's every component resolves under the root (resolveJailed): a symlink inside the jail,
+					// an absolute target included, is followed from the root, and an uninspectable component refuses the install
+					// rather than reserving a guess. For the file's own definition the unjailed spelling is not the sibling's
+					// file: the mapping replaces, it does not add.
+					const sibDbHost = dbJail === undefined ? sibDbAbs : `${dbJail}${sibDbAbs}`;
+					const sibDbReal = dbJail === undefined ? resolveDest(sibDbAbs) : resolveJailed(dbJail, sibDbAbs);
 					// Result-store conflict: B's database must not be A's result-store path.
 					const sibResultsPath = `${sibDbHost}.results`;
-					const sibResultsReal = resolveDest(sibResultsPath);
+					const sibResultsReal = dbJail === undefined ? resolveDest(sibResultsPath) : resolveJailed(dbJail, `${sibDbAbs}.results`);
 					const sibResultsKey = normDb(sibResultsReal);
 					if (dbFiles.some((f) => { const k = normDb(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
 					// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
@@ -2250,7 +2313,9 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		try { return await run("bootout", domain); }
 		finally { for (const [name, handler] of hs) sg.off(name, handler); }
 	};
-	const loginPlistRemains = (): boolean => { try { lstatSync(target); return true; } catch { return false; } };
+	// Only ENOENT confirms the plist is gone: any other inspection error means the path could not be checked, and an
+	// unverified path must never read as a finished uninstall.
+	const loginPlistRemains = (): boolean | undefined => { try { lstatSync(target); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; return undefined; } };
 	let now: FileSnapshot | undefined;
 	try {
 		now = readRegularFileWithMode(target);
@@ -2268,7 +2333,13 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 			// path after the stop, like the outcome that removed a plist does.
 			const code = await stopWithoutPlist();
 			if (code !== 0) return code;
-			if (loginPlistRemains()) { refused(`a plist was published at ${target} while the service was stopped and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it`); return 1; }
+			const remainsAfterStop = loginPlistRemains();
+			if (remainsAfterStop !== false) {
+				refused(remainsAfterStop === true
+					? `a plist was published at ${target} while the service was stopped and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it`
+					: `the plist at ${target} could not be checked after the service was stopped, so this is not a complete uninstall: inspect it`);
+				return 1;
+			}
 		}
 		return 0;
 	}
@@ -2404,10 +2475,13 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 				let why = "";
 				try { again = await printer(domain); } catch (error) { why = `could not be rechecked (${(error as Error).message})`; }
 				if (again !== undefined && again.code === LAUNCHCTL_SERVICE_NOT_FOUND) { // already gone: nothing is left to stop
-					if (loginPlistRemains()) {
+					const remainsAfterGone = loginPlistRemains();
+					if (remainsAfterGone !== false) {
 						// Not a finished uninstall, so the operator still needs the original plist and its ACL: keep the recovery copy and name it.
 						keepBackup = true;
-						refused(`the job ${label} is no longer registered, but a plist was published again at ${target} and can start it at the next login; it was left in place, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`);
+						refused(remainsAfterGone === true
+							? `the job ${label} is no longer registered, but a plist was published again at ${target} and can start it at the next login; it was left in place, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`
+							: `the job ${label} is no longer registered, and the plist at ${target} could not be checked, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`);
 						return 1;
 					}
 					return 0;
@@ -2425,12 +2499,15 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 		}
 		// Another writer can publish a plist at the live path after this call removed it (or after it vanished before the
 		// removal): report that instead of a finished uninstall (the window only narrows).
-		if (loginPlistRemains()) {
+		const remainsAtEnd = loginPlistRemains();
+		if (remainsAtEnd !== false) {
 			// Not a finished uninstall, so the operator still needs the original plist and its ACL: keep the recovery copy and name it.
 			keepBackup = true;
-			refused(now !== undefined
-				? `the plist at ${target} was published again after this uninstall removed it and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`
-				: `a plist was published at ${target} while this uninstall ran and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it`);
+			refused(remainsAtEnd === true
+				? (now !== undefined
+					? `the plist at ${target} was published again after this uninstall removed it and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`
+					: `a plist was published at ${target} while this uninstall ran and can start ${label} at the next login; it was left in place, so this is not a complete uninstall: inspect it`)
+				: `the plist at ${target} could not be checked at the end of this uninstall, so this is not a complete uninstall: inspect it${backup === undefined ? "" : `; the original plist is kept at ${backup}`}`);
 			return 1;
 		}
 		return 0;
