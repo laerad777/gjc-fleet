@@ -6432,6 +6432,80 @@ test.skipIf(process.platform === "win32")("a --cwd directory named like the entr
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("pre-entry Bun options do not name the entry point or hide a later --cwd", () => {
+	// --env-file=/x/cli.ts is one option token, not the script; a separate-value option consumes the next token.
+	expect(bunCwdOperand(["bun", "--env-file=/x/cli.ts", "--cwd", "/live", "/fleet/src/cli.ts", "daemon", "run"])).toBe("/live");
+	expect(bunCwdOperand(["bun", "--env-file", "/x/cli.ts", "--cwd=/live", "/fleet/src/cli.ts"])).toBe("/live");
+	const d = mkdtempSync(tmpdir() + "/launchd-envfile-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const mk = (args: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string><key>ProgramArguments</key><array>${args}</array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		// bun --env-file=<...cli.ts> /work/src/cli.ts: Bun runs the second; the option value is not the script.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--env-file=${xmlEsc(d)}/tools/settings/cli.ts</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>daemon</string><string>run</string>`));
+		expect(siblingAgents(plistB)[0]!.entry).toBe(`${d}/work/src/cli.ts`);
+		// The separate-value form skips its operand too.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--env-file</string><string>${xmlEsc(d)}/tools/settings/cli.ts</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>daemon</string><string>run</string>`));
+		expect(siblingAgents(plistB)[0]!.entry).toBe(`${d}/work/src/cli.ts`);
+		// A boolean flag stands alone: the next token is the script.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/usr/local/bin/bun</string><string>--watch</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>daemon</string><string>run</string>`));
+		expect(siblingAgents(plistB)[0]!.entry).toBe(`${d}/work/src/cli.ts`);
+		// The loaded scan follows the same rule.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<string>/bin/echo</string><string>hi</string>`));
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {
+	path = ${agents}/com.example.a.plist
+	working directory = ${d}/launch
+	arguments = {
+		/usr/local/bin/bun
+		--env-file=${d}/tools/settings/cli.ts
+		${d}/work/src/cli.ts
+		daemon
+		run
+	}
+}
+` } : { status: 113, stdout: "" };
+		const loaded = siblingAgents(plistB, () => undefined, q);
+		expect(loaded[loaded.length - 1]!.entry).toBe(`${d}/work/src/cli.ts`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a globbed sibling --cwd with a relative entry point is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-globcwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const mk = (globbing: string, args: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/launch</string>${globbing}<key>ProgramArguments</key><array>${args}</array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		// With globbing on, launchd expands the --cwd pattern before each launch; the relative entry point moves
+		// with it, to a tree no fixed path protects.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<key>EnableGlobbing</key><true/>`, `<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/checkouts/*</string><string>cli.ts</string><string>daemon</string><string>run</string>`));
+		expect(() => siblingAgents(plistB)).toThrow("sibling_exec_glob_uncertain:com.example.a.plist");
+		// An absolute entry point stays protected.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`<key>EnableGlobbing</key><true/>`, `<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/checkouts/*</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>daemon</string><string>run</string>`));
+		expect(() => siblingAgents(plistB)).not.toThrow();
+		// With globbing off the pattern is a literal directory name.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(``, `<string>/usr/local/bin/bun</string><string>--cwd</string><string>${xmlEsc(d)}/checkouts/*</string><string>cli.ts</string><string>daemon</string><string>run</string>`));
+		expect(() => siblingAgents(plistB)).not.toThrow();
+		// A loaded job's EnableGlobbing state is unreadable: the same shape is refused outright.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(``, `<string>/bin/echo</string><string>hi</string>`));
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {
+	path = ${agents}/com.example.a.plist
+	working directory = ${d}/launch
+	arguments = {
+		/usr/local/bin/bun
+		--cwd
+		${d}/checkouts/*
+		cli.ts
+		daemon
+		run
+	}
+}
+` } : { status: 113, stdout: "" };
+		expect(() => siblingAgents(plistB, () => undefined, q)).toThrow("sibling_exec_glob_uncertain:com.example.a");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a sibling working directory inside the proposed result root is caught through a case-alias spelling of the database", () => {
 	// <db>.results is reserved against a sibling working directory inside it; the comparison also runs on the
 	// canonical on-disk spelling so a path reached through a case-folding parent still matches.

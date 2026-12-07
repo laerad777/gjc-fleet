@@ -192,7 +192,10 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			const lProgram = loadedServiceField(stdout, "program");
 			// The loaded EnableGlobbing state is unreadable (launchctl print does not report it): a glob in the loaded
 			// program or entry point may still expand on every launch, and no fixed file can be protected. Refuse.
-			if ([lProgram, lArgs[0], lEntry].some((a) => a !== undefined && /[*?[]/.test(a))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
+			// The same move for a loaded job, whose EnableGlobbing state is unreadable: a globbed --cwd with a
+			// relative entry point names no fixed file to protect.
+			const lCwdGlob = bunCwdOperand(lArgs);
+			if ([lProgram, lArgs[0], lEntry].some((a) => a !== undefined && /[*?[]/.test(a)) || (lCwdGlob !== undefined && /[*?[]/.test(lCwdGlob) && lEntry !== undefined && !lEntry.startsWith("/"))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
 			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolve), entry: lResolve(lEntry) });
 		}
 	};
@@ -235,7 +238,10 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		// EnableGlobbing makes launchd expand glob patterns in the arguments before EVERY launch (launchd.plist.5),
 		// so a pattern in the program or the entry point names no fixed file to protect: an expansion at install time
 		// would not guarantee the same match at the next launch. Refuse rather than protect the literal spelling.
-		if (rootBool(root, "EnableGlobbing", n) === true && [programMatch === null ? undefined : decode(programMatch[1]), args[0], entry].some((a) => a !== undefined && /[*?[]/.test(a))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
+		// Bun resolves a relative entry point against --cwd: with globbing on, a globbed --cwd moves the entry to a
+		// tree no fixed path protects, like a glob in the entry itself. An absolute entry stays protected.
+		const cwdGlob = bunCwdOperand(args);
+		if (rootBool(root, "EnableGlobbing", n) === true && ([programMatch === null ? undefined : decode(programMatch[1]), args[0], entry].some((a) => a !== undefined && /[*?[]/.test(a)) || (cwdGlob !== undefined && /[*?[]/.test(cwdGlob) && !entry.startsWith("/")))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
 		out.push({ bun: bunNames.map(resolveProtected), entry: resolveProtected(entry), jail });
 		}
 		if (query !== undefined && labelM !== null) {
@@ -574,6 +580,15 @@ export const loadedServiceArgumentsUnreadable = (stdout: string): boolean => /^(
 /** Bun's --cwd flag (before the entry point) moves the process directory before the script runs: Fleet's relative
  * and default --db then resolve against THAT directory, not launchd's WorkingDirectory (bun run --cwd /live ...
  * --db a.db opens /live/a.db). A flag after the entry point is the script's own argument and changes nothing. */
+/** Bun's pre-entry options that consume the following token as their value (--cwd included). */
+const bunValueOptions = new Set(["--cwd", "--env-file", "--preload", "--import", "--require", "--loader", "--conditions", "--define", "--tsconfig-override", "--user-agent", "--title", "--port", "--jsx", "--jsx-factory", "--jsx-fragment", "--jsx-import-source", "--target", "--packages", "--prefer", "--shell", "--dns-order", "--max-http-requests", "--main-fields", "--public-path", "--server-name", "--eval", "--print", "-r", "-C", "-e", "-p"]);
+/** The index after one pre-entry token: an --option=value is one token, an option that takes a separate value consumes the next, a boolean option stands alone. -1 when args[i] is not an option token. */
+const bunOptionEnd = (args: string[], i: number): number => {
+	const a = args[i]!;
+	if (!a.startsWith("-")) return -1;
+	if (a.includes("=")) return i + 1;
+	return bunValueOptions.has(a) ? Math.min(i + 2, args.length) : i + 1;
+};
 export const bunCwdOperand = (args: string[]): string | undefined => {
 	let cwd: string | undefined;
 	for (let i = 1; i < args.length; i++) {
@@ -582,6 +597,10 @@ export const bunCwdOperand = (args: string[]): string | undefined => {
 		// be called that): skip both the two-token and the = form before looking for the script.
 		if (a === "--cwd") { if (i + 1 < args.length) cwd = args[++i]; continue; }
 		if (a.startsWith("--cwd=")) { cwd = a.slice("--cwd=".length); continue; }
+		// Other pre-entry options are Bun's too: an --env-file value ending in /cli.ts is not the script, and it
+		// must not stop the walk before a later --cwd.
+		const end = bunOptionEnd(args, i);
+		if (end !== -1) { i = end - 1; continue; }
 		// The entry point ends Bun's flags: a later --cwd is the script's own argument.
 		if (a === "cli.ts" || a.endsWith("/cli.ts")) break;
 	}
@@ -591,8 +610,9 @@ export const bunCwdOperand = (args: string[]): string | undefined => {
 const bunEntryOperand = (args: string[]): string | undefined => {
 	for (let i = 1; i < args.length; i++) {
 		const a = args[i]!;
-		if (a === "--cwd") { i++; continue; } // the flag's operand is a directory, even when its name ends in /cli.ts
-		if (a.startsWith("--cwd=")) continue;
+		// Skip Bun's pre-entry options (including --cwd and its operand) before testing for the script.
+		const end = bunOptionEnd(args, i);
+		if (end !== -1) { i = end - 1; continue; }
 		if (a === "cli.ts" || a.endsWith("/cli.ts")) return a;
 	}
 	return undefined;
