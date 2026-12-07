@@ -5679,7 +5679,8 @@ test.skipIf(process.platform === "win32")("every registration loaded from one si
 			"com.example.a": { db: `${d}/state/old.db`, err: `${d}/logs-a/old-err.log` },
 			// The loaded definition of the file's current label gets its own database, distinct from the disk plist's:
 			// reserving only the first loaded registration (or only the disk definition) is then visible in the assertions.
-			"com.example.c": { db: `${d}/state/newer.db`, err: `${d}/logs-c/new-err.log` },
+			// A stderr path distinct from the disk plist's: a regression that reserves only one definition's log is visible.
+			"com.example.c": { db: `${d}/state/newer.db`, err: `${d}/logs-c/loaded-err.log` },
 		};
 		const q = (label: string) => {
 			const def = defs[label];
@@ -5694,6 +5695,8 @@ test.skipIf(process.platform === "win32")("every registration loaded from one si
 		// The file's current label still reserves its own loaded destinations, independently of the disk plist's.
 		expect(() => assertDbSeparateFromLogs(`${d}/state/new.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar"); // the disk plist's database
 		expect(() => assertDbSeparateFromLogs(`${d}/state/newer.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_sibling_sidecar"); // the loaded registration's database sidecar
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-c/new-err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_log"); // the disk plist's stderr
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-c/loaded-err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).toThrow("db_overlaps_log"); // the second loaded job's stderr
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, hooks)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -6005,6 +6008,115 @@ test.skipIf(process.platform === "win32")("a previous plist's database is reserv
 		// A reinstall keeping the same effective database still passes.
 		expect(run(`${d}/jail/state/a.db`)).not.toThrow();
 		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling's default database resolves against the physical in-jail working directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jaildefdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Inside the jail /work is a symlink to /data/child, so WorkingDirectory /work/.. means /data physically:
+		// the job's default database is /data/.local/fleet.sqlite in the jail, not /.local/fleet.sqlite.
+		const jail = `${d}/jail`;
+		mkdirSync(`${jail}/data/child`, { recursive: true });
+		symlinkSync("/data/child", `${jail}/work`);
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "UNUSED", "/logs/out.log", "/logs/err.log", d)
+			.replace("<string>--db</string><string>UNUSED</string>", "")
+			.replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(jail)}</string><key>WorkingDirectory</key><string>/work/..</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${jail}/data/.local/fleet.sqlite`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${jail}/data/.local/fleet.sqlite-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		// The lexical fold of /work/../.local/fleet.sqlite is not where the process lands: that slot stays free.
+		expect(run(`${jail}/.local/fleet.sqlite-wal`)).not.toThrow();
+		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a previous plist's default database resolves against the physical in-jail working directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevdefdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const jail = `${d}/jail`;
+		mkdirSync(`${jail}/data/child`, { recursive: true });
+		symlinkSync("/data/child", `${jail}/work`);
+		writeFileSync(plistB, sibPlist("com.example.b", "UNUSED", "/logs/out.log", "/logs/err.log", d)
+			.replace("<string>--db</string><string>UNUSED</string>", "")
+			.replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(jail)}</string><key>WorkingDirectory</key><string>/work/..</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${jail}/data/.local/fleet.sqlite-wal`)).toThrow("db_overlaps_previous_storage");
+		// A reinstall keeping the same effective database still passes.
+		expect(run(`${jail}/data/.local/fleet.sqlite`)).not.toThrow();
+		expect(run(`${jail}/.local/fleet.sqlite-wal`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling with RootDirectory '/' and a relative database reserves the host path", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-rootrel-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/wd`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "live.db", "/logs/out.log", "/logs/err.log", d)
+			.replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>/</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/wd</string><key>StandardOutPath</key>`));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
+		expect(run(`${d}/wd/live.db`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/wd/live.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
+		expect(run(`${d}/b.db`)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the probe fallback refuses when a sidecar cannot be inspected", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-probeeio-");
+	try {
+		const { Database } = require("bun:sqlite");
+		const p = `${d}/fleet.db`;
+		const { FleetStore } = require("../src/store");
+		new FleetStore(p, 5).close();
+		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
+		// A link loop: inspecting the WAL fails with ELOOP, which is not a confirmed absence.
+		symlinkSync(`${p}-wal`, `${p}-wal`);
+		const open = (path: string, readonly: boolean) => path === p ? { query: () => { throw new Error("unable to open database file"); }, close: () => {} } : new Database(path, { readonly });
+		expect(() => assertDbFormatUsable(p, 5, open as never)).toThrow("db_probe_failed");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's symlinked entry point protects the directory it resolves to", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-entrylink-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/real`, { recursive: true });
+		mkdirSync(`${d}/work/src`, { recursive: true });
+		writeFileSync(`${d}/real/cli.ts`, "// real");
+		symlinkSync(`${d}/real/cli.ts`, `${d}/work/src/cli.ts`);
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		const protection = installLogProtection({ bun: `${d}/bun`, repo: `${d}/repo` }, plistB);
+		expect(protection.protectedTrees).toContain(`${d}/work/src`); // the link's own directory stays protected
+		// Bun loads the sibling's relative imports from the resolved directory (resolved spelling, like the other trees).
+		expect(protection.protectedTrees).toContain(`${realpathSync(d)}/real`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a database aliasing a jailed sibling's module behind an absolute source link is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbjail-");
+	try {
+		const jail = `${d}/jail`;
+		mkdirSync(`${jail}/state`, { recursive: true });
+		writeFileSync(`${jail}/state/setup.db`, "x");
+		mkdirSync(`${jail}/fleet/src`, { recursive: true });
+		symlinkSync("/state/setup.db", `${jail}/fleet/src/setup.ts`);
+		expect(() => assertDbOutsideSources(`${jail}/state/setup.db`, { protectedPaths: [], protectedTrees: [`${jail}/fleet/src`], protectedTreeJails: [jail] })).toThrow("db_is_source_file");
+		// control: without the jail context the absolute link resolves from the host root and the alias is missed
+		assertDbOutsideSources(`${jail}/state/setup.db`, { protectedPaths: [], protectedTrees: [`${jail}/fleet/src`] });
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

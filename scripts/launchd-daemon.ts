@@ -246,12 +246,23 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 	// Every plist in the agents directory (this agent's own included): a log redirected to one would get the startup record appended to it.
 	let plists: string[] = [plistDest];
 	try { plists = readdirSync(dirname(plistDest)).filter((n) => n.endsWith(".plist")).map((n) => `${dirname(plistDest)}/${n}`); } catch { /* siblingAgents already refused an unlistable directory */ }
+	// Bun loads a sibling's relative imports from the directory its entry RESOLVES to: when the entry is a
+	// symlink, the target's directory needs the same protection as the link's. A jailed entry is already the
+	// resolved spelling under its root.
+	const treeJails: [string, string | undefined][] = [[`${o.repo}/src`, undefined]];
+	for (const a of siblings) {
+		const spelled = dirname(a.entry);
+		treeJails.push([spelled, a.jail]);
+		if (a.jail === undefined) {
+			try { const real = dirname(resolveKernel(a.entry)); if (real !== spelled) treeJails.push([real, undefined]); } catch { /* keep the spelled directory */ }
+		}
+	}
 	return {
 		protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry])],
-		protectedTrees: [`${o.repo}/src`, ...siblings.map((a) => dirname(a.entry))],
+		protectedTrees: treeJails.map(([t]) => t),
 		// A sibling tree lives under its RootDirectory: an absolute source link inside it resolves from that root,
 		// so the inode scan needs the jail. This agent's own tree is unjailed (undefined).
-		protectedTreeJails: [undefined, ...siblings.map((a) => a.jail)],
+		protectedTreeJails: treeJails.map(([, j]) => j),
 	};
 }
 
@@ -958,7 +969,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibDbFromArgs = (args: string[], wd: string | undefined): string | undefined => {
 					if (!(args.some((a) => a === "daemon") && args.some((a) => a === "run"))) return undefined;
 					const i = args.lastIndexOf("--db");
-					return i >= 0 && i + 1 < args.length ? args[i + 1]! : `${wd ?? ""}/.local/fleet.sqlite`; // no WorkingDirectory: launchd starts the job in /
+					// The default is RELATIVE to the working directory: returning it as a relative path sends it through
+					// the relative --db branch, which resolves the physical in-jail working directory first (a ".." or a
+					// symlink in WorkingDirectory lands where the process lands). Explicit absolute --db is unchanged.
+					if (i >= 0 && i + 1 < args.length) return args[i + 1]!;
+					return process.platform === "win32" ? `${wd ?? ""}/.local/fleet.sqlite` : ".local/fleet.sqlite";
 				};
 				const sibDbCandidates: { path: string; wd: string | undefined; jail?: string }[] = [];
 				// The file's definition runs jailed: its database lives under the root and its working directory resolves as
@@ -990,7 +1005,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// sibling path (sidecars, result store) from the resolved spelling. Win32 keeps its own drive-letter rules.
 					let sibDbAbs = process.platform === "win32" ? sibDbJoined : lexicalResolve(sibDbJoined);
 					if (dbJail !== undefined && sibDbIsRel && process.platform !== "win32") {
-						const dbJailBase = resolveDest(dbJail);
+						// The same normalized base resolveJailed walks from: a root of "/" strips to "", and slicing
+						// by the UNSTRIPPED length would drop the leading slash and make the path installer-relative.
+						const dbJailBase = resolveDest(dbJail).replace(/\/+$/, "");
 						const inJailWd = resolveJailed(dbJail, sibDbWd ?? "/").slice(dbJailBase.length);
 						sibDbAbs = lexicalResolve(`${inJailWd}/${sibDbPath}`); // in-jail absolute: ".." cannot climb past the root
 					}
@@ -1055,14 +1072,16 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const prevWdRaw = wdRaw === null ? undefined : un(wdRaw[1]);
 					const prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
 					const i = prevArgs.lastIndexOf("--db");
-					const prevDb = i >= 0 && i + 1 < prevArgs.length ? prevArgs[i + 1]! : `${prevWd ?? ""}/.local/fleet.sqlite`;
+					// The default is relative to the working directory (see the sibling scan): it takes the relative
+					// branch so a jailed working directory resolves physically inside the root first.
+					const prevDb = i >= 0 && i + 1 < prevArgs.length ? prevArgs[i + 1]! : (process.platform === "win32" ? `${prevWd ?? ""}/.local/fleet.sqlite` : ".local/fleet.sqlite");
 					let prevReal: string;
 					let prevResults: string;
 					if (prevJail !== undefined && process.platform !== "win32") {
 						let prevAbsJ: string;
 						if (prevDb.startsWith("/")) prevAbsJ = lexicalResolve(prevDb);
 						else {
-							const base = resolveDest(prevJail);
+							const base = resolveDest(prevJail).replace(/\/+$/, ""); // the same normalized base resolveJailed walks from
 							const inJailWd = resolveJailed(prevJail, prevWdRaw ?? "/").slice(base.length);
 							prevAbsJ = lexicalResolve(`${inJailWd}/${prevDb}`); // in-jail absolute: ".." cannot climb past the root
 						}
@@ -1311,7 +1330,18 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 	// StoreCore inspectFormat (src/store/core.ts) expects a known user_version with Fleet's application_id,
 	// or a fresh file (user_version=0, application_id=0) with only node-health sidecar tables. An unrelated
 	// SQLite database would install successfully but fail on every daemon start.
-	const hasContent = (p: string): boolean => { try { return statSync(p).size > 0; } catch { return false; } };
+	// Sidecar inspection for the probe fallback: only ENOENT proves absence. Any other error (an unreadable
+	// directory, a link loop, an I/O error) leaves the WAL's contents unknown: refuse rather than probe a copy
+	// that may miss committed changes.
+	const sidecarState = (p: string): "absent" | "empty" | "content" => {
+		try { return statSync(p).size > 0 ? "content" : "empty"; }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+			throw new Error(`db_probe_failed:${p} could not be inspected (${(error as NodeJS.ErrnoException).code}); fix the file and run install again`);
+		}
+	};
+	const hasContent = (p: string): boolean => sidecarState(p) === "content";
+	const isAbsent = (p: string): boolean => sidecarState(p) === "absent";
 	const probeFormat = (path: string, readonly: boolean): void => {
 		const probe = open(path, readonly);
 		try {
@@ -1333,7 +1363,7 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				// reports "unable to open database file"). The installer must not create them beside the database, so the
 				// fallback probes a private copy of the main file: with no -wal and no hot -journal the main file is the
 				// whole database, and the copy answers the same questions, including the stored cap.
-				if (readonly && (message.includes("unable to open database file") || message.includes("attempt to write a readonly database")) && !existsSync(`${db}-journal`) && !hasContent(`${db}-wal`)) {
+				if (readonly && (message.includes("unable to open database file") || message.includes("attempt to write a readonly database")) && isAbsent(`${db}-journal`) && !hasContent(`${db}-wal`)) {
 					const tmp = mkdtempSync(join(tmpdir(), "gjc-probe-"));
 					try {
 						// A writer that commits, checkpoints and closes during the byte comparisons changes the
@@ -1345,11 +1375,11 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 						afterCopy?.();
 						// A writer that holds the database open can commit to the WAL during the copy; SQLite keeps that out of the main file, so the
 						// copy would read an older state (and an older cap). Look again, and refuse rather than judge a stale copy.
-						if (existsSync(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); stop the process that holds it open and run install again`);
+						if (!isAbsent(`${db}-journal`) || hasContent(`${db}-wal`)) throw new Error(`db_probe_failed:${db} changed while it was being checked (a write-ahead log appeared); stop the process that holds it open and run install again`);
 						// A writer that opened, initialized and closed the database during the copy leaves no sidecar behind: the live main file differs from the copy.
 						if (!sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						probeFormat(`${tmp}/probe.db`, false);
-						const sidecars = (): boolean => existsSync(`${db}-journal`) || hasContent(`${db}-wal`);
+						const sidecars = (): boolean => !isAbsent(`${db}-journal`) || hasContent(`${db}-wal`);
 						if (sidecars()) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
 						afterFinalSidecarCheck?.();
 						if (!sameBytes(db, `${tmp}/probe.db`)) throw new Error(`db_probe_failed:${db} changed while it was being checked; run install again`);
@@ -2006,7 +2036,7 @@ export const uninstallLockPrecheck = (lock: string, plistDest: string, query?: S
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
 /** The database and its sidecars must not be a file an agent runs: an empty writable module under a source tree passes the empty-database check, and SQLite would initialize it in place. */
-export const assertDbOutsideSources = (db: string, protection: { protectedPaths: string[]; protectedTrees: string[] }): void => {
+export const assertDbOutsideSources = (db: string, protection: { protectedPaths: string[]; protectedTrees: string[]; protectedTreeJails?: (string | undefined)[] }): void => {
 	const under = (child: string, tree: string): boolean => { const c = child.replace(/\\/g, "/"), t = tree.replace(/\\/g, "/"); return c === t || c.startsWith(`${t}/`); };
 	const ids = protection.protectedPaths.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
 	const trees = protection.protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return t; } });
@@ -2091,9 +2121,10 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	}
 	const inSources = (id: { dev: number | bigint; ino: number | bigint }): boolean => {
 		// By inode, symlinked source entries included: `src/setup.ts -> /state/setup.db` is the same file as the database. A scan that stopped early cannot show separation: refuse.
-		for (const t of protection.protectedTrees) {
+		for (const [i, t] of protection.protectedTrees.entries()) {
 			const scan = { incomplete: false };
-			if (sharesInode(t, id, 0, new Map(), readdirSync, scan)) return true;
+			// A jailed sibling's tree resolves its absolute links from the root, like the log check's scan.
+			if (sharesInode(t, id, 0, new Map(), readdirSync, scan, protection.protectedTreeJails?.[i])) return true;
 			if (scan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
 		}
 		return false;
