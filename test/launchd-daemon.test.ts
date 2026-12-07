@@ -2328,7 +2328,7 @@ test("the counterpart warning survives a failed advisory check", async () => {
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("the apply lock file stays reopenable after a restrictive umask", async () => {
+test.serial("the apply lock file stays reopenable after a restrictive umask", async () => {
 	if (process.platform === "win32") return; // POSIX modes and flock(2)
 	const d = mkdtempSync(tmpdir() + "/launchd-umask-");
 	const old = process.umask(0o277); // would create the file as 0400 and a new directory as 0500
@@ -2345,7 +2345,7 @@ test("the apply lock file stays reopenable after a restrictive umask", async () 
 	} finally { process.umask(old); rmSync(d, { recursive: true, force: true }); }
 });
 
-test("install creates a missing LaunchAgents directory writable under a restrictive umask", async () => {
+test.serial("install creates a missing LaunchAgents directory writable under a restrictive umask", async () => {
 	if (process.platform === "win32") return;
 	const home = mkdtempSync(tmpdir() + "/launchd-la-umask-");
 	mkdirSync(join(home, "Library")); // only Library exists; LaunchAgents is missing
@@ -7011,6 +7011,28 @@ test.skipIf(process.platform === "win32")("a database whose symlink chain passes
 		mkdirSync(`${d}/realc`);
 		symlinkSync(`${d}/realc`, `${d}/cdir`);
 		expect(() => assertDbSeparateFromLogs(`${d}/cdir/c.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a --db through a pivot/../ symlink chain resolves like the kernel and does not hang", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-dbpivot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// live -> pivot/../live and pivot -> /other/child: the kernel follows pivot's target first and lands in
+		// /other/live; a walk that folds ".." lexically returns to live and restarts forever.
+		mkdirSync(`${d}/state`, { recursive: true });
+		mkdirSync(`${d}/other/child`, { recursive: true });
+		mkdirSync(`${d}/other/live`);
+		symlinkSync(`${d}/other/child`, `${d}/state/pivot`);
+		symlinkSync("pivot/../live", `${d}/state/live`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/live/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// A symlink loop can never resolve: the walk stops at the kernel's 40-link bound and refuses.
+		symlinkSync("loopy", `${d}/loopx`);
+		symlinkSync("loopx", `${d}/loopy`);
+		expect(() => assertDbSeparateFromLogs(`${d}/loopx/b.db`, `${d}/logs-b`, plistB)).toThrow("db_chain_unresolved:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

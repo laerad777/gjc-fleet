@@ -1384,33 +1384,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// The configured --db reaches its file through a symlink chain, and the resolved-location checks above see only
 	// where the chain ENDS. A chain that passes through a sibling's reserved result root still resolves outside it:
 	// the next results gc of that sibling deletes the digest directory holding the link, and this daemon cannot reopen
-	// its database. Walk the configured spelling's existing prefixes and refuse a symlink hop into a reserved root;
-	// chains that stay outside the reserved roots stay valid.
+	// its database. resolveKernelChain follows each link the way the kernel does and reports every hop, so a link FILE
+	// inside a reserved root refuses even when the chain's destination lies outside; chains staying outside stay valid.
 	if (!hooks?.lockDestinationsOnly && sibResultStorePaths.length > 0 && process.platform !== "win32") {
 		const rootKeys = new Set(sibResultStorePaths.map((r) => normDb(r)));
 		const inRoot = (p: string): boolean => { const k = normDb(p); return [...rootKeys].some((rk) => k === rk || k.startsWith(`${rk}/`)); };
-		let comps = db.split("/").filter((c) => c !== "");
-		let cur = "";
-		let i = 0;
-		while (i < comps.length) {
-			cur = cur === "" ? `/${comps[i]}` : `${cur}/${comps[i]}`;
-			i++;
-			let st: ReturnType<typeof lstatSync>;
-			try { st = lstatSync(cur); } catch { break; } // a missing or unreadable prefix resolves no further hops
-			if (!st.isSymbolicLink()) continue;
-			let target: string;
-			try { target = readlinkSync(cur); } catch { break; }
-			// The link FILE's own location decides: results gc deletes whole digest directories, so a link inside a
-			// reserved root breaks the chain even when the link's target sits outside it. The link's parent is
-			// resolved (not the link itself, which lstat names) so an aliased ancestor still matches the root.
-			const loc = `${resolveDest(dirname(cur))}/${basename(cur)}`;
-			const tAbs = target.startsWith("/") ? target : lexicalResolve(`${dirname(cur)}/${target}`);
-			if (inRoot(loc) || inRoot(tAbs) || inRoot(resolveDest(tAbs))) throw new Error(`db_chain_through_sibling_results:${cur}`);
-			// Follow the hop and re-walk the target's own ancestors component by component.
-			comps = [...tAbs.split("/").filter((c) => c !== ""), ...comps.slice(i)];
-			cur = "";
-			i = 0;
-		}
+		const chain = resolveKernelChain(db);
+		// The helper stops following links at the kernel's 40-link bound without an error: a chain there is half-followed.
+		if (chain.hops.length >= 40) throw new Error(`db_chain_unresolved:${db}`);
+		for (const hop of chain.hops) if (inRoot(hop)) throw new Error(`db_chain_through_sibling_results:${hop}`);
 	}
 	// The caller can hold the sibling storage paths against the log files themselves (device and inode of the opened descriptor).
 	hooks?.collectStorage?.([...sibSidecarPaths], [...sibResultStorePaths]);
