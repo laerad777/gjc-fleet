@@ -3962,6 +3962,22 @@ test("a version-zero database with a view that blocks a startup table is refused
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a version-zero database with an index that blocks a startup table is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-blockidx-");
+	try {
+		const { Database } = require("bun:sqlite");
+		// Indexes share the schema namespace with tables and views: CREATE TABLE IF NOT EXISTS tasks fails
+		// with "there is already an index named tasks" even though the file carries no table or view of that
+		// name, and the store rolls back on every start.
+		const dbPath = `${d}/v0idx.db`;
+		const db = new Database(dbPath);
+		db.exec("CREATE TABLE node_health_rows (id TEXT)");
+		db.exec("CREATE INDEX tasks ON node_health_rows (id)");
+		db.close();
+		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_blocking_index:tasks");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("a valid Fleet database passes the format preflight", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-validfleet-");
 	try {
@@ -7516,6 +7532,23 @@ test.skipIf(process.platform === "win32")("uninstall refuses an apply lock insid
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("an existing apply lock outside result storage is not blocked by an unreadable unrelated plist", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-unlockskip-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// A symlinked unrelated plist fails the no-follow read, but the lock chain lives in a normal
+		// directory with no <db>.results component, so results gc can never collect it and no sibling
+		// plist is read.
+		writeFileSync(`${d}/real.plist`, sibPlist("com.example.broken", `${d}/lock`, `${d}/o.log`, `${d}/e.log`, d));
+		symlinkSync(`${d}/real.plist`, `${agents}/com.example.broken.plist`);
+		const lock = `${agents}/launchd-apply.lock`;
+		writeFileSync(lock, "");
+		expect(() => uninstallLockPrecheck(lock, plistB, NO_SERVICE)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a Fleet sibling's --cwd applies whatever its Bun executable is named", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-bunver-");
 	try {
@@ -7683,6 +7716,38 @@ test.skipIf(process.platform === "win32")("the previous-agent reservation joins 
 		// same-label reinstall could take the old database's WAL slot as its own database path.
 		writeFileSync(plistB, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.b</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/link</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
 		expect(() => assertDbSeparateFromLogs(`${d}/data/live/a.db-wal`, `${d}/logs-b`, plistB, undefined, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling's relative --cwd joins the physical in-jail working directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailcwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/jail/data/team`, { recursive: true });
+		symlinkSync("/data/team", `${d}/jail/work`); // an in-jail absolute target
+		const plistB = `${agents}/com.example.b.plist`;
+		// WorkingDirectory /work is a symlink inside the jail to /data/team: the sibling starts in
+		// <jail>/data/team, so --cwd ../live puts its database at <jail>/data/live/a.db. Folding /work/../live
+		// lexically would reserve <jail>/live instead and miss the WAL slot the sibling uses.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>/logs-a/out.log</string><key>StandardErrorPath</key><string>/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/jail/data/live/a.db-wal`, `${d}/logs-b`, plistB, undefined, false, false, NO_SERVICE)).toThrow("db_overlaps_sibling_sidecar:");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the previous-agent reservation joins a jailed relative --cwd with the physical in-jail working directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-prevjail-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/jail/data/team`, { recursive: true });
+		symlinkSync("/data/team", `${d}/jail/work`); // an in-jail absolute target
+		const plistB = `${agents}/com.example.b.plist`;
+		// The stopped jailed agent at the destination started in <jail>/data/team (WorkingDirectory /work is a
+		// symlink to /data/team inside the jail), so its --cwd ../live put its database at <jail>/data/live/a.db.
+		// A lexical fold of /work/../live would reserve <jail>/live and miss it.
+		writeFileSync(plistB, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.b</string><key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>/logs-a/out.log</string><key>StandardErrorPath</key><string>/logs-a/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/jail/data/live/a.db-wal`, `${d}/logs-b`, plistB, undefined, false, false, NO_SERVICE)).toThrow("db_overlaps_previous_storage:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

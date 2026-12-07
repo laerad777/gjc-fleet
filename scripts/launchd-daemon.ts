@@ -1250,9 +1250,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// its --cwd always moves where the database lands.
 				// Bun joins a relative --cwd with the PHYSICAL working directory and normalizes the result: with
 				// WorkingDirectory /state/link (a link to /data/team), --cwd ../live enters /data/live. Resolve the
-				// spelled directory first so the fold lands where the process lands. A jailed sibling resolves
-				// inside its root instead, and an absolute --cwd ignores the working directory either way.
-				const diskWdBase = jailRoot === undefined && process.platform !== "win32" && sibWorkDirRaw !== undefined ? resolveDest(sibWorkDirRaw) : sibWorkDirRaw;
+				// spelled directory first so the fold lands where the process lands. An absolute --cwd ignores the
+				// working directory either way.
+				// A jailed sibling starts in the physical directory INSIDE its root: resolve the working directory
+				// under the root before folding a relative --cwd, so a symlinked in-jail directory backs ".." out of
+				// the link's target, where the process lands. An absolute --cwd (or none) never uses the base.
+				const sibCwdOp = bunCwdOperand(sibArgs);
+				const diskWdBase = process.platform === "win32" || sibWorkDirRaw === undefined || sibCwdOp === undefined || isAbsOperand(sibCwdOp) ? sibWorkDirRaw
+					: jailRoot === undefined ? resolveDest(sibWorkDirRaw)
+					: resolveJailed(jailRoot, sibWorkDirRaw).slice(resolveDest(jailRoot).replace(/\/+$/, "").length) || "/";
 				const diskWdRawEff = effBunCwd(sibArgs, diskWdBase);
 				const diskWdEff = jailRoot !== undefined || diskWdRawEff === undefined || process.platform === "win32" ? diskWdRawEff : resolveDest(diskWdRawEff);
 				const diskDb = !isFleetDaemon ? undefined : sibDbFromArgs(sibArgs, diskWdEff);
@@ -1378,8 +1384,12 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						// Bun joins a relative --cwd with the PHYSICAL working directory and normalizes the result, exactly
 						// like the sibling scan: with WorkingDirectory /state/link (a link to /data/team), --cwd ../live
 						// enters /data/live. Resolve the spelled directory first so the fold lands where the process
-						// landed. A jailed job resolves inside its root instead, and an absolute --cwd ignores the base.
-						const prevCwdBase = prevJail === undefined && process.platform !== "win32" && prevWdRaw !== undefined ? resolveDest(prevWdRaw) : prevWdRaw;
+						// landed. An absolute --cwd ignores the base. A jailed job starts in the physical directory INSIDE
+						// its root: resolve the working directory under the root first, so a symlinked in-jail directory
+						// backs ".." out of the link's target (skipped for an absolute operand, which never uses the base).
+						const prevCwdBase = process.platform === "win32" || prevWdRaw === undefined || isAbsOperand(prevCwdOp) ? prevWdRaw
+							: prevJail === undefined ? resolveDest(prevWdRaw)
+							: resolveJailed(prevJail, prevWdRaw).slice(resolveDest(prevJail).replace(/\/+$/, "").length) || "/";
 						prevWdRaw = effBunCwd(prevArgs, prevCwdBase);
 						prevWd = prevJail !== undefined ? prevWdRaw : (prevWdRaw === undefined ? undefined : (process.platform === "win32" ? prevWdRaw : resolveDest(prevWdRaw)));
 					}
@@ -1805,8 +1815,11 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				// trigger over it then fails: a version-zero database carrying a view that blocks a startup
 				// table installs successfully but can never start. Other views stay valid, like an empty file.
 				const startupTables = new Set(["nodes", "tasks", "operations", "receipts", "audit", "fleet_meta", "resource_return_leases", "resource_return_node_blocks", "fleet_features"]);
-				const blockingView = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='view'").all().map((r) => r.name).find((n) => startupTables.has(n));
-				if (blockingView !== undefined) throw new Error(`db_blocking_view:${blockingView}`);
+				// SQLite shares one schema namespace across tables, views and indexes: CREATE TABLE IF NOT EXISTS
+				// tasks also fails with "there is already an index named tasks", and the store rolls back and never
+				// starts. Refuse an index on a startup table name like a blocking view.
+				const blockingSchema = probe.query<{ name: string; type: string }, []>("SELECT name, type FROM sqlite_master WHERE type IN ('view', 'index')").all().find((r) => startupTables.has(r.name));
+				if (blockingSchema !== undefined) throw new Error(blockingSchema.type === "index" ? `db_blocking_index:${blockingSchema.name}` : `db_blocking_view:${blockingSchema.name}`);
 			} else if (header.user_version !== LEGACY_VERSION && header.user_version !== ARCHIVE_VERSION && header.user_version !== FEATURES_VERSION) {
 				throw new Error("db_unrelated_sqlite");
 			} else if (header.application_id !== 0x47464C54) { // "GFLT"
@@ -2450,10 +2463,12 @@ export const assertLockClearOfSiblings = (lock: string, plistDest: string, query
 	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true, query, undefined, { readLoaded: true, lockDestinationsOnly: true, lockChainOnly }); // the plist is being removed, not published: sibling discovery runs, but only lock-destination comparisons apply: the placeholder database and logs are never created, so a sibling log at one of them is no conflict
 };
 
-/** Uninstall's read-only pre-check. A missing lock means lock setup must create the file and its directory, so the full lock-only sibling check runs. An existing lock needs nothing created, so the lock-destination comparisons stay skipped, but the result-root refusal still applies to it: results gc can delete the directory holding the lock mid-uninstall, and the next apply would lock a fresh file and run alongside the first callback. */
+/** Uninstall's read-only pre-check. A missing lock means lock setup must create the file and its directory, so the full lock-only sibling check runs. An existing lock needs nothing created, so the lock-destination comparisons stay skipped, but the result-root refusal still applies to it: results gc can delete the directory holding the lock mid-uninstall, and the next apply would lock a fresh file and run alongside the first callback. results gc can collect the lock only when some component of its resolved chain is a <db>.results directory, so without one no sibling's result store holds the lock and no sibling plist is read: an unreadable unrelated plist must not block the uninstall. A chain that hits the 40-link bound is half-followed, so it runs the full check instead. */
 export const uninstallLockPrecheck = (lock: string, plistDest: string, query?: SiblingQuery): void => {
 	if (!existsSync(lock)) { assertLockClearOfSiblings(lock, plistDest, query); return; }
-	assertLockClearOfSiblings(lock, plistDest, query, true);
+	if (process.platform === "win32") return;
+	const chain = resolveKernelChain(lock);
+	if (chain.hops.length >= 40 || [chain.dest, ...chain.hops].some((p) => p.split("/").some((c) => foldCase(c).endsWith(".results")))) assertLockClearOfSiblings(lock, plistDest, query, true);
 };
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
@@ -3009,7 +3024,10 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 					}
 					return 0;
 				}
-				if (again === undefined || again.code !== 0 || !samePlistPath(again.path, target)) {
+				// The plist is already removed here, so a case alias of its basename can no longer be proven against
+				// the file on a case-folding volume: the exact path the first print verified is the same registration;
+				// anything else still fails closed.
+				if (again === undefined || again.code !== 0 || (again.path !== state.path && !samePlistPath(again.path, target))) {
 					if (again !== undefined) why = again.code === 0 ? "is now loaded from another path" : `could not be rechecked (launchctl print exited ${again.code})`;
 					const outcome = putBack();
 					refused(`the registration of ${label} ${why}, so it was not stopped; ${outcome === "retained" ? `the plist could not be restored${keptWhy}` : outcome === "restored" ? "the plist was put back" : "there was no plist to put back"}; inspect launchctl print ${domain} before you run uninstall again`);
