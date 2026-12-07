@@ -102,14 +102,14 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	return false;
 };
 
-/** The direct children of a plist's root dict, read with the strict parser (CDATA and numeric references decoded exactly once). `strings` and
- * `arrays` hold plain string and string-array values; a key whose value is any other type is in `other`, a key that appears twice is in `dups`.
+/** The direct children of a plist's root dict, read with the strict parser (CDATA and numeric references decoded exactly once). `strings`,
+ * `arrays` and `bools` hold plain string, string-array and boolean values; a key whose value is any other type is in `other`, a key that appears twice is in `dups`.
  * Undefined when the document is malformed: callers refuse rather than guess a destination. A key nested deeper (EnvironmentVariables) is never the job's own. */
-export type PlistRoot = { strings: Map<string, string>; arrays: Map<string, string[]>; other: Set<string>; dups: Set<string> };
+export type PlistRoot = { strings: Map<string, string>; arrays: Map<string, string[]>; bools: Map<string, boolean>; other: Set<string>; dups: Set<string> };
 export const plistRoot = (xml: string | Buffer): PlistRoot | undefined => {
 	const tokens = plistTokens(xml);
 	if (tokens === undefined) return undefined;
-	const root: PlistRoot = { strings: new Map(), arrays: new Map(), other: new Set(), dups: new Set() };
+	const root: PlistRoot = { strings: new Map(), arrays: new Map(), bools: new Map(), other: new Set(), dups: new Set() };
 	const level: string[] = [];
 	const seen = new Set<string>();
 	for (let k = 0; k < tokens.length; k++) {
@@ -137,6 +137,8 @@ export const plistRoot = (xml: string | Buffer): PlistRoot | undefined => {
 			if (simple) root.arrays.set(key, items); else root.other.add(key);
 			continue;
 		}
+		if (v.kind === "selfclose" && (v.name === "true" || v.name === "false")) { root.bools.set(key, v.name === "true"); continue; }
+		if (v.kind === "open" && (v.name === "true" || v.name === "false") && tokens[k + 2] !== undefined && tokens[k + 2]!.kind === "close" && tokens[k + 2]!.name === v.name) { root.bools.set(key, v.name === "true"); continue; } // <true></true>, accepted like <true/>
 		root.other.add(key);
 	}
 	return root;
@@ -150,6 +152,11 @@ const rootStr = (root: PlistRoot, key: string, name: string): [string, string] |
 const rootArr = (root: PlistRoot, key: string, name: string): string[] | null => {
 	if (root.dups.has(key) || root.other.has(key) || root.strings.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
 	return root.arrays.get(key) ?? null;
+};
+/** One boolean of the root dict, or null when absent. A value of the wrong type or a repeated key is refused. */
+const rootBool = (root: PlistRoot, key: string, name: string): boolean | null => {
+	if (root.dups.has(key) || root.other.has(key) || root.strings.has(key) || root.arrays.has(key)) throw new Error(`sibling_plist_unreadable:${name}`);
+	return root.bools.get(key) ?? null;
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
@@ -228,7 +235,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			if (lp === undefined) continue;
 			const lpReal = resolveDest(lp);
 			const name = basename(lpReal);
-			if (dirname(lpReal) !== agentsReal || (name === basename(plistDest) && label === basename(plistDest, ".plist"))) continue; // the selected file is exempt only under the selected label
+			if (!sameDirectoryIdentity(dirname(lpReal), agentsReal) || (name === basename(plistDest) && label === basename(plistDest, ".plist"))) continue; // the selected file is exempt only under the selected label
 			protectLoaded(printed.stdout ?? "");
 		}
 	}
@@ -461,6 +468,18 @@ const resolveDest = (p: string): string => {
 };
 
 
+/** Two spellings of one directory (a case-folding volume folds only the spelling, not the directory) resolve
+ * differently: compare resolved spellings first, then device and inode. A missing path is never the same directory. */
+const sameDirectoryIdentity = (a: string, b: string): boolean => {
+	if (a === b) return true;
+	try { const x = statSync(a), y = statSync(b); return x.isDirectory() && y.isDirectory() && x.dev === y.dev && x.ino === y.ino; } catch { return false; }
+};
+/** Two spellings of one plist file: the file itself can be gone (a registration outlives it), so compare the directory by identity and the name by spelling. */
+const samePlistOrigin = (a: string, b: string): boolean => {
+	const ra = resolveDest(a), rb = resolveDest(b);
+	return basename(ra) === basename(rb) && sameDirectoryIdentity(dirname(ra), dirname(rb));
+};
+
 /** Case-insensitive volumes fold more than toLowerCase does: final sigma U+03C2 and sigma U+03C3 name the same entry. */
 export const foldCase = (r: string): string => r.toLowerCase().replace(/\u03c2/g, "\u03c3");
 /** The database (including its WAL and shared-memory files: the store runs in WAL mode) must never be one of the daemon's logs, the managed plist, the apply lock file, or a directory install or lock setup creates (or a missing ancestor of one), and the log directory must never be the plist path or below it or reach the managed plist: launchd appends stdout and stderr to the logs, install creates the plist's directory and publishes the plist, lock setup creates the lock directory and file, and creating any of those at a database path or the plist path would strand the daemon or corrupt its data. Missing destinations are compared through their nearest existing ancestors, existing files through the device and inode an open would follow (symlinks included), and the log directory's planned mkdir destinations through their lexical spelling, so a hard link, a symlink, a ".." spelling, or an equivalently spelled path cannot bypass the check. */
@@ -547,7 +566,7 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
-export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (files: string[], resultRoots: string[]) => void }): void => {
+export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (files: string[], resultRoots: string[]) => void; lockDestinationsOnly?: boolean }): void => {
 	// One preflight pass asks launchd about each listed job once: the answers (and the listing) are reused by the pre-scan and the sibling fallback.
 	const usesRealLauncher = query === launchctlSiblingQuery;
 	const rawQuery = query;
@@ -757,11 +776,11 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (lp === undefined) continue;
 				const lpReal = resolveDest(lp);
 				const name = basename(lpReal);
-				if (dirname(lpReal) === agentsReal) { const regs = loadedRegsByFile.get(name) ?? []; regs.push({ label, stdout: pr.stdout ?? "" }); loadedRegsByFile.set(name, regs); }
+				if (sameDirectoryIdentity(dirname(lpReal), agentsReal)) { const regs = loadedRegsByFile.get(name) ?? []; regs.push({ label, stdout: pr.stdout ?? "" }); loadedRegsByFile.set(name, regs); }
 				// The selected plist's own file is exempt only while the job is loaded under the selected label (an ordinary same-database reinstall). A job
 				// loaded from that file under another label, after the file was edited, still holds its old database, sidecars and results: reserve them.
 				if (name === basename(plistDest) && label === basename(plistDest, ".plist")) continue;
-				if (dirname(lpReal) !== agentsReal || siblings.includes(name)) continue;
+				if (!sameDirectoryIdentity(dirname(lpReal), agentsReal) || siblings.includes(name)) continue;
 				const esc = label.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 				virtualPlists.set(name, `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${esc}</string></dict></plist>`);
 			}
@@ -792,7 +811,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const held = loadedRegsByFile.get(sib);
 				if (held === undefined) continue;
 				const heldPath = loadedServicePath(held[0]!.stdout);
-				if (heldPath === undefined || resolveDest(heldPath) !== resolveDest(sibPath)) throw new Error(`sibling_state_unclear:${held[0]!.label}`);
+				if (heldPath === undefined || !samePlistOrigin(heldPath, sibPath)) throw new Error(`sibling_state_unclear:${held[0]!.label}`);
 				sibContent = loadedStandIn(held[0]!.label, held[0]!.stdout);
 			}
 			// Extract StandardOutPath and StandardErrorPath from the plist XML. The regex accepts <string> and
@@ -841,8 +860,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const printed = labelMatch !== null ? query(sibLabel) : { status: 113, stdout: "" };
 				const loadedPath = printed.status === 0 ? loadedServicePath(printed.stdout ?? "") : undefined;
 				if (printed.status === 0 && loadedPath === undefined && strict) throw new Error(`sibling_state_unclear:${sibLabel}`);
-				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) !== resolveDest(sibPath) && mayProbe) throw new Error(`sibling_plist_changed:${sibLabel}`);
-				if (printed.status === 0 && loadedPath !== undefined && resolveDest(loadedPath) === resolveDest(sibPath)) {
+				const loadedIsSib = printed.status === 0 && loadedPath !== undefined && samePlistOrigin(loadedPath, sibPath);
+				if (printed.status === 0 && loadedPath !== undefined && !loadedIsSib && mayProbe) throw new Error(`sibling_plist_changed:${sibLabel}`);
+				if (loadedIsSib) {
 					applyLoaded(sibLabel, printed.stdout ?? "");
 				} else if (printed.status !== 0 && printed.status !== 113 && strict) { // 113 = not in domain (confirmed absence); anything else is unclear
 					throw new Error(`sibling_state_unclear:${sibLabel}`);
@@ -923,21 +943,21 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				}
 				// Check ancestor in both directions: a database below the sibling's log file collides directly,
 				// and a database above it blocks the sibling's log directory when the log is absent.
-				if (dbFiles.some((f) => { const k = norm(f), kc = norm(canonSpelling(f)), l = norm(sibLogReal), lc = norm(canonSpelling(sibLogReal)); return k === l || k.startsWith(`${l}/`) || l.startsWith(`${k}/`) || kc === lc || kc.startsWith(`${lc}/`) || lc.startsWith(`${kc}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
+				if (!hooks?.lockDestinationsOnly && dbFiles.some((f) => { const k = norm(f), kc = norm(canonSpelling(f)), l = norm(sibLogReal), lc = norm(canonSpelling(sibLogReal)); return k === l || k.startsWith(`${l}/`) || l.startsWith(`${k}/`) || kc === lc || kc.startsWith(`${lc}/`) || lc.startsWith(`${kc}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// The sibling's log destination must not be the new result directory or below it: the sibling
 				// creates a regular file there, and the new daemon then cannot store externalised results.
-				{ const k = norm(sibLogReal); if (k === resultsKey || k.startsWith(`${resultsKey}/`)) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
+				{ const k = norm(sibLogReal); if (!hooks?.lockDestinationsOnly && (k === resultsKey || k.startsWith(`${resultsKey}/`))) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
 				// A sibling's log destination must not name the managed plist: launchd would append the sibling's
 				// output to the plist file, damaging it for the next install or uninstall.
 				if (!removingPlist && plistReal !== undefined && (normAgents(sibLogReal) === normAgents(plistReal) || normAgents(sibLogReal).startsWith(`${normAgents(plistReal)}/`))) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
 				const sibLogTarget = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
-				if (sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
+				if (!hooks?.lockDestinationsOnly && sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
 				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
 				// held open by the running sibling. Refuse a database at any such rotated path. Use norm() for
 				// case-insensitive filesystems: DAEMON.ERR.LOG.1 names the same file as daemon.err.log.1.
 				const sibLogDir = norm(dirname(sibLogReal));
 				const sibLogBase = norm(basename(sibLogReal));
-				for (const dbFile of dbFiles) {
+				if (!hooks?.lockDestinationsOnly) for (const dbFile of dbFiles) {
 					const dbDir = norm(dirname(dbFile));
 					const dbBase = norm(basename(dbFile));
 					if (dbDir === sibLogDir && dbBase.startsWith(`${sibLogBase}.`)) throw new Error(`db_overlaps_rotated_log:${dbFile}`);
@@ -949,20 +969,22 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// <array> and <array >) and take the value right after "--db", like the plist itself encodes it.
 				const argsMatch = rootArr(sibRoot, "ProgramArguments", sib);
 				const sibArgs = argsMatch === null ? [] : argsMatch.map((x) => decodeXml(x));
-				// launchctl print does not report the root a loaded job was registered with, and an edit of the plist
-				// file does not change the running job. When the loaded definition and the file disagree on arguments,
-				// working directory or log destinations, the RootDirectory may have been edited as well and the loaded
-				// job's root cannot be established: refuse rather than reserve the wrong storage. Matching fields are
-				// evidence the file was not edited after the load, so the root applies to the loaded job as well.
-				if (jailRoot !== undefined) {
-					const diskLogs = [outMatch, errMatch].flatMap((m) => m === null ? [] : [decodeXml(m[1])]);
-					for (const rec of loadedSibs) {
-						const sameArgs = rec.args !== undefined && rec.args.length === sibArgs.length && rec.args.every((a, i) => a === sibArgs[i]);
-						const sameWd = rec.wd === (sibWorkDirRaw === undefined || process.platform === "win32" ? sibWorkDirRaw : resolveDest(sibWorkDirRaw));
-						const sameLogs = rec.logs.length === diskLogs.length && rec.logs.every((l) => diskLogs.includes(l));
-						if (!sameArgs || !sameWd || !sameLogs) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
-					}
-				}
+				// launchd expands ProgramArguments glob patterns before EVERY launch when the plist sets EnableGlobbing
+				// (launchd.plist.5): a sibling whose --db is a pattern has no fixed storage destination to reserve, and an
+				// expansion at install time would not guarantee the same match at the next launch. Refuse rather than
+				// reserve the pattern's literal spelling. Literal operands stay accepted, globbing disabled or not.
+				const globDb = (args: string[] | undefined): boolean => {
+					if (args === undefined) return false;
+					const i = args.lastIndexOf("--db");
+					return i >= 0 && i + 1 < args.length && /[*?[]/.test(args[i + 1]!);
+				};
+				if (rootBool(sibRoot, "EnableGlobbing", sib) === true && (globDb(sibArgs) || loadedSibs.some((rec) => globDb(rec.args)))) throw new Error(`sibling_db_glob_uncertain:${sibLabelForErrors}`);
+				// launchctl print does not report the root a loaded job was registered with, and a RootDirectory-only
+				// edit of the plist file after the load changes none of the readable fields: the loaded job may still run
+				// under a root that is nowhere on disk, and reserving under the file's root would leave that root's
+				// database, sidecars and result store unprotected. The loaded root cannot be established from the data
+				// the code reads, so a jailed sibling with a live registration refuses the install.
+				if (jailRoot !== undefined && loadedSibs.length > 0) throw new Error(`sibling_state_unclear:${sibLabelForErrors}`);
 				// Only infer Fleet's database defaults for a sibling whose ProgramArguments invokes the Fleet
 				// daemon. An unrelated job (e.g., /bin/echo) has no Fleet database to reserve.
 				const isFleetDaemon = sibArgs.some((a) => a === "daemon") && sibArgs.some((a) => a === "run");
@@ -995,7 +1017,6 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					if (loadedDb === undefined) continue;
 					const candWd = loadedWd === "unknown" ? undefined : loadedWd;
 					if (!sibDbCandidates.some((c) => c.path === loadedDb && c.wd === candWd && c.jail === undefined)) sibDbCandidates.push({ path: loadedDb, wd: candWd });
-					if (jailRoot !== undefined && !sibDbCandidates.some((c) => c.path === loadedDb && c.wd === candWd && c.jail === jailRoot)) sibDbCandidates.push({ path: loadedDb, wd: candWd, jail: jailRoot });
 				}
 				for (const { path: sibDbPath, wd: sibDbWd, jail: dbJail } of sibDbCandidates) {
 					// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
@@ -1028,14 +1049,14 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const sibResultsPath = `${sibDbHost}.results`;
 					const sibResultsReal = dbJail === undefined ? resolveDest(sibResultsPath) : resolveJailed(dbJail, `${sibDbAbs}.results`);
 					const sibResultsKey = normDb(sibResultsReal);
-					if (dbFiles.some((f) => { const k = normDb(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
+					if (!hooks?.lockDestinationsOnly && dbFiles.some((f) => { const k = normDb(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
 					// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
 					// If B externalises first it creates a directory where A needs a file; if A starts first its file
 					// blocks B's result store.
 					const sibDbAndSidecars = [sibDbReal, `${sibDbReal}-wal`, `${sibDbReal}-shm`, `${sibDbReal}-journal`];
 					sibSidecarPaths.push(...sibDbAndSidecars);
 					sibResultStorePaths.push(sibResultsReal);
-					for (const sibFile of sibDbAndSidecars) {
+					if (!hooks?.lockDestinationsOnly) for (const sibFile of sibDbAndSidecars) {
 						const sibKey = normDb(sibFile);
 						if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
 					}
@@ -1044,7 +1065,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
 					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
 					// store that would create a directory where A needs a file, or a file where A needs a directory.
-					for (const sibFile of sibDbAndSidecars) {
+					if (!hooks?.lockDestinationsOnly) for (const sibFile of sibDbAndSidecars) {
 						const sibKey = normDb(sibFile);
 						for (const dbFile of dbFiles) {
 							const dbKey = normDb(dbFile);
@@ -1121,7 +1142,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		if (printed.status === 0) {
 			const lp = loadedServicePath(printed.stdout ?? "");
 			if (lp === undefined) throw new Error(`sibling_state_unclear:${basename(plistDest, ".plist")}`);
-			if (resolveDest(lp) !== resolveDest(plistDest)) throw new Error(`sibling_plist_changed:${basename(plistDest, ".plist")}`); // a foreign job holds this label: refuse before any log directory exists
+			if (!samePlistOrigin(lp, plistDest)) throw new Error(`sibling_plist_changed:${basename(plistDest, ".plist")}`); // a foreign job holds this label: refuse before any log directory exists
 			{
 				const lArgs = loadedServiceArguments(printed.stdout ?? "");
 				const lWdRaw = loadedServiceField(printed.stdout ?? "", "working directory");
@@ -2032,7 +2053,7 @@ export const assertLockClearOfSiblings = (lock: string, plistDest: string, query
 	const dir = dirname(lock);
 	// A placeholder plist slot in the same directory makes every real plist, including the one being removed, count as
 	// a scanned agent: its storage is just as unable to survive lock setup.
-	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true, query, undefined, { readLoaded: true }); // the plist is being removed, not published: only the storage rules apply
+	assertDbSeparateFromLogs(`${dir}/.gjc-no-database.db`, `${dir}/.gjc-no-logs`, `${dirname(plistDest)}/.gjc-uninstall-placeholder.plist`, lock, false, true, query, undefined, { readLoaded: true, lockDestinationsOnly: true }); // the plist is being removed, not published: sibling discovery runs, but only lock-destination comparisons apply: the placeholder database and logs are never created, so a sibling log at one of them is no conflict
 };
 
 /** Uninstall's read-only pre-check: sibling plists matter only when lock setup must create the lock file or its directory. An existing lock needs nothing created, so unrelated plists are not opened. */

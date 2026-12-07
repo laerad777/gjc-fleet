@@ -795,7 +795,9 @@ test("install refuses to write a plist it cannot read back, even over an unreada
 		await expect(installService(target, "not a plist", async () => { calls++; return 0; }, 501)).rejects.toThrow("proposed_plist_invalid");
 		expect(calls).toBe(0);
 		expect(existsSync(target)).toBe(false);
-		// Existing file unreadable AND proposed unreadable: two "no Label" readings are not a match.
+		// Existing file unreadable AND proposed unreadable: two "no Label" readings are not a match. Create the
+		// directory here: it must not rely on the rejected install above creating it first.
+		mkdirSync(join(dir, "LaunchAgents"), { recursive: true });
 		writeFileSync(target, "garbage");
 		await expect(installService(target, "also garbage", async () => { calls++; return 0; }, 501)).rejects.toThrow("proposed_plist_invalid");
 		expect(calls).toBe(0);
@@ -5952,12 +5954,107 @@ test.skipIf(process.platform === "win32")("a jailed sibling whose loaded definit
 		// well, and launchctl print does not report the loaded job's root, so nothing can be reserved safely.
 		const qEdited = (label: string) => label === "com.example.a" ? { status: 0, stdout: printOut("/state/old.db") } : { status: 113, stdout: "" };
 		expect(run(`${d}/b.db`, qEdited)).toThrow("sibling_state_unclear:com.example.a");
-		// The loaded definition matches the file: the file was not edited after the load, so the root applies to the
-		// loaded job as well, and its storage is reserved under the root AND at the bare spelling.
+		// Only RootDirectory differs between the loaded definition and the file: matching arguments, working directory
+		// and logs cannot rule out a RootDirectory-only edit after the load, and launchctl print does not report the
+		// loaded job's root, so the root cannot be established and the install is refused. Reserving under the file's
+		// root alone would leave the old root's database, sidecars and result store unprotected.
 		const qSame = (label: string) => label === "com.example.a" ? { status: 0, stdout: printOut("/state/a.db") } : { status: 113, stdout: "" };
-		expect(run(`${d}/jail/state/a.db`, qSame)).toThrow("db_overlaps_sibling_sidecar");
-		expect(run("/state/a.db", qSame)).toThrow("db_overlaps_sibling_sidecar");
-		expect(run(`${d}/b.db`, qSame)).not.toThrow();
+		expect(run(`${d}/jail/state/a.db`, qSame)).toThrow("sibling_state_unclear:com.example.a");
+		expect(run("/state/a.db", qSame)).toThrow("sibling_state_unclear:com.example.a");
+		expect(run(`${d}/b.db`, qSame)).toThrow("sibling_state_unclear:com.example.a");
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a removed sibling plist found through a case-folded directory spelling keeps its loaded paths reserved", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-originfold-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/b.db`, `${d}/logs-b/o.log`, `${d}/logs-b/e.log`, d));
+		const lock = `${d}/lock/launchd-apply.lock`;
+		// The loaded registration names its plist through a case-folded spelling of the same directory. On a
+		// case-insensitive volume that is the same origin: the registration must be reserved like one found through
+		// the exact spelling. On a case-sensitive volume the spellings name different directories and the
+		// registration is unrelated.
+		const folded = `${join(d, "LIBRARY", "LaunchAgents")}/com.example.a.plist`;
+		const stdoutA = `gui/501/com.example.a = {\n\tpath = ${folded}\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: stdoutA } : { status: 113, stdout: "" };
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })();
+		const run = (db: string) => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, q, undefined, { listLoaded: () => ["com.example.a"] });
+		if (ci) {
+			// a.plist is absent from the listing: the loaded registration still reserves its stderr log, before the SQLite probe.
+			expect(() => run(`${d}/logs-a/daemon.err.log`)).toThrow("db_overlaps_log");
+			expect(() => run(`${d}/fine.db`)).not.toThrow();
+		} else {
+			expect(() => run(`${d}/logs-a/daemon.err.log`)).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling plist read through a case-folded directory spelling that vanishes at conversion keeps its loaded paths reserved", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-heldfold-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistA = `${agents}/com.example.a.plist`;
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(plistA, Buffer.from("bplist00vanished"));
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/b.db`, `${d}/logs-b/o.log`, `${d}/logs-b/e.log`, d));
+		const foldedA = `${join(d, "LIBRARY", "LaunchAgents")}/com.example.a.plist`;
+		const stdoutA = `gui/501/com.example.a = {\n\tpath = ${foldedA}\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: stdoutA } : { status: 113, stdout: "" };
+		const vanish = () => { rmSync(plistA, { force: true }); return undefined; }; // the converter finds the file gone and reports its one failure result
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const ci = (() => { try { writeFileSync(`${d}/casefold-probe`, ""); return statSync(`${d}/CASEFOLD-PROBE`).ino === statSync(`${d}/casefold-probe`).ino; } catch { return false; } })();
+		if (ci) {
+			// Listed, then gone before the conversion: the registration found through the folded spelling of the same
+			// directory holds this file, so its loaded definition stands in and reserves its stderr log.
+			expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] })).toThrow("db_overlaps_log");
+		} else {
+			// A case-sensitive volume: the folded spelling names a different directory, so nothing of that registration is reserved.
+			expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] })).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling whose --db launchd expands by globbing has no reservable storage destination: the install is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-globdb-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// EnableGlobbing makes launchd expand the operand before every launch: /state/[a].db is not the sibling's
+		// fixed database, so reserving its literal spelling protects nothing.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/[a].db", `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// A globbed operand in the LOADED definition is just as unreservable: the file's flag describes its next launch too.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/lit.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/[a].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qGlob)).toThrow("sibling_db_glob_uncertain:com.example.a");
+		// Globbing enabled with a LITERAL operand: the destination is fixed and stays accepted.
+		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/lit.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qLit)).not.toThrow();
+		// Globbing disabled: the bracketed operand is a literal path and stays accepted (reserved literally).
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/[a].db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("the lock preflight ignores sibling logs at its placeholder paths but still refuses storage lock setup would occupy", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-lockpre-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const lock = `${d}/lock/launchd-apply.lock`;
+		// The sibling's stderr log names the placeholder database path the pre-check uses internally: lock setup
+		// never creates that path, so the log is no conflict.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/lock/.gjc-no-database.db`, d));
+		expect(() => assertLockClearOfSiblings(lock, plistB, NO_SERVICE)).not.toThrow();
+		// Lock setup creating the lock file where the sibling keeps its database is still refused.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/lock/launchd-apply.lock/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		expect(() => assertLockClearOfSiblings(lock, plistB, NO_SERVICE)).toThrow("sibling_db_overlaps_lock_dir");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
