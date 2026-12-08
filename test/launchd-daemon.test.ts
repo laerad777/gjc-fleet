@@ -7432,9 +7432,11 @@ test.skipIf(process.platform === "win32")("a jailed sibling's storage is reserve
 	// path must share the resolved spelling.
 	const real = mkdtempSync(tmpdir() + "/launchd-jailsymlink-");
 	const link = `${real}-link`;
-	symlinkSync(real, link);
-	const d = link; // every path is spelled through the symlink
+	let linked = false; // remove the link only when this test created it; the temporary directory goes either way
 	try {
+		symlinkSync(real, link);
+		linked = true;
+		const d = link; // every path is spelled through the symlink
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
@@ -7445,7 +7447,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's storage is reserve
 		expect(run(`${d}/jail/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
 		expect(run(`${d}/jail/work/logs/err.log`)).toThrow(/db_overlaps_log/);
 		expect(run(`${d}/inner/state/a.db`)).not.toThrow();
-	} finally { rmSync(real, { recursive: true, force: true }); rmSync(link, { force: true }); }
+	} finally { if (linked) rmSync(link, { force: true }); rmSync(real, { recursive: true, force: true }); }
 });
 
 test.skipIf(process.platform === "win32")("a jailed sibling's relative --db resolves against its physical working directory inside the jail", () => {
@@ -7490,6 +7492,40 @@ test.skipIf(process.platform === "win32")("a jailed sibling's program and entry 
 		// control: an unjailed sibling keeps the host spelling
 		writeFileSync(`${agents}/com.example.c.plist`, sibPlist("com.example.c", `${d}/c.db`, `${d}/logs-c/out.log`, `${d}/logs-c/err.log`, d));
 		expect(siblingAgents(plistB).some((a) => a.entry === `${d}/work/src/cli.ts`)).toBe(true);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a jailed sibling's relative --cwd folds from its physical working directory", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-jailcwd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		const jail = `${d}/jail`;
+		// Inside the jail /work is a link to /data/team. Bun applies a relative --cwd from the PHYSICAL
+		// working directory (verified against bun), so --cwd ../live enters /data/live and a relative
+		// entry point runs from there. Folding the spelled /work/../live lexically to /live would protect
+		// the wrong source tree.
+		mkdirSync(`${jail}/data/team`, { recursive: true });
+		mkdirSync(`${jail}/data/live`, { recursive: true });
+		symlinkSync("/data/team", `${jail}/work`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict>
+	<key>Label</key><string>com.example.a</string>
+	<key>RootDirectory</key><string>${xmlEsc(jail)}</string>
+	<key>WorkingDirectory</key><string>/work</string>
+	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>--cwd</string><string>../live</string><string>cli.ts</string><string>--db</string><string>/state/a.db</string><string>daemon</string><string>run</string></array>
+	<key>StandardOutPath</key><string>/logs/out.log</string>
+	<key>StandardErrorPath</key><string>/logs/err.log</string>
+</dict></plist>`);
+		// Reserved paths carry the resolved jail spelling, so compare against the real path (on macOS /tmp
+		// resolves under /private).
+		const rd = realpathSync(d);
+		const agents1 = siblingAgents(plistB);
+		expect(agents1.length).toBe(1);
+		expect(agents1[0]!.entry).toBe(`${rd}/jail/data/live/cli.ts`);
+		const protection = installLogProtection({ bun: `${d}/bun`, repo: `${d}/repo` }, plistB);
+		expect(protection.protectedTrees).toContain(`${rd}/jail/data/live`);
+		expect(protection.protectedPaths).toContain(`${rd}/jail/data/live/cli.ts`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -8517,6 +8553,31 @@ test.skipIf(process.platform === "win32")("a log directory whose symlink chain p
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a log directory that reaches a result digest through a lexical .. is refused", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logdotdot-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
+		// No symlink anywhere: the spelled log directory cancels an unreferenced digest directory of A's
+		// result store with "..". The kernel still walks through the digest directory on every start, and
+		// the next results gc removes it, so launchd cannot reopen either log stream.
+		const hex = "e".repeat(64);
+		mkdirSync(`${d}/state/a.db.results/${hex}`, { recursive: true });
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/state/a.db.results/${hex}/../../logs`, plistB)).toThrow("log_dir_through_sibling_results:");
+		// The digest directory missing entirely is refused earlier: install would create it inside the
+		// result root on the way, which the planned-creation guard rejects.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/state/a.db.results/${"f".repeat(64)}/../../logs`, plistB)).toThrow("log_dir_overlaps_sibling_sidecar");
+		// control: a ".." that cancels only directories outside any reserved root stays valid.
+		mkdirSync(`${d}/plain/team`, { recursive: true });
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/plain/team/../logs`, plistB)).not.toThrow();
+		// control: results gc keeps the result ROOT while the database lives, so a ".." that cancels only
+		// the root stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/state/a.db.results/../logs`, plistB)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform === "win32")("a POSIX database path with a literal backslash is not below a source tree", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-backslash-");
 	try {
@@ -8783,6 +8844,14 @@ test("a database created or replaced between the format probe and bootstrap is r
 		renameSync(repl, p);
 		expect(() => assertDbSameSinceProbe(p, id2)).toThrow("db_replaced_during_install:");
 		expect(readFileSync(p, "utf8")).toBe("zz");
+		// Isolate the inode: utimesSync cannot restore ctime, so the rename case above could pass on the
+		// ctimeMs component alone. With only ino differing in the injected lstat, the identity still
+		// refuses, and an identical snapshot still passes.
+		const realStat = lstatSync(p);
+		const fakeLstat = (ino: number | bigint) => (() => ({ ...realStat, ino, isFile: () => true, isSymbolicLink: () => false, nlink: 1 }) as unknown as ReturnType<typeof lstatSync>) as typeof lstatSync;
+		const idSame = dbInstallIdentity(p, fakeLstat(realStat.ino));
+		expect(() => assertDbSameSinceProbe(p, idSame, fakeLstat(realStat.ino))).not.toThrow();
+		expect(() => assertDbSameSinceProbe(p, idSame, fakeLstat(BigInt(realStat.ino) + 1n))).toThrow("db_replaced_during_install:");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 

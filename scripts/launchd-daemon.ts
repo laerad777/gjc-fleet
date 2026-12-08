@@ -270,8 +270,15 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const jail = rootM === null || process.platform === "win32" ? undefined : normalizeRootDir(rootM[1]);
 		// Bun joins a relative --cwd with the PHYSICAL working directory before normalizing (a symlinked
 		// WorkingDirectory resolves first), and a relative entry resolves from the directory it enters.
-		// A jailed job keeps the spelled base: its paths resolve under the root instead.
-		const wdSrcBase = jail === undefined && process.platform !== "win32" ? resolveDest(wd) : wd;
+		// A jailed job's physical directory lives under its root: resolve the spelled WorkingDirectory
+		// through the jail and cut the resolved root back off, the same jail-aware base the database scan
+		// derives, so ".." backs out of the link's target where the process lands. Only a relative --cwd
+		// uses the base; the spelled directory stays the base otherwise.
+		const srcCwdOp = bunCwdOperand(args);
+		const wdSrcBase = process.platform === "win32" ? wd
+			: jail === undefined ? resolveDest(wd)
+			: srcCwdOp === undefined || isAbsOperand(srcCwdOp) ? wd
+			: resolveJailed(jail, wd).slice(resolveDest(jail).replace(/\/+$/, "").length) || "/";
 		const wdEff = effBunCwd(args, wdSrcBase) ?? wd;
 		const resolveArg = (a: string) => (a.startsWith("/") ? a : `${wdEff}/${a}`);
 		const resolveProtected = (a: string) => jail === undefined ? resolveArg(a) : resolveJailed(jail, resolveArg(a));
@@ -1812,6 +1819,24 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// A planned directory inside the result store (a digest directory reached through ".." spellings) would be
 		// created empty, and ResultStore.put then skips publishing that digest and fails for good.
 		{ const rk = normC(resultsKey); for (const p of planned) { const k = normC(resolveDest(p)); if (k === rk || k.startsWith(`${rk}/`)) throw new Error("log_dir_overlaps_results"); } }
+		// A lexical ".." does not spare the components it cancels: the kernel resolves the spelled log path
+		// left to right on every start, so /state/fleet.db.results/H/../../logs still needs the digest
+		// directory H, and results gc removes an unreferenced one. Walk the configured directory in kernel
+		// order and refuse a spelling that enters a result-root entry a later ".." backs out of. The root
+		// itself stays valid (gc keeps it while the database lives), and a log directory that lives under
+		// an entry keeps depending on it, which the chain and planned-creation checks above already refuse.
+		if (process.platform !== "win32" && !hooks?.lockDestinationsOnly) {
+			const walkRoots = [...new Set([...sibResultStorePaths, resolveDest(`${db}.results`)].map((r) => normDb(r)))];
+			const finalKey = normDb(resolveKernelChain(logDir).dest);
+			let walked = "/";
+			for (const seg of logDir.split("/")) {
+				if (seg === "" || seg === ".") continue;
+				if (seg === "..") { walked = dirname(walked); continue; }
+				walked = resolveKernelChain(walked === "/" ? `/${seg}` : `${walked}/${seg}`).dest;
+				const wk = normDb(walked);
+				if (walkRoots.some((rk) => wk.startsWith(`${rk}/`)) && !(finalKey === wk || finalKey.startsWith(`${wk}/`))) throw new Error(`log_dir_through_sibling_results:${walked}`);
+			}
+		}
 		// The same holds for a sibling's result store: a planned directory at or below its root (separator-bounded, so a neighbour
 		// such as <db>.results-archive stays valid) would be created before the sibling stores the digest it names.
 		for (const p of planned) { const k = normC(resolveDest(p)); for (const r of sibResultStorePaths) { const rk = normC(r); if (k === rk || k.startsWith(`${rk}/`)) throw new Error("log_dir_overlaps_sibling_results"); } }
