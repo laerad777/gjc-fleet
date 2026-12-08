@@ -4581,10 +4581,18 @@ test.skipIf(process.platform === "win32")("a sibling's loaded database is reserv
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		const q = (loadedDb: string) => (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${loadedDb}\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		// Glob-free fixture paths for the simulated entrypoint and the loaded database: a TMPDIR with a
+		// glob character (a [ in the runner's path) must not trip the loaded-arguments glob guard before
+		// the comparison these assertions exercise. The entrypoint is never opened; the database lives in
+		// a real fixture directory so B's database directory stays writable. The dump's path field keeps
+		// the real temporary plist.
+		const g = mkdtempSync("/tmp/launchd-globfree-");
+		try {
+		const q = (loadedDb: string) => (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t/fleet-sibling/work/src/cli.ts\n\t\t--db\n\t\t${loadedDb}\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const probe = () => {};
-		expect(() => installDbPreflight({ db: `${d}/old-a.db-wal`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/old-a.db`))).toThrow(/sibling_sidecar|overlaps_sibling/);
-		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/new-a.db`))).not.toThrow();
+		expect(() => installDbPreflight({ db: `${g}/old-a.db-wal`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${g}/old-a.db`))).toThrow(/sibling_sidecar|overlaps_sibling/);
+		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${g}/new-a.db`))).not.toThrow();
+		} finally { rmSync(g, { recursive: true, force: true }); }
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -4626,7 +4634,7 @@ test.skipIf(process.platform === "win32")("a loaded relative --db resolves again
 		// Answer by the requested label: B is not loaded (113), only A reports a dump. A label-blind stub
 		// would answer A's plist for B and fail a separate database with sibling_plist_changed:com.example.b
 		// before the format probe.
-		const q = (wd: string | undefined) => (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n${wd === undefined ? "" : `\tworking directory = ${wd}\n`}\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\trel.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const q = (wd: string | undefined) => (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n${wd === undefined ? "" : `\tworking directory = ${wd}\n`}\targuments = {\n\t\t/usr/local/bin/bun\n\t\t/fleet-sibling/work/src/cli.ts\n\t\t--db\n\t\trel.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const probe = () => {};
 		expect(() => installDbPreflight({ db: `${d}/oldwd/rel.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/oldwd`))).toThrow(/sibling_sidecar|db_overlaps_sibling|overlaps_sibling/);
 		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/oldwd`))).not.toThrow(); // a separate database under the same loaded working directory reaches the probe
@@ -8891,8 +8899,15 @@ test("a database created or replaced between the format probe and bootstrap is r
 		expect(dbInstallIdentity(p2)).toBeUndefined(); // ENOENT: genuinely absent
 		rmSync(`${d}/sub`, { recursive: true });
 		writeFileSync(`${d}/sub`, "x");
-		expect(() => dbInstallIdentity(p2)).toThrow("db_not_inspectable:");
-		expect(() => assertDbSameSinceProbe(p2, undefined)).toThrow("db_not_inspectable:");
+		if (process.platform === "win32") {
+			// Windows lstat reports ENOENT through a component that is a file (there is no ENOTDIR errno
+			// to key on): the capture reads the path as absent and bootstrap fails on the creation itself.
+			expect(dbInstallIdentity(p2)).toBeUndefined();
+			expect(() => assertDbSameSinceProbe(p2, undefined)).not.toThrow();
+		} else {
+			expect(() => dbInstallIdentity(p2)).toThrow("db_not_inspectable:");
+			expect(() => assertDbSameSinceProbe(p2, undefined)).toThrow("db_not_inspectable:");
+		}
 		// A same-size replacement written aside and renamed over the path restores the bytes and the
 		// timestamps, but the identity check catches it because the inode differs.
 		writeFileSync(p, "yy");
