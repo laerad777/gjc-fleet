@@ -46,7 +46,7 @@ export abstract class StoreOperations extends StoreResults {
 				if (prior.expires > now) return false;
 				return this.db.query("UPDATE resource_return_leases SET token=?,expires=? WHERE node_id=? AND token=? AND expires<=?").run(token, now + 120000, nodeId, prior.token, now).changes === 1;
 			}
-			return this.db.query("INSERT OR IGNORE INTO resource_return_leases VALUES (?,?,?)").run(nodeId, token, now + 120000).changes === 1;
+			return this.db.query("INSERT OR IGNORE INTO resource_return_leases (node_id,token,expires) VALUES (?,?,?)").run(nodeId, token, now + 120000).changes === 1;
 		});
 	}
 
@@ -120,7 +120,7 @@ export abstract class StoreOperations extends StoreResults {
 				if (!held.retired && prior.expires > now && !replaceable(held)) return false;
 				return this.db.query("UPDATE resource_return_leases SET token=?,expires=? WHERE node_id=? AND token=?").run(token, now + ttlMs, DAEMON_LEASE_KEY, prior.token).changes === 1;
 			}
-			return this.db.query("INSERT OR IGNORE INTO resource_return_leases VALUES (?,?,?)").run(DAEMON_LEASE_KEY, token, now + ttlMs).changes === 1;
+			return this.db.query("INSERT OR IGNORE INTO resource_return_leases (node_id,token,expires) VALUES (?,?,?)").run(DAEMON_LEASE_KEY, token, now + ttlMs).changes === 1;
 		});
 	}
 

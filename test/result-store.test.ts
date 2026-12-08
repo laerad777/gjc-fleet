@@ -1680,6 +1680,125 @@ test("fence: unknown features, foreign versions and inconsistent ladder states a
 	}
 });
 
+test("the v2 to v3 step refuses a fleet_meta with unknown columns instead of dropping them", () => {
+	const dir = fixture();
+	const path = join(dir, "fleet.sqlite");
+	new FleetStore(path, 2).close();
+	// A v2 database another tool extended: the extra column opens fine (the startup insert names its
+	// columns), but the format rebuild carries only the pinned three, so the step must refuse before the
+	// old table is dropped.
+	// The switch is armed on the clean database (an enable on a database the step rejects is refused up
+	// front); the column lands afterwards, so the migration still meets an unsteppable database.
+	{
+		const store = new FleetStore(path, 2);
+		try { store.enableResultStore({ actor: "test", reason: "extra column fixture" }); } finally { store.close(); }
+	}
+	const w = new Database(path);
+	try {
+		w.exec("ALTER TABLE fleet_meta ADD COLUMN note TEXT; UPDATE fleet_meta SET note='keep' WHERE id=1");
+	} finally { w.close(); }
+	const store = new FleetStore(path, 2);
+	try {
+		const task = store.submit({ schemaVersion: 1, key: "k", caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} });
+		const writer = new Database(path);
+		try {
+			writer.query("UPDATE tasks SET data=? WHERE id=?").run(JSON.stringify({ ...task, resultManifest: { patch: "x".repeat(5000) } }), task.id);
+		} finally { writer.close(); }
+		// The step refuses inside the row's write transaction; the migration captures it as a SCHEMA_VERSION
+		// failure and commits nothing.
+		const report = store.migrateResults(true);
+		expect(report.migrated).toBe(0);
+		expect(report.failed.map((f) => f.code)).toEqual(["SCHEMA_VERSION"]);
+		// The refusal precedes any blob publish: a failed migration must not leave durable unreferenced
+		// files behind for results gc to find.
+		expect(existsSync(`${path}.results`) ? readdirSync(`${path}.results`) : []).toEqual([]);
+	} finally { store.close(); }
+	// The refusal leaves the database untouched: the column and its data survive, the ladder stays at v2,
+	// and the database still opens.
+	const probe = new Database(path, { readonly: true });
+	try {
+		expect(probe.query("SELECT note FROM fleet_meta WHERE id=1").get()).toEqual({ note: "keep" });
+		expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+	} finally { probe.close(); }
+	new FleetStore(path, 2).close();
+});
+
+test("the first externalised save refuses an unsteppable v2 database before any blob is published", () => {
+	const dir = fixture();
+	const path = join(dir, "fleet.sqlite");
+	new FleetStore(path, 2).close();
+	// A v2 database another tool extended: the v2 -> v3 step refuses the unknown column. The first save must
+	// hit that refusal BEFORE ResultStore publishes the blobs, or durable unreferenced files accumulate until
+	// results gc.
+	// The switch is armed on the clean database (an enable on a database the step rejects is refused up
+	// front); the column lands afterwards, so the save still meets an unsteppable database.
+	{
+		const store = new FleetStore(path, 2);
+		try { store.enableResultStore({ actor: "test", reason: "extra column fixture" }); } finally { store.close(); }
+	}
+	const w = new Database(path);
+	try { w.exec("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { w.close(); }
+	const store = new FleetStore(path, 2);
+	try {
+		const id = running(store);
+		expect(() => store.saveResult(id, { patch: "x".repeat(5000) })).toThrow(/unknown column/);
+		expect(existsSync(`${path}.results`) ? readdirSync(`${path}.results`) : []).toEqual([]);
+	} finally { store.close(); }
+	// The refusal leaves the database at v2, still opening, the extra column intact.
+	const probe = new Database(path, { readonly: true });
+	try {
+		expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+		expect(probe.query("SELECT note FROM fleet_meta WHERE id=1").get()).toEqual({ note: null });
+	} finally { probe.close(); }
+});
+
+test("a v1 database with an extra fleet_meta column is refused before chmod or the WAL switch", () => {
+	const dir = fixture();
+	const path = join(dir, "fleet.sqlite");
+	new FleetStore(path, 2).close();
+	// Rebuild as a v1 database another tool extended: the startup v1 -> v2 rebuild carries only the pinned
+	// columns, so a writable open must refuse BEFORE it changes the file (the refused-open guarantee).
+	const legacy = new Database(path);
+	legacy.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT);INSERT INTO fleet_meta SELECT id,1,global_cap,'keep' FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	legacy.close();
+	expect(() => new FleetStore(path, 2)).toThrow(/unknown column/);
+	// The file is untouched: still DELETE-journaled (header bytes 18/19 are 1,1; WAL would be 2,2), with the
+	// version and the extra column's data intact.
+	const header = readFileSync(path);
+	expect(header[18]).toBe(1);
+	expect(header[19]).toBe(1);
+	const probe = new Database(path, { readonly: true });
+	try {
+		expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+		expect(probe.query("SELECT note FROM fleet_meta WHERE id=1").get()).toEqual({ note: "keep" });
+	} finally { probe.close(); }
+	expect(existsSync(`${path}-wal`)).toBe(false);
+	// A GENERATED column is hidden from PRAGMA table_info but the v1 -> v2 rebuild drops it the same: the
+	// refusal reads table_xinfo (bun:sqlite marks generated columns hidden=2/3 only there).
+	const dirGen = fixture();
+	const pathGen = join(dirGen, "fleet.sqlite");
+	new FleetStore(pathGen, 2).close();
+	const legacyGen = new Database(pathGen);
+	legacyGen.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT GENERATED ALWAYS AS ('x') VIRTUAL);INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	legacyGen.close();
+	expect(() => new FleetStore(pathGen, 2)).toThrow(/unknown column/);
+});
+
+test("a v1 database whose fleet_meta columns differ only in case migrates like the pinned spelling", () => {
+	// SQLite folds identifier names ASCII case-insensitively: a database another tool declared with ID in
+	// place of id carries the pinned column under another spelling, and the v1 -> v2 rebuild accepts it.
+	const dir = fixture();
+	const path = join(dir, "fleet.sqlite");
+	new FleetStore(path, 2).close();
+	const legacy = new Database(path);
+	legacy.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(ID INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	legacy.close();
+	const migrated = new FleetStore(path, 2);
+	migrated.close();
+	const probe = new Database(path, { readonly: true });
+	try { expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 2 }); } finally { probe.close(); }
+});
+
 test("L2: a refused writable open never chmods or converts a DELETE-mode database to WAL", () => {
 	const dir = fixture();
 	const path = join(dir, "fleet.sqlite");

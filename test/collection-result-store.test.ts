@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { digest, observationDigest } from "../src/core";
@@ -104,3 +105,44 @@ for (const mode of ["off", "on"] as const)
 			store.close();
 		}, 180_000);
 	});
+
+test("a fresh result with no selector refuses an incompatible database before any worker effect", async () => {
+	const f = await repositoryFixture("fleet-admission-gate-");
+	directories.push(f.dir);
+	const db = join(f.dir, "fleet.sqlite");
+	let store = new FleetStore(db, 4);
+	let taskId!: string;
+	try {
+	store.enableResultStore({ actor: "test", reason: "admission gate fixture" });
+	const transport = { command: process.execPath, args: [] };
+	store.putNode({ id: "local", os: process.platform, arch: process.arch, roots: { repo: f.repo }, workspaceRoot: f.workspaceRoot, enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: ["model"], operations: ["write"], transport, sdkTransport: transport });
+	const task = store.reserve(store.submit({ schemaVersion: 1 as const, key: "admission", caller: "controlled", repoId: "repo", baseCommit: f.baseCommit, prompt: "admission", required: {} }).id);
+	taskId = task.id;
+	const identity = await prepareWorkspace({ taskId: task.id, attemptId: task.attemptId!, nodeId: "local", inputDigest: task.inputDigest, repo: f.repo, baseCommit: f.baseCommit, workspaceRoot: f.workspaceRoot });
+	store.setWorkspace(task.id, identity as any);
+	const sessionId = "session-admission";
+	const create = store.claimOperation(task.id, "create", { cwd: identity.path })!;
+	store.recordSession(task.id, sessionId, true, { operationId: create.id, ephemeral: true, cwd: identity.path });
+	store.recordSessionAuthority(task.id, { sessionId, cwd: identity.path, endpointGeneration: 1, endpointIncarnation: "b".repeat(64) });
+	store.recordTurn(task.id, "turn-admission");
+	const body = { sessionId, turnId: "turn-admission", status: "completed_unverified" as const, terminal: true, evidence: { native: "settled" } };
+	store.observe(task.id, { ...body, eventId: "settle-admission", digest: observationDigest(body) });
+	} finally { store.close(); } // the first handle closes before the raw ALTER, on success and on failure
+	// The store was claimed for externalisation and its v2 fleet_meta gained a column the format step refuses.
+	const raw = new Database(db);
+	try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
+	store = new FleetStore(db, 4);
+	try {
+	const marker = join(f.dir, "worker-ran.txt");
+	// The requested worker test would write this marker if it ran: the refusal must come before its effect,
+	// not after the receipt was recorded (the save-time check stays the authoritative one).
+	const effect = [process.execPath, "--eval", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "x")`];
+	const fleet = new Fleet(store, { localNodeId: "local" });
+	let refused: unknown;
+	try { await fleet.result(taskId, effect); } catch (error) { refused = error; }
+	expect((refused as { code?: string } | undefined)?.code).toBe("SCHEMA_VERSION");
+	expect(existsSync(marker)).toBe(false);
+	expect(store.task(taskId)!.testReceipt).toBeUndefined();
+	expect(store.task(taskId)!.resultManifest).toBeUndefined();
+	} finally { store.close(); } // the reopened handle releases the database before the fixture cleanup removes it
+});

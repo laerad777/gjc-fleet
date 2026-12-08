@@ -21,26 +21,16 @@ export abstract class StoreResults extends StoreTasks {
 			"STORE_ERROR",
 			"The format fence is set only under the write lock",
 		);
+		this.checkResultStoreFormatStep();
 		const version = this.userVersion();
 		if (version === ARCHIVE_VERSION) {
-			demand(
-				!this.hasFeatureTable(),
-				"SCHEMA_VERSION",
-				"Unsupported database schemaVersion: a format fence table below ladder version 3",
-			);
-			this.validateMetadata(ARCHIVE_VERSION);
 			this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v2;
 				CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=3), global_cap INTEGER NOT NULL CHECK(global_cap>0));
 				INSERT INTO fleet_meta SELECT id,3,global_cap FROM fleet_meta_v2;
 				DROP TABLE fleet_meta_v2;
 				CREATE TABLE fleet_features (name TEXT PRIMARY KEY NOT NULL CHECK(length(name) BETWEEN 1 AND 64)) WITHOUT ROWID;
 				PRAGMA user_version=3;`);
-		} else
-			demand(
-				version === FEATURES_VERSION && this.hasFeatureTable(),
-				"SCHEMA_VERSION",
-				"Unsupported database schemaVersion",
-			);
+		}
 		this.validateMetadata(FEATURES_VERSION);
 		// L2: a row can never hold both forms, whichever process writes it. A
 		// process of older code that opened the database before this step
@@ -49,6 +39,101 @@ export abstract class StoreResults extends StoreTasks {
 		this.db.exec(RESULT_FORM_TRIGGERS);
 		if (!this.validateFeatures().includes(RESULT_STORE_FEATURE))
 			this.db.query("INSERT INTO fleet_features(name) VALUES (?)").run(RESULT_STORE_FEATURE);
+	}
+
+	/**
+	 * The demands of the v2 -> v3 step, checked without taking it. encodeTask runs them under the write lock
+	 * before ResultStore publishes the first blobs: a refused transition then leaves no unreferenced files
+	 * behind (the row stays inline and the format at v2). The step itself repeats them in the same
+	 * transaction before changing anything.
+	 */
+	protected checkResultStoreFormatStep(): void {
+		const version = this.userVersion();
+		if (version !== ARCHIVE_VERSION) {
+			demand(
+				version === FEATURES_VERSION && this.hasFeatureTable(),
+				"SCHEMA_VERSION",
+				"Unsupported database schemaVersion",
+			);
+			return;
+		}
+		demand(
+			!this.hasFeatureTable(),
+			"SCHEMA_VERSION",
+			"Unsupported database schemaVersion: a format fence table below ladder version 3",
+		);
+		// The step's CREATE TABLE fleet_features is refused by a table, view or index already holding that
+		// name, and it runs only AFTER encodeTask published the blobs: refuse the occupation here, before any
+		// publication. A trigger of that name is a different namespace and stays valid.
+		demand(
+			this.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'fleet_features' COLLATE NOCASE AND type IN ('table','view','index')").get()!.n === 0,
+			"SCHEMA_VERSION",
+			"Unsupported database schemaVersion: fleet_features name already occupied (v2 to v3)",
+		);
+		this.validateMetadata(ARCHIVE_VERSION);
+		this.assertFleetMetaColumns("v2 to v3");
+		// The step rebuilds fleet_meta through the staging name fleet_meta_v2: a table, view or index already
+		// holding that name fails the rename only AFTER encodeTask published the blobs, leaving unreferenced
+		// files behind the rolled-back row. Refuse here; the step repeats this check under the write lock. A
+		// TRIGGER of that name is a different namespace and does not block the rename.
+		demand(
+			this.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'fleet_meta_v2' COLLATE NOCASE AND type IN ('table','view','index')").get()!.n === 0,
+			"SCHEMA_VERSION",
+			"Unsupported database schemaVersion: fleet_meta_v2 name already occupied (v2 to v3)",
+		);
+		// SQLite retargets INCOMING foreign keys at the RENAME, and dropping the renamed fleet_meta_v2 then
+		// cascades the dependent rows away (foreign-key enforcement is on at open): refuse the step before
+		// the rebuild can delete another table's rows. Unrelated extension tables stay valid.
+		for (const t of this.db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all()) {
+			const incoming = this.db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM pragma_foreign_key_list(?) WHERE "table" = 'fleet_meta' COLLATE NOCASE`).get(t.name)!.n;
+			demand(incoming === 0, "SCHEMA_VERSION", `Unsupported database schemaVersion: ${t.name} references fleet_meta (v2 to v3)`);
+		}
+	}
+
+	/**
+	 * Admission-time eligibility for a fresh result with no selector or custody binding: without the bind,
+	 * the precheck in bindResultCustody never runs and the authoritative save-time probe in encodeTask
+	 * fires only after the worker ran and its receipt was recorded. Run the same probe before any fresh
+	 * worker effect. Cached inline replay never reaches it (the cached path returns earlier), a fenced
+	 * store has nothing left to step, and an off switch admits only inline results.
+	 */
+	assertFreshResultAdmission(): void {
+		// One snapshot for the switch lookup and the ladder/fence reads alike: a commit landing between the
+		// switch's table-existence query and its row query (a concurrent disableResultStore) must not turn a
+		// valid admission into "no such table", and a commit between the ladder-version read and the
+		// fence-table read must not turn a valid upgrade into SCHEMA_VERSION. The save-time probe in
+		// encodeTask still runs under the write lock; this precheck only needs a consistent read.
+		const read = () => {
+			if (this.resultSwitch() === undefined || this.resultFenced()) return;
+			this.checkResultStoreFormatStep();
+		};
+		if (this.db.inTransaction) read();
+		else this.db.transaction(read).deferred();
+	}
+
+	/**
+	 * The refusal an automatic custody claim would hit at the v2 -> v3 format step, as the error's code;
+	 * undefined when a claim can proceed. The daemon probes this in its task-local eligibility check and
+	 * caches the outcome, so a format refusal never reads as a failed NODE call (which would back the
+	 * whole lane off). Read-only like assertFreshResultAdmission; the save-time guard in encodeTask and
+	 * the claim-time check in bindResultCustody stay authoritative.
+	 */
+	resultFormatRefusal(): string | undefined {
+		// Custody-specific: bindResultCustody checks an automatic claim's format eligibility whether or not
+		// the switch is armed, so this probe reports the same refusal with the switch off — a compatible
+		// off-switch database still reports no refusal. The switch lookup and the step's reads share one
+		// snapshot, or a concurrent disableResultStore between them would read as "no such table".
+		try {
+			const read = () => {
+				if (this.resultFenced()) return;
+				this.checkResultStoreFormatStep();
+			};
+			if (this.db.inTransaction) read();
+			else this.db.transaction(read).deferred();
+			return undefined;
+		} catch (error) {
+			return error instanceof FleetError ? error.code : "STORE_ERROR";
+		}
 	}
 
 	/** The operator switch row, read in the caller's snapshot; undefined = off. */
@@ -305,7 +390,9 @@ export abstract class StoreResults extends StoreTasks {
 	 * transaction, so the database still opens in ladder-v2 builds and
 	 * disableResultStore() fully undoes it until the first externalised row.
 	 * The one-way step v2 -> v3 happens only in the transaction that commits the
-	 * first externalised row (a later save, or migrateResults(true)).
+	 * first externalised row (a later save, or migrateResults(true)). Enabling
+	 * is refused with SCHEMA_VERSION on a database that step would reject, so the
+	 * switch can never arm a store whose saves all refuse.
 	 * Idempotent: a second call changes nothing.
 	 */
 	enableResultStore(request: { actor: string; reason: string }) {
@@ -315,6 +402,11 @@ export abstract class StoreResults extends StoreTasks {
 			const fenced = this.resultFenced();
 			if (this.resultSwitch())
 				return { enabled: true, changed: false, userVersion, oneWayStepTaken: fenced };
+			// Refuse to arm the switch on a database the v2 -> v3 step rejects: every externalised save
+			// would refuse it later, and a custody claim committed inline while the switch was off would be
+			// stranded by the enable that lands mid-flight (its save throws SCHEMA_VERSION after the claim,
+			// and disabling again cannot unsave the rolled-back receipt).
+			this.checkResultStoreFormatStep();
 			this.db.exec(
 				`CREATE TABLE IF NOT EXISTS ${RESULT_SWITCH_TABLE} (id INTEGER PRIMARY KEY CHECK(id=1), enabled_at TEXT NOT NULL, enabled_by TEXT NOT NULL CHECK(length(enabled_by) BETWEEN 1 AND 200), reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 1000))`,
 			);
@@ -408,6 +500,21 @@ export abstract class StoreResults extends StoreTasks {
 	bindResultCustody(taskId: string, paths: string[] | null): void {
 		this.transaction("bindResultCustody", taskId, () => {
 			const task = this.requireTask(taskId);
+			// When the store was claimed for externalisation, the FIRST externalised save runs the v2 to v3
+			// format step: a not-yet-saved result takes that step, so the step's check runs before the claim
+			// commits and refuses a database the step would reject. A selector replay of an already saved
+			// inline result leaves the manifest inline (encodeTask returns it unchanged before its check),
+			// so the replay fires no check and needs none. An archived task's fresh collection stays inline
+			// the same way (encodeTask keeps archived rows inline), so it takes no step and needs no check.
+			// The check runs whenever the claim can take the step: with the switch armed the first externalised
+			// save steps the format, and an AUTOMATIC custody claim is refused up front on a database the step
+			// rejects even with the switch off — a claim committed while off would strand when the switch is
+			// later armed on such a database (the final save refuses after the durable claim, and disarming
+			// neither clears the claim nor authorizes a replay), and the daemon schedules custody on the claim,
+			// so a rejection after scheduling would read as a failed node call and back the whole lane off. A
+			// foreground selected collection with the switch off takes no durable automatic claim: its result
+			// saves inline, so a step-rejecting database still binds it, exactly as before the claim check.
+			if (task.resultManifest === undefined && task.phase !== "archived" && (this.resultSwitch() !== undefined || task.input.autoCustody !== undefined)) this.checkResultStoreFormatStep();
 			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");
 			if (paths !== null) {
 				// The binding is immutable and saveResult only ever compares it for exact

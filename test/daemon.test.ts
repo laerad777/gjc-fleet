@@ -731,6 +731,20 @@ test("old-version rows and an old database: read-only status changes nothing; th
 	expect(sql<any>(old, "PRAGMA user_version").user_version).toBe(2);
 });
 
+test("a v2 database whose fleet_meta carries an extra nullable column still opens", () => {
+	const f = fixture(["n1"]);
+	f.store.close();
+	const p = join(f.dir, "extra-meta.sqlite");
+	copyFileSync(f.path, p);
+	const db = raw(p);
+	db.exec("ALTER TABLE fleet_meta ADD COLUMN note TEXT");
+	db.close();
+	// The startup metadata insert names its columns, so the wider layout accepts it on every writable open.
+	const store = new FleetStore(p);
+	cleanups.push(() => store.close());
+	store.close();
+});
+
 test("externalisation ON at user_version 2: daemon observation, notes and return never externalise a row", async () => {
 	const f = fixture(["n1"]);
 	f.store.enableResultStore({ actor: "test", reason: "daemon side-effect check" });

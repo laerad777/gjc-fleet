@@ -299,7 +299,10 @@ export abstract class FleetResults extends FleetInspection {
 	/** Submission is the authority; this entry point never supplies a verifier or invents paths. */
 	async automaticCustody(id: string): Promise<ResultManifest> {
 		const refusal = this.store.autoCustodyRefusal(id);
-		demand(!refusal, "AUTO_CUSTODY_REFUSED", refusal ?? "Custody refused");
+		// A refusal here fires before any node contact: tag it so the daemon keeps it task-local instead of
+		// backing the node lane off. The save-time eligibility recheck stays UNTAGGED: by then the durable
+		// claim exists and the node was contacted, so that refusal is an operator-recovery failure.
+		if (refusal) { const e = new FleetError("AUTO_CUSTODY_REFUSED", refusal); (e as unknown as { custodyPreContact: boolean }).custodyPreContact = true; throw e; }
 		return this.result(id, undefined, this.task(id).input.autoCustody!.paths);
 	}
 
@@ -337,7 +340,16 @@ export abstract class FleetResults extends FleetInspection {
 		);
 		const identity = task.workspace as unknown as WorkspaceIdentity;
 		// Bind selected export before touching the node, preserving legacy full export with no request.
-		if (selectedOutputs || task.resultCustodyRequest) this.store.bindResultCustody(id, selectedOutputs ?? null);
+		// Bind and admission refusals fire before any node contact: tag them so an automatic custody call
+		// keeps them task-local. The same code surfacing from the save path stays untagged (node contacted).
+		if (selectedOutputs || task.resultCustodyRequest) { try { this.store.bindResultCustody(id, selectedOutputs ?? null); } catch (error) { (error as { custodyPreContact?: boolean }).custodyPreContact = true; throw error; } }
+		// A fresh result on the unselected path runs the worker, records its receipt and collects before the
+		// save-time format probe can refuse an incompatible database: probe eligibility now, before any
+		// worker effect. The save-time check stays authoritative; cached inline replay returns below and
+		// never reaches this.
+		// An archived task's fresh collection stays inline (encodeTask keeps archived rows inline): no
+		// externalisation step, no admission probe.
+		if (!task.resultManifest && task.phase !== "archived") { try { this.store.assertFreshResultAdmission(); } catch (error) { (error as { custodyPreContact?: boolean }).custodyPreContact = true; throw error; } }
 		if (task.resultManifest) {
 			validateResult(identity, task.resultManifest);
 			demand(canonicalJson((task.resultManifest as unknown as ResultManifest).custody?.paths ?? null) === canonicalJson(selectedOutputs ?? null), "RESULT_CONFLICT", "Cached selector differs from request");

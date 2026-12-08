@@ -95,6 +95,12 @@ export abstract class StoreTasks extends StoreCore {
 				}
 			}
 		}
+		if (!fenced) {
+			// The blobs publish before the row commits: refuse a transition the schema guard would reject before
+			// any file reaches the store, so a refused first save or migration leaves no unreferenced blobs
+			// behind. The step itself repeats the check in this transaction before changing anything.
+			this.checkResultStoreFormatStep();
+		}
 		const stored = known ?? this.results.externalise(resultManifest);
 		if (!fenced) {
 			// The one-way point: only here, in the transaction that commits the first externalised row.
@@ -649,6 +655,7 @@ export abstract class StoreTasks extends StoreCore {
 
 	// Implemented by later classes in the chain
 	protected abstract stepResultStoreFormat(): void;
+	protected abstract checkResultStoreFormatStep(): void;
 	protected abstract resultSwitch(): { enabledAt: string; enabledBy: string; reason: string } | undefined;
 	protected abstract resultFenced(): boolean;
 	protected abstract getOperation(taskId?: string, kind?: string): OperationIntent | undefined;

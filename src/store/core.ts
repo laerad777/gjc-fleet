@@ -190,8 +190,12 @@ export abstract class StoreCore {
 			// this process changes any file (no chmod, no journal-mode change).
 			// L1: one snapshot, so a fence committing concurrently is seen either
 			// entirely or not at all.
-			this.db.transaction(() => this.inspectFormat()).deferred();
+			const initial = this.db.transaction(() => this.inspectFormat()).deferred();
 			if (this.readOnly) return;
+			// A v1 fleet_meta is rebuilt under the write lock below: refuse columns the rebuild cannot carry
+			// BEFORE chmod or the WAL switch change the file (the refused-open guarantee, README.md). The locked
+			// re-check stays: another process can migrate between this snapshot and the write lock.
+			if (initial === LEGACY_VERSION) this.assertFleetMetaColumns("v1 to v2");
 			chmodSync(dbPath, 0o600);
 			// Switching a rollback-journal file (a new or a legacy database) to WAL needs an exclusive lock.
 			// When another process opens the same file at the same time, SQLite returns SQLITE_BUSY at once
@@ -212,6 +216,7 @@ export abstract class StoreCore {
 				// fenced the database since the snapshot above.
 				const locked = this.inspectFormat();
 				if (locked === LEGACY_VERSION) {
+					this.assertFleetMetaColumns("v1 to v2");
 					this.db.exec(`ALTER TABLE fleet_meta RENAME TO fleet_meta_v1;
 					CREATE TABLE fleet_meta (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL CHECK(schema_version=2), global_cap INTEGER NOT NULL CHECK(global_cap>0));
 					INSERT INTO fleet_meta SELECT id,2,global_cap FROM fleet_meta_v1;
@@ -232,7 +237,9 @@ export abstract class StoreCore {
           CREATE TABLE IF NOT EXISTS resource_return_node_blocks (node_id TEXT PRIMARY KEY, data TEXT NOT NULL);
         `);
 				this.db
-					.query("INSERT OR IGNORE INTO fleet_meta VALUES (1,2,?)")
+					// An explicit column list: a database whose fleet_meta carries an extra nullable column still
+					// accepts the startup row (a positional insert would fail its arity check on every open).
+					.query("INSERT OR IGNORE INTO fleet_meta (id, schema_version, global_cap) VALUES (1,2,?)")
 					.run(globalCap);
 				// Opening only ever reaches ladder v2; v3 is never set here.
 				const target = locked === FEATURES_VERSION ? FEATURES_VERSION : ARCHIVE_VERSION;
@@ -258,6 +265,22 @@ export abstract class StoreCore {
 	protected secureFiles(path: string): void {
 		for (const file of [path, `${path}-wal`, `${path}-shm`])
 			if (existsSync(file)) chmodSync(file, 0o600);
+	}
+
+	/** The upgrade steps rebuild fleet_meta carrying only the three pinned columns: an unknown extra column
+	 * would be dropped with the old table, so refuse the upgrade before any data loss. table_xinfo, not
+	 * table_info: a GENERATED column is hidden from table_info and is dropped by the rebuild the same. */
+	protected assertFleetMetaColumns(stage: string): void {
+		const extra = this.db
+			.query<{ name: string }, []>("PRAGMA table_xinfo(fleet_meta)")
+			.all()
+			.map((c) => c.name.toLowerCase()) // SQLite folds identifiers ASCII case-insensitively: a column declared ID is the pinned id
+			.filter((c) => c !== "id" && c !== "schema_version" && c !== "global_cap");
+		demand(
+			extra.length === 0,
+			"SCHEMA_VERSION",
+			`Unsupported database schemaVersion: fleet_meta carries unknown column ${extra[0]} (${stage})`,
+		);
 	}
 
 	protected validateMetadata(expectedVersion: number): void {
