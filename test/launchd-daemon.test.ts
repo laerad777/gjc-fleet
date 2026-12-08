@@ -6453,6 +6453,10 @@ test.skipIf(process.platform === "win32")("a job loaded from another home's Laun
 		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.out.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).toThrow("db_overlaps_log:");
 		// B's own log destinations must not land on A's either.
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-a`, plistB, lock, true, false, q, undefined, loaded)).toThrow("log_shared_with_sibling:");
+		// A's loaded database is reserved across the domain too: claiming it, or a sidecar SQLite creates
+		// next to it (the WAL the finding names), as B's database puts two stores on one file.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/a.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).toThrow("db_overlaps_sibling_sidecar:");
+		expect(() => assertDbSeparateFromLogs(`${d}/state/a.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).toThrow("db_overlaps_sibling_sidecar:");
 		// Separate destinations still pass.
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }

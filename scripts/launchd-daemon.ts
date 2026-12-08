@@ -1216,6 +1216,78 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					}
 				}
 		};
+		// The daemon uses the LAST --db when the argument repeats (src/cli.ts assigns on each occurrence).
+		// Shared by a sibling's loaded registration and an outside-origin one below.
+		const sibDbFromArgs = (args: string[], wd: string | undefined): string | undefined => {
+			if (!(args.some((a) => a === "daemon") && args.some((a) => a === "run"))) return undefined;
+			const i = args.lastIndexOf("--db");
+			// The default is RELATIVE to the working directory: returning it as a relative path sends it through
+			// the relative --db branch, which resolves the physical in-jail working directory first (a ".." or a
+			// symlink in WorkingDirectory lands where the process lands). Explicit absolute --db is unchanged.
+			if (i >= 0 && i + 1 < args.length) return args[i + 1]!;
+			return process.platform === "win32" ? `${wd ?? ""}/.local/fleet.sqlite` : ".local/fleet.sqlite";
+		};
+		// Reserve a loaded registration's database, SQLite sidecars and result store against the proposed
+		// database, result directory and plist. Shared by a sibling's candidates and an outside-origin
+		// registration's loaded --db.
+		const reserveSiblingDbPaths = (candidates: { path: string; wd: string | undefined; jail?: string }[]): void => {
+			for (const { path: sibDbPath, wd: sibDbWd, jail: dbJail } of candidates) {
+				// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
+				// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
+				// deriving sidecar and result paths. The process resolves from its PHYSICAL directory: for a
+				// jailed sibling that directory is resolved under the root first, so a symlinked working
+				// directory and a ".." in --db land where the process lands.
+				const sibDbIsRel = process.platform === "win32" ? isRel(sibDbPath) : !sibDbPath.startsWith("/"); // POSIX: only a leading / is absolute
+				const sibDbJoined = sibDbIsRel ? join(sibDbWd ?? "/", sibDbPath) : sibDbPath; // launchd starts a job without WorkingDirectory in /
+				// Fleet applies path.resolve() to --db: a trailing slash or "." segments do not change the file, so derive every
+				// sibling path (sidecars, result store) from the resolved spelling. Win32 keeps its own drive-letter rules.
+				let sibDbAbs = process.platform === "win32" ? sibDbJoined : lexicalResolve(sibDbJoined);
+				if (dbJail !== undefined && sibDbIsRel && process.platform !== "win32") {
+					// The same normalized base resolveJailed walks from: a root of "/" strips to "", and slicing
+					// by the UNSTRIPPED length would drop the leading slash and make the path installer-relative.
+					const dbJailBase = resolveDest(dbJail).replace(/\/+$/, "");
+					const inJailWd = jailResolve(dbJail, sibDbWd ?? "/").slice(dbJailBase.length);
+					sibDbAbs = lexicalResolve(`${inJailWd}/${sibDbPath}`); // in-jail absolute: ".." cannot climb past the root
+				}
+				// A jailed sibling (RootDirectory) runs with its filesystem root moved: its --db, absolute or resolved against
+				// the working directory, names a path INSIDE the jail, so the database, sidecars and result store live on the
+				// host under the root. Map through the root before reserving or comparing, like the log destinations above.
+				// A jailed candidate's every component resolves under the root (resolveJailed): a symlink inside the jail,
+				// an absolute target included, is followed from the root, and an uninspectable component refuses the install
+				// rather than reserving a guess. For the file's own definition the unjailed spelling is not the sibling's
+				// file: the mapping replaces, it does not add.
+				const sibDbHost = dbJail === undefined ? sibDbAbs : `${dbJail}${sibDbAbs}`;
+				const sibDbReal = dbJail === undefined ? resolveDest(sibDbAbs) : jailResolve(dbJail, sibDbAbs);
+				if (dbJail === undefined && process.platform !== "win32") sibDbSpelled.push(sibDbAbs);
+				// Result-store conflict: B's database must not be A's result-store path.
+				const sibResultsPath = `${sibDbHost}.results`;
+				const sibResultsReal = dbJail === undefined ? resolveDest(sibResultsPath) : jailResolve(dbJail, `${sibDbAbs}.results`);
+				const sibResultsKey = normDb(sibResultsReal);
+				if (!hooks?.lockDestinationsOnly && dbFiles.some((f) => { const k = normDb(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
+				// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
+				// If B externalises first it creates a directory where A needs a file; if A starts first its file
+				// blocks B's result store.
+				const sibDbAndSidecars = [sibDbReal, `${sibDbReal}-wal`, `${sibDbReal}-shm`, `${sibDbReal}-journal`];
+				sibSidecarPaths.push(...sibDbAndSidecars);
+				sibResultStorePaths.push(sibResultsReal);
+				if (!hooks?.lockDestinationsOnly) for (const sibFile of sibDbAndSidecars) {
+					const sibKey = normDb(sibFile);
+					if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
+				}
+				// The plist B publishes must not land on A's database or a sidecar: A cannot open XML as SQLite.
+				if (!removingPlist && plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normPlist(f), pk = normPlist(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbHost}`);
+				// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
+				// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
+				// store that would create a directory where A needs a file, or a file where A needs a directory.
+				if (!hooks?.lockDestinationsOnly) for (const sibFile of sibDbAndSidecars) {
+					const sibKey = normDb(sibFile);
+					for (const dbFile of dbFiles) {
+						const dbKey = normDb(dbFile);
+						if (dbKey === sibKey || dbKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbKey}/`)) throw new Error(`db_overlaps_sibling_sidecar:${sibFile}`);
+					}
+				}
+			}
+		};
 		for (const sib of siblings) {
 			const sibPath = `${agentsDir}/${sib}`;
 			// Read without blocking on a writerless FIFO; readRegularFileWithMode opens with O_NONBLOCK and
@@ -1397,15 +1469,6 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				const sibDbIndex = sibArgs.lastIndexOf("--db");
 				// The loaded job resolves its own arguments against its own loaded working directory, which an edit of the plist
 				// file does not change. A relative loaded database whose working directory cannot be established is refused.
-				const sibDbFromArgs = (args: string[], wd: string | undefined): string | undefined => {
-					if (!(args.some((a) => a === "daemon") && args.some((a) => a === "run"))) return undefined;
-					const i = args.lastIndexOf("--db");
-					// The default is RELATIVE to the working directory: returning it as a relative path sends it through
-					// the relative --db branch, which resolves the physical in-jail working directory first (a ".." or a
-					// symlink in WorkingDirectory lands where the process lands). Explicit absolute --db is unchanged.
-					if (i >= 0 && i + 1 < args.length) return args[i + 1]!;
-					return process.platform === "win32" ? `${wd ?? ""}/.local/fleet.sqlite` : ".local/fleet.sqlite";
-				};
 				const sibDbCandidates: { path: string; wd: string | undefined; jail?: string }[] = [];
 				// The file's definition runs jailed: its database lives under the root and its working directory resolves as
 				// spelled, inside the jail. A loaded registration predates any edit of the file, and launchctl print does not
@@ -1462,62 +1525,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 					const candWd = loadedWd === "unknown" ? undefined : loadedWd;
 					if (!sibDbCandidates.some((c) => c.path === loadedDb && c.wd === candWd && c.jail === undefined)) sibDbCandidates.push({ path: loadedDb, wd: candWd });
 				}
-				for (const { path: sibDbPath, wd: sibDbWd, jail: dbJail } of sibDbCandidates) {
-					// Fleet's CLI resolves --db with path.resolve() (lexical), not the kernel walk. Resolve the
-					// sibling's WorkingDirectory first, then apply the same lexical resolution to --db before
-					// deriving sidecar and result paths. The process resolves from its PHYSICAL directory: for a
-					// jailed sibling that directory is resolved under the root first, so a symlinked working
-					// directory and a ".." in --db land where the process lands.
-					const sibDbIsRel = process.platform === "win32" ? isRel(sibDbPath) : !sibDbPath.startsWith("/"); // POSIX: only a leading / is absolute
-					const sibDbJoined = sibDbIsRel ? join(sibDbWd ?? "/", sibDbPath) : sibDbPath; // launchd starts a job without WorkingDirectory in /
-					// Fleet applies path.resolve() to --db: a trailing slash or "." segments do not change the file, so derive every
-					// sibling path (sidecars, result store) from the resolved spelling. Win32 keeps its own drive-letter rules.
-					let sibDbAbs = process.platform === "win32" ? sibDbJoined : lexicalResolve(sibDbJoined);
-					if (dbJail !== undefined && sibDbIsRel && process.platform !== "win32") {
-						// The same normalized base resolveJailed walks from: a root of "/" strips to "", and slicing
-						// by the UNSTRIPPED length would drop the leading slash and make the path installer-relative.
-						const dbJailBase = resolveDest(dbJail).replace(/\/+$/, "");
-						const inJailWd = jailResolve(dbJail, sibDbWd ?? "/").slice(dbJailBase.length);
-						sibDbAbs = lexicalResolve(`${inJailWd}/${sibDbPath}`); // in-jail absolute: ".." cannot climb past the root
-					}
-					// A jailed sibling (RootDirectory) runs with its filesystem root moved: its --db, absolute or resolved against
-					// the working directory, names a path INSIDE the jail, so the database, sidecars and result store live on the
-					// host under the root. Map through the root before reserving or comparing, like the log destinations above.
-					// A jailed candidate's every component resolves under the root (resolveJailed): a symlink inside the jail,
-					// an absolute target included, is followed from the root, and an uninspectable component refuses the install
-					// rather than reserving a guess. For the file's own definition the unjailed spelling is not the sibling's
-					// file: the mapping replaces, it does not add.
-					const sibDbHost = dbJail === undefined ? sibDbAbs : `${dbJail}${sibDbAbs}`;
-					const sibDbReal = dbJail === undefined ? resolveDest(sibDbAbs) : jailResolve(dbJail, sibDbAbs);
-					if (dbJail === undefined && process.platform !== "win32") sibDbSpelled.push(sibDbAbs);
-					// Result-store conflict: B's database must not be A's result-store path.
-					const sibResultsPath = `${sibDbHost}.results`;
-					const sibResultsReal = dbJail === undefined ? resolveDest(sibResultsPath) : jailResolve(dbJail, `${sibDbAbs}.results`);
-					const sibResultsKey = normDb(sibResultsReal);
-					if (!hooks?.lockDestinationsOnly && dbFiles.some((f) => { const k = normDb(f); return k === sibResultsKey || k.startsWith(`${sibResultsKey}/`); })) throw new Error(`db_overlaps_sibling_results:${sibResultsPath}`);
-					// Reverse result-store conflict: B's result directory must not land on A's database or sidecars.
-					// If B externalises first it creates a directory where A needs a file; if A starts first its file
-					// blocks B's result store.
-					const sibDbAndSidecars = [sibDbReal, `${sibDbReal}-wal`, `${sibDbReal}-shm`, `${sibDbReal}-journal`];
-					sibSidecarPaths.push(...sibDbAndSidecars);
-					sibResultStorePaths.push(sibResultsReal);
-					if (!hooks?.lockDestinationsOnly) for (const sibFile of sibDbAndSidecars) {
-						const sibKey = normDb(sibFile);
-						if (dbResultsKey === sibKey || dbResultsKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbResultsKey}/`)) throw new Error(`results_overlaps_sibling_db:${sibFile}`);
-					}
-					// The plist B publishes must not land on A's database or a sidecar: A cannot open XML as SQLite.
-					if (!removingPlist && plistReal !== undefined && sibDbAndSidecars.some((f) => { const k = normPlist(f), pk = normPlist(plistReal); return pk === k || pk.startsWith(`${k}/`) || k.startsWith(`${pk}/`); })) throw new Error(`plist_overlaps_sibling_db:${sibDbHost}`);
-					// Sidecar conflict: B's database files must not equal, sit below, or contain A's database or
-					// sidecar paths. Equality covers the direct collision; the two startsWith directions cover a
-					// store that would create a directory where A needs a file, or a file where A needs a directory.
-					if (!hooks?.lockDestinationsOnly) for (const sibFile of sibDbAndSidecars) {
-						const sibKey = normDb(sibFile);
-						for (const dbFile of dbFiles) {
-							const dbKey = normDb(dbFile);
-							if (dbKey === sibKey || dbKey.startsWith(`${sibKey}/`) || sibKey.startsWith(`${dbKey}/`)) throw new Error(`db_overlaps_sibling_sidecar:${sibFile}`);
-						}
-					}
-				}
+				reserveSiblingDbPaths(sibDbCandidates);
 		}
 		// A registration loaded from a plist outside this directory keeps writing to its loaded stdout and
 		// stderr (a command-local HOME override registers another home's agents under the same UID, and the
@@ -1525,13 +1533,40 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// lands where such a job writes is damaged on its next write. Distinct destinations still pass.
 		for (const reg of outsideLoaded) {
 			const regWdRaw = loadedServiceField(reg.stdout, "working directory");
-			const regWd = regWdRaw === undefined || process.platform === "win32" ? regWdRaw : resolveDest(regWdRaw);
+			let regWd = regWdRaw === undefined || process.platform === "win32" ? regWdRaw : resolveDest(regWdRaw);
 			const regLogs: { path: string; wd: string | undefined }[] = [];
 			for (const field of ["stdout path", "stderr path"] as const) {
 				const v = loadedServiceField(reg.stdout, field);
 				if (v !== undefined) regLogs.push({ path: v, wd: regWd });
 			}
 			reserveSiblingLogEntries(regLogs);
+			// Its loaded database is reserved too: an agent registered under a command-local HOME override
+			// keeps its --db live in the same GUI domain, and a database accepted where that file or one of
+			// its SQLite sidecars belongs is claimed by two stores at once. The loaded Fleet storage resolver
+			// applies exactly as for a sibling's loaded registration; replacing plists or stopping jobs still
+			// requires the origin check above.
+			const regArgs = loadedServiceArguments(reg.stdout);
+			if (regArgs === undefined) { if (loadedServiceArgumentsUnreadable(reg.stdout)) throw new Error(`sibling_state_unclear:${reg.label}`); continue; }
+			const regExe = loadedServiceField(reg.stdout, "program");
+			const regFleet = regArgs.includes("daemon") && regArgs.includes("run") && (isFleetEntryName(regArgs[0] ?? "") || isBunExe(regExe ?? regArgs[0]) || bunEntryOperand(regArgs) !== undefined);
+			if (!regFleet) continue;
+			// A jailed registration resolves its database under its root, and a print reports only the current
+			// definition's root: refuse rather than reserve a guess, like a jailed sibling with a live registration.
+			if (loadedServiceField(reg.stdout, "root directory") !== undefined && process.platform !== "win32") throw new Error(`sibling_state_unclear:${reg.label}`);
+			// Bun's --cwd moves where a relative or default --db lands: fold an absolute operand outright, a
+			// relative one against the loaded working directory, as for a sibling's loaded registration.
+			const regCwdOp = bunCwdOperand(regArgs);
+			if (regCwdOp !== undefined) {
+				if (isAbsOperand(regCwdOp)) regWd = process.platform === "win32" ? regCwdOp : lexicalResolve(regCwdOp);
+				else if (regWd !== undefined) regWd = process.platform === "win32" ? `${regWd}/${regCwdOp}` : lexicalResolve(`${regWd}/${regCwdOp}`);
+			}
+			if (regWd !== undefined && process.platform !== "win32") regWd = resolveDest(regWd);
+			const regDbIdx = regArgs.lastIndexOf("--db");
+			const regDbAbs = regDbIdx >= 0 && regDbIdx + 1 < regArgs.length && (process.platform === "win32" ? !isRel(regArgs[regDbIdx + 1]!) : regArgs[regDbIdx + 1]!.startsWith("/"));
+			if (regWd === undefined && !regDbAbs) throw new Error(`sibling_state_unclear:${reg.label}`); // a relative or default database whose working directory is unknown cannot be reserved
+			const regDb = sibDbFromArgs(regArgs, regWd);
+			if (regDb === undefined) continue;
+			reserveSiblingDbPaths([{ path: regDb, wd: regWd }]);
 		}
 	}
 	// A reinstall under the same label stops the old job first, but its database, sidecars and result store stay where they are: the new
