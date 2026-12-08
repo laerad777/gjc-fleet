@@ -130,3 +130,27 @@ test("custody admission refuses a database the format step would reject before t
 		} finally { store.close(); }
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("selector custody replay of an already saved inline result skips the format step", () => {
+	// The result was saved inline before externalisation was enabled, so collecting it with a selector
+	// replays the retained manifest and takes no v2 to v3 step: the pre-check must not fire on the replay,
+	// and encodeTask returns the unchanged inline row before its own check.
+	const dir = mkdtempSync(join(tmpdir(), "store-custody-replay-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		const fx = taskFixture(store);
+		fx.settle();
+		store.bindResultCustody(fx.id, fx.selected);
+		store.saveResult(fx.id, { custody: { paths: fx.selected } });
+		store.enableResultStore({ actor: "test", reason: "after the inline save" });
+		store.close();
+		const raw = new Database(path);
+		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			store.bindResultCustody(fx.id, [...fx.selected]); // the replay binds the same selection
+			expect(store.task(fx.id)?.resultCustodyRequest?.paths).toEqual(fx.selected);
+		} finally { store.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});

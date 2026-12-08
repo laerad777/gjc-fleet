@@ -215,15 +215,14 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			// relative entry point names no fixed file to protect.
 			const lCwdGlob = bunCwdOperand(lArgs);
 			const lPreloads = bunPreloadOperands(lArgs);
-			// The loaded job's runtime config too: --config=<file> selects it, otherwise the checkout's
-			// bunfig.toml applies. It and its preloads are what the job's next start reads.
+			// The loaded job's runtime config too: --config=<file> selects it, otherwise the effective
+			// working directory's bunfig.toml applies. It and its preloads are what the job's next start reads.
 			const lConfigOp = bunConfigOperand(lArgs);
 			const lResolvedEntry = lResolve(lEntry);
-			const lEntryDir = dirname(lResolvedEntry);
-			const lCheckout = basename(lEntry) === "cli.ts" && basename(lEntryDir) === "src" ? dirname(lEntryDir)
-				: basename(lEntry) === "cli.js" && basename(lEntryDir) === "build" && basename(dirname(lEntryDir)) === ".local" ? dirname(dirname(lEntryDir))
-				: undefined;
-			const lConfig = lConfigOp !== undefined ? lResolve(lConfigOp) : lCheckout === undefined ? undefined : `${lCheckout}/bunfig.toml`;
+			// Bun resolves the default project config from the effective working directory, never from beside
+			// the entry (verified against bun: an absolute entry run from another directory reads THAT
+			// directory's bunfig.toml, and no config at all when it has none).
+			const lConfig = lConfigOp !== undefined ? lResolve(lConfigOp) : lResolve("bunfig.toml");
 			const lFigPreloads = lConfig === undefined ? [] : configPreloads(lConfig, lWd);
 			if ([lProgram, lArgs[0], lEntry, ...lPreloads].some((a) => a !== undefined && globExpandable(a)) || (lCwdGlob !== undefined && globExpandable(lCwdGlob) && lEntry !== undefined && !lEntry.startsWith("/"))) throw new Error(`sibling_exec_glob_uncertain:${name}`);
 			// The loaded job's --db is protected from the same read: the storage the first pass captured can
@@ -291,19 +290,17 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			entryProtected = resolved;
 		}
 		if (args.includes("daemon") && args.includes("run") && entryProtected !== undefined) {
-		// Bun applies the SIBLING's checkout bunfig.toml too: its top-level preloads load before the entry point
-		// on every start, so they need the same protection as the command-line ones. The checkout is the entry's
-		// source root (src/cli.ts) or build root (.local/build/cli.js). A jailed entry reads its config inside
-		// the root; the unjailed reader cannot follow that, so jailed siblings contribute no project preloads.
-		const entryDir = dirname(entryProtected);
-		const sibCheckout = basename(entryProtected) === "cli.ts" && basename(entryDir) === "src" ? dirname(entryDir)
-			: basename(entryProtected) === "cli.js" && basename(entryDir) === "build" && basename(dirname(entryDir)) === ".local" ? dirname(dirname(dirname(entryProtected)))
-			: undefined;
-		// --config=<file> selects the runtime config instead of the checkout's bunfig.toml: protect the selected
-		// file and read ITS preloads. Without it, the checkout's bunfig.toml applies. The config file itself
-		// corrupts like a preload when a log lands on it, so it joins the protected paths.
+		// Bun resolves the default project config from the runtime's effective working directory (the job's
+		// WorkingDirectory, moved by --cwd), never from beside the entry's checkout (verified against bun: an
+		// absolute entry run from another directory reads THAT directory's bunfig.toml, and no config when it
+		// has none). Its top-level preloads load before the entry point on every start, so they need the same
+		// protection as the command-line ones. A jailed entry reads its config inside the root; the unjailed
+		// reader cannot follow that, so jailed siblings contribute no project preloads.
+		// --config=<file> selects the runtime config instead of the working directory's bunfig.toml: protect
+		// the selected file and read ITS preloads. Without it, the working directory's bunfig.toml applies.
+		// The config file itself corrupts like a preload when a log lands on it, so it joins the protected paths.
 		const configOp = jail === undefined ? bunConfigOperand(args) : undefined;
-		const configFile = jail === undefined ? (configOp !== undefined ? resolveProtected(configOp) : sibCheckout !== undefined ? `${sibCheckout}/bunfig.toml` : undefined) : undefined;
+		const configFile = jail === undefined ? (configOp !== undefined ? resolveProtected(configOp) : resolveProtected("bunfig.toml")) : undefined;
 		const figPreloads = configFile !== undefined ? configPreloads(configFile, wdEff) : [];
 		// A bare program name is looked up on PATH and has no file we can name; anything with a slash resolves like a path.
 		// launchd runs the path named by Program when present, whatever ProgramArguments[0] says: protect both.
@@ -2026,7 +2023,9 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			// The name checks below accept such a database; the daemon then fails on every start.
 			// table_xinfo, not table_info: a GENERATED column is hidden from table_info (bun:sqlite marks it
 			// hidden=2/3 only in xinfo), and the startup rebuild drops it from fleet_meta the same as any extra.
-			const colsOf = (table: string): Set<string> => new Set(probe.query<{ name: string }, []>(`SELECT name FROM pragma_table_xinfo('${table}')`).all().map((r) => r.name));
+			// SQLite folds identifiers ASCII case-insensitively, so a column declared ID is the pinned id:
+			// compare names folded, like StoreCore.assertFleetMetaColumns (src/store/core.ts).
+			const colsOf = (table: string): Set<string> => new Set(probe.query<{ name: string }, []>(`SELECT name FROM pragma_table_xinfo('${table}')`).all().map((r) => r.name.toLowerCase()));
 			if (header.user_version !== 0) {
 				for (const required of ["nodes", "tasks", "operations", "receipts", "audit"]) if (!tables.some((t) => t.name === required)) throw new Error(`db_missing_table:${required}`);
 				for (const [table, col] of [["audit", "kind"], ["audit", "task_id"], ["tasks", "data"]] as const) if (!colsOf(table).has(col)) throw new Error(`db_missing_column:${table}.${col}`);
@@ -2039,6 +2038,9 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				if (header.user_version === LEGACY_VERSION) {
 					const extra = [...colsOf("fleet_meta")].filter((c) => c !== "id" && c !== "schema_version" && c !== "global_cap");
 					if (extra.length > 0) throw new Error(`db_extra_column:fleet_meta.${extra.join(",")}`);
+					// StoreCore's v1 -> v2 migration renames fleet_meta to fleet_meta_v1: any object already
+					// holding that name makes the rename fail, and the agent refuses on every start.
+					if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'fleet_meta_v1' COLLATE NOCASE").get()!.n !== 0) throw new Error("db_migration_name_occupied:fleet_meta_v1");
 				}
 				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
@@ -2897,9 +2899,10 @@ export type InstallOptions = {
 	exit?: (code: number) => void;
 	report?: (message: string) => void;
 	testHooks?: { stagingSuffix?: string }; // tests pin the staging name instead of stubbing Math.random across an await
-	/** Run after the awaited service-state query and again immediately before bootstrap: the database the
-	 *  daemon will open must still be the one install validated (the awaited launchctl answer is a preemption
-	 *  window, and the registration is the last point before launchd hands the file to the daemon). */
+	/** Run after the awaited service-state query and again inside the rollback-protected block immediately
+	 *  before bootstrap: the database the daemon will open must still be the one install validated (the
+	 *  awaited launchctl answer is a preemption window, and the registration is the last point before
+	 *  launchd hands the file to the daemon). */
 	dbGuard?: () => void;
 };
 const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const;
@@ -3009,13 +3012,16 @@ export async function installService(target: string, plist: string, run: Launchc
 			options.report?.(`the published plist could not be inspected; rollback ${outcome}`);
 			throw error;
 		}
-		options.dbGuard?.(); // the registration is the last point before launchd hands the file to the daemon
 		let code: number;
 		try {
+			// The final guard runs INSIDE the rollback-protected block: a refusal after publication rolls the
+			// published plist back like a bootstrap failure, or the next GUI login starts the rejected
+			// configuration. The guard's error stays the reported one.
+			options.dbGuard?.();
 			code = await run("bootstrap", `gui/${uid}`, target);
 		} catch (error) {
 			const outcome = runRestore();
-			if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); // the original error stays the reported one
+			if (outcome !== "restored" && outcome !== "removed") options.report?.(`install failed; rollback ${outcome}`); // the original error stays the reported one
 			throw error;
 		}
 		if (code !== 0) { const outcome = runRestore(); if (outcome !== "restored" && outcome !== "removed") options.report?.(`bootstrap failed; rollback ${outcome}`); return code; }

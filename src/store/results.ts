@@ -421,12 +421,14 @@ export abstract class StoreResults extends StoreTasks {
 
 	/** Bind selected collection before node contact, including failed requests and retries. */
 	bindResultCustody(taskId: string, paths: string[] | null): void {
-		// When the store was already claimed for externalisation, the first result save runs the v2 to v3
-		// format step: run the same check before the claim commits, so admission refuses the database the
-		// save would reject instead of half-claiming and then failing.
-		if (this.resultSwitch() !== undefined) this.checkResultStoreFormatStep();
 		this.transaction("bindResultCustody", taskId, () => {
 			const task = this.requireTask(taskId);
+			// When the store was claimed for externalisation, the FIRST externalised save runs the v2 to v3
+			// format step: a not-yet-saved result takes that step, so the step's check runs before the claim
+			// commits and refuses a database the step would reject. A selector replay of an already saved
+			// inline result leaves the manifest inline (encodeTask returns it unchanged before its check),
+			// so the replay fires no check and needs none.
+			if (task.resultManifest === undefined && this.resultSwitch() !== undefined) this.checkResultStoreFormatStep();
 			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");
 			if (paths !== null) {
 				// The binding is immutable and saveResult only ever compares it for exact

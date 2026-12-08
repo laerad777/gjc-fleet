@@ -2068,7 +2068,7 @@ test("a byte-identical replacement of the published plist is not rolled back, an
 		// The same skip is reported when bootstrap rejects: the original error propagates and the rollback outcome is still reported.
 		const r2: string[] = [];
 		await expect(installService(target, plistFor("x", "\t<key>N</key><integer>2</integer>\n"), async () => { writeFileSync(target, plistFor("z")); throw new Error("spawn failed"); }, 501, lstatSync, { report: (m) => r2.push(m) })).rejects.toThrow("spawn failed");
-		expect(r2.join(" ")).toContain("bootstrap failed; rollback skipped");
+		expect(r2.join(" ")).toContain("install failed; rollback skipped");
 		expect(readFileSync(target, "utf8")).toBe(plistFor("z"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -5613,6 +5613,12 @@ test.skipIf(process.platform === "win32")("a version-1 database needs the fleet_
 		const toV1 = (w: InstanceType<typeof Database>) => { w.run("PRAGMA foreign_keys = OFF"); w.run("DROP TABLE IF EXISTS fleet_features"); w.run("PRAGMA user_version = 1"); };
 		expect(() => assertDbFormatUsable(mk("v1nometa", (w) => { toV1(w); w.run("DROP TABLE fleet_meta"); }), 5)).toThrow("db_missing_table:fleet_meta");
 		expect(() => assertDbFormatUsable(mk("v1norow", (w) => { toV1(w); w.run("DELETE FROM fleet_meta"); }), 5)).toThrow("db_meta_row_missing");
+		// SQLite folds identifier names ASCII case-insensitively: a v1 database declared with ID in place of id
+		// carries the pinned column under another spelling, like StoreCore.assertFleetMetaColumns accepts.
+		expect(() => assertDbFormatUsable(mk("v1casecols", (w) => { toV1(w); w.run("ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(ID INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;"); }), 5)).not.toThrow();
+		// The v1 -> v2 migration renames fleet_meta to fleet_meta_v1: an object already holding that name
+		// makes the rename fail on every start.
+		expect(() => assertDbFormatUsable(mk("v1renameblocked", (w) => { toV1(w); w.run("CREATE TABLE fleet_meta_v1(x INTEGER)"); }), 5)).toThrow("db_migration_name_occupied:fleet_meta_v1");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -6498,11 +6504,37 @@ test.skipIf(process.platform === "win32")("a stopped sibling's bunfig.toml prelo
 		// database would write SQLite into the module the sibling preloads.
 		writeFileSync(`${d}/fleet-a/bunfig.toml`, `preload = ["./setup.ts"]\n`);
 		writeFileSync(`${d}/fleet-a/setup.ts`, "");
-		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		// The job's working directory is the checkout, so its bunfig.toml is the default project config Bun reads.
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/fleet-a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
 		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
 		expect(protection.protectedPaths).toContain(`${realpathSync(`${d}/fleet-a`)}/setup.ts`);
 		// The config file itself corrupts like a preload when a log lands on it.
 		expect(protection.protectedPaths).toContain(`${d}/fleet-a/bunfig.toml`);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a sibling's default bunfig.toml is found from its working directory, not the checkout", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-wdfig-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(`${d}/checkout/src`, { recursive: true });
+		mkdirSync(`${d}/runtime`, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		writeFileSync(`${d}/checkout/src/cli.ts`, "// fleet entry");
+		// Bun resolves the default project config from the runtime's effective working directory, never from
+		// beside the entry (verified against bun: an absolute entry run from another directory reads THAT
+		// directory's bunfig.toml). An empty setup.ts there still loads before the sibling's entry on every
+		// start: taking it as a database would write SQLite into the module the sibling preloads.
+		writeFileSync(`${d}/runtime/bunfig.toml`, `preload = ["./setup.ts"]\n`);
+		writeFileSync(`${d}/runtime/setup.ts`, "");
+		writeFileSync(`${d}/checkout/bunfig.toml`, `preload = ["./not-loaded.ts"]\n`);
+		writeFileSync(`${agents}/com.example.a.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/runtime</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/checkout/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`);
+		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
+		expect(protection.protectedPaths).toContain(`${realpathSync(`${d}/runtime`)}/setup.ts`);
+		expect(protection.protectedPaths).toContain(`${d}/runtime/bunfig.toml`);
+		// The checkout's bunfig.toml is not read when the working directory is elsewhere.
+		expect(protection.protectedPaths).not.toContain(`${d}/checkout/bunfig.toml`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -6586,7 +6618,7 @@ test("an inventory error in the previous plist refuses the log protection instea
 		// Swallowing that error would silently drop the previous checkout's executables from the protection,
 		// so a log could land on them; confirmed absence (no previous plist) is the only skipped case.
 		writeFileSync(`${d}/fleet-a/bunfig.toml`, `preload = ["./a\\tb.ts"]\n`);
-		writeFileSync(`${agents}/x.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>x</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
+		writeFileSync(`${agents}/x.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>x</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/fleet-a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/fleet-a/src/cli.ts</string><string>daemon</string><string>run</string></array></dict></plist>`);
 		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, `${agents}/x.plist`)).toThrow("bunfig_preload_unclear:");
 		// No previous plist at all (a fresh, empty agents directory): confirmed absence, nothing to protect.
 		const empty = join(d, "empty", "LaunchAgents");
@@ -8279,6 +8311,23 @@ test("install runs the database guard after the service-state query and again be
 		await expect(installService(target2, plistFor("y"), run2, 501, undefined, { printer: printer2, dbGuard: () => { throw new Error("db_replaced_during_install:y"); } })).rejects.toThrow("db_replaced_during_install:");
 		expect(order2).toEqual(["print"]);
 		expect(existsSync(target2)).toBe(false);
+		// A guard failure AFTER publication rolls the published plist back and never bootstraps: the next GUI
+		// login must not start the rejected configuration.
+		const target3 = join(home, "Library", "LaunchAgents", "z.plist");
+		const order3: string[] = [];
+		const printer3 = async () => { order3.push("print"); return { code: 113, path: undefined }; };
+		const run3 = async (...a: string[]) => { order3.push(a[0]!); return 0; };
+		let guard3 = 0;
+		await expect(installService(target3, plistFor("z"), run3, 501, undefined, { printer: printer3, dbGuard: () => { guard3 += 1; if (guard3 === 2) throw new Error("db_replaced_during_install:z"); } })).rejects.toThrow("db_replaced_during_install:");
+		expect(order3).toEqual(["print"]);
+		expect(existsSync(target3)).toBe(false);
+		// On a reinstall the previous plist is restored.
+		writeFileSync(target3, plistFor("z", "\t<key>Program</key><string>/old/bun</string>\n"));
+		let guard4 = 0;
+		const printer4 = async () => ({ code: 113, path: undefined });
+		const run4 = async () => 0;
+		await expect(installService(target3, plistFor("z"), run4, 501, undefined, { printer: printer4, dbGuard: () => { guard4 += 1; if (guard4 === 2) throw new Error("db_replaced_during_install:z2"); } })).rejects.toThrow("db_replaced_during_install:");
+		expect(readFileSync(target3, "utf8")).toBe(plistFor("z", "\t<key>Program</key><string>/old/bun</string>\n"));
 	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
