@@ -3910,8 +3910,7 @@ test("an unrelated SQLite database is refused", () => {
 		const { Database } = require("bun:sqlite");
 		const dbPath = `${d}/notes.db`;
 		const db = new Database(dbPath);
-		db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT)");
-		db.close();
+		try { db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT)"); } finally { db.close(); }
 		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_unrelated_sqlite");
 		// A missing path is fine.
 		expect(() => assertDbFilesUsable(`${d}/fleet.db`)).not.toThrow();
@@ -3936,8 +3935,7 @@ test("a SQLite database with an unsupported user_version is refused", () => {
 		// user_version 4 is not a known Fleet format.
 		const dbPath = `${d}/v4.db`;
 		const db = new Database(dbPath);
-		db.exec("PRAGMA user_version = 4; PRAGMA application_id = 1195789396; CREATE TABLE nodes (id TEXT)"); // GFLT aid
-		db.close();
+		try { db.exec("PRAGMA user_version = 4; PRAGMA application_id = 1195789396; CREATE TABLE nodes (id TEXT)"); } finally { db.close(); } // GFLT aid
 		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_unrelated_sqlite");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4004,14 +4002,12 @@ test("a version-zero database with a view that blocks a startup table is refused
 		// tasks leaves the view in place and the startup trigger over it fails on every start.
 		const dbPath = `${d}/v0view.db`;
 		const db = new Database(dbPath);
-		db.exec("CREATE VIEW tasks AS SELECT 1 AS id");
-		db.close();
+		try { db.exec("CREATE VIEW tasks AS SELECT 1 AS id"); } finally { db.close(); }
 		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_blocking_view:tasks");
 		// A view that blocks nothing stays valid, like an empty database.
 		const okPath = `${d}/v0ok.db`;
 		const ok = new Database(okPath);
-		ok.exec("CREATE VIEW scratch AS SELECT 1 AS id");
-		ok.close();
+		try { ok.exec("CREATE VIEW scratch AS SELECT 1 AS id"); } finally { ok.close(); }
 		expect(() => assertDbFilesUsable(okPath)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4025,9 +4021,7 @@ test("a version-zero database with an index that blocks a startup table is refus
 		// name, and the store rolls back on every start.
 		const dbPath = `${d}/v0idx.db`;
 		const db = new Database(dbPath);
-		db.exec("CREATE TABLE node_health_rows (id TEXT)");
-		db.exec("CREATE INDEX tasks ON node_health_rows (id)");
-		db.close();
+		try { db.exec("CREATE TABLE node_health_rows (id TEXT)"); db.exec("CREATE INDEX tasks ON node_health_rows (id)"); } finally { db.close(); }
 		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_blocking_index:tasks");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4132,8 +4126,7 @@ test("a fresh database hiding a user table behind the sqlite_ LIKE pattern is re
 		// sqliteNotes, which would leave an unrelated database looking empty.
 		const dbPath = `${d}/sneaky.db`;
 		const db = new Database(dbPath);
-		db.exec("CREATE TABLE sqliteNotes (id INTEGER PRIMARY KEY)");
-		db.close();
+		try { db.exec("CREATE TABLE sqliteNotes (id INTEGER PRIMARY KEY)"); } finally { db.close(); }
 		expect(() => assertDbFilesUsable(dbPath)).toThrow("db_unrelated_sqlite");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4581,17 +4574,18 @@ test.skipIf(process.platform === "win32")("a sibling's loaded database is reserv
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		// Glob-free fixture paths for the simulated entrypoint and the loaded database: a TMPDIR with a
-		// glob character (a [ in the runner's path) must not trip the loaded-arguments glob guard before
-		// the comparison these assertions exercise. The entrypoint is never opened; the database lives in
-		// a real fixture directory so B's database directory stays writable. The dump's path field keeps
-		// the real temporary plist.
-		const g = mkdtempSync("/tmp/launchd-globfree-");
+		// The fixture directory lives under TMPDIR like every other fixture: a TMPDIR with a glob character
+		// (a [ in the runner's path) stays out of the SIMULATED arguments because --db is the relative
+		// old-a.db and the fixture directory rides the loaded working directory field, which no glob guard
+		// scans. The entrypoint is a fixed glob-free path (never opened); the database lives in the real
+		// fixture directory so B's database directory stays writable. The dump's path field keeps the real
+		// temporary plist.
+		const g = mkdtempSync(tmpdir() + "/launchd-loadeddb-g-");
 		try {
-		const q = (loadedDb: string) => (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t/fleet-sibling/work/src/cli.ts\n\t\t--db\n\t\t${loadedDb}\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		const q = (loadedDb: string) => (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\tworking directory = ${g}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t/fleet-sibling/work/src/cli.ts\n\t\t--db\n\t\t${loadedDb}\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const probe = () => {};
-		expect(() => installDbPreflight({ db: `${g}/old-a.db-wal`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${g}/old-a.db`))).toThrow(/sibling_sidecar|overlaps_sibling/);
-		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${g}/new-a.db`))).not.toThrow();
+		expect(() => installDbPreflight({ db: `${g}/old-a.db-wal`, logDir: `${d}/logs-b` }, plistB, lock, probe, q("old-a.db"))).toThrow(/sibling_sidecar|overlaps_sibling/);
+		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q("new-a.db"))).not.toThrow();
 		} finally { rmSync(g, { recursive: true, force: true }); }
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -6481,6 +6475,28 @@ test.skipIf(process.platform === "win32")("a job loaded from another home's Laun
 		rmSync(`${d}/logs-b/daemon.out.log`);
 		writeFileSync(`${d}/logs-b/daemon.out.log`, "o");
 		expect(() => checkLogFiles(`${d}/logs-b`, prot.protectedPaths, undefined, prot.protectedTrees, undefined, undefined, [], [], prot.protectedTreeJails)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a job loaded from another home keeps its plist out of the proposed result root", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-otherhomeplist-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Agent A was registered under a command-local HOME override, and its plist lives inside an
+		// unreferenced digest directory under the result root B's database would claim: install passes with
+		// A's executable, working directory, logs and database all outside the root, then results gc --apply
+		// deletes the digest directory and A has no plist to load at its next login.
+		const dump = (origin: string) => `gui/501/com.example.a = {\n\tpath = ${origin}\n\tworking directory = ${d}/work\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
+		const q = (origin: string) => (l: string) => l === "com.example.a" ? { status: 0, stdout: dump(origin) } : { status: 113, stdout: "" };
+		const loaded = { listLoaded: () => ["com.example.a"] };
+		const inside = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, plistB, undefined, q(`${d}/b.db.results/${"a".repeat(64)}/com.example.a.plist`), loaded.listLoaded);
+		expect(inside.protectedPaths).toContain(`${d}/b.db.results/${"a".repeat(64)}/com.example.a.plist`);
+		expect(() => assertDbOutsideSources(`${d}/b.db`, inside)).toThrow("result_root_contains_executable:");
+		// An origin outside the proposed root stays valid.
+		const outside = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, plistB, undefined, q(`${d}/other-home/Library/LaunchAgents/com.example.a.plist`), loaded.listLoaded);
+		expect(() => assertDbOutsideSources(`${d}/b.db`, outside)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -8870,11 +8886,11 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		new FleetStore(p4w, 2).close();
 		const w4w = new Database(p4w);
 		try {
-			w4w.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE VIEW node_ids AS SELECT id FROM nodes;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+			w4w.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE VIEW node_ids AS SELECT id FROM nodes;CREATE VIEW report AS SELECT 1 AS old_fleet_meta;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
 
 		} finally { w4w.close(); }
 		for (const f of [`${p4w}-wal`, `${p4w}-shm`]) rmSync(f, { force: true });
-		expect(() => assertDbFormatUsable(p4w, 2)).not.toThrow();
+		expect(() => assertDbFormatUsable(p4w, 2)).not.toThrow(); // an alias ending in fleet_meta never reads the table
 		// A trigger on another table whose body reads fleet_meta retargets to fleet_meta_v1 at the rename and
 		// the DROP breaks every statement firing it (verified against bun:sqlite): refuse before registration.
 		const p4t = `${d}/fleet4t.db`;
@@ -8886,17 +8902,28 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		} finally { w4t.close(); }
 		for (const f of [`${p4t}-wal`, `${p4t}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p4t, 2)).toThrow("db_trigger_on_fleet_meta:node_cap_fence");
-		// A trigger ON fleet_meta itself drops with the renamed table, and an unrelated trigger never
-		// retargets: both stay valid.
+		// A trigger ON fleet_meta itself survives the rebuild mechanically but is silently DISCARDED with the
+		// renamed table's DROP (verified against bun:sqlite: the migration succeeds and the trigger is gone):
+		// refuse it before registration, like the body-referencing ones.
 		const p4u = `${d}/fleet4u.db`;
 		new FleetStore(p4u, 2).close();
 		const w4u = new Database(p4u);
 		try {
-			w4u.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE TRIGGER meta_guard BEFORE UPDATE ON fleet_meta BEGIN SELECT RAISE(ABORT, 'no'); END;CREATE TRIGGER node_seen AFTER INSERT ON nodes BEGIN SELECT 1; END;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+			w4u.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE TRIGGER meta_guard BEFORE UPDATE ON fleet_meta BEGIN SELECT RAISE(ABORT, 'no'); END;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
 
 		} finally { w4u.close(); }
 		for (const f of [`${p4u}-wal`, `${p4u}-shm`]) rmSync(f, { force: true });
-		expect(() => assertDbFormatUsable(p4u, 2)).not.toThrow();
+		expect(() => assertDbFormatUsable(p4u, 2)).toThrow("db_trigger_on_fleet_meta:meta_guard");
+		// An unrelated trigger never retargets and stays valid.
+		const p4u2 = `${d}/fleet4u2.db`;
+		new FleetStore(p4u2, 2).close();
+		const w4u2 = new Database(p4u2);
+		try {
+			w4u2.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE TRIGGER node_seen AFTER INSERT ON nodes BEGIN SELECT 1; END;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+
+		} finally { w4u2.close(); }
+		for (const f of [`${p4u2}-wal`, `${p4u2}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p4u2, 2)).not.toThrow();
 		// An ordinary extra table without an incoming reference stays installable.
 		const p5 = `${d}/fleet5.db`;
 		new FleetStore(p5, 2).close();
@@ -9103,6 +9130,17 @@ test.skipIf(process.platform === "win32")("the log path's full resolution chain 
 	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/x": { uid, mode: 0o40777 } }), lst, rdl, noAcl)).toThrow("log_dir_untrusted:/r/x");
 	// A link whose entire chain is trusted stays allowed.
 	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/x": { uid: 0, mode: 0o40755 } }), lst, rdl, noAcl)).not.toThrow();
+	// A two-hop chain whose ORIGINAL spelling and FINAL destination ancestors are all trusted still fails
+	// when the INTERMEDIATE link sits in an untrusted directory: launchd resolves through it on every start.
+	const twoHop: Record<string, string> = { "/r/u/priv/logs": "/r/mid/logs", "/r/mid/logs": "/r/x/shared/logs" };
+	const lst3 = ((p: string) => {
+		if (twoHop[p] !== undefined) return { isSymbolicLink: () => true };
+		const e = new Error("missing") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e;
+	}) as unknown as typeof lstatSync;
+	const rdl3 = ((p: string) => twoHop[p]!) as unknown as typeof readlinkSync;
+	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/mid": { uid: uid + 1, mode: 0o40755 }, "/r/x": { uid: 0, mode: 0o40755 } }), lst3, rdl3, noAcl)).toThrow("log_dir_untrusted:/r/mid");
+	// The same two-hop chain with every ancestor trusted stays allowed.
+	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/mid": { uid, mode: 0o40755 }, "/r/x": { uid: 0, mode: 0o40755 } }), lst3, rdl3, noAcl)).not.toThrow();
 	// A symlink on a log FILENAME whose destination sits under another account's directory is caught too.
 	const fileLinks: Record<string, string> = { "/r/u/lib/logs/fleet/daemon.err.log": "/r/y/evil/err.log" };
 	const lst2 = ((p: string) => {

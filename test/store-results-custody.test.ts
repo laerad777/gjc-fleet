@@ -248,6 +248,29 @@ test("a fresh custody claim refuses a database the format step rejects even with
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a foreground selected collection binds on a step-rejecting database while the switch is off", () => {
+	// The claim-time format check scopes to the transitions that can take the v2 -> v3 step: an armed switch
+	// or an automatic custody claim. A foreground selected collection with the switch off saves inline, so a
+	// database the step rejects still binds it; only an automatic claim on the same database refuses.
+	const dir = mkdtempSync(join(tmpdir(), "store-custody-scope-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		let fx: ReturnType<typeof taskFixture>;
+		try {
+			fx = taskFixture(store);
+			fx.settle();
+		} finally { store.close(); }
+		const raw = new Database(path);
+		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			expect(() => store.bindResultCustody(fx.id, fx.selected)).not.toThrow(); // inline collection, no claim to strand
+			expect(store.task(fx.id)?.resultCustodyRequest).toEqual({ attemptId: expect.any(String), paths: ["answer.txt"] });
+		} finally { store.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("the format-step refusal probe reports the claim-time refusal as a code without throwing", () => {
 	// The daemon's task-local eligibility check reads this instead of learning the refusal from a failed
 	// claim (a failed claim reads as a failed node call and backs the whole lane off). A compatible armed
@@ -257,15 +280,19 @@ test("the format-step refusal probe reports the claim-time refusal as a code wit
 		const path = join(dir, "fleet.sqlite");
 		let store = new FleetStore(path);
 		try {
-			expect(store.resultFormatRefusal()).toBeUndefined(); // switch off: nothing to probe
+			expect(store.resultFormatRefusal()).toBeUndefined(); // a compatible off-switch database can claim
 			store.enableResultStore({ actor: "test", reason: "refusal probe" });
-			expect(store.resultFormatRefusal()).toBeUndefined(); // a compatible v2 database can claim
+			expect(store.resultFormatRefusal()).toBeUndefined(); // a compatible armed database can claim
 		} finally { store.close(); }
 		const raw = new Database(path);
 		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
 		store = new FleetStore(path);
 		try {
 			expect(store.resultFormatRefusal()).toBe("SCHEMA_VERSION"); // the claim-time refusal, as a code
+			// The custody claim checks eligibility whether or not the switch is armed, so the probe reports
+			// the refusal with the switch off too: the daemon must not schedule custody into the rejection.
+			store.disableResultStore({ actor: "test", reason: "probe with the switch off" });
+			expect(store.resultFormatRefusal()).toBe("SCHEMA_VERSION");
 		} finally { store.close(); }
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });

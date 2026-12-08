@@ -74,12 +74,17 @@ export abstract class StoreResults extends StoreTasks {
 	 * store has nothing left to step, and an off switch admits only inline results.
 	 */
 	assertFreshResultAdmission(): void {
-		if (this.resultSwitch() === undefined || this.resultFenced()) return;
-		// One snapshot, like resultFenced's read: a commit landing between the ladder-version read and the
+		// One snapshot for the switch lookup and the ladder/fence reads alike: a commit landing between the
+		// switch's table-existence query and its row query (a concurrent disableResultStore) must not turn a
+		// valid admission into "no such table", and a commit between the ladder-version read and the
 		// fence-table read must not turn a valid upgrade into SCHEMA_VERSION. The save-time probe in
 		// encodeTask still runs under the write lock; this precheck only needs a consistent read.
-		if (this.db.inTransaction) this.checkResultStoreFormatStep();
-		else this.db.transaction(() => this.checkResultStoreFormatStep()).deferred();
+		const read = () => {
+			if (this.resultSwitch() === undefined || this.resultFenced()) return;
+			this.checkResultStoreFormatStep();
+		};
+		if (this.db.inTransaction) read();
+		else this.db.transaction(read).deferred();
 	}
 
 	/**
@@ -90,10 +95,17 @@ export abstract class StoreResults extends StoreTasks {
 	 * the claim-time check in bindResultCustody stay authoritative.
 	 */
 	resultFormatRefusal(): string | undefined {
-		if (this.resultSwitch() === undefined || this.resultFenced()) return undefined;
+		// Custody-specific: bindResultCustody checks an automatic claim's format eligibility whether or not
+		// the switch is armed, so this probe reports the same refusal with the switch off — a compatible
+		// off-switch database still reports no refusal. The switch lookup and the step's reads share one
+		// snapshot, or a concurrent disableResultStore between them would read as "no such table".
 		try {
-			if (this.db.inTransaction) this.checkResultStoreFormatStep();
-			else this.db.transaction(() => this.checkResultStoreFormatStep()).deferred();
+			const read = () => {
+				if (this.resultFenced()) return;
+				this.checkResultStoreFormatStep();
+			};
+			if (this.db.inTransaction) read();
+			else this.db.transaction(read).deferred();
 			return undefined;
 		} catch (error) {
 			return error instanceof FleetError ? error.code : "STORE_ERROR";
@@ -470,12 +482,15 @@ export abstract class StoreResults extends StoreTasks {
 			// inline result leaves the manifest inline (encodeTask returns it unchanged before its check),
 			// so the replay fires no check and needs none. An archived task's fresh collection stays inline
 			// the same way (encodeTask keeps archived rows inline), so it takes no step and needs no check.
-			// The check runs whether or not the switch is armed yet: a claim committed while it was off would
-			// strand when the switch is later armed on a database the step rejects (the final save refuses
-			// after the durable claim, and disarming neither clears the claim nor authorizes a replay).
-			// Custody is the externalisation feature, so a database that can never take the step refuses
-			// the claim up front.
-			if (task.resultManifest === undefined && task.phase !== "archived") this.checkResultStoreFormatStep();
+			// The check runs whenever the claim can take the step: with the switch armed the first externalised
+			// save steps the format, and an AUTOMATIC custody claim is refused up front on a database the step
+			// rejects even with the switch off — a claim committed while off would strand when the switch is
+			// later armed on such a database (the final save refuses after the durable claim, and disarming
+			// neither clears the claim nor authorizes a replay), and the daemon schedules custody on the claim,
+			// so a rejection after scheduling would read as a failed node call and back the whole lane off. A
+			// foreground selected collection with the switch off takes no durable automatic claim: its result
+			// saves inline, so a step-rejecting database still binds it, exactly as before the claim check.
+			if (task.resultManifest === undefined && task.phase !== "archived" && (this.resultSwitch() !== undefined || task.input.autoCustody !== undefined)) this.checkResultStoreFormatStep();
 			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");
 			if (paths !== null) {
 				// The binding is immutable and saveResult only ever compares it for exact

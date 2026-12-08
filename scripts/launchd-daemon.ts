@@ -176,7 +176,7 @@ const rootBool = (root: PlistRoot, key: string, name: string): boolean | null =>
 };
 
 /** Resolved Bun executables and Fleet entrypoints of other agents in the same LaunchAgents directory: B's log must not append to A's executable or source. */
-export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[]; configs?: string[] }[] {
+export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader = plutilXml, query?: SiblingQuery, listLoaded?: LoadedLabelLister, onlySelf = false): { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[]; configs?: string[]; plist?: string }[] {
 	const agentsDir = dirname(plistDest);
 	let names: string[] = [];
 	// Exclude (or select) the agent's own entry by filesystem identity, not spelling: on a case-folding
@@ -188,7 +188,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 	try { names = readdirSync(agentsDir).filter((n) => foldCase(n).endsWith(".plist") && samePlistOrigin(`${agentsDir}/${n}`, plistDest) === onlySelf); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`agents_dir_not_listable:${agentsDir}`);
 	}
-	const out: { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[]; configs?: string[] }[] = [];
+	const out: { bun?: string[]; entry: string; jail?: string; preloads: string[]; dbs?: string[]; configs?: string[]; plist?: string }[] = [];
 	// The loaded job can still run what it was loaded with after the file was edited, or after its on-disk command stopped being a Fleet command.
 	const protectLoaded = (stdout: string, name: string): void => {
 		const lArgs = loadedServiceArguments(stdout);
@@ -237,7 +237,12 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			// Fleet resolves --db with path.resolve (src/cli.ts): fold an absolute spelling's "." and ".." segments
 			// lexically too, or the log-protection scan compares a spelling Fleet never opens.
 			const lDbPath = lexicalResolve(lDbRaw.startsWith("/") ? lDbRaw : `${lWd}/${lDbRaw}`);
-			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolvedEntry, preloads: [...lPreloads.map(lResolve).flatMap(bunPreloadCandidates), ...lFigPreloads], dbs: [lDbPath, `${lDbPath}-wal`, `${lDbPath}-shm`, `${lDbPath}-journal`], configs: lConfig === undefined ? [] : [lConfig] });
+			// The origin pathname comes along: the registration keeps its plist live at that path (launchd
+			// reloads from it), so a result root that would garbage-collect the directory holding it refuses
+			// the install like one holding the executable. The origin check for replacing plists or stopping
+			// jobs stays separate (samePlistOrigin above).
+			const lOrigin = loadedServicePath(stdout);
+			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolvedEntry, preloads: [...lPreloads.map(lResolve).flatMap(bunPreloadCandidates), ...lFigPreloads], dbs: [lDbPath, `${lDbPath}-wal`, `${lDbPath}-shm`, `${lDbPath}-journal`], configs: lConfig === undefined ? [] : [lConfig], ...(lOrigin !== undefined ? { plist: lOrigin } : {}) });
 		}
 	};
 	for (const n of names) {
@@ -445,7 +450,7 @@ export function installLogProtection(o: { bun: string; repo: string }, plistDest
 	return {
 		// The config file itself is as corruption-sensitive as the modules it names: daemon output appended to
 	// bunfig.toml breaks every later launch, and the preload inventory alone never covers the config.
-	protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, `${o.repo}/bunfig.toml`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...a.preloads, ...(a.dbs ?? []), ...(a.configs ?? [])])],
+	protectedPaths: [o.bun, ...plists, `${o.repo}/src/cli.ts`, `${o.repo}/bunfig.toml`, ...bunfigPreloads(o.repo), ...siblings.flatMap((a) => [...(a.bun ?? []), a.entry, ...(a.plist !== undefined ? [a.plist] : []), ...a.preloads, ...(a.dbs ?? []), ...(a.configs ?? [])])],
 		protectedTrees: treeJails.map(([t]) => t),
 		// A sibling tree lives under its RootDirectory: an absolute source link inside it resolves from that root,
 		// so the inode scan needs the jail. This agent's own tree is unjailed (undefined).
@@ -2187,15 +2192,19 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 					// The rename retargets VIEWS too (verified against bun:sqlite): a view over fleet_meta is
 					// rewritten to reference fleet_meta_v1, and the DROP then breaks it with
 					// "no such table: main.fleet_meta_v1". Refuse a view whose definition references the
-					// table (the GLOB's token boundary keeps a view or trigger merely NAMED fleet_meta_*
-					// valid; lower() folds case like SQLite's ASCII identifier matching).
-					const metaViews = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'view' AND (lower(sql) GLOB '*fleet_meta[^a-z0-9_]*' OR lower(sql) GLOB '*fleet_meta')").all();
+					// table. The GLOB's token boundaries on BOTH sides keep a view or trigger merely NAMED
+					// fleet_meta_* valid, and keep a view whose SQL only carries an identifier that ENDS in
+					// fleet_meta (an alias such as "SELECT 1 AS old_fleet_meta", which never reads the table)
+					// valid; lower() folds case like SQLite's ASCII identifier matching.
+					const metaViews = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'view' AND (lower(sql) GLOB '*[^a-z0-9_]fleet_meta[^a-z0-9_]*' OR lower(sql) GLOB '*[^a-z0-9_]fleet_meta')").all();
 					if (metaViews.length > 0) throw new Error(`db_view_on_fleet_meta:${metaViews.map((r) => r.name).join(",")}`);
 					// TRIGGERS retarget the same way (verified against bun:sqlite): a trigger on another table
 					// whose body reads fleet_meta is rewritten to fleet_meta_v1 at the rename, and the DROP then
 					// breaks every statement that fires it with "no such table: main.fleet_meta_v1". A trigger
-					// ON fleet_meta itself drops with the renamed table and stays valid.
-					const metaTrigs = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'trigger' AND (lower(sql) GLOB '*fleet_meta[^a-z0-9_]*' OR lower(sql) GLOB '*fleet_meta') AND tbl_name <> 'fleet_meta' COLLATE NOCASE").all();
+					// ON fleet_meta itself survives the rebuild mechanically but is silently DISCARDED with the
+					// renamed table's DROP (verified against bun:sqlite: the rebuild succeeds and the trigger is
+					// gone), so refuse it up front like the body-referencing ones.
+					const metaTrigs = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'trigger' AND (tbl_name = 'fleet_meta' COLLATE NOCASE OR (lower(sql) GLOB '*[^a-z0-9_]fleet_meta[^a-z0-9_]*' OR lower(sql) GLOB '*[^a-z0-9_]fleet_meta'))").all();
 					if (metaTrigs.length > 0) throw new Error(`db_trigger_on_fleet_meta:${metaTrigs.map((r) => r.name).join(",")}`);
 				}
 				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
