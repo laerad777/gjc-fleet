@@ -2774,7 +2774,7 @@ export const readRegularFileWithMode = (target: string): FileSnapshot => {
 const readRegularFile = (target: string): Buffer => readRegularFileWithMode(target).bytes;
 
 /** What `launchctl print gui/UID/LABEL` says: its exit code and, when the service is loaded, the plist path it was bootstrapped from. */
-export type ServiceState = { code: number; path?: string };
+export type ServiceState = { code: number; path?: string; args?: string[] | null }; // args: the ProgramArguments the job was loaded with (undefined: the dump has no arguments block; null: the block cannot be read)
 export type Printer = (domain: string) => Promise<ServiceState>;
 /** The service-level `path = ...` line is the first one in the dump; nested ones (endpoints and the like) come later. */
 /** A stand-in plist carrying a cached `launchctl print` definition: the file is gone, but the registration still reserves the loaded log destinations, working directory, and database arguments. Values are plain text here and are encoded once, which the strict parser decodes once. */
@@ -3443,6 +3443,17 @@ export async function uninstallService(label: string, uid: number, run: Launchct
 	const printed = state.code;
 	if (printed === 0) {
 		if (printer && !samePlistPath(state.path, target)) { refused("the service is loaded from another path, so it was not stopped and the plist was not touched"); return 1; }
+		if (printer && checked !== undefined) {
+			// The path match alone does not prove the loaded definition is this plist's: the job may have been
+			// loaded from bytes the plist no longer holds (replaced after bootstrap), and the bootout stops the
+			// LOADED definition. Confirm the loaded arguments against the plist's ProgramArguments first.
+			const root = plistRoot(checked.bytes);
+			let plistArgs: string[] | null;
+			try { plistArgs = root === undefined ? null : rootArr(root, "ProgramArguments", basename(target)); } catch { refused("the plist's ProgramArguments cannot be read, so the loaded definition cannot be confirmed; nothing was stopped or removed"); return 1; }
+			const loaded = state.args;
+			const same = loaded === undefined ? plistArgs === null : loaded !== null && plistArgs !== null && loaded.length === plistArgs.length && loaded.every((a, i) => a === plistArgs[i]);
+			if (!same) { refused(loaded === null ? "the loaded job's arguments cannot be read, so its definition cannot be confirmed against the plist; nothing was stopped or removed" : "the loaded job's arguments do not match the plist's ProgramArguments (the plist may have been replaced after the job was loaded), so it was not stopped and the plist was not touched"); return 1; }
+		}
 	} else if (printed !== LAUNCHCTL_SERVICE_NOT_FOUND) {
 		refused(`launchctl print exited ${printed}, so the service state is unclear; nothing was stopped or removed`);
 		return printed; // state unclear: keep the plist, report the failure
@@ -3706,7 +3717,7 @@ const launchctlPrint: Printer = async (domain) => {
 	try {
 		const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		if (timedOut) throw new Error("launchctl print timed out after 30 seconds");
-		return { code, path: code === 0 ? loadedServicePath(stdout) : undefined };
+		return { code, path: code === 0 ? loadedServicePath(stdout) : undefined, args: code === 0 ? (loadedServiceArgumentsUnreadable(stdout) ? null : loadedServiceArguments(stdout)) : undefined };
 	} finally { clearTimeout(timer); }
 };
 

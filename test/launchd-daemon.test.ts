@@ -1845,7 +1845,7 @@ const mkHome = (prefix: string) => {
 		return { home, dir, target: join(dir, "x.plist") };
 	} catch (error) { rmSync(home, { recursive: true, force: true }); throw error; } // a failed setup must not leave the temporary home behind; the caller cleans up a ready one
 };
-const printer = (code: number, path?: string) => async () => ({ code, path });
+const printer = (code: number, path?: string, args?: string[] | null) => async () => ({ code, path, args });
 
 test("uninstall proves delete permission by removing first, never by a W_OK preflight, and restores the plist when bootout fails", async () => {
 	const { home, dir, target } = mkHome("launchd-del-");
@@ -1936,6 +1936,28 @@ test("a service loaded from another path is never stopped, replaced or removed",
 		// plist absent but loaded from this very path: stopped
 		expect(await uninstallService("x", 501, run, () => {}, home, () => {}, printer(0, target))).toBe(0);
 		expect(calls).toEqual(["bootout gui/501/x"]);
+		// The path match alone does not prove the loaded definition: a job loaded from bytes the plist no
+		// longer holds (replaced after bootstrap) is confirmed by its loaded arguments before any stop.
+		const withArgs = plistFor("x", "\t<key>ProgramArguments</key>\n\t<array><string>/usr/local/bin/bun</string><string>/r/src/cli.ts</string></array>\n");
+		writeFileSync(target, withArgs);
+		calls = [];
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer(0, target, ["/usr/local/bin/bun", "/r/src/cli.ts"]))).toBe(0);
+		expect(calls).toEqual(["bootout gui/501/x"]); expect(existsSync(target)).toBe(false);
+		writeFileSync(target, withArgs);
+		calls = [];
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer(0, target, ["/usr/local/bin/bun", "/other/cli.ts"]))).toBe(1);
+		expect(calls).toEqual([]); expect(readFileSync(target, "utf8")).toBe(withArgs); // mismatch: not stopped, plist kept
+		// An arguments block that cannot be read cannot confirm the definition either.
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer(0, target, null))).toBe(1);
+		expect(calls).toEqual([]); expect(readFileSync(target, "utf8")).toBe(withArgs);
+		// A dump with no arguments block contradicts a plist that declares ProgramArguments.
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer(0, target))).toBe(1);
+		expect(calls).toEqual([]); expect(readFileSync(target, "utf8")).toBe(withArgs);
+		// And a plist without ProgramArguments matches only a dump without an arguments block.
+		writeFileSync(target, good);
+		expect(await uninstallService("x", 501, run, (p) => rmSync(p, { force: true }), home, (r) => reasons.push(r), printer(0, target, ["x"]))).toBe(1);
+		expect(calls).toEqual([]); expect(readFileSync(target, "utf8")).toBe(good);
+		rmSync(target); // the install assertions below expect the path absent
 		// install: loaded from another path refuses before publishing; from this path proceeds; unclear refuses
 		calls = [];
 		await expect(installService(target, good, run, 501, lstatSync, { printer: printer(0, other) })).rejects.toThrow("label_loaded_from_another_path");
