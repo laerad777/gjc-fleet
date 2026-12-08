@@ -461,6 +461,8 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 	// A log directory inside the source tree puts the daemon's output next to (or over) the files Bun loads.
 	try { const real = resolveKernel(logDir); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error("log_dir_in_source_tree"); } catch (error) { if ((error as Error).message === "log_dir_in_source_tree") throw error; }
 	const protectedIds = protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
+	// Name rules of the log volume for the creation check below: names fold on a case-folding volume.
+	const normLog = process.platform === "win32" ? foldCase : volumeNameNorm(logDir);
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
 		// A log that resolves to a path inside another agent's result store would get daemon output appended to a blob it verifies by digest.
 		for (const root of siblingResultRoots) {
@@ -470,6 +472,10 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 		try { st = statSync(`${logDir}/${name}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 		let created: { dev: number | bigint; ino: number | bigint } | undefined;
 		if (st === undefined) {
+			// Missing: if a protected executable, entrypoint, preload or config sits at this spelling but is
+			// temporarily absent (a stopped sibling's bun), creating the log would occupy its slot. Compare
+			// names under the log volume's rules before creating; the inode checks below cover existing files.
+			if (protectedPaths.some((p) => normLog(resolveDest(p)) === normLog(resolveDest(`${logDir}/${name}`)))) throw new Error(`log_path_is_protected:${name}`);
 			// launchd opens the log paths with creation enabled: create them now (owner read/write even under a
 			// restrictive umask, so launchd can reopen them for append), which proves the directory lets this user
 			// create them, instead of publishing an agent that cannot open its logs.
@@ -778,12 +784,15 @@ const bunConfigOperand = (args: string[]): string | undefined => {
 };
 /** The Fleet entry point: the first argument after the executable that names a cli.ts or a built cli.js. A --cwd operand names a directory and is never the entry point. */
 const bunEntryOperand = (args: string[]): string | undefined => {
+	// Only the FIRST non-option operand after the `run` subcommand is the script: a cli-named argument later
+	// in the argv is a script argument, not the entrypoint.
 	for (let i = 1; i < args.length; i++) {
 		const a = args[i]!;
+		if (a === "run") continue; // the subcommand, not the script
 		// Skip Bun's pre-entry options (including --cwd and its operand) before testing for the script.
 		const end = bunOptionEnd(args, i);
 		if (end !== -1) { i = end - 1; continue; }
-		if (isFleetEntryName(a)) return a;
+		return isFleetEntryName(a) ? a : undefined; // the first operand decides; later operands are arguments
 	}
 	return undefined;
 };
@@ -866,6 +875,37 @@ export const canonSpelling = (p: string, fs: { lstat: (p: string) => { dev: numb
 	}
 	return `/${out.join("/")}`;
 };
+/** The nearest existing ancestor of a path: that ancestor's volume decides the name rules for the walk. */
+const nearestExistingDir = (p: string): string | undefined => {
+	for (let d = p; ;) {
+		try { if (statSync(d).isDirectory()) return d; } catch { /* keep walking up */ }
+		const parent = dirname(d);
+		if (parent === d) return undefined;
+		d = parent;
+	}
+};
+/** Whether the volume holding dir folds case, probed read-only: a case-swapped spelling of an existing
+ * directory's name reaching the same directory proves folding. A spelling through a MISSING component has
+ * no inode to prove it, so missing entries compare under these rules by name, never by identity. */
+const volumeFoldsCase = (dir: string | undefined): boolean => {
+	if (dir === undefined) return false;
+	const base = basename(dir);
+	const swapped = base.replace(/[a-zA-Z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())); // one pass: chained replaces would undo each other and leave an all-lowercase name unchanged
+	if (swapped === base) { const parent = dirname(dir); return parent !== dir && volumeFoldsCase(parent); }
+	try {
+		const a = statSync(dir), b = statSync(join(dirname(dir), swapped));
+		return a.dev === b.dev && a.ino === b.ino;
+	} catch { return false; }
+};
+/** The name comparison of the volume holding dir: NFC on darwin, case-folded only when that volume folds
+ * case. Never folded or left raw by platform alone. */
+const volumeNameNorm = (dir: string): ((s: string) => string) => {
+	const folds = volumeFoldsCase(nearestExistingDir(dir));
+	return (s) => {
+		const r = process.platform === "darwin" ? s.normalize("NFC") : s;
+		return folds ? foldCase(r) : r;
+	};
+};
 export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?: string, lockFile?: string, mayProbe = false, removingPlist = false, query: SiblingQuery = launchctlSiblingQuery, readBinary: BinaryPlistReader = plutilXml, hooks?: { afterProbeCreate?: (probe: string) => void; readLoaded?: boolean; listLoaded?: LoadedLabelLister; collectStorage?: (files: string[], resultRoots: string[]) => void; lockDestinationsOnly?: boolean; lockChainOnly?: boolean; lstatSync?: typeof lstatSync }): void => {
 	// The jail walk's lookups go through the hookable lstat so tests can inject an inspection failure that a
 	// mode-000 directory cannot guarantee (root and CAP_DAC_OVERRIDE bypass it).
@@ -897,24 +937,6 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 	// on: if a case-swapped spelling of an existing directory's name reaches the same directory, that volume
 	// folds case and every spelling comparison below must fold too. Distinct names on a case-sensitive volume
 	// stay valid.
-	const nearestExistingDir = (p: string): string | undefined => {
-		for (let d = p; ;) {
-			try { if (statSync(d).isDirectory()) return d; } catch { /* keep walking up */ }
-			const parent = dirname(d);
-			if (parent === d) return undefined;
-			d = parent;
-		}
-	};
-	const volumeFoldsCase = (dir: string | undefined): boolean => {
-		if (dir === undefined) return false;
-		const base = basename(dir);
-		const swapped = base.replace(/[a-zA-Z]/g, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())); // one pass: chained replaces would undo each other and leave an all-lowercase name unchanged
-		if (swapped === base) { const parent = dirname(dir); return parent !== dir && volumeFoldsCase(parent); }
-		try {
-			const a = statSync(dir), b = statSync(join(dirname(dir), swapped));
-			return a.dev === b.dev && a.ino === b.ino;
-		} catch { return false; }
-	};
 	// The directory's own name is looked up in its PARENT, which can be another volume (a mount point
 	// sits on the root volume): probe inside the directory itself too, with a case-swapped child
 	// name, so the answer comes from the volume that holds the files. An existing child needs no side effect;
@@ -956,7 +978,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				// Delete the entry only while it is still the file this call created; a replacement is left alone.
 				try {
 					const now = lstatSync(probe);
-					if (created !== undefined && now.dev === created.dev && now.ino === created.ino) rmSync(probe, { force: true });
+					if (created !== undefined && now.dev === created.dev && now.ino === created.ino) rmSync(probe, { force: true }); // only the probe this check created is removed; a replaced or pre-existing entry stays
+					else if (created === undefined) probeLeft = probe; // the creation was never observed: an entry at the probe path is not provably ours, so report it instead of deleting it
 				} catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") probeLeft = probe; }
 			}
 		}
@@ -2771,8 +2794,9 @@ export const assertLogDirsClearOfProtected = (logDir: string, protectedPaths: st
 	}
 	// Compare through the kernel resolution of both spellings (the house reaches() rule: on POSIX only the
 	// resolved form is what creation reaches; on Windows the Win32 layer folds ".." lexically, so the raw and
-	// joined spellings reach too), case-folded where the platform folds.
-	const fold = (s: string): string => process.platform === "win32" ? foldCase(s) : s;
+	// joined spellings reach too), under the DESTINATION volume's name rules: NFC on darwin, case-folded
+	// when the volume holding the directory folds case, never folded or raw by platform alone.
+	const fold = process.platform === "win32" ? foldCase : volumeNameNorm(logDir);
 	const keys = new Set(protectedPaths.map((p) => fold(resolveDest(p))));
 	for (const p of planned) {
 		if (keys.has(fold(resolveDest(p))) || (process.platform === "win32" && (keys.has(fold(p)) || keys.has(fold(join(p)))))) throw new Error(`log_dir_overlaps_protected:${p}; a directory created there would occupy a protected executable or source path`);
@@ -2873,6 +2897,10 @@ export type InstallOptions = {
 	exit?: (code: number) => void;
 	report?: (message: string) => void;
 	testHooks?: { stagingSuffix?: string }; // tests pin the staging name instead of stubbing Math.random across an await
+	/** Run after the awaited service-state query and again immediately before bootstrap: the database the
+	 *  daemon will open must still be the one install validated (the awaited launchctl answer is a preemption
+	 *  window, and the registration is the last point before launchd hands the file to the daemon). */
+	dbGuard?: () => void;
 };
 const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const;
 
@@ -2905,9 +2933,11 @@ export async function installService(target: string, plist: string, run: Launchc
 		if (state.code === 0) { if (!samePlistPath(state.path, target)) throw new Error("label_loaded_from_another_path"); }
 		else if (state.code !== LAUNCHCTL_SERVICE_NOT_FOUND) throw new Error(`service_state_unclear:${state.code}`);
 	}
+	options.dbGuard?.();
 		// A rename publishes a new inode, which drops a file-specific ACL: keep the inode when the file has one.
+	// The ACL is inspected at the publication decision below, not here: an ACL added between the first read
+	// and the decision must not be dropped, and an inspection that cannot be established refuses there.
 	const hasAclFn = options.hasAcl ?? fileHasAcl;
-	const inPlace = read !== undefined && hasAclFn(target);
 	// A first install or an interrupted one must not leave a RunAtLoad plist behind: the handlers are in
 	// place before anything is published, and roll the plist back before the process exits.
 	const sigs = Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[];
@@ -2957,9 +2987,12 @@ export async function installService(target: string, plist: string, run: Launchc
 			let again: FileSnapshot;
 			try { again = readRegularFileWithMode(target); } catch { throw new Error("target_changed_during_install"); }
 			if (again.dev !== read.dev || again.ino !== read.ino || again.mtimeMs !== read.mtimeMs || again.size !== read.size || !again.bytes.equals(read.bytes)) throw new Error("target_changed_during_install");
-			if (inPlace) {
-				try { writeFileInPlace(target, plist, read); } catch (error) {
-					try { writeFileInPlace(target, read.bytes, read); } catch { /* best effort: the original failure is the one reported */ } // a failed in-place write must not leave the proposed plist live
+			if (hasAclFn(target)) {
+				// The verified file carries an ACL: keep the inode (and the ACL). The ACL is inspected at
+				// this decision, not when the file was first read: one added in between must not be dropped,
+				// and an inspection that throws propagates, refusing a rename that could drop it.
+				try { writeFileInPlace(target, plist, again); } catch (error) {
+					try { writeFileInPlace(target, again.bytes, again); } catch { /* best effort: the original failure is the one reported */ } // a failed in-place write must not leave the proposed plist live
 					throw error;
 				}
 			} else writeFileAtomic(target, plist, again.mode & 0o777); // the mode of the final snapshot: a chmod made while the printer ran is kept
@@ -2976,6 +3009,7 @@ export async function installService(target: string, plist: string, run: Launchc
 			options.report?.(`the published plist could not be inspected; rollback ${outcome}`);
 			throw error;
 		}
+		options.dbGuard?.(); // the registration is the last point before launchd hands the file to the daemon
 		let code: number;
 		try {
 			code = await run("bootstrap", `gui/${uid}`, target);
@@ -3332,14 +3366,32 @@ const launchctlPrint: Printer = async (domain) => {
 // caller's environment, and two applies holding different locks can both pass the counterpart-label checks.
 // And a predictable name in a SHARED directory (/tmp) can be occupied by another local account before the
 // first apply, refusing every install and uninstall for this UID (the symlink and hard-link checks keep the
-// file safe but cannot reserve the name). The account's recorded home (getpwuid, not $HOME) is the one
-// per-user place another account cannot write to; only an account with no passwd entry falls back to
-// homedir().
-const recordedHome = (): string | undefined => { try { return userInfo().homedir; } catch { return undefined; } };
-export const applyLockPath = (home?: string) => home !== undefined || process.platform === "win32" ? join(home ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock") : join(recordedHome() ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock");
+// file safe but cannot reserve the name). The account's recorded home from the passwd database is the one
+// per-user place another account cannot write to. It is read from getent/dscl, never from the environment:
+// Bun 1.4.x's os.userInfo().homedir comes from homedir(), which honors $HOME (oven-sh/bun node_os.rs), so
+// it cannot anchor the lock. A lookup failure refuses the apply rather than falling back to an
+// env-derived path.
+const recordedHome = (): string => {
+	if (process.platform === "darwin") {
+		// dscl reads the local directory service: the NFSHomeDirectory of the account running this process.
+		const who = spawnSync("/usr/bin/id", ["-un"], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+		const user = who.status === 0 && typeof who.stdout === "string" ? who.stdout.trim() : "";
+		if (user !== "" && !user.includes("/") && !user.includes("\n") && !user.includes("\r")) {
+			const r = spawnSync("/usr/bin/dscl", ["-q", ".", "-read", `/Users/${user}`, "NFSHomeDirectory"], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+			const m = r.status === 0 && typeof r.stdout === "string" ? /^NFSHomeDirectory:[ \t]*(\/[^\n\r]+?)[ \t]*$/m.exec(r.stdout) : null;
+			if (m !== null) return m[1]!;
+		}
+	} else {
+		const r = spawnSync("/usr/bin/getent", ["passwd", `${process.getuid?.() ?? 0}`], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+		const home = r.status === 0 && typeof r.stdout === "string" ? r.stdout.trimEnd().split(":")[5] : undefined;
+		if (home !== undefined && home.startsWith("/") && !home.includes("\n") && !home.includes("\r")) return home;
+	}
+	throw new Error("apply_lock_home_unknown: the account's recorded home could not be read from the passwd database; refusing --apply rather than trusting HOME or TMPDIR");
+};
+export const applyLockPath = (home?: string) => home !== undefined || process.platform === "win32" ? join(home ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock") : join(recordedHome(), "Library/Application Support/gjc-fleet", "launchd-apply.lock");
 const lockPath = () => applyLockPath();
 
-export async function main(argv: string[]) {
+export async function main(argv: string[], hooks?: { lockPath?: () => string }) {
 	const [command, ...rest] = argv;
 	const { flags, apply } = parse(rest);
 	// uninstall identifies the job by --label alone: install-only flags would be silently ignored.
@@ -3361,7 +3413,7 @@ export async function main(argv: string[]) {
 		if (!isExecutableFile(o.bun) || !isReadableRegularFile(`${o.repo}/src/cli.ts`)) throw new Error("bun_or_repo_not_found"); // same textual append as render, so the check matches the argv
 		assertDbFilesUsable(o.db, o.cap, false); // the SQLite open waits until the overlap checks pass: a refused install must not leave -wal/-shm files behind
 		const uid = process.getuid!();
-		const lock = lockPath();
+		const lock = (hooks?.lockPath ?? lockPath)();
 		// Read-only, before the lock creates anything: a refused conflict must not leave the lock's directory or
 		// file where the operator asked for the database. The same check runs again under the lock, which is the
 		// authoritative one; this early pass only avoids creating paths a refusal would strand.
@@ -3385,10 +3437,10 @@ export async function main(argv: string[]) {
 			const protectionAfterMkdir = installLogProtection(o, target, undefined, launchctlSiblingQuery);
 			assertDbOutsideSources(o.db, protectionAfterMkdir, siblingResultRoots); // a sibling's result store is gc'd like the agent's own: the new agent's executable and sources must stay out of it
 			checkLogFiles(o.logDir, protectionAfterMkdir.protectedPaths, `${o.db}.results`, protectionAfterMkdir.protectedTrees, o.db, undefined, siblingResultRoots, siblingStorage, protectionAfterMkdir.protectedTreeJails); // a log that is another agent's database or sidecar (by inode, read when the log is checked) is refused like the executables; a log resolving to the executable or the entrypoint would corrupt the agent itself
-			// Nothing is awaited between this check and the bootstrap in installService: the database the daemon
-			// opens is the one the probe validated, or install refuses instead of registering an agent that cannot start.
-			assertDbSameSinceProbe(o.db, probeIdentity);
-			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m) });
+			// The state query inside installService awaits launchctl's answer and registration hands the file to
+			// launchd: the database identity is re-checked at both points through dbGuard, so the daemon never
+			// opens a different file from the one the probe validated.
+			return installService(target, plist, launchctl, uid, lstatSync, { printer: launchctlPrint, report: (m) => console.error(m), dbGuard: () => assertDbSameSinceProbe(o.db, probeIdentity) });
 		});
 	}
 	if (command === "uninstall") {
@@ -3396,8 +3448,8 @@ export async function main(argv: string[]) {
 		if (!apply) { console.log("nothing changed; pass --apply on the target host to uninstall"); return 0; }
 		if (process.platform !== "darwin") throw new Error("uninstall_requires_macos");
 		const uid = process.getuid!();
-		uninstallLockPrecheck(lockPath(), target); // read-only, before the lock creates anything; an existing lock skips the destination comparisons but keeps the result-root refusal
-		return withApplyLock(lockPath(), async () => {
+		uninstallLockPrecheck((hooks?.lockPath ?? lockPath)(), target); // read-only, before the lock creates anything; an existing lock skips the destination comparisons but keeps the result-root refusal
+		return withApplyLock((hooks?.lockPath ?? lockPath)(), async () => {
 			const code = await uninstallService(label, uid, launchctl, (path) => rmSync(path, { force: true }), undefined, (reason) => console.error(`uninstall refused: ${reason}`), launchctlPrint);
 			if (code === 0) { const warning = await counterpartWarning(label, uid, homedir(), launchctlPrint); if (warning) console.error(`warning: ${warning}`); }
 			return code;

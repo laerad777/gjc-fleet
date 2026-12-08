@@ -421,6 +421,10 @@ export abstract class StoreResults extends StoreTasks {
 
 	/** Bind selected collection before node contact, including failed requests and retries. */
 	bindResultCustody(taskId: string, paths: string[] | null): void {
+		// When the store was already claimed for externalisation, the first result save runs the v2 to v3
+		// format step: run the same check before the claim commits, so admission refuses the database the
+		// save would reject instead of half-claiming and then failing.
+		if (this.resultSwitch() !== undefined) this.checkResultStoreFormatStep();
 		this.transaction("bindResultCustody", taskId, () => {
 			const task = this.requireTask(taskId);
 			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");

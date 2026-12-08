@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { observationDigest } from "../src/core";
 import { FleetStore } from "../src/store";
 
@@ -107,3 +108,25 @@ test("direct custody requires sorted canonical exact paths, like the submission 
 	store.bindResultCustody(id, selected);
 	expect(store.task(id)?.resultCustodyRequest).toEqual({ attemptId, paths: selected });
 }));
+
+test("custody admission refuses a database the format step would reject before the claim commits", () => {
+	// The store was already claimed for externalisation (the first result save will run the v2 to v3 step)
+	// and the v2 fleet_meta gained a column the step's pinned projection does not accept: custody admission
+	// runs the same format check the save would and refuses BEFORE the claim commits.
+	const dir = mkdtempSync(join(tmpdir(), "store-custody-preflight-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		const fx = taskFixture(store);
+		fx.settle();
+		store.enableResultStore({ actor: "test", reason: "preflight check" });
+		store.close();
+		const raw = new Database(path);
+		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			expect(() => store.bindResultCustody(fx.id, fx.selected)).toThrow(expect.objectContaining({ code: "SCHEMA_VERSION" }));
+			expect(store.task(fx.id)?.resultCustodyRequest).toBeUndefined();
+		} finally { store.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});

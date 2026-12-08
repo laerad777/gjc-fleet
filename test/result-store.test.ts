@@ -1774,6 +1774,21 @@ test("a v1 database with an extra fleet_meta column is refused before chmod or t
 	expect(() => new FleetStore(pathGen, 2)).toThrow(/unknown column/);
 });
 
+test("a v1 database whose fleet_meta columns differ only in case migrates like the pinned spelling", () => {
+	// SQLite folds identifier names ASCII case-insensitively: a database another tool declared with ID in
+	// place of id carries the pinned column under another spelling, and the v1 -> v2 rebuild accepts it.
+	const dir = fixture();
+	const path = join(dir, "fleet.sqlite");
+	new FleetStore(path, 2).close();
+	const legacy = new Database(path);
+	legacy.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(ID INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	legacy.close();
+	const migrated = new FleetStore(path, 2);
+	migrated.close();
+	const probe = new Database(path, { readonly: true });
+	try { expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 2 }); } finally { probe.close(); }
+});
+
 test("L2: a refused writable open never chmods or converts a DELETE-mode database to WAL", () => {
 	const dir = fixture();
 	const path = join(dir, "fleet.sqlite");

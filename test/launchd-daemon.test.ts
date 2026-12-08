@@ -5467,9 +5467,13 @@ test.skipIf(process.platform === "win32")("the format probe refuses a database F
 			const p = `${d}/${name}.db`;
 			new FleetStore(p, 5).close();
 			const w = new Database(p);
-			w.run("PRAGMA journal_mode = DELETE");
-			edit(w);
-			w.close();
+			// The handle closes even when the edit throws: a leaked handle keeps the file open.
+			try {
+				w.run("PRAGMA journal_mode = DELETE");
+				edit(w);
+			} finally {
+				w.close();
+			}
 			for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
 			return p;
 		};
@@ -5596,9 +5600,13 @@ test.skipIf(process.platform === "win32")("a version-1 database needs the fleet_
 			const p = `${d}/${name}.db`;
 			new FleetStore(p, 5).close();
 			const w = new Database(p);
-			w.run("PRAGMA journal_mode = DELETE");
-			edit(w);
-			w.close();
+			// The handle closes even when the edit throws: a leaked handle keeps the file open.
+			try {
+				w.run("PRAGMA journal_mode = DELETE");
+				edit(w);
+			} finally {
+				w.close();
+			}
 			for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
 			return p;
 		};
@@ -6602,22 +6610,45 @@ test.skipIf(process.platform === "win32")("a planned log directory on a protecte
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a missing log at a protected executable's path is refused before creation", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-logprotected-");
+	try {
+		mkdirSync(`${d}/runtime`, { recursive: true });
+		// The stopped sibling's bun is temporarily absent: creating the log here would occupy its slot, and
+		// the inode checks see nothing because the executable is missing.
+		expect(() => checkLogFiles(`${d}/runtime`, [`${d}/runtime/daemon.out.log`])).toThrow("log_path_is_protected:daemon.out.log");
+		expect(existsSync(`${d}/runtime/daemon.out.log`)).toBe(false);
+		// Missing logs at separate paths are created as before.
+		expect(() => checkLogFiles(`${d}/runtime`, [`${d}/bin/bun`])).not.toThrow();
+		expect(statSync(`${d}/runtime/daemon.out.log`).mode & 0o777).toBe(0o600);
+		// Case-distinct names stay distinct on a case-sensitive volume (the destination volume's rules
+		// decide; a folding volume refuses the same pair, exercised on macOS CI through volumeNameNorm).
+		if (process.platform !== "darwin") {
+			mkdirSync(`${d}/other`, { recursive: true });
+			expect(() => checkLogFiles(`${d}/other`, [`${d}/other/DAEMON.OUT.LOG`])).not.toThrow();
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("the default apply lock is keyed by the user, not by HOME or TMPDIR", () => {
 	if (process.platform === "win32") return;
 	// Two applies by one user with different HOME or TMPDIR values bootstrap into the same GUI domain
 	// (gui/$UID): the lock must not move with either, or both can pass the counterpart-label checks in the
 	// same window. A shared directory (/tmp) is not allowed either: another local account could occupy a
 	// predictable name there before the first apply and refuse every install and uninstall for this UID.
-	// The lock lives under the account's RECORDED home (getpwuid), not $HOME or TMPDIR.
-	const savedTmpdir = process.env.TMPDIR;
-	const savedHome = process.env.HOME;
-	process.env.TMPDIR = "/state/other-tmp";
-	process.env.HOME = "/state/other-home";
-	try { expect(applyLockPath()).toBe(join(userInfo().homedir ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock")); }
-	finally {
-		if (savedTmpdir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = savedTmpdir;
-		if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
-	}
+	// The lock lives under the account's RECORDED home from the passwd database (getent/dscl), not $HOME or
+	// TMPDIR. Bun 1.4.x's os.userInfo().homedir comes from homedir(), which honors $HOME (oven-sh/bun
+	// node_os.rs), so the invariance is observed across two CHILD processes with different environments,
+	// never asserted against userInfo() in-process.
+	const script = `import { applyLockPath } from ${JSON.stringify(join(import.meta.dir, "..", "scripts", "launchd-daemon.ts"))};\nprocess.stdout.write(applyLockPath());`;
+	const run = (home: string, tmp: string) => spawnSync(process.execPath, ["-e", script], { encoding: "utf8", env: { ...process.env, HOME: home, TMPDIR: tmp }, timeout: 30_000, killSignal: "SIGKILL" });
+	const a = run("/state/other-home", "/state/other-tmp");
+	const b = run("/state/another-home", "/state/another-tmp");
+	expect(a.status).toBe(0);
+	expect(b.status).toBe(0);
+	expect(a.stdout).toBe(b.stdout);
+	expect(a.stdout.endsWith("/Library/Application Support/gjc-fleet/launchd-apply.lock")).toBe(true);
+	expect(a.stdout.startsWith("/state/")).toBe(false);
 	// An explicit home keeps the historical path for tooling and tests.
 	expect(applyLockPath("/srv/home")).toBe("/srv/home/Library/Application Support/gjc-fleet/launchd-apply.lock");
 });
@@ -8211,16 +8242,44 @@ test.skipIf(process.platform === "win32")("a Bun sibling through `bun run` resol
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(`${d}/checkout/src/cli.ts`, "// fleet entry");
 		symlinkSync(`${d}/checkout/src/cli.ts`, `${d}/start.ts`); // the alias "points to" cli.ts
-		const mk = (script: string) => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>run</string><string>${xmlEsc(script)}</string><string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		const mk = (script: string, extra = "") => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>run</string><string>${xmlEsc(script)}</string>${extra === "" ? "" : `<string>${xmlEsc(extra)}</string>`}<string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
 		// bun run start.ts: the subcommand is not the script; the alias still resolves to cli.ts.
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/start.ts`));
 		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
 		expect(protection.protectedPaths).toContain(realpathSync(`${d}/checkout/src/cli.ts`));
+		// A cli-named ARGUMENT to the script is not its entrypoint: only the first non-option operand after
+		// the run subcommand is the script, so the alias resolution still fires.
+		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/start.ts`, "cli.ts"));
+		expect(installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB).protectedPaths).toContain(realpathSync(`${d}/checkout/src/cli.ts`));
 		// A run target that resolves to no cli entry is still refused.
 		writeFileSync(`${d}/server.ts`, "// not fleet");
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/server.ts`));
 		expect(() => installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB)).toThrow("sibling_entry_unclear:com.example.a.plist");
 	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("install runs the database guard after the service-state query and again before bootstrap", async () => {
+	if (process.platform === "win32") return;
+	const home = mkdtempSync(tmpdir() + "/launchd-dbguard-");
+	try {
+		const target = join(home, "Library", "LaunchAgents", "x.plist");
+		mkdirSync(dirname(target), { recursive: true });
+		const order: string[] = [];
+		let printed = 0;
+		const printer = async () => { order.push("print"); printed += 1; return printed === 1 ? { code: 113, path: undefined } : { code: 0, path: target }; };
+		const run = async (...a: string[]) => { order.push(a[0]!); return 0; };
+		const dbGuard = () => { order.push("guard"); };
+		expect(await installService(target, plistFor("x"), run, 501, undefined, { printer, dbGuard })).toBe(0);
+		expect(order).toEqual(["print", "guard", "guard", "bootstrap", "print"]);
+		// A guard refusal after the state query publishes nothing and bootstraps nothing.
+		const target2 = join(home, "Library", "LaunchAgents", "y.plist");
+		const order2: string[] = [];
+		const printer2 = async () => { order2.push("print"); return { code: 113, path: undefined }; };
+		const run2 = async (...a: string[]) => { order2.push(a[0]!); return 0; };
+		await expect(installService(target2, plistFor("y"), run2, 501, undefined, { printer: printer2, dbGuard: () => { throw new Error("db_replaced_during_install:y"); } })).rejects.toThrow("db_replaced_during_install:");
+		expect(order2).toEqual(["print"]);
+		expect(existsSync(target2)).toBe(false);
+	} finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("the selected plist is excluded by filesystem identity, not name spelling", () => {
@@ -8379,8 +8438,10 @@ test.skipIf(process.platform === "win32")("a log directory or database at anothe
 		// launchctl's loader accepts a *.plist name case-insensitively, so B.PLIST is a plist slot even on a
 		// case-sensitive volume: a log directory created below it (or a database at it) blocks that label's
 		// later install, and the next sibling scan would refuse it as an unparseable plist.
-		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${agents}/B.PLIST/logs`, plistB)).toThrow("log_dir_overlaps_sibling_plist:B.PLIST");
-		expect(() => assertDbSeparateFromLogs(`${agents}/C.PLIST`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_plist:C.PLIST");
+		// The message carries the volume-NORMED spelling (case-folded on a folding volume), so match the name
+		// case-insensitively.
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${agents}/B.PLIST/logs`, plistB)).toThrow(/log_dir_overlaps_sibling_plist:b\.plist/i);
+		expect(() => assertDbSeparateFromLogs(`${agents}/C.PLIST`, `${d}/logs-b`, plistB)).toThrow(/db_overlaps_sibling_plist:c\.plist/i);
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -8439,5 +8500,15 @@ test("a database created or replaced between the format probe and bootstrap is r
 		// Removed outright reads the same: whatever appears at bootstrap was never probed.
 		rmSync(p);
 		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_replaced_during_install:");
+		// A same-size replacement written aside and renamed over the path restores the bytes and the
+		// timestamps, but the identity check catches it because the inode differs.
+		writeFileSync(p, "yy");
+		const id2 = dbInstallIdentity(p);
+		const repl = `${d}/repl.db`;
+		writeFileSync(repl, "zz");
+		utimesSync(repl, statSync(p).atime, statSync(p).mtime);
+		renameSync(repl, p);
+		expect(() => assertDbSameSinceProbe(p, id2)).toThrow("db_replaced_during_install:");
+		expect(readFileSync(p, "utf8")).toBe("zz");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });

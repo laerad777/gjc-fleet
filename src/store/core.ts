@@ -274,7 +274,7 @@ export abstract class StoreCore {
 		const extra = this.db
 			.query<{ name: string }, []>("PRAGMA table_xinfo(fleet_meta)")
 			.all()
-			.map((c) => c.name)
+			.map((c) => c.name.toLowerCase()) // SQLite folds identifiers ASCII case-insensitively: a column declared ID is the pinned id
 			.filter((c) => c !== "id" && c !== "schema_version" && c !== "global_cap");
 		demand(
 			extra.length === 0,
