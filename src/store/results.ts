@@ -64,6 +64,22 @@ export abstract class StoreResults extends StoreTasks {
 		);
 		this.validateMetadata(ARCHIVE_VERSION);
 		this.assertFleetMetaColumns("v2 to v3");
+		// The step rebuilds fleet_meta through the staging name fleet_meta_v2: a table, view or index already
+		// holding that name fails the rename only AFTER encodeTask published the blobs, leaving unreferenced
+		// files behind the rolled-back row. Refuse here; the step repeats this check under the write lock. A
+		// TRIGGER of that name is a different namespace and does not block the rename.
+		demand(
+			this.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'fleet_meta_v2' COLLATE NOCASE AND type IN ('table','view','index')").get()!.n === 0,
+			"SCHEMA_VERSION",
+			"Unsupported database schemaVersion: fleet_meta_v2 name already occupied (v2 to v3)",
+		);
+		// SQLite retargets INCOMING foreign keys at the RENAME, and dropping the renamed fleet_meta_v2 then
+		// cascades the dependent rows away (foreign-key enforcement is on at open): refuse the step before
+		// the rebuild can delete another table's rows. Unrelated extension tables stay valid.
+		for (const t of this.db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all()) {
+			const incoming = this.db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM pragma_foreign_key_list(?) WHERE "table" = 'fleet_meta' COLLATE NOCASE`).get(t.name)!.n;
+			demand(incoming === 0, "SCHEMA_VERSION", `Unsupported database schemaVersion: ${t.name} references fleet_meta (v2 to v3)`);
+		}
 	}
 
 	/**

@@ -617,28 +617,40 @@ const resolveJailed = (root: string, p: string, lstat: typeof lstatSync = lstatS
 	return `${base}/${resolved.join("/")}`;
 };
 /** resolveKernel, plus every symlink on the resolution chain by the spelling the kernel visits it under: a result-store check must see a link inside the root even when the chain's final destination lies outside. */
-const resolveKernelChain = (p: string, lstat: typeof lstatSync = lstatSync, readlink: typeof readlinkSync = readlinkSync): { hops: string[]; dest: string } => {
-	if (!p.startsWith("/")) return { hops: [], dest: join(p) };
+const resolveKernelChain = (p: string, lstat: typeof lstatSync = lstatSync, readlink: typeof readlinkSync = readlinkSync): { hops: string[]; traversed: string[]; dest: string } => {
+	if (!p.startsWith("/")) return { hops: [], traversed: [], dest: join(p) };
 	const hops: string[] = [];
+	// Existing ordinary directories the kernel must ENTER and then back out of via "..": the final
+	// destination survives their removal, but the resolution itself then fails, exactly like a deleted
+	// symlink hop. Only components whose lstat succeeded are recorded: a component that never resolves
+	// breaks the path already, with or without any cleanup.
+	const traversed: string[] = [];
 	let resolved: string[] = [];
+	let verified: boolean[] = [];
 	let queue = p.split("/").filter((s) => s !== "" && s !== ".");
 	let n = 0;
 	while (queue.length > 0) {
 		const seg = queue.shift()!;
-		if (seg === "..") { resolved.pop(); continue; }
+		if (seg === "..") {
+			const v = verified.pop();
+			const popped = resolved.pop();
+			if (v === true && popped !== undefined) traversed.push(`/${[...resolved, popped].join("/")}`);
+			continue;
+		}
 		const cur = `/${[...resolved, seg].join("/")}`;
 		let lst: ReturnType<typeof lstatSync>;
-		try { lst = lstat(cur); } catch { resolved.push(seg); continue; }
+		try { lst = lstat(cur); } catch { resolved.push(seg); verified.push(false); continue; }
 		if (lst.isSymbolicLink() && n++ < 40) { // the bound only stops a symlink loop
 			hops.push(cur);
 			const target = readlink(cur);
-			if (target.startsWith("/")) resolved = [];
+			if (target.startsWith("/")) { resolved = []; verified = []; }
 			queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
 			continue;
 		}
 		resolved.push(seg);
+		verified.push(true);
 	}
-	return { hops, dest: `/${resolved.join("/")}` };
+	return { hops, traversed, dest: `/${resolved.join("/")}` };
 };
 const resolveDest = (p: string): string => {
 	if (process.platform !== "win32") return resolveKernel(p);
@@ -1744,6 +1756,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (wdChain.hops.length >= 40) throw new Error(`sibling_workdir_chain_unresolved:${wd}`);
 				const hopInRoot = wdChain.hops.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
 				if (hopInRoot !== undefined) throw new Error(`results_contains_sibling_workdir_link:${hopInRoot}`);
+				const wdTransit = wdChain.traversed.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
+				if (wdTransit !== undefined) throw new Error(`results_contains_sibling_workdir_transit:${wdTransit}`);
 			}
 			// A sibling's SPELLED database path is exposed the same way: its resolved file survives results gc,
 			// but a link hop inside the proposed result root is deleted, and the sibling cannot reopen its
@@ -1753,6 +1767,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (spChain.hops.length >= 40) throw new Error(`sibling_db_chain_unresolved:${sp}`);
 				const hopInRoot = spChain.hops.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
 				if (hopInRoot !== undefined) throw new Error(`results_contains_sibling_db_link:${hopInRoot}`);
+				const spTransit = spChain.traversed.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
+				if (spTransit !== undefined) throw new Error(`results_contains_sibling_db_transit:${spTransit}`);
 			}
 			// A sibling's SPELLED log destination is exposed the same way: the file survives results gc, but a
 			// link hop inside the proposed result root is deleted and launchd cannot reopen the log through the
@@ -1762,6 +1778,8 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (lpChain.hops.length >= 40) throw new Error(`sibling_log_chain_unresolved:${lp}`);
 				const hopInRoot = lpChain.hops.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
 				if (hopInRoot !== undefined) throw new Error(`results_contains_sibling_log_link:${hopInRoot}`);
+				const lpTransit = lpChain.traversed.find((h) => { const hk = norm(canonSpelling(h)); return hk === resultsKey || hk.startsWith(`${resultsKey}/`) || hk === resultsKeyC || hk.startsWith(`${resultsKeyC}/`); });
+				if (lpTransit !== undefined) throw new Error(`results_contains_sibling_log_transit:${lpTransit}`);
 			}
 		}
 	}
@@ -2121,6 +2139,14 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			} else if (header.application_id !== 0x47464C54) { // "GFLT"
 				throw new Error("db_unrelated_sqlite");
 			}
+			if (header.user_version !== 0) {
+				// StoreCore runs CREATE INDEX IF NOT EXISTS audit_global_kind on EVERY startup
+				// (src/store/core.ts): a VIEW or TABLE of that name fails the statement (verified against
+				// bun:sqlite), and the store never starts. An existing INDEX of that name is exactly what
+				// IF NOT EXISTS tolerates.
+				const indexBlock = probe.query<{ name: string; type: string }, []>("SELECT name, type FROM sqlite_master WHERE type IN ('view', 'table') AND name = 'audit_global_kind' COLLATE NOCASE").all();
+				if (indexBlock.length > 0) throw new Error(`db_blocking_view:${indexBlock[0]!.name}`);
+			}
 			// Ladder v3 and the fence table exist together or not at all.
 			const features = tables.some((t) => t.name === "fleet_features");
 			if (features !== (header.user_version === FEATURES_VERSION)) throw new Error("db_unrelated_sqlite");
@@ -2235,7 +2261,9 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				for (const c of probe.query<{ name: string; notnull: number; dflt_value: string | null; hidden: number }, []>("SELECT name, [notnull], dflt_value, hidden FROM pragma_table_xinfo('resource_return_leases')").all()) {
 					const n = c.name.toLowerCase();
 					if (n === "node_id" || n === "token" || n === "expires" || c.hidden !== 0) continue;
-					if (c.notnull !== 0 && c.dflt_value === null) throw new Error(`db_extra_notnull_column:resource_return_leases.${n}`);
+					// A declared DEFAULT NULL stores the SQL TEXT "NULL", not a null field: it supplies NULL to
+					// the omitted NOT NULL column and the insert skips its row exactly like a missing default.
+					if (c.notnull !== 0 && (c.dflt_value === null || c.dflt_value.trim().toUpperCase() === "NULL")) throw new Error(`db_extra_notnull_column:resource_return_leases.${n}`);
 				}
 			}
 		} finally { try { probe.query("ROLLBACK").run(); } catch { /* a failed BEGIN leaves nothing to roll back; the verdict stands */ } probe.close(); }
@@ -3134,11 +3162,12 @@ export const assertDbSameSinceProbe = (db: string, identityAtProbe: string | und
 	if (identityAtProbe === undefined) {
 		if (now !== undefined) throw new Error(`db_created_during_install:${db}; another process created it after the format probe: check its cap and format, then run install again`);
 	} else if (now !== identityAtProbe) throw new Error(`db_replaced_during_install:${db}; the database changed after its format probe: check its cap and format, then run install again`);
-	// The identity string covers the main file only: apply the same single-link rule to the WAL/shm sidecars,
-	// or a hard-linked sidecar the store refuses on every start slips past the pre-bootstrap recheck. This
-	// runs on BOTH branches: with the main file still absent a restore tool can leave a directory at -wal
-	// after the probe, and StoreCore rejects the sidecar before it ever creates the main database.
-	for (const suffix of ["-wal", "-shm"]) {
+	// The identity string covers the main file only: apply the same single-link rule to the -wal/-shm
+	// sidecars and the -journal rollback journal, or a hard-linked sidecar the store refuses on every start
+	// slips past the pre-bootstrap recheck. This runs on BOTH branches: with the main file still absent a
+	// restore tool can leave a directory at -wal or -journal after the probe, and StoreCore rejects it before
+	// it ever creates the main database (a directory at -journal blocks the WAL-mode switch on bootstrap).
+	for (const suffix of ["-wal", "-shm", "-journal"]) {
 		let side;
 		try { side = lstat(`${db}${suffix}`); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; continue; }
 		if (!side.isFile() || side.isSymbolicLink() || side.nlink !== 1) throw new Error("db_not_regular_file");
@@ -3709,7 +3738,7 @@ export const recordedHome = (spawn: typeof spawnSync = spawnSync, platform: stri
 	}
 	throw new Error("apply_lock_home_unknown: the account's recorded home could not be read from the passwd database; refusing --apply rather than trusting HOME or TMPDIR");
 };
-export const applyLockPath = (home?: string) => home !== undefined || process.platform === "win32" ? join(home ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock") : join(recordedHome(), "Library/Application Support/gjc-fleet", "launchd-apply.lock");
+export const applyLockPath = (home?: string, lookup: () => string = recordedHome) => home !== undefined || process.platform === "win32" ? join(home ?? homedir(), "Library/Application Support/gjc-fleet", "launchd-apply.lock") : join(lookup(), "Library/Application Support/gjc-fleet", "launchd-apply.lock");
 const lockPath = () => applyLockPath();
 
 export async function main(argv: string[], hooks?: { lockPath?: () => string }) {

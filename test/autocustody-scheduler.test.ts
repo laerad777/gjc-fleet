@@ -94,13 +94,32 @@ test("a pre-contact store refusal stays task-local: no lane failure, lane releas
   const noted: string[] = [];
   const store = { getOperation: () => undefined, autoCustodyRefusal: () => undefined, recordDaemonNote: (_id: string, note: string) => { noted.push(note); return true; } };
   const d = new FleetDaemon({ store } as any) as any;
-  d.fleet.automaticCustody = async () => { const e: any = new Error("refused before node contact"); e.code = code; throw e; };
+  d.fleet.automaticCustody = async () => { const e: any = new Error("refused before node contact"); e.code = code; e.custodyPreContact = true; throw e; };
   const lane = d.lane("node");
   lane.gate.tryAcquire("custody");
   lane.failures = 2; // a genuine earlier streak: a no-contact refusal must not reset OR extend it
   await d.collectCustody(lane, { id: "fresh", nodeId: "node", attemptId: "a", autoCustody: true });
   expect(lane.failures).toBe(2); // not backed off further for a problem no node has
   expect(lane.calls).toBe(0); // and not counted as a successful node call either
+  expect(lane.gate.holder).toBeUndefined(); // the lane gate is released for later work
   expect(noted.some((n) => n.includes("custody_refused_" + code.toLowerCase()))).toBe(true);
+ }
+});
+
+test("the same codes without the pre-contact phase tag are failed node calls", async () => {
+ // The save-time eligibility recheck throws the same codes AFTER the claim committed and the node was
+ // contacted: a genuine failed call whose claim cannot be replayed, so the lane backs off and the note
+ // asks for operator recovery.
+ for (const code of ["AUTO_CUSTODY_REFUSED", "SCHEMA_VERSION"]) {
+  const noted: string[] = [];
+  const store = { getOperation: () => undefined, autoCustodyRefusal: () => undefined, recordDaemonNote: (_id: string, note: string) => { noted.push(note); return true; } };
+  const d = new FleetDaemon({ store } as any) as any;
+  d.fleet.automaticCustody = async () => { const e: any = new Error("refused at the save-time recheck"); e.code = code; throw e; };
+  const lane = d.lane("node");
+  lane.gate.tryAcquire("custody");
+  lane.failures = 2;
+  await d.collectCustody(lane, { id: "fresh", nodeId: "node", attemptId: "a", autoCustody: true });
+  expect(lane.failures).toBe(3);
+  expect(noted.some((n) => n.includes("custody_failed_" + code + "_operator_recovery_required"))).toBe(true);
  }
 });

@@ -222,6 +222,46 @@ test("fresh-result admission refuses a database the format step would reject, be
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("fresh-result admission refuses an occupied fleet_meta_v2 name or an incoming foreign key", () => {
+	// The v2 -> v3 step rebuilds fleet_meta through the staging name fleet_meta_v2: the rename fails only
+	// after encodeTask published blobs, and SQLite retargets incoming foreign keys at the rename so the
+	// drop cascades the dependent rows away. The shared preflight refuses both up front; the step repeats
+	// the checks under the write lock. A trigger of the staging name and an unrelated extension table stay
+	// valid (trigger names are their own namespace).
+	const dir = mkdtempSync(join(tmpdir(), "store-admission-staging-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		try { store.enableResultStore({ actor: "test", reason: "staging preflight" }); } finally { store.close(); }
+		const raw = new Database(path);
+		try { raw.run("CREATE TABLE fleet_meta_v2 (id INTEGER)"); } finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			expect(() => store.assertFreshResultAdmission()).toThrow(expect.objectContaining({ code: "SCHEMA_VERSION" }));
+			expect(store.resultFormatRefusal()).toBe("SCHEMA_VERSION");
+		} finally { store.close(); }
+		const raw2 = new Database(path);
+		try { raw2.run("DROP TABLE fleet_meta_v2"); raw2.run("CREATE TRIGGER fleet_meta_v2 AFTER INSERT ON tasks BEGIN SELECT 1; END"); } finally { raw2.close(); }
+		store = new FleetStore(path);
+		try { expect(() => store.assertFreshResultAdmission()).not.toThrow(); } finally { store.close(); } // a trigger of that name does not block the rename
+
+		const fkPath = join(dir, "fk.sqlite");
+		let fkStore = new FleetStore(fkPath);
+		try { fkStore.enableResultStore({ actor: "test", reason: "foreign key preflight" }); } finally { fkStore.close(); }
+		const raw3 = new Database(fkPath);
+		try { raw3.run("CREATE TABLE ext (mid INTEGER REFERENCES fleet_meta(id) ON DELETE CASCADE)"); } finally { raw3.close(); }
+		fkStore = new FleetStore(fkPath);
+		try {
+			expect(() => fkStore.assertFreshResultAdmission()).toThrow(expect.objectContaining({ code: "SCHEMA_VERSION" }));
+			expect(fkStore.resultFormatRefusal()).toBe("SCHEMA_VERSION");
+		} finally { fkStore.close(); }
+		const raw4 = new Database(fkPath);
+		try { raw4.run("DROP TABLE ext"); raw4.run("CREATE TABLE ext (note TEXT)"); } finally { raw4.close(); } // an unrelated extension table stays valid
+		fkStore = new FleetStore(fkPath);
+		try { expect(() => fkStore.assertFreshResultAdmission()).not.toThrow(); } finally { fkStore.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a fresh custody claim refuses a database the format step rejects even with the switch off", () => {
 	// The strand sequence: a claim committed while the switch is off, then the switch armed on a database
 	// the v2 -> v3 step rejects, then the final save refusing after the durable claim (disarming neither

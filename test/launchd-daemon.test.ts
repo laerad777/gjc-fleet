@@ -6564,6 +6564,15 @@ test.skipIf(process.platform === "win32")("a sibling working directory reaching 
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir_link:");
 		// The destination itself is outside the root: another database's install stays valid.
 		expect(() => assertDbSeparateFromLogs(`${d}/state/other.db`, `${d}/logs-b`, plistB)).not.toThrow();
+		// No symlink is needed: an EXISTING digest directory traversed before ".." is just as removable by
+		// results gc, and launchd then cannot enter the configured path even though /state/work-a survives.
+		rmSync(`${agents}/com.example.a.plist`);
+		mkdirSync(`${d}/state/work-a`, { recursive: true });
+		writeFileSync(`${agents}/com.example.c.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.c</string><key>WorkingDirectory</key><string>${xmlEsc(digest)}/../../work-a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work-a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/c.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-c/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-c/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir_transit:");
+		// The direct path to the same existing destination stays valid.
+		writeFileSync(`${agents}/com.example.c.plist`, `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.c</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/state/work-a</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work-a/src/cli.ts</string><string>--db</string><string>${xmlEsc(d)}/state/c.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-c/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-c/err.log</string></dict></plist>`);
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -6854,17 +6863,38 @@ test("the default apply lock is keyed by the user, not by HOME or TMPDIR", () =>
 	// TMPDIR. Bun 1.4.x's os.userInfo().homedir comes from homedir(), which honors $HOME (oven-sh/bun
 	// node_os.rs), so the invariance is observed across two CHILD processes with different environments,
 	// never asserted against userInfo() in-process.
-	const script = `import { applyLockPath } from ${JSON.stringify(join(import.meta.dir, "..", "scripts", "launchd-daemon.ts"))};\nprocess.stdout.write(applyLockPath());`;
-	const run = (home: string, tmp: string) => spawnSync(process.execPath, ["-e", script], { encoding: "utf8", env: { ...process.env, HOME: home, TMPDIR: tmp }, timeout: 30_000, killSignal: "SIGKILL" });
-	const a = run("/state/other-home", "/state/other-tmp");
-	const b = run("/state/another-home", "/state/another-tmp");
-	expect(a.status).toBe(0);
-	expect(b.status).toBe(0);
-	expect(a.stdout).toBe(b.stdout);
-	expect(a.stdout.endsWith("/Library/Application Support/gjc-fleet/launchd-apply.lock")).toBe(true);
-	// No prefix assertion on the path: an account whose RECORDED home is under /state returns that home
-	// from both children, correctly and identically. The equality check already detects a lock path that
-	// followed either override, because the two override values differ between the children.
+	if (process.platform === "darwin") {
+		const script = `import { applyLockPath } from ${JSON.stringify(join(import.meta.dir, "..", "scripts", "launchd-daemon.ts"))};\nprocess.stdout.write(applyLockPath());`;
+		const run = (home: string, tmp: string) => spawnSync(process.execPath, ["-e", script], { encoding: "utf8", env: { ...process.env, HOME: home, TMPDIR: tmp }, timeout: 30_000, killSignal: "SIGKILL" });
+		const a = run("/state/other-home", "/state/other-tmp");
+		const b = run("/state/another-home", "/state/another-tmp");
+		expect(a.status).toBe(0);
+		expect(b.status).toBe(0);
+		expect(a.stdout).toBe(b.stdout);
+		expect(a.stdout.endsWith("/Library/Application Support/gjc-fleet/launchd-apply.lock")).toBe(true);
+		// No prefix assertion on the path: an account whose RECORDED home is under /state returns that home
+		// from both children, correctly and identically. The equality check already detects a lock path that
+		// followed either override, because the two override values differ between the children.
+	} else {
+		// A Linux runner can be a numeric UID with no passwd entry: the real getent lookup fails there for
+		// reasons unrelated to the lock. Inject the recorded-home lookup instead; nothing but the lookup
+		// reads HOME or TMPDIR, so equal outputs under both override sets prove the same independence.
+		const prevHome = process.env.HOME; const prevTmp = process.env.TMPDIR;
+		try {
+			process.env.HOME = "/state/other-home"; process.env.TMPDIR = "/state/other-tmp";
+			const a = applyLockPath(undefined, () => "/recorded/home");
+			process.env.HOME = "/state/another-home"; process.env.TMPDIR = "/state/another-tmp";
+			const b = applyLockPath(undefined, () => "/recorded/home");
+			expect(a).toBe(b);
+			expect(a).toBe("/recorded/home/Library/Application Support/gjc-fleet/launchd-apply.lock");
+			// A failed lookup fails closed: no fallback to either override.
+			expect(() => applyLockPath(undefined, () => { throw new Error("apply_lock_home_unknown"); })).toThrow("apply_lock_home_unknown");
+		} finally {
+		// Assigning undefined would leave the literal string "undefined" in the environment.
+		if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+		if (prevTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prevTmp;
+	}
+	}
 	// An explicit home keeps the historical path for tooling and tests.
 	expect(applyLockPath("/srv/home")).toBe("/srv/home/Library/Application Support/gjc-fleet/launchd-apply.lock");
 });
@@ -8883,6 +8913,36 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		} finally { wn.close(); }
 		for (const f of [`${pn}-wal`, `${pn}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(pn, 2)).toThrow("db_extra_notnull_column:resource_return_leases.note");
+		// A declared DEFAULT NULL stores the SQL TEXT "NULL": it supplies NULL to the omitted NOT NULL column
+		// and the insert skips its row exactly like a missing default. (ALTER cannot add such a column, so
+		// the table is rebuilt; CREATE accepts the contradictory declaration.)
+		const pz = `${d}/fleet-lease-nulldefault.db`;
+		new FleetStore(pz, 2).close();
+		const wz = new Database(pz);
+		try {
+			wz.exec(`DROP TABLE resource_return_leases;CREATE TABLE resource_return_leases(node_id TEXT PRIMARY KEY, token TEXT NOT NULL, expires INTEGER NOT NULL, note TEXT NOT NULL DEFAULT NULL);PRAGMA journal_mode=DELETE;`);
+		} finally { wz.close(); }
+		for (const f of [`${pz}-wal`, `${pz}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(pz, 2)).toThrow("db_extra_notnull_column:resource_return_leases.note");
+		// A compatible non-NULL default keeps the lease inserts working.
+		const pd = `${d}/fleet-lease-default.db`;
+		new FleetStore(pd, 2).close();
+		const wd = new Database(pd);
+		try {
+			wd.exec(`ALTER TABLE resource_return_leases ADD COLUMN note TEXT NOT NULL DEFAULT 'x';PRAGMA journal_mode=DELETE;`);
+		} finally { wd.close(); }
+		for (const f of [`${pd}-wal`, `${pd}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(pd, 2)).not.toThrow();
+		// A VIEW or TABLE named audit_global_kind blocks StoreCore's startup CREATE INDEX on a VERSIONED
+		// database too; the existing INDEX of that name is what IF NOT EXISTS tolerates (the pl control).
+		const pv = `${d}/fleet-indexview.db`;
+		new FleetStore(pv, 2).close();
+		const wv = new Database(pv);
+		try {
+			wv.exec(`DROP INDEX audit_global_kind;CREATE VIEW audit_global_kind AS SELECT 1 AS x;PRAGMA journal_mode=DELETE;`);
+		} finally { wv.close(); }
+		for (const f of [`${pv}-wal`, `${pv}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(pv, 2)).toThrow("db_blocking_view:audit_global_kind");
 		// A GENERATED column is hidden from pragma_table_info (bun:sqlite marks it hidden=2/3 only in
 		// table_xinfo) but the v1 -> v2 rebuild drops it the same: the probe reads table_xinfo.
 		const pg = `${d}/fleet-gen.db`;
@@ -9016,6 +9076,12 @@ test("a database created or replaced between the format probe and bootstrap is r
 		expect(() => assertDbSameSinceProbe(p, undefined)).toThrow("db_not_regular_file");
 		rmSync(`${p}-wal`, { recursive: true });
 		expect(() => assertDbSameSinceProbe(p, undefined)).not.toThrow(); // an unchanged fresh path stays eligible
+		// The rollback journal slot is checked the same way: a directory at -journal blocks the WAL-mode
+		// switch on bootstrap, before the main file ever exists.
+		mkdirSync(`${p}-journal`);
+		expect(() => assertDbSameSinceProbe(p, undefined)).toThrow("db_not_regular_file");
+		rmSync(`${p}-journal`, { recursive: true });
+		expect(() => assertDbSameSinceProbe(p, undefined)).not.toThrow();
 		// A first install probes an absent database without recording a cap: another Fleet process creating it
 		// in the install window picks its own cap, and the installed daemon would refuse it on every start.
 		writeFileSync(p, "x");

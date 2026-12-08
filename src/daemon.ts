@@ -524,14 +524,17 @@ export class FleetDaemon {
 		// A store eligibility refusal fires before any node contact: autoCustodyRefusal in
 		// automaticCustody, or the bind-time format step when eligibility changed after the
 		// scheduling-time probe in custodyDue. Keep it task-local like that probe: recording it
-		// as a failed call would back the whole node lane off for a problem no node has.
+		// as a failed call would back the whole node lane off for a problem no node has. The phase
+		// tag, not the code alone, decides: the same code from the save-time recheck means the
+		// durable claim already committed and the node was contacted, a genuine failed call whose
+		// claim cannot be replayed.
 		let preContactRefusal: string | undefined;
 		try {
 			await this.fleet.automaticCustody(row.id);
 			this.log("custody_saved", { taskId: row.id, nodeId: lane.id });
 		} catch (error) {
 			const code = errorCode(error);
-			if (code === "AUTO_CUSTODY_REFUSED" || code === "SCHEMA_VERSION") preContactRefusal = code;
+			if ((error as { custodyPreContact?: boolean }).custodyPreContact === true && (code === "AUTO_CUSTODY_REFUSED" || code === "SCHEMA_VERSION")) preContactRefusal = code;
 			else { ok = false; this.note(row.id, `custody_failed_${code}_operator_recovery_required`); }
 		} finally {
 			this.inFlight.delete(row.id);
