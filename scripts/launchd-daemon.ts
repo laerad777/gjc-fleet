@@ -1791,10 +1791,15 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// absent plist pathname ("$LaunchAgents/com.other.plist/logs") creates a directory there, blocking that
 			// label's later installation without any concurrent writer. Refuse any planned destination whose first
 			// component below the LaunchAgents directory is a .plist slot other than the managed one.
-			const agentsKey = norm(resolveDest(dirname(plistDest)));
+			// Canonicalize the existing ancestors on both sides before the prefix compare: a volume reachable
+			// under two spellings (a case-sensitive /r/mount also spelled /r/MOUNT through a folding parent)
+			// otherwise lets a database or log under the second spelling occupy another label's absent plist
+			// slot, and the inode checks cannot help because that slot does not exist yet. Distinct leaf names
+			// stay distinct: the slot compare keeps the leaf's own spelling on a case-sensitive volume.
+			const agentsKey = norm(canonSpelling(resolveDest(dirname(plistDest))));
 			const ownSlot = norm(basename(plistDest));
 			for (const p of planned) {
-				const k = norm(resolveDest(p));
+				const k = norm(canonSpelling(resolveDest(p)));
 				if (!k.startsWith(`${agentsKey}/`)) continue;
 				const slot = k.slice(agentsKey.length + 1).split("/")[0]!;
 				// launchctl's loader accepts a *.plist name case-insensitively (the sibling scan folds the suffix):
@@ -1803,7 +1808,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			}
 			// A database at another label's plist slot would block that label's later installation.
 			for (const dbFile of dbFiles) {
-				const k = norm(dbFile);
+				const k = norm(canonSpelling(resolveDest(dbFile)));
 				if (!k.startsWith(`${agentsKey}/`)) continue;
 				const slot = k.slice(agentsKey.length + 1).split("/")[0]!;
 				if (slot !== ownSlot && foldCase(slot).endsWith(".plist")) throw new Error(`db_overlaps_sibling_plist:${slot}`);
@@ -2032,12 +2037,19 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			// SQLite folds identifiers ASCII case-insensitively, so a column declared ID is the pinned id:
 			// compare names folded, like StoreCore.assertFleetMetaColumns (src/store/core.ts).
 			const colsOf = (table: string): Set<string> => new Set(probe.query<{ name: string }, []>(`SELECT name FROM pragma_table_xinfo('${table}')`).all().map((r) => r.name.toLowerCase()));
+			// The "hidden" flag of table_xinfo is the only place a GENERATED column shows (2: virtual, 3: stored).
+			const hiddenOf = (table: string): Map<string, number> => new Map(probe.query<{ name: string; hidden: number }, []>(`SELECT name, hidden FROM pragma_table_xinfo('${table}')`).all().map((r) => [r.name.toLowerCase(), r.hidden]));
 			if (header.user_version !== 0) {
 				for (const required of ["nodes", "tasks", "operations", "receipts", "audit"]) if (!tables.some((t) => t.name === required)) throw new Error(`db_missing_table:${required}`);
 				for (const [table, col] of [["audit", "kind"], ["audit", "task_id"], ["tasks", "data"]] as const) if (!colsOf(table).has(col)) throw new Error(`db_missing_column:${table}.${col}`);
 			}
 			if (tables.some((t) => t.name === "fleet_meta")) {
 				for (const col of ["id", "schema_version", "global_cap"]) if (!colsOf("fleet_meta").has(col)) throw new Error(`db_missing_column:fleet_meta.${col}`);
+				// StoreCore's startup INSERT names id, schema_version and global_cap explicitly
+				// (src/store/core.ts): a GENERATED column among the three rejects the statement on every
+				// writable open, installed or not. Refuse it here; an extra nullable column stays valid.
+				const metaHidden = hiddenOf("fleet_meta");
+				for (const col of ["id", "schema_version", "global_cap"]) { const h = metaHidden.get(col); if (h !== undefined && h !== 0) throw new Error(`db_generated_column:fleet_meta.${col}`); }
 				// StoreCore rebuilds the v1 fleet_meta on open and refuses columns the rebuild cannot carry
 				// (src/store/core.ts assertFleetMetaColumns): a v1 database with an extra column installs but
 				// fails on every start. v2 keeps its table at open, so an extra nullable column stays valid.
@@ -2050,6 +2062,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 					// tasks survives the rebuild (verified against bun:sqlite), so counting it would refuse a
 					// database the migration handles fine.
 					if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'fleet_meta_v1' COLLATE NOCASE AND type IN ('table', 'view', 'index')").get()!.n !== 0) throw new Error("db_migration_name_occupied:fleet_meta_v1");
+					// The migration drops the renamed fleet_meta_v1. SQLite retargets incoming foreign keys at
+					// the RENAME, and the DROP then cascades them away (verified against bun:sqlite: a table
+					// referencing fleet_meta(id) ON DELETE CASCADE loses its rows); with enforcement off the
+					// reference is stranded on a dropped table instead. Refuse incoming references here.
+					const fkRefs = probe.query<{ tbl: string }, []>(`SELECT m.name AS tbl FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) fk WHERE m.type = 'table' AND m.name <> 'fleet_meta' COLLATE NOCASE AND fk."table" = 'fleet_meta' COLLATE NOCASE`).all();
+					if (fkRefs.length > 0) throw new Error(`db_fk_to_fleet_meta:${fkRefs.map((r) => r.tbl).join(",")}`);
 				}
 				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
@@ -2831,7 +2849,7 @@ const dirAclGrantsUntrustedEntryWrite = (dir: string, spawn: typeof spawnSync, s
 		if (m === null) throw new Error("acl_inspection_failed"); // an ACE we cannot read is one we cannot clear
 		const [, kind, principal, action, rights] = m;
 		if (action !== "allow") continue; // a deny grants nothing
-		if (!rights!.split(/[ ,]+/).some((g) => g === "delete" || g === "add_file" || g === "add_subdirectory" || g === "delete_child")) continue;
+		if (!rights!.split(/[ ,]+/).some((g) => g === "delete" || g === "add_file" || g === "add_subdirectory" || g === "delete_child" || g === "writesecurity" || g === "chown")) continue; // writesecurity rewrites the ACL itself, chown retakes ownership: both are control of the entries
 		if (kind === "user" && (principal === "root" || principal === selfName())) continue;
 		return true;
 	}

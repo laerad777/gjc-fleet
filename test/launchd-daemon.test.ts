@@ -8560,6 +8560,39 @@ test.skipIf(process.platform === "win32")("a log directory or database at anothe
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("another label's plist slot is reserved through an equivalent parent spelling", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-slotalias-");
+	try {
+		mkdirSync(`${d}/Fleet/Library/LaunchAgents`, { recursive: true });
+		// Probe the volume: only where two case spellings of a directory name reach it can the slot check see
+		// the same LaunchAgents through /FLEET. On a case-sensitive volume FLEET is a different, missing name.
+		let folds = false;
+		try { folds = statSync(`${d}/Fleet`).ino === statSync(`${d}/FLEET`).ino; } catch { folds = false; }
+		if (!folds) return;
+		const plistB = `${d}/Fleet/Library/LaunchAgents/com.example.b.plist`;
+		expect(() => assertDbSeparateFromLogs(`${d}/FLEET/Library/LaunchAgents/com.other.plist`, `${d}/logs-b`, plistB)).toThrow("db_overlaps_sibling_plist:com.other.plist");
+		expect(() => assertDbSeparateFromLogs(`${d}/FLEET/Library/LaunchAgents/other.db`, `${d}/logs-b`, plistB)).not.toThrow(); // a non-plist slot stays valid
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("canonSpelling corrects a component reached through a case-folding parent to its on-disk spelling", () => {
+	// A case-sensitive volume mounted at /v/Fleet, reached through the folding root as /v/FLEET: the
+	// mountpoint's name resolves by case-insensitive lookup in /v, and the on-disk spelling is Fleet. This
+	// is the mechanism the plist-slot prefix compare relies on when the database volume itself does not fold.
+	const fs = {
+		lstat: (p: string) => {
+			const entries: Record<string, { dev: number; ino: number }> = { "/v": { dev: 1, ino: 1 }, "/v/Fleet": { dev: 2, ino: 2 }, "/v/FLEET": { dev: 2, ino: 2 } };
+			const hit = entries[p];
+			if (hit === undefined) { const e = new Error("missing") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e; }
+			return hit;
+		},
+		readdir: (p: string) => p === "/v" ? ["Fleet"] : [],
+	};
+	expect(canonSpelling("/v/FLEET/Library/LaunchAgents/com.other.plist", fs)).toBe("/v/Fleet/Library/LaunchAgents/com.other.plist");
+	// A genuinely distinct name (both spellings listed, different inodes) keeps its spelling.
+	expect(canonSpelling("/v/FLEET/Library/x", { lstat: (p: string) => { if (p === "/v") return { dev: 1, ino: 1 }; if (p === "/v/FLEET") return { dev: 3, ino: 3 }; const e = new Error("missing") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e; }, readdir: (q: string) => q === "/v" ? ["Fleet", "FLEET"] : [] })).toBe("/v/FLEET/Library/x");
+});
+
 test("a v1 database whose fleet_meta carries an extra column is refused; the same column on v2 installs", () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-v1extra-");
 	try {
@@ -8592,6 +8625,33 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		w2.close();
 		for (const f of [`${p2}-wal`, `${p2}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p2, 2)).not.toThrow();
+		// A GENERATED pinned column passes the name check (xinfo lists it) but StoreCore's startup INSERT
+		// names id, schema_version and global_cap explicitly, so it rejects every writable open. The probe
+		// refuses it through the table_xinfo hidden flag.
+		const p3 = `${d}/fleet3.db`;
+		new FleetStore(p3, 2).close();
+		const w3 = new Database(p3);
+		w3.exec(`ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER GENERATED ALWAYS AS (2) VIRTUAL,global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta(id,global_cap) SELECT id,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA journal_mode=DELETE;`);
+		w3.close();
+		for (const f of [`${p3}-wal`, `${p3}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p3, 2)).toThrow("db_generated_column:fleet_meta.schema_version");
+		// A v1 database whose own table references fleet_meta(id) ON DELETE CASCADE: the v1 -> v2 rename
+		// retargets the foreign key to fleet_meta_v1 and the DROP deletes its rows. Refuse before registration.
+		const p4 = `${d}/fleet4.db`;
+		new FleetStore(p4, 2).close();
+		const w4 = new Database(p4);
+		w4.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;CREATE TABLE customs(id INTEGER PRIMARY KEY, meta_id INTEGER REFERENCES fleet_meta(id) ON DELETE CASCADE);INSERT INTO customs VALUES (1,1);PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+		w4.close();
+		for (const f of [`${p4}-wal`, `${p4}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p4, 2)).toThrow("db_fk_to_fleet_meta:customs");
+		// An ordinary extra table without an incoming reference stays installable.
+		const p5 = `${d}/fleet5.db`;
+		new FleetStore(p5, 2).close();
+		const w5 = new Database(p5);
+		w5.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;CREATE TABLE customs(id INTEGER PRIMARY KEY);PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+		w5.close();
+		for (const f of [`${p5}-wal`, `${p5}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p5, 2)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -8793,6 +8853,9 @@ test.skipIf(process.platform === "win32")("a macOS log directory whose ACL lets 
 	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: group:staff allow add_subdirectory" }), "darwin")).toThrow("log_dir_untrusted_acl:/r/u/lib/logs");
 	// Read-only rights for another account, and entry rights for the invoking user or root, stay accepted.
 	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: user:mallory allow list,search\n 1: user:jerome allow add_file,delete_child\n 2: user:root inherited allow delete" }), "darwin")).not.toThrow();
+	// ACL management rights are control of the entries too: writesecurity rewrites the ACL, chown retakes ownership.
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: user:mallory allow writesecurity" }), "darwin")).toThrow("log_dir_untrusted_acl:/r/u/lib/logs");
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: user:mallory allow chown" }), "darwin")).toThrow("log_dir_untrusted_acl:/r/u/lib/logs");
 	// An ACE that cannot be parsed, or a failed inspection, is never an "all clear".
 	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: ???" }), "darwin")).toThrow("acl_inspection_failed");
 	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, ((cmd: string) => cmd === "/usr/bin/id" ? { status: 0, stdout: "jerome\n" } : { status: 1, stdout: "" }) as unknown as typeof spawnSync, "darwin")).toThrow("acl_inspection_failed");
