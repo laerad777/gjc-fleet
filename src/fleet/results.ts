@@ -342,7 +342,9 @@ export abstract class FleetResults extends FleetInspection {
 		// save-time format probe can refuse an incompatible database: probe eligibility now, before any
 		// worker effect. The save-time check stays authoritative; cached inline replay returns below and
 		// never reaches this.
-		if (!task.resultManifest) this.store.assertFreshResultAdmission();
+		// An archived task's fresh collection stays inline (encodeTask keeps archived rows inline): no
+		// externalisation step, no admission probe.
+		if (!task.resultManifest && task.phase !== "archived") this.store.assertFreshResultAdmission();
 		if (task.resultManifest) {
 			validateResult(identity, task.resultManifest);
 			demand(canonicalJson((task.resultManifest as unknown as ResultManifest).custody?.paths ?? null) === canonicalJson(selectedOutputs ?? null), "RESULT_CONFLICT", "Cached selector differs from request");

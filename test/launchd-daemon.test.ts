@@ -329,7 +329,10 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("install f
 		expect(calls).toBe(0); // nothing bootstrapped
 		chmodSync(subdir, 0o700);
 		expect(readFileSync(target, "utf8")).toBe(plistFor("x")); // existing config untouched
-	} finally { chmodSync(join(dir, "LaunchAgents"), 0o700); rmSync(dir, { recursive: true, force: true }); }
+	} finally {
+		// Restore the mode only when the test restricted it, and never let a failed restore skip the cleanup.
+		try { const agents = join(dir, "LaunchAgents"); if (existsSync(agents)) chmodSync(agents, 0o700); } finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 });
 
 test("install refuses to replace a plist whose embedded Label belongs to another service", async () => {
@@ -8569,6 +8572,14 @@ test("a database created or replaced between the format probe and bootstrap is r
 		expect(() => dbInstallIdentity(p)).toThrow("db_not_regular_file");
 		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_not_regular_file");
 		rmSync(`${d}/linked.db`);
+		// A hard-linked WAL passes the main-file identity but the store refuses it on every start: the
+		// pre-bootstrap recheck applies the same single-link rule to the sidecars.
+		writeFileSync(`${p}-wal`, "w");
+		linkSync(`${p}-wal`, `${d}/wal-link`);
+		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_not_regular_file");
+		rmSync(`${d}/wal-link`);
+		expect(() => assertDbSameSinceProbe(p, id1)).not.toThrow();
+		rmSync(`${p}-wal`);
 		// A REPLACEMENT swaps in a file whose cap and format were never checked: the identity no longer matches.
 		writeFileSync(p, "yy");
 		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_replaced_during_install:");

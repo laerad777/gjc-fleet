@@ -439,8 +439,9 @@ export abstract class StoreResults extends StoreTasks {
 			// format step: a not-yet-saved result takes that step, so the step's check runs before the claim
 			// commits and refuses a database the step would reject. A selector replay of an already saved
 			// inline result leaves the manifest inline (encodeTask returns it unchanged before its check),
-			// so the replay fires no check and needs none.
-			if (task.resultManifest === undefined && this.resultSwitch() !== undefined) this.checkResultStoreFormatStep();
+			// so the replay fires no check and needs none. An archived task's fresh collection stays inline
+			// the same way (encodeTask keeps archived rows inline), so it takes no step and needs no check.
+			if (task.resultManifest === undefined && task.phase !== "archived" && this.resultSwitch() !== undefined) this.checkResultStoreFormatStep();
 			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");
 			if (paths !== null) {
 				// The binding is immutable and saveResult only ever compares it for exact

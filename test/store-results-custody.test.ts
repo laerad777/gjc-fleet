@@ -117,10 +117,12 @@ test("custody admission refuses a database the format step would reject before t
 	try {
 		const path = join(dir, "fleet.sqlite");
 		let store = new FleetStore(path);
-		const fx = taskFixture(store);
-		fx.settle();
-		store.enableResultStore({ actor: "test", reason: "preflight check" });
-		store.close();
+		let fx!: ReturnType<typeof taskFixture>;
+		try {
+			fx = taskFixture(store);
+			fx.settle();
+			store.enableResultStore({ actor: "test", reason: "preflight check" });
+		} finally { store.close(); }
 		const raw = new Database(path);
 		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
 		store = new FleetStore(path);
@@ -139,12 +141,14 @@ test("selector custody replay of an already saved inline result skips the format
 	try {
 		const path = join(dir, "fleet.sqlite");
 		let store = new FleetStore(path);
-		const fx = taskFixture(store);
-		fx.settle();
-		store.bindResultCustody(fx.id, fx.selected);
-		store.saveResult(fx.id, { custody: { paths: fx.selected } });
-		store.enableResultStore({ actor: "test", reason: "after the inline save" });
-		store.close();
+		let fx!: ReturnType<typeof taskFixture>;
+		try {
+			fx = taskFixture(store);
+			fx.settle();
+			store.bindResultCustody(fx.id, fx.selected);
+			store.saveResult(fx.id, { custody: { paths: fx.selected } });
+			store.enableResultStore({ actor: "test", reason: "after the inline save" });
+		} finally { store.close(); }
 		const raw = new Database(path);
 		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
 		store = new FleetStore(path);
@@ -163,9 +167,10 @@ test("fresh-result admission refuses a database the format step would reject, be
 	try {
 		const path = join(dir, "fleet.sqlite");
 		let store = new FleetStore(path);
-		store.enableResultStore({ actor: "test", reason: "admission preflight" });
-		expect(() => store.assertFreshResultAdmission()).not.toThrow(); // a compatible v2 database stays open
-		store.close();
+		try {
+			store.enableResultStore({ actor: "test", reason: "admission preflight" });
+			expect(() => store.assertFreshResultAdmission()).not.toThrow(); // a compatible v2 database stays open
+		} finally { store.close(); }
 		const raw = new Database(path);
 		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
 		store = new FleetStore(path);
@@ -175,5 +180,33 @@ test("fresh-result admission refuses a database the format step would reject, be
 		// Switch off: inline results only, there is nothing to probe.
 		const offStore = new FleetStore(join(dir, "off.sqlite"));
 		try { expect(() => offStore.assertFreshResultAdmission()).not.toThrow(); } finally { offStore.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("an archived task's fresh collection stays inline and skips the admission probe", () => {
+	// encodeTask keeps an archived row's result inline, so neither admission check runs the format probe
+	// for it, even on a database the step would reject.
+	const dir = mkdtempSync(join(tmpdir(), "store-admission-archived-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		let fx!: ReturnType<typeof taskFixture>;
+		try {
+			fx = taskFixture(store);
+			fx.settle();
+			store.enableResultStore({ actor: "test", reason: "archived admission" });
+		} finally { store.close(); }
+		const raw = new Database(path);
+		try {
+			raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT");
+			const row = raw.query("SELECT data FROM tasks WHERE id = ?").get(fx.id) as { data: string };
+			raw.query("UPDATE tasks SET data = ? WHERE id = ?").run(JSON.stringify({ ...JSON.parse(row.data), phase: "archived" }), fx.id);
+		} finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			expect(store.task(fx.id)?.phase).toBe("archived");
+			store.bindResultCustody(fx.id, fx.selected); // no SCHEMA_VERSION: the archived path stays inline
+			expect(store.task(fx.id)?.resultCustodyRequest?.paths).toEqual(fx.selected);
+		} finally { store.close(); }
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -2899,6 +2899,13 @@ export const assertDbSameSinceProbe = (db: string, identityAtProbe: string | und
 		return;
 	}
 	if (now !== identityAtProbe) throw new Error(`db_replaced_during_install:${db}; the database changed after its format probe: check its cap and format, then run install again`);
+	// The identity string covers the main file only: apply the same single-link rule to the WAL/shm sidecars,
+	// or a hard-linked sidecar the store refuses on every start slips past the pre-bootstrap recheck.
+	for (const suffix of ["-wal", "-shm"]) {
+		let side;
+		try { side = lstat(`${db}${suffix}`); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; continue; }
+		if (!side.isFile() || side.isSymbolicLink() || side.nlink !== 1) throw new Error("db_not_regular_file");
+	}
 };
 
 export async function withApplyLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T> {
