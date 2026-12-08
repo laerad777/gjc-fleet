@@ -222,6 +222,36 @@ test("fresh-result admission refuses a database the format step would reject, be
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("the fresh-result admission probe reads its version and fence table from one snapshot", () => {
+	// A commit landing between the ladder-version read and the fence-table read once turned a valid upgrade
+	// into SCHEMA_VERSION: each check ran in its own snapshot. The probe now runs inside one deferred read
+	// transaction, reusing the caller's transaction when there is one.
+	const dir = mkdtempSync(join(tmpdir(), "store-admission-snapshot-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		class ProbeStore extends FleetStore {
+			recording = false;
+			seen: boolean[] = [];
+			protected userVersion(): number { if (this.recording) this.seen.push(this.db.inTransaction); return super.userVersion(); }
+			protected hasFeatureTable(): boolean { if (this.recording) this.seen.push(this.db.inTransaction); return super.hasFeatureTable(); }
+			runDeferred(fn: () => void): void { this.db.transaction(fn).deferred(); }
+		}
+		const store = new ProbeStore(path);
+		try {
+			store.enableResultStore({ actor: "test", reason: "snapshot probe" });
+			store.recording = true;
+			expect(() => store.assertFreshResultAdmission()).not.toThrow();
+			expect(store.seen.length).toBeGreaterThan(0);
+			expect(store.seen.every((inTx) => inTx)).toBe(true);
+			// Inside the caller's transaction the probe reuses it: same snapshot, no nested savepoint.
+			store.seen = [];
+			store.runDeferred(() => store.assertFreshResultAdmission());
+			expect(store.seen.length).toBeGreaterThan(0);
+			expect(store.seen.every((inTx) => inTx)).toBe(true);
+		} finally { store.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("an archived task's fresh collection stays inline and skips the admission probe", () => {
 	// encodeTask keeps an archived row's result inline, so neither admission check runs the format probe
 	// for it, even on a database the step would reject.

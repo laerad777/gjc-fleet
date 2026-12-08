@@ -5644,6 +5644,9 @@ test.skipIf(process.platform === "win32")("a version-1 database needs the fleet_
 		// SQLite folds identifier names ASCII case-insensitively: a v1 database declared with ID in place of id
 		// carries the pinned column under another spelling, like StoreCore.assertFleetMetaColumns accepts.
 		expect(() => assertDbFormatUsable(mk("v1casecols", (w) => { toV1(w); w.run("ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(ID INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;"); }), 5)).not.toThrow();
+		// The TABLE spelling folds the same way: StoreCore reaches fleet_meta only through SQLite identifiers,
+		// so a FLEET_META database opens and migrates fine while the exact-name lookup used to refuse it.
+		expect(() => assertDbFormatUsable(mk("v1casetable", (w) => { toV1(w); w.run("ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE FLEET_META(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO FLEET_META SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;"); }), 5)).not.toThrow();
 		// The v1 -> v2 migration renames fleet_meta to fleet_meta_v1: an object already holding that name
 		// makes the rename fail on every start.
 		expect(() => assertDbFormatUsable(mk("v1renameblocked", (w) => { toV1(w); w.run("CREATE TABLE fleet_meta_v1(x INTEGER)"); }), 5)).toThrow("db_migration_name_occupied:fleet_meta_v1");
@@ -8761,6 +8764,15 @@ test("a database created or replaced between the format probe and bootstrap is r
 		// Removed outright reads the same: whatever appears at bootstrap was never probed.
 		rmSync(p);
 		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_replaced_during_install:");
+		// A parent component replaced by a non-directory (ENOTDIR) is not "absent": bootstrap would fail to
+		// create the database there, so the capture and the re-check refuse instead of validating a gap.
+		const p2 = `${d}/sub/fleet.db`;
+		mkdirSync(`${d}/sub`);
+		expect(dbInstallIdentity(p2)).toBeUndefined(); // ENOENT: genuinely absent
+		rmSync(`${d}/sub`, { recursive: true });
+		writeFileSync(`${d}/sub`, "x");
+		expect(() => dbInstallIdentity(p2)).toThrow("db_not_inspectable:");
+		expect(() => assertDbSameSinceProbe(p2, undefined)).toThrow("db_not_inspectable:");
 		// A same-size replacement written aside and renamed over the path restores the bytes and the
 		// timestamps, but the identity check catches it because the inode differs.
 		writeFileSync(p, "yy");

@@ -2077,7 +2077,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				for (const required of ["nodes", "tasks", "operations", "receipts", "audit"]) if (!tables.some((t) => t.name === required)) throw new Error(`db_missing_table:${required}`);
 				for (const [table, col] of [["audit", "kind"], ["audit", "task_id"], ["tasks", "data"]] as const) if (!colsOf(table).has(col)) throw new Error(`db_missing_column:${table}.${col}`);
 			}
-			if (tables.some((t) => t.name === "fleet_meta")) {
+			// StoreCore reaches the metadata table only through SQLite identifiers (statements and pragmas),
+			// which match the catalog spelling ASCII case-insensitively: a FLEET_META table serves every
+			// fleet_meta read and write at runtime. One folded lookup feeds both checks below; the pinned
+			// startup tables keep their exact-spelling checks, like StoreCore's own probes of those names.
+			const hasFleetMeta = tables.some((t) => t.name.toLowerCase() === "fleet_meta");
+			if (hasFleetMeta) {
 				for (const col of ["id", "schema_version", "global_cap"]) if (!colsOf("fleet_meta").has(col)) throw new Error(`db_missing_column:fleet_meta.${col}`);
 				// StoreCore's startup INSERT names id, schema_version and global_cap explicitly
 				// (src/store/core.ts): a GENERATED column among the three rejects the statement on every
@@ -2108,7 +2113,7 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				if (meta && meta.schema_version !== header.user_version) throw new Error(`db_meta_version_mismatch:meta=${meta.schema_version},file=${header.user_version}`);
 			}
 			if (header.user_version !== 0) {
-				if (!tables.some((t) => t.name === "fleet_meta")) throw new Error("db_missing_table:fleet_meta");
+				if (!hasFleetMeta) throw new Error("db_missing_table:fleet_meta");
 				if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM fleet_meta WHERE id=1").get()!.n !== 1) throw new Error("db_meta_row_missing");
 			}
 		} finally { try { probe.query("ROLLBACK").run(); } catch { /* a failed BEGIN leaves nothing to roll back; the verdict stands */ } probe.close(); }
@@ -2975,7 +2980,15 @@ export const dbInstallIdentity = (db: string, lstat: typeof lstatSync = lstatSyn
 		// file with UNSAFE_DB_PATH after the job registered. Refuse here instead.
 		if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1) throw new Error("db_not_regular_file");
 		return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
-	} catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return undefined; }
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// Only ENOENT reads as no identity: ENOTDIR means a parent component stopped being a directory after
+		// the overlap checks, so bootstrap would fail to create the database there. Refuse instead of
+		// validating an absent database.
+		if (code === "ENOENT") return undefined;
+		if (code === "ENOTDIR") throw new Error(`db_not_inspectable:${db}`);
+		throw error;
+	}
 };
 
 /** Returns the probed database's identity at the format probe (undefined = confirmed absent). The caller

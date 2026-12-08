@@ -75,7 +75,11 @@ export abstract class StoreResults extends StoreTasks {
 	 */
 	assertFreshResultAdmission(): void {
 		if (this.resultSwitch() === undefined || this.resultFenced()) return;
-		this.checkResultStoreFormatStep();
+		// One snapshot, like resultFenced's read: a commit landing between the ladder-version read and the
+		// fence-table read must not turn a valid upgrade into SCHEMA_VERSION. The save-time probe in
+		// encodeTask still runs under the write lock; this precheck only needs a consistent read.
+		if (this.db.inTransaction) this.checkResultStoreFormatStep();
+		else this.db.transaction(() => this.checkResultStoreFormatStep()).deferred();
 	}
 
 	/** The operator switch row, read in the caller's snapshot; undefined = off. */
