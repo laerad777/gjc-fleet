@@ -154,3 +154,26 @@ test("selector custody replay of an already saved inline result skips the format
 		} finally { store.close(); }
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("fresh-result admission refuses a database the format step would reject, before worker effects", () => {
+	// The unselected path never binds custody, so without the admission probe the first format check would
+	// be encodeTask's, after the worker ran and its receipt was recorded. The admission probe runs the same
+	// demands up front; a compatible database, a fenced store and an off switch stay silent.
+	const dir = mkdtempSync(join(tmpdir(), "store-admission-preflight-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		store.enableResultStore({ actor: "test", reason: "admission preflight" });
+		expect(() => store.assertFreshResultAdmission()).not.toThrow(); // a compatible v2 database stays open
+		store.close();
+		const raw = new Database(path);
+		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			expect(() => store.assertFreshResultAdmission()).toThrow(expect.objectContaining({ code: "SCHEMA_VERSION" }));
+		} finally { store.close(); }
+		// Switch off: inline results only, there is nothing to probe.
+		const offStore = new FleetStore(join(dir, "off.sqlite"));
+		try { expect(() => offStore.assertFreshResultAdmission()).not.toThrow(); } finally { offStore.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});

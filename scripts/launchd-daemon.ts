@@ -59,7 +59,7 @@ export function isReadableRegularFile(p: string): boolean {
 	} catch { return false; }
 }
 
-export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map(), readdir: typeof readdirSync = readdirSync, scan?: { incomplete: boolean }, jail?: string): boolean => {
+export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number | bigint }, depth = 0, visited: Map<string, number> = new Map(), readdir: typeof readdirSync = readdirSync, scan?: { incomplete: boolean; pending: Set<string> }, jail?: string): boolean => {
 	// Cycle detection: a symlinked directory can point back into the tree. Track the depth at which each
 	// directory was fully traversed; a directory reached again at a shallower depth is re-traversed so a
 	// depth-limited first pass does not hide files beneath it.
@@ -67,7 +67,7 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 	try { const r = realpathSync(dir); dirKey = r; } catch { dirKey = dir; }
 	const prev = visited.get(dirKey);
 	if (prev !== undefined && prev <= depth) return false; // already traversed at this depth or shallower
-	if (depth > 8) { if (scan !== undefined) scan.incomplete = true; return false; } // the caller refuses when no match was found and the scan stopped short
+	if (depth > 8) { if (scan !== undefined) { scan.pending.add(dirKey); scan.incomplete = true; } return false; } // the caller refuses when no match was found and the scan stopped short
 	visited.set(dirKey, depth);
 	let names: string[];
 	try { names = readdir(dir); } catch (error) {
@@ -100,6 +100,10 @@ export const sharesInode = (dir: string, st: { dev: number | bigint; ino: number
 		}
 		else if (e.dev === st.dev && e.ino === st.ino) return true;
 	}
+	// The listing completed: this directory stays scanned even if an earlier, deeper visit of it hit the
+	// depth cap (a top-level symlink can reach it again at a shallower depth). Only a directory still
+	// pending keeps the scan incomplete.
+	if (scan !== undefined) { scan.pending.delete(dirKey); scan.incomplete = scan.pending.size > 0; }
 	return false;
 };
 
@@ -446,7 +450,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 	const siblingIds = (): ({ dev: number | bigint; ino: number | bigint } | undefined)[] => siblingFiles.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
 	// A scan that stopped at the depth limit without finding a match cannot show the log is separate from the files under the tree: refuse.
 	const inTree = (t: string, id: { dev: number | bigint; ino: number | bigint }, jail?: string): boolean => {
-		const scan = { incomplete: false };
+		const scan = { incomplete: false, pending: new Set<string>() };
 		const found = sharesInode(t, id, 0, new Map(), readdir, scan, jail);
 		if (!found && scan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
 		return found;
@@ -457,7 +461,9 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 	const treeReals = protectedTrees.map((t) => { try { return resolveKernel(t); } catch { return undefined; } });
 	// A log directory inside the source tree puts the daemon's output next to (or over) the files Bun loads.
 	try { const real = resolveKernel(logDir); if (treeReals.some((t) => t !== undefined && under(real, t))) throw new Error("log_dir_in_source_tree"); } catch (error) { if ((error as Error).message === "log_dir_in_source_tree") throw error; }
-	const protectedIds = protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
+	// Identities of the protected executables are read at each check too, like the sibling identities above:
+	// a protected file absent now can be restored before a later check, and only the re-read matches it.
+	const protectedIds = (): ({ dev: number | bigint; ino: number | bigint } | undefined)[] => protectedPaths.map((p) => { try { const s = statSync(p); return { dev: s.dev, ino: s.ino }; } catch { return undefined; } });
 	// Name rules of the log volume for the creation check below: names fold on a case-folding volume.
 	const normLog = process.platform === "win32" ? foldCase : volumeNameNorm(logDir);
 	for (const name of ["daemon.out.log", "daemon.err.log"]) {
@@ -491,7 +497,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 			if (!st.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
 			// A log that IS the Bun executable or the entrypoint script (through a symlink) is corrupted by the
 			// daemon's own output on the first run: refuse it before publishing.
-			if ([...protectedIds, ...siblingIds()].some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			if ([...protectedIds(), ...siblingIds()].some((id) => id !== undefined && id.dev === st.dev && id.ino === st.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
 			// Compared by inode against the source tree's files, from metadata only: realpath would open the path and
 			// can block on a FIFO swapped in here while the apply lock is held. This also catches a hard link or
 			// a symlink to any file Bun loads (src/daemon.ts, say), not just the entrypoint.
@@ -521,7 +527,7 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 		try {
 			const ofd = fstatSync(fd);
 			if (!ofd.isFile()) throw new Error(`log_path_not_regular_file:${name}`);
-			if ([...protectedIds, ...siblingIds()].some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
+			if ([...protectedIds(), ...siblingIds()].some((id) => id !== undefined && id.dev === ofd.dev && id.ino === ofd.ino)) throw new Error(`log_path_is_entrypoint:${name}`);
 			if (protectedTrees.some((t, i) => inTree(t, ofd, protectedTreeJails[i]))) throw new Error(`log_path_is_entrypoint:${name}`);
 			// A swap between the stat and the open can replace the checked entry with a symlink to a result blob;
 			// the blob can have nlink === 1, so check the opened identity whenever it differs from the checked one.
@@ -2038,9 +2044,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				if (header.user_version === LEGACY_VERSION) {
 					const extra = [...colsOf("fleet_meta")].filter((c) => c !== "id" && c !== "schema_version" && c !== "global_cap");
 					if (extra.length > 0) throw new Error(`db_extra_column:fleet_meta.${extra.join(",")}`);
-					// StoreCore's v1 -> v2 migration renames fleet_meta to fleet_meta_v1: any object already
-					// holding that name makes the rename fail, and the agent refuses on every start.
-					if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'fleet_meta_v1' COLLATE NOCASE").get()!.n !== 0) throw new Error("db_migration_name_occupied:fleet_meta_v1");
+					// StoreCore's v1 -> v2 migration renames fleet_meta to fleet_meta_v1: a table, view or index
+					// already holding that name makes the rename fail, and the agent refuses on every start. A
+					// TRIGGER of that name does not: trigger names are their own namespace and a trigger on
+					// tasks survives the rebuild (verified against bun:sqlite), so counting it would refuse a
+					// database the migration handles fine.
+					if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'fleet_meta_v1' COLLATE NOCASE AND type IN ('table', 'view', 'index')").get()!.n !== 0) throw new Error("db_migration_name_occupied:fleet_meta_v1");
 				}
 				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
@@ -2643,6 +2652,29 @@ export function ensureDirWritable(dir: string, leafMode = 0o755): void {
 
 /** Uninstall has no database of its own, but it creates the same lock directory and file before it looks at the label. Run the read-only sibling check with placeholder paths inside the lock directory, so a sibling whose database needs that path is refused before anything is created. */
 export const assertLockClearOfSiblings = (lock: string, plistDest: string, query?: SiblingQuery, lockChainOnly = false): void => {
+	// Lock setup creates the lock file and every missing ancestor of its directory through their spellings:
+	// a stopped sibling that names one of those destinations as its executable or entrypoint (temporarily
+	// absent, so the inode checks see nothing) has its slot occupied by the creation and cannot start until
+	// the operator clears it. Compare the planned destinations first; an existing lock creates nothing, so
+	// the same call is a no-op for the existing-lock path.
+	const planned: string[] = [];
+	for (let p = lock; ;) {
+		let exists = true;
+		try { statSync(p); } catch { exists = false; }
+		if (exists) break;
+		planned.push(p);
+		const parent = dirname(p);
+		if (parent === p) break;
+		p = parent;
+	}
+	if (planned.length > 0) {
+		const fold = process.platform === "win32" ? foldCase : volumeNameNorm(dirname(lock));
+		const keys = new Set<string>();
+		for (const a of siblingAgents(plistDest, plutilXml, query)) for (const p of [...(a.bun ?? []), a.entry]) keys.add(fold(resolveDest(p)));
+		for (const p of planned) {
+			if (keys.has(fold(resolveDest(p))) || (process.platform === "win32" && (keys.has(fold(p)) || keys.has(fold(join(p)))))) throw new Error(`lock_overlaps_protected:${p}; lock setup would occupy a sibling's executable or entrypoint path`);
+		}
+	}
 	const dir = dirname(lock);
 	// A placeholder plist slot in the same directory makes every real plist, including the one being removed, count as
 	// a scanned agent: its storage is just as unable to survive lock setup.
@@ -2659,7 +2691,7 @@ export const uninstallLockPrecheck = (lock: string, plistDest: string, query?: S
 
 /** The database checks install runs under the apply lock, in order: file checks, overlap checks, and only then the SQLite open (which may create -wal/-shm sidecars). `probe` is injectable so a test can prove a refusal never reaches it. */
 /** The database and its sidecars must not be a file an agent runs: an empty writable module under a source tree passes the empty-database check, and SQLite would initialize it in place. */
-export const assertDbOutsideSources = (db: string, protection: { protectedPaths: string[]; protectedTrees: string[]; protectedTreeJails?: (string | undefined)[] }, siblingResultRoots: string[] = []): void => {
+export const assertDbOutsideSources = (db: string, protection: { protectedPaths: string[]; protectedTrees: string[]; protectedTreeJails?: (string | undefined)[] }, siblingResultRoots: string[] = [], readdir: typeof readdirSync = readdirSync): void => {
 	// On POSIX a backslash is a literal name character: /state/checkout\src is NOT below /state/checkout/src.
 	const under = (child: string, tree: string): boolean => { const c = process.platform === "win32" ? child.replace(/\\/g, "/") : child, t = process.platform === "win32" ? tree.replace(/\\/g, "/") : tree; return c === t || c.startsWith(`${t}/`); };
 	const ids = protection.protectedPaths.map((p) => { try { const x = statSync(p); return { dev: x.dev, ino: x.ino }; } catch { return undefined; } });
@@ -2700,15 +2732,15 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	// lies outside is not safe either: an intermediate link inside the root disappears with its digest directory and
 	// the chain stops resolving. Check every link on the chain, and the destination, by spelling and by identity.
 	// Same walk discipline as sharesInode: cycle-safe, depth-capped, and a listing failure refuses through the caller.
-	const linkIntoResultRoot = (dir: string, depth: number, visited: Map<string, number>, scan: { incomplete: boolean }, jail?: string): void => {
+	const linkIntoResultRoot = (dir: string, depth: number, visited: Map<string, number>, scan: { incomplete: boolean; pending: Set<string> }, jail?: string): void => {
 		let dirKey: string;
 		try { dirKey = realpathSync(dir); } catch { dirKey = dir; }
 		const prev = visited.get(dirKey);
 		if (prev !== undefined && prev <= depth) return; // already traversed at this depth or shallower
-		if (depth > 8) { scan.incomplete = true; return; } // the caller refuses when the scan stopped short
+		if (depth > 8) { scan.pending.add(dirKey); scan.incomplete = true; return; } // the caller refuses when the scan stopped short
 		visited.set(dirKey, depth);
 		let names: string[];
-		try { names = readdirSync(dir); } catch (error) {
+		try { names = readdir(dir); } catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // a missing tree links nowhere
 			throw new Error(`tree_not_listable:${dir}`);
 		}
@@ -2731,9 +2763,12 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 				if (r !== undefined && r.isDirectory()) linkIntoResultRoot(resolvedEntry, depth + 1, visited, scan, jail); // a linked module directory: what is beneath it resolves through it
 			} else if (e.isDirectory()) linkIntoResultRoot(entry, depth + 1, visited, scan, jail);
 		}
+		// The listing completed: clear a pending depth-cap entry for this directory (a shallower re-visit
+		// through a symlink scanned it fully). Only a directory still pending keeps the scan incomplete.
+		scan.pending.delete(dirKey); scan.incomplete = scan.pending.size > 0;
 	};
 	for (const [i, t] of protection.protectedTrees.entries()) {
-		const linkScan = { incomplete: false };
+		const linkScan = { incomplete: false, pending: new Set<string>() };
 		linkIntoResultRoot(t, 0, new Map(), linkScan, protection.protectedTreeJails?.[i]);
 		if (linkScan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
 	}
@@ -2759,7 +2794,7 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	const inSources = (id: { dev: number | bigint; ino: number | bigint }): boolean => {
 		// By inode, symlinked source entries included: `src/setup.ts -> /state/setup.db` is the same file as the database. A scan that stopped early cannot show separation: refuse.
 		for (const [i, t] of protection.protectedTrees.entries()) {
-			const scan = { incomplete: false };
+			const scan = { incomplete: false, pending: new Set<string>() };
 			// A jailed sibling's tree resolves its absolute links from the root, like the log check's scan.
 			if (sharesInode(t, id, 0, new Map(), readdirSync, scan, protection.protectedTreeJails?.[i])) return true;
 			if (scan.incomplete) throw new Error(`tree_scan_incomplete:${t}`);
@@ -2774,6 +2809,27 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 		try { st = statSync(f); } catch { continue; }
 		if (ids.some((id) => id !== undefined && id.dev === st!.dev && id.ino === st!.ino)) throw new Error(`db_is_executable:${f}`);
 		if (inSources(st)) throw new Error(`db_is_source_file:${f}`);
+	}
+};
+
+/** Launchd reopens the log destinations by pathname on EVERY start, so the apply-time checks of the two
+ * files say nothing about later replacement: another local principal who can replace an entry in the log
+ * directory, or in any directory above it, can redirect the daemon's output over any file the daemon
+ * account can write, Fleet state included, long after apply passed. Every existing component of the log
+ * directory's chain must be owned by this user or by root and writable by neither group nor other, the
+ * same trusted-path rule the checkout and executable follow (docs/daemon.md). Missing components are
+ * created by the installer's own private mkdir, so the walk skips them. POSIX only: Windows has no
+ * uid/mode model for this. */
+export const assertLogDirTrustedPath = (logDir: string, stat: typeof statSync = statSync): void => {
+	if (process.platform === "win32") return;
+	const uid = process.getuid!();
+	for (let d = logDir; ;) {
+		let st: ReturnType<typeof statSync> | undefined;
+		try { st = stat(d); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; }
+		if (st !== undefined && ((st.uid !== uid && st.uid !== 0) || (Number(st.mode) & 0o022) !== 0)) throw new Error(`log_dir_untrusted:${d}; every directory above the logs must be owned by you or root and writable only by the owner, or another local account can redirect the daemon's output after install`);
+		const parent = dirname(d);
+		if (parent === d) break;
+		d = parent;
 	}
 };
 
@@ -2809,7 +2865,15 @@ export const assertLogDirsClearOfProtected = (logDir: string, protectedPaths: st
  * undefined when the path is confirmed absent. Any change means the file the format probe validated is not
  * the file the daemon would open. */
 export const dbInstallIdentity = (db: string, lstat: typeof lstatSync = lstatSync): string | undefined => {
-	try { const s = lstat(db); return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`; } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return undefined; }
+	try {
+		const s = lstat(db);
+		// Eligibility is part of the capture, at the probe and at the pre-bootstrap re-check: assertDbFilesUsable
+		// checked it earlier, but a hard link added in between changes nothing in the identity string below
+		// (a ctime shift is not part of the comparison either), while the store refuses the multiply-linked
+		// file with UNSAFE_DB_PATH after the job registered. Refuse here instead.
+		if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1) throw new Error("db_not_regular_file");
+		return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+	} catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; return undefined; }
 };
 
 /** Returns the probed database's identity at the format probe (undefined = confirmed absent). The caller
@@ -3436,6 +3500,9 @@ export async function main(argv: string[], hooks?: { lockPath?: () => string }) 
 			// Planned log mkdir destinations are created before the append probe, which only ever checks the two
 			// log files: a sibling executable that is temporarily absent would be created as a directory.
 			assertLogDirsClearOfProtected(o.logDir, protection.protectedPaths);
+			// Launchd reopens the logs by pathname for the service's whole lifetime: the chain above them
+			// must stay out of every other local principal's hands, not just pass today's checks.
+			assertLogDirTrustedPath(o.logDir);
 			ensureDirWritable(o.logDir); // the agent must be able to create its log files despite a restrictive umask
 			let siblingStorage: string[] = [];
 			let siblingResultRoots: string[] = [];

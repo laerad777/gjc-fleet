@@ -66,6 +66,18 @@ export abstract class StoreResults extends StoreTasks {
 		this.assertFleetMetaColumns("v2 to v3");
 	}
 
+	/**
+	 * Admission-time eligibility for a fresh result with no selector or custody binding: without the bind,
+	 * the precheck in bindResultCustody never runs and the authoritative save-time probe in encodeTask
+	 * fires only after the worker ran and its receipt was recorded. Run the same probe before any fresh
+	 * worker effect. Cached inline replay never reaches it (the cached path returns earlier), a fenced
+	 * store has nothing left to step, and an off switch admits only inline results.
+	 */
+	assertFreshResultAdmission(): void {
+		if (this.resultSwitch() === undefined || this.resultFenced()) return;
+		this.checkResultStoreFormatStep();
+	}
+
 	/** The operator switch row, read in the caller's snapshot; undefined = off. */
 	protected resultSwitch(): { enabledAt: string; enabledBy: string; reason: string } | undefined {
 		if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(RESULT_SWITCH_TABLE)) return undefined;

@@ -338,6 +338,11 @@ export abstract class FleetResults extends FleetInspection {
 		const identity = task.workspace as unknown as WorkspaceIdentity;
 		// Bind selected export before touching the node, preserving legacy full export with no request.
 		if (selectedOutputs || task.resultCustodyRequest) this.store.bindResultCustody(id, selectedOutputs ?? null);
+		// A fresh result on the unselected path runs the worker, records its receipt and collects before the
+		// save-time format probe can refuse an incompatible database: probe eligibility now, before any
+		// worker effect. The save-time check stays authoritative; cached inline replay returns below and
+		// never reaches this.
+		if (!task.resultManifest) this.store.assertFreshResultAdmission();
 		if (task.resultManifest) {
 			validateResult(identity, task.resultManifest);
 			demand(canonicalJson((task.resultManifest as unknown as ResultManifest).custody?.paths ?? null) === canonicalJson(selectedOutputs ?? null), "RESULT_CONFLICT", "Cached selector differs from request");
