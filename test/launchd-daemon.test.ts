@@ -6748,6 +6748,14 @@ test.skipIf(process.platform === "win32")("a missing log at a protected executab
 		// the inode checks see nothing because the executable is missing.
 		expect(() => checkLogFiles(`${d}/runtime`, [`${d}/runtime/daemon.out.log`])).toThrow("log_path_is_protected:daemon.out.log");
 		expect(existsSync(`${d}/runtime/daemon.out.log`)).toBe(false);
+		// A protected dependency BELOW the missing log's spelling is blocked the same way: the new log file
+		// would sit where the dependency needs its parent directory.
+		expect(() => checkLogFiles(`${d}/runtime`, [`${d}/runtime/daemon.out.log/bin/bun`])).toThrow("log_path_is_protected:daemon.out.log");
+		expect(existsSync(`${d}/runtime/daemon.out.log`)).toBe(false);
+		// A separator boundary decides: a dependency under a -backup sibling of the log name stays valid.
+		expect(() => checkLogFiles(`${d}/runtime`, [`${d}/runtime/daemon.out.log-backup/bin/bun`])).not.toThrow();
+		rmSync(`${d}/runtime/daemon.out.log`, { force: true });
+		rmSync(`${d}/runtime/daemon.err.log`, { force: true });
 		// Missing logs at separate paths are created as before.
 		expect(() => checkLogFiles(`${d}/runtime`, [`${d}/bin/bun`])).not.toThrow();
 		expect(statSync(`${d}/runtime/daemon.out.log`).mode & 0o777).toBe(0o600);
@@ -8779,6 +8787,18 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		} finally { w3.close(); }
 		for (const f of [`${p3}-wal`, `${p3}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p3, 2)).toThrow("db_generated_column:fleet_meta.schema_version");
+		// v1 keeps a generated pinned column: the migration rebuilds fleet_meta with ordinary columns before
+		// the startup insert (selecting id and global_cap by name and a literal schema_version), so StoreCore
+		// accepts the same database the v2 check above refuses.
+		const p3v1 = `${d}/fleet3v1.db`;
+		new FleetStore(p3v1, 2).close();
+		const w3v1 = new Database(p3v1);
+		try {
+			w3v1.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER GENERATED ALWAYS AS (1) VIRTUAL,global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta(id,global_cap) SELECT id,global_cap FROM meta_old;DROP TABLE meta_old;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+
+		} finally { w3v1.close(); }
+		for (const f of [`${p3v1}-wal`, `${p3v1}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p3v1, 2)).not.toThrow();
 		// A v1 database whose own table references fleet_meta(id) ON DELETE CASCADE: the v1 -> v2 rename
 		// retargets the foreign key to fleet_meta_v1 and the DROP deletes its rows. Refuse before registration.
 		const p4 = `${d}/fleet4.db`;
@@ -8790,6 +8810,26 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		} finally { w4.close(); }
 		for (const f of [`${p4}-wal`, `${p4}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p4, 2)).toThrow("db_fk_to_fleet_meta:customs");
+		// A view over fleet_meta is retargeted to fleet_meta_v1 by the rename and broken by the DROP
+		// (verified against bun:sqlite): refuse it before registration. An unrelated view stays valid.
+		const p4v = `${d}/fleet4v.db`;
+		new FleetStore(p4v, 2).close();
+		const w4v = new Database(p4v);
+		try {
+			w4v.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE VIEW report_cap AS SELECT global_cap FROM fleet_meta;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+
+		} finally { w4v.close(); }
+		for (const f of [`${p4v}-wal`, `${p4v}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p4v, 2)).toThrow("db_view_on_fleet_meta:report_cap");
+		const p4w = `${d}/fleet4w.db`;
+		new FleetStore(p4w, 2).close();
+		const w4w = new Database(p4w);
+		try {
+			w4w.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE VIEW node_ids AS SELECT id FROM nodes;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+
+		} finally { w4w.close(); }
+		for (const f of [`${p4w}-wal`, `${p4w}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p4w, 2)).not.toThrow();
 		// An ordinary extra table without an incoming reference stays installable.
 		const p5 = `${d}/fleet5.db`;
 		new FleetStore(p5, 2).close();

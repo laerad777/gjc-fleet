@@ -483,9 +483,12 @@ export function checkLogFiles(logDir: string, protectedPaths: string[] = [], res
 		let created: { dev: number | bigint; ino: number | bigint } | undefined;
 		if (st === undefined) {
 			// Missing: if a protected executable, entrypoint, preload or config sits at this spelling but is
-			// temporarily absent (a stopped sibling's bun), creating the log would occupy its slot. Compare
-			// names under the log volume's rules before creating; the inode checks below cover existing files.
-			if (protectedPaths.some((p) => normLog(resolveDest(p)) === normLog(resolveDest(`${logDir}/${name}`)))) throw new Error(`log_path_is_protected:${name}`);
+			// temporarily absent (a stopped sibling's bun), creating the log would occupy its slot. A protected
+			// path BELOW the log spelling is blocked the same way: the log file becomes a regular file where the
+			// dependency needs its parent directory. Compare names under the log volume's rules before creating;
+			// the inode checks below cover existing files.
+			const logKey = normLog(resolveDest(`${logDir}/${name}`));
+			if (protectedPaths.some((p) => under(normLog(resolveDest(p)), logKey))) throw new Error(`log_path_is_protected:${name}`);
 			// launchd opens the log paths with creation enabled: create them now (owner read/write even under a
 			// restrictive umask, so launchd can reopen them for append), which proves the directory lets this user
 			// create them, instead of publishing an agent that cannot open its logs.
@@ -2111,9 +2114,15 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				for (const col of ["id", "schema_version", "global_cap"]) if (!colsOf("fleet_meta").has(col)) throw new Error(`db_missing_column:fleet_meta.${col}`);
 				// StoreCore's startup INSERT names id, schema_version and global_cap explicitly
 				// (src/store/core.ts): a GENERATED column among the three rejects the statement on every
-				// writable open, installed or not. Refuse it here; an extra nullable column stays valid.
-				const metaHidden = hiddenOf("fleet_meta");
-				for (const col of ["id", "schema_version", "global_cap"]) { const h = metaHidden.get(col); if (h !== undefined && h !== 0) throw new Error(`db_generated_column:fleet_meta.${col}`); }
+				// writable open, installed or not. v1 never runs that insert against the existing table:
+				// the migration rebuilds fleet_meta with ordinary columns first (selecting id and
+				// global_cap by name and a literal schema_version), so a v1 generated pinned column is
+				// rebuilt away. The check applies to v2 and v3, which keep the existing table; v1 extras
+				// stay refused below, like StoreCore's assertFleetMetaColumns.
+				if (header.user_version !== LEGACY_VERSION) {
+					const metaHidden = hiddenOf("fleet_meta");
+					for (const col of ["id", "schema_version", "global_cap"]) { const h = metaHidden.get(col); if (h !== undefined && h !== 0) throw new Error(`db_generated_column:fleet_meta.${col}`); }
+				}
 				// StoreCore rebuilds the v1 fleet_meta on open and refuses columns the rebuild cannot carry
 				// (src/store/core.ts assertFleetMetaColumns): a v1 database with an extra column installs but
 				// fails on every start. v2 keeps its table at open, so an extra nullable column stays valid.
@@ -2132,6 +2141,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 					// reference is stranded on a dropped table instead. Refuse incoming references here.
 					const fkRefs = probe.query<{ tbl: string }, []>(`SELECT m.name AS tbl FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) fk WHERE m.type = 'table' AND m.name <> 'fleet_meta' COLLATE NOCASE AND fk."table" = 'fleet_meta' COLLATE NOCASE`).all();
 					if (fkRefs.length > 0) throw new Error(`db_fk_to_fleet_meta:${fkRefs.map((r) => r.tbl).join(",")}`);
+					// The rename retargets VIEWS too (verified against bun:sqlite): a view over fleet_meta is
+					// rewritten to reference fleet_meta_v1, and the DROP then breaks it with
+					// "no such table: main.fleet_meta_v1". Refuse a view whose definition names the table
+					// (LIKE folds ASCII case); unrelated views stay valid.
+					const metaViews = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'view' AND sql LIKE '%fleet_meta%'").all();
+					if (metaViews.length > 0) throw new Error(`db_view_on_fleet_meta:${metaViews.map((r) => r.name).join(",")}`);
 				}
 				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);
