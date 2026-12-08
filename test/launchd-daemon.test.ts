@@ -6713,11 +6713,13 @@ test.skipIf(process.platform === "win32")("a missing log at a protected executab
 		expect(() => checkLogFiles(`${d}/runtime`, [`${d}/bin/bun`])).not.toThrow();
 		expect(statSync(`${d}/runtime/daemon.out.log`).mode & 0o777).toBe(0o600);
 		// Case-distinct names stay distinct on a case-sensitive volume (the destination volume's rules
-		// decide; a folding volume refuses the same pair, exercised on macOS CI through volumeNameNorm).
-		if (process.platform !== "darwin") {
-			mkdirSync(`${d}/other`, { recursive: true });
-			expect(() => checkLogFiles(`${d}/other`, [`${d}/other/DAEMON.OUT.LOG`])).not.toThrow();
-		}
+		// decide, probed on the fixture directory itself, not guessed from the OS); a folding volume folds
+		// DAEMON.OUT.LOG onto the planned log name and refuses it through volumeNameNorm.
+		mkdirSync(`${d}/other`, { recursive: true });
+		let otherFolds = false;
+		try { otherFolds = statSync(`${d}/other`).ino === statSync(`${d}/OTHER`).ino; } catch { otherFolds = false; }
+		if (otherFolds) expect(() => checkLogFiles(`${d}/other`, [`${d}/other/DAEMON.OUT.LOG`])).toThrow("log_path_is_protected");
+		else expect(() => checkLogFiles(`${d}/other`, [`${d}/other/DAEMON.OUT.LOG`])).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -8575,7 +8577,7 @@ test.skipIf(process.platform === "win32")("another label's plist slot is reserve
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test("canonSpelling corrects a component reached through a case-folding parent to its on-disk spelling", () => {
+test.skipIf(process.platform === "win32")("canonSpelling corrects a component reached through a case-folding parent to its on-disk spelling", () => {
 	// A case-sensitive volume mounted at /v/Fleet, reached through the folding root as /v/FLEET: the
 	// mountpoint's name resolves by case-insensitive lookup in /v, and the on-disk spelling is Fleet. This
 	// is the mechanism the plist-slot prefix compare relies on when the database volume itself does not fold.
@@ -8601,11 +8603,13 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		const p = `${d}/fleet.db`;
 		new FleetStore(p, 2).close();
 		const w = new Database(p);
-		// A v1 database another tool extended: the daemon's startup v1 -> v2 rebuild carries only the pinned
-		// columns (src/store/core.ts assertFleetMetaColumns), so installing over it would register an agent
-		// that fails on every start.
-		w.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT);INSERT INTO fleet_meta SELECT id,1,global_cap,'keep' FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
-		w.close();
+		try {
+			// A v1 database another tool extended: the daemon's startup v1 -> v2 rebuild carries only the pinned
+			// columns (src/store/core.ts assertFleetMetaColumns), so installing over it would register an agent
+			// that fails on every start.
+			w.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT);INSERT INTO fleet_meta SELECT id,1,global_cap,'keep' FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	
+		} finally { w.close(); }
 		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p, 2)).toThrow("db_extra_column:fleet_meta.note");
 		// A GENERATED column is hidden from pragma_table_info (bun:sqlite marks it hidden=2/3 only in
@@ -8613,16 +8617,20 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		const pg = `${d}/fleet-gen.db`;
 		new FleetStore(pg, 2).close();
 		const wg = new Database(pg);
-		wg.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT GENERATED ALWAYS AS ('x') VIRTUAL);INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
-		wg.close();
+		try {
+			wg.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0),note TEXT GENERATED ALWAYS AS ('x') VIRTUAL);INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	
+		} finally { wg.close(); }
 		for (const f of [`${pg}-wal`, `${pg}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(pg, 2)).toThrow("db_extra_column:fleet_meta.note");
 		// v2 keeps its table at open: the same extra nullable column stays installable there.
 		const p2 = `${d}/fleet2.db`;
 		new FleetStore(p2, 2).close();
 		const w2 = new Database(p2);
-		w2.exec(`ALTER TABLE fleet_meta ADD COLUMN note TEXT;PRAGMA journal_mode=DELETE;`);
-		w2.close();
+		try {
+			w2.exec(`ALTER TABLE fleet_meta ADD COLUMN note TEXT;PRAGMA journal_mode=DELETE;`);
+	
+		} finally { w2.close(); }
 		for (const f of [`${p2}-wal`, `${p2}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p2, 2)).not.toThrow();
 		// A GENERATED pinned column passes the name check (xinfo lists it) but StoreCore's startup INSERT
@@ -8631,8 +8639,10 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		const p3 = `${d}/fleet3.db`;
 		new FleetStore(p3, 2).close();
 		const w3 = new Database(p3);
-		w3.exec(`ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER GENERATED ALWAYS AS (2) VIRTUAL,global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta(id,global_cap) SELECT id,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA journal_mode=DELETE;`);
-		w3.close();
+		try {
+			w3.exec(`ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER GENERATED ALWAYS AS (2) VIRTUAL,global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta(id,global_cap) SELECT id,global_cap FROM meta_new;DROP TABLE meta_new;PRAGMA journal_mode=DELETE;`);
+	
+		} finally { w3.close(); }
 		for (const f of [`${p3}-wal`, `${p3}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p3, 2)).toThrow("db_generated_column:fleet_meta.schema_version");
 		// A v1 database whose own table references fleet_meta(id) ON DELETE CASCADE: the v1 -> v2 rename
@@ -8640,16 +8650,20 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		const p4 = `${d}/fleet4.db`;
 		new FleetStore(p4, 2).close();
 		const w4 = new Database(p4);
-		w4.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;CREATE TABLE customs(id INTEGER PRIMARY KEY, meta_id INTEGER REFERENCES fleet_meta(id) ON DELETE CASCADE);INSERT INTO customs VALUES (1,1);PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
-		w4.close();
+		try {
+			w4.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;CREATE TABLE customs(id INTEGER PRIMARY KEY, meta_id INTEGER REFERENCES fleet_meta(id) ON DELETE CASCADE);INSERT INTO customs VALUES (1,1);PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	
+		} finally { w4.close(); }
 		for (const f of [`${p4}-wal`, `${p4}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p4, 2)).toThrow("db_fk_to_fleet_meta:customs");
 		// An ordinary extra table without an incoming reference stays installable.
 		const p5 = `${d}/fleet5.db`;
 		new FleetStore(p5, 2).close();
 		const w5 = new Database(p5);
-		w5.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;CREATE TABLE customs(id INTEGER PRIMARY KEY);PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
-		w5.close();
+		try {
+			w5.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;DROP TABLE meta_new;CREATE TABLE customs(id INTEGER PRIMARY KEY);PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+	
+		} finally { w5.close(); }
 		for (const f of [`${p5}-wal`, `${p5}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p5, 2)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
@@ -8736,10 +8750,13 @@ test.skipIf(process.platform === "win32")("a depth-capped result-root link scan 
 		for (let i = 0; i < 9; i++) { deep = `${deep}/a${i}`; mkdirSync(deep); }
 		const mods = `${d}/mods`; mkdirSync(mods); writeFileSync(`${mods}/m.ts`, "// m");
 		symlinkSync(mods, `${deep}/m-link`);
-		symlinkSync(deep, `${root}/z-link`);
 		// A sorted listing visits the deep chain before the symlink: the cap fires first, and the clearing
 		// under test is what the shallower visit then does.
 		const sorted = ((p: string) => readdirSync(p).sort()) as unknown as typeof readdirSync;
+		// Control: without the shallow route the scan stops at the depth cap and refuses, so a scanner that
+		// silently ignored everything past the cap could not pass this fixture.
+		expect(() => assertDbOutsideSources(`${d}/clean/x.db`, { protectedPaths: [], protectedTrees: [root] }, [], sorted)).toThrow("tree_scan_incomplete");
+		symlinkSync(deep, `${root}/z-link`);
 		expect(() => assertDbOutsideSources(`${d}/clean/x.db`, { protectedPaths: [], protectedTrees: [root] }, [], sorted)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
