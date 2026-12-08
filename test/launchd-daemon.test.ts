@@ -7819,6 +7819,32 @@ test.skipIf(process.platform === "win32")("a sibling's preload modules are prote
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform === "win32")("a sibling's extensionless preload protects every file Bun resolves from it", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-preload-ext-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// `--preload ./setup` names no extension: Bun's module resolution loads ./setup.ts (or another
+		// candidate it tries). The literal spelling alone would miss the file Bun actually reads, and a
+		// database accepted there would be initialized over the module the sibling preloads.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d)
+			.replace("<string>/usr/local/bin/bun</string>", `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/setup</string>`));
+		const preloads = siblingAgents(plistB)[0]!.preloads;
+		expect(preloads).toContain(`${d}/mods/setup`);
+		expect(preloads).toContain(`${d}/mods/setup.ts`);
+		const protection = { protectedPaths: preloads, protectedTrees: [] };
+		expect(() => assertDbOutsideSources(`${d}/mods/setup`, protection)).toThrow("db_overlaps_executable:");
+		expect(() => assertDbOutsideSources(`${d}/mods/setup.ts`, protection)).toThrow("db_overlaps_executable:");
+		expect(() => assertDbOutsideSources(`${d}/mods/setup.tsx`, protection)).toThrow("db_overlaps_executable:");
+		expect(() => assertDbOutsideSources(`${d}/mods/other.db`, protection)).not.toThrow();
+		// An explicit-extension operand keeps naming exactly the one file Bun loads.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d)
+			.replace("<string>/usr/local/bin/bun</string>", `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/explicit.ts</string>`));
+		expect(siblingAgents(plistB)[0]!.preloads).toEqual([`${d}/mods/explicit.ts`]);
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("launchctl service label rows keep a label with spaces whole, and an unreadable row is unclear", () => {
 	// <pid> <status> [(token)] <label>: the label is the rest of the line after the status column.
 	expect(parseLaunchctlServiceLabels("gui/501 = {\n\tservices = {\n\t\t123\t0\tcom.example my job\n\t\t-\t-\tcom.example.other\n\t\t45\t0 (pe)\tcom.example.pe\n\t}\n}\n")).toEqual(["com.example my job", "com.example.other", "com.example.pe"]);

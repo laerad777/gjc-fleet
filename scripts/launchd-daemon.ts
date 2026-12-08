@@ -7,7 +7,7 @@ import { accessSync, chmodSync, closeSync, constants, copyFileSync, mkdtempSync,
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve as lexicalResolve } from "node:path/posix"; // macOS paths: POSIX rules on every host
+import { basename, dirname, extname, isAbsolute, join, resolve as lexicalResolve } from "node:path/posix"; // macOS paths: POSIX rules on every host
 import { Database } from "bun:sqlite";
 import { ARCHIVE_VERSION, FEATURES_VERSION, KNOWN_FEATURES, LEGACY_VERSION, RESULT_STORE_FEATURE } from "../src/store/shared";
 import { NODE_HEALTH_TABLE } from "../src/node-health";
@@ -237,7 +237,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			// Fleet resolves --db with path.resolve (src/cli.ts): fold an absolute spelling's "." and ".." segments
 			// lexically too, or the log-protection scan compares a spelling Fleet never opens.
 			const lDbPath = lexicalResolve(lDbRaw.startsWith("/") ? lDbRaw : `${lWd}/${lDbRaw}`);
-			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolvedEntry, preloads: [...lPreloads.map(lResolve), ...lFigPreloads], dbs: [lDbPath, `${lDbPath}-wal`, `${lDbPath}-shm`, `${lDbPath}-journal`], configs: lConfig === undefined ? [] : [lConfig] });
+			out.push({ bun: [lProgram, lArgs[0]].filter((x): x is string => x !== undefined && x.includes("/")).map(lResolveExec), entry: lResolvedEntry, preloads: [...lPreloads.map(lResolve).flatMap(bunPreloadCandidates), ...lFigPreloads], dbs: [lDbPath, `${lDbPath}-wal`, `${lDbPath}-shm`, `${lDbPath}-journal`], configs: lConfig === undefined ? [] : [lConfig] });
 		}
 	};
 	for (const n of names) {
@@ -317,7 +317,7 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 		const cwdGlob = bunCwdOperand(args);
 		const preloads = bunPreloadOperands(args);
 		if (rootBool(root, "EnableGlobbing", n) === true && ([programMatch === null ? undefined : decode(programMatch[1]), args[0], entryProtected, ...preloads].some((a) => a !== undefined && globExpandable(a)) || (cwdGlob !== undefined && globExpandable(cwdGlob) && !entryProtected.startsWith("/")))) throw new Error(`sibling_exec_glob_uncertain:${n}`);
-		out.push({ bun: bunNames.map(resolveExec), entry: entryProtected, jail, preloads: [...preloads.map(resolveProtected), ...figPreloads], configs: configFile === undefined ? [] : [configFile] });
+		out.push({ bun: bunNames.map(resolveExec), entry: entryProtected, jail, preloads: [...preloads.map(resolveProtected).flatMap(bunPreloadCandidates), ...figPreloads], configs: configFile === undefined ? [] : [configFile] });
 		}
 		if (query !== undefined && labelM !== null) {
 			const printed = query(decode(labelM[1]));
@@ -831,6 +831,13 @@ const bunPreloadOperands = (args: string[]): string[] => {
 	}
 	return out;
 };
+/** Bun's module resolution for an extensionless preload operand tries these extensions (`--preload
+ * ./setup` loads ./setup.ts): every file Bun can load for the operand is as corruption-sensitive as the
+ * literal spelling, so the whole candidate set joins the protected inventory. An operand that already
+ * names an extension loads exactly that file. */
+const BUN_PRELOAD_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
+const bunPreloadCandidates = (resolved: string): string[] =>
+	extname(resolved) === "" ? [resolved, ...BUN_PRELOAD_EXTENSIONS.map((e) => `${resolved}${e}`)] : [resolved];
 /** The directory Fleet actually starts in: the --cwd operand when present (an absolute one wins; a relative one
  * resolves against the job's working directory). Spelled, not resolved: a jailed caller maps it through the root,
  * a physical caller's base is resolved already. launchd starts a job without WorkingDirectory in /. */

@@ -1687,13 +1687,18 @@ test("the v2 to v3 step refuses a fleet_meta with unknown columns instead of dro
 	// A v2 database another tool extended: the extra column opens fine (the startup insert names its
 	// columns), but the format rebuild carries only the pinned three, so the step must refuse before the
 	// old table is dropped.
+	// The switch is armed on the clean database (an enable on a database the step rejects is refused up
+	// front); the column lands afterwards, so the migration still meets an unsteppable database.
+	{
+		const store = new FleetStore(path, 2);
+		try { store.enableResultStore({ actor: "test", reason: "extra column fixture" }); } finally { store.close(); }
+	}
 	const w = new Database(path);
 	try {
 		w.exec("ALTER TABLE fleet_meta ADD COLUMN note TEXT; UPDATE fleet_meta SET note='keep' WHERE id=1");
 	} finally { w.close(); }
 	const store = new FleetStore(path, 2);
 	try {
-		store.enableResultStore({ actor: "test", reason: "extra column fixture" });
 		const task = store.submit({ schemaVersion: 1, key: "k", caller: "test", repoId: "repo", baseCommit: "a".repeat(40), prompt: "p", required: {} });
 		const writer = new Database(path);
 		try {
@@ -1725,11 +1730,16 @@ test("the first externalised save refuses an unsteppable v2 database before any 
 	// A v2 database another tool extended: the v2 -> v3 step refuses the unknown column. The first save must
 	// hit that refusal BEFORE ResultStore publishes the blobs, or durable unreferenced files accumulate until
 	// results gc.
+	// The switch is armed on the clean database (an enable on a database the step rejects is refused up
+	// front); the column lands afterwards, so the save still meets an unsteppable database.
+	{
+		const store = new FleetStore(path, 2);
+		try { store.enableResultStore({ actor: "test", reason: "extra column fixture" }); } finally { store.close(); }
+	}
 	const w = new Database(path);
 	try { w.exec("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { w.close(); }
 	const store = new FleetStore(path, 2);
 	try {
-		store.enableResultStore({ actor: "test", reason: "extra column fixture" });
 		const id = running(store);
 		expect(() => store.saveResult(id, { patch: "x".repeat(5000) })).toThrow(/unknown column/);
 		expect(existsSync(`${path}.results`) ? readdirSync(`${path}.results`) : []).toEqual([]);

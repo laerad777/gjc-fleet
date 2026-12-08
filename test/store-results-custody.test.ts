@@ -133,6 +133,45 @@ test("custody admission refuses a database the format step would reject before t
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a switch refused on an unsteppable database keeps an in-flight custody claim savable", () => {
+	// The claim commits inline while the switch is off (an off switch admits inline results, so no format
+	// probe runs). If `results enable` could then commit on a database the v2 to v3 step rejects, the
+	// in-flight save would throw SCHEMA_VERSION after the claim and roll the receipt back, stranding the
+	// claim even after a later disable. enableResultStore refuses up front instead: the switch stays off,
+	// the claim saves inline on the first try, and the retry replays the same inline manifest.
+	const dir = mkdtempSync(join(tmpdir(), "store-custody-enable-race-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		let fx!: ReturnType<typeof taskFixture>;
+		try {
+			fx = taskFixture(store);
+			fx.settle();
+			store.bindResultCustody(fx.id, fx.selected);
+		} finally { store.close(); }
+		const raw = new Database(path);
+		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			expect(() => store.enableResultStore({ actor: "test", reason: "enable during the claim" })).toThrow(
+				expect.objectContaining({ code: "SCHEMA_VERSION" }),
+			);
+			expect(store.resultStoreStatus().externalisation).toBe("off");
+			const manifest = { custody: { paths: fx.selected }, fixture: "answer" };
+			expect(store.saveResult(fx.id, manifest).resultManifest).toEqual(manifest);
+			store.bindResultCustody(fx.id, [...fx.selected]); // the retry rebinds the same selection
+			expect(store.task(fx.id)?.resultManifest).toEqual(manifest);
+		} finally { store.close(); }
+		// The refused enable committed nothing: no switch table, the ladder stays at v2, the column intact.
+		const probe = new Database(path, { readonly: true });
+		try {
+			expect(probe.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+			expect(probe.query("SELECT name FROM sqlite_master WHERE name='result_externalisation'").get()).toBeNull();
+			expect(probe.query("SELECT note FROM fleet_meta WHERE id=1").get()).toEqual({ note: null });
+		} finally { probe.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("selector custody replay of an already saved inline result skips the format step", () => {
 	// The result was saved inline before externalisation was enabled, so collecting it with a selector
 	// replays the retained manifest and takes no v2 to v3 step: the pre-check must not fire on the replay,

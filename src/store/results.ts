@@ -332,7 +332,9 @@ export abstract class StoreResults extends StoreTasks {
 	 * transaction, so the database still opens in ladder-v2 builds and
 	 * disableResultStore() fully undoes it until the first externalised row.
 	 * The one-way step v2 -> v3 happens only in the transaction that commits the
-	 * first externalised row (a later save, or migrateResults(true)).
+	 * first externalised row (a later save, or migrateResults(true)). Enabling
+	 * is refused with SCHEMA_VERSION on a database that step would reject, so the
+	 * switch can never arm a store whose saves all refuse.
 	 * Idempotent: a second call changes nothing.
 	 */
 	enableResultStore(request: { actor: string; reason: string }) {
@@ -342,6 +344,11 @@ export abstract class StoreResults extends StoreTasks {
 			const fenced = this.resultFenced();
 			if (this.resultSwitch())
 				return { enabled: true, changed: false, userVersion, oneWayStepTaken: fenced };
+			// Refuse to arm the switch on a database the v2 -> v3 step rejects: every externalised save
+			// would refuse it later, and a custody claim committed inline while the switch was off would be
+			// stranded by the enable that lands mid-flight (its save throws SCHEMA_VERSION after the claim,
+			// and disabling again cannot unsave the rolled-back receipt).
+			this.checkResultStoreFormatStep();
 			this.db.exec(
 				`CREATE TABLE IF NOT EXISTS ${RESULT_SWITCH_TABLE} (id INTEGER PRIMARY KEY CHECK(id=1), enabled_at TEXT NOT NULL, enabled_by TEXT NOT NULL CHECK(length(enabled_by) BETWEEN 1 AND 200), reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 1000))`,
 			);
