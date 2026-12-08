@@ -595,7 +595,7 @@ const resolveJailed = (root: string, p: string, lstat: typeof lstatSync = lstatS
 	return `${base}/${resolved.join("/")}`;
 };
 /** resolveKernel, plus every symlink on the resolution chain by the spelling the kernel visits it under: a result-store check must see a link inside the root even when the chain's final destination lies outside. */
-const resolveKernelChain = (p: string): { hops: string[]; dest: string } => {
+const resolveKernelChain = (p: string, lstat: typeof lstatSync = lstatSync, readlink: typeof readlinkSync = readlinkSync): { hops: string[]; dest: string } => {
 	if (!p.startsWith("/")) return { hops: [], dest: join(p) };
 	const hops: string[] = [];
 	let resolved: string[] = [];
@@ -606,10 +606,10 @@ const resolveKernelChain = (p: string): { hops: string[]; dest: string } => {
 		if (seg === "..") { resolved.pop(); continue; }
 		const cur = `/${[...resolved, seg].join("/")}`;
 		let lst: ReturnType<typeof lstatSync>;
-		try { lst = lstatSync(cur); } catch { resolved.push(seg); continue; }
+		try { lst = lstat(cur); } catch { resolved.push(seg); continue; }
 		if (lst.isSymbolicLink() && n++ < 40) { // the bound only stops a symlink loop
 			hops.push(cur);
-			const target = readlinkSync(cur);
+			const target = readlink(cur);
 			if (target.startsWith("/")) resolved = [];
 			queue = [...target.split("/").filter((s) => s !== "" && s !== "."), ...queue];
 			continue;
@@ -2703,7 +2703,13 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}-journal`]) {
 		const fReal = (() => { try { return resolveKernel(f); } catch { return f; } })();
 		for (const dep of protection.protectedPaths) {
-			if (under(depSpell(dep), depSpell(f)) || under(depSpell(dep), depSpell(fReal))) throw new Error(`db_overlaps_executable:${dep}`);
+			// Missing leaves have no inode for canonSpelling to settle: /runtime/bin/bun and /runtime/bin/BUN
+			// stay distinct spellings even on a case-folding APFS that would name the same slot, and the inode
+			// check has nothing to compare. Compare under the name rules of each side's resolved parent
+			// volume: fold when either folds, never by platform alone, so distinct names on a case-sensitive
+			// volume stay distinct.
+			const fold = volumeFoldsCase(nearestExistingDir(dep)) || volumeFoldsCase(nearestExistingDir(f)) ? foldCase : (s: string): string => s;
+			if (under(fold(depSpell(dep)), fold(depSpell(f))) || under(fold(depSpell(dep)), fold(depSpell(fReal)))) throw new Error(`db_overlaps_executable:${dep}`);
 		}
 	}
 	// results gc deletes unreferenced hash-named entries under the result root, recursively: a source tree placed there would be deleted with it.
@@ -2812,25 +2818,69 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 	}
 };
 
+/** macOS directory ACLs sit on top of the mode: an operator-owned 0755 directory can still let another
+ * account add or remove entries, and launchd reopens the logs through that directory on every start. The
+ * effective rights of every ACE must be established or the path is refused: only the invoking user and
+ * root may hold entry-replacing rights, and an ACE that cannot be parsed is one that cannot be cleared. */
+const dirAclGrantsUntrustedEntryWrite = (dir: string, spawn: typeof spawnSync, selfName: () => string): boolean => {
+	const r = spawn("/bin/ls", ["-lde", dir], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+	if (r.error || r.status !== 0 || typeof r.stdout !== "string") throw new Error("acl_inspection_failed");
+	const aces = [...r.stdout.matchAll(/^\s+\d+: (.+)$/gm)].map((m) => m[1]!);
+	for (const ace of aces) {
+		const m = /^(user|group):([^ ]+?) (?:inherited )?(allow|deny) (.+)$/.exec(ace);
+		if (m === null) throw new Error("acl_inspection_failed"); // an ACE we cannot read is one we cannot clear
+		const [, kind, principal, action, rights] = m;
+		if (action !== "allow") continue; // a deny grants nothing
+		if (!rights!.split(/[ ,]+/).some((g) => g === "delete" || g === "add_file" || g === "add_subdirectory" || g === "delete_child")) continue;
+		if (kind === "user" && (principal === "root" || principal === selfName())) continue;
+		return true;
+	}
+	return false;
+};
+
 /** Launchd reopens the log destinations by pathname on EVERY start, so the apply-time checks of the two
- * files say nothing about later replacement: another local principal who can replace an entry in the log
- * directory, or in any directory above it, can redirect the daemon's output over any file the daemon
- * account can write, Fleet state included, long after apply passed. Every existing component of the log
- * directory's chain must be owned by this user or by root and writable by neither group nor other, the
- * same trusted-path rule the checkout and executable follow (docs/daemon.md). Missing components are
- * created by the installer's own private mkdir, so the walk skips them. POSIX only: Windows has no
- * uid/mode model for this. */
-export const assertLogDirTrustedPath = (logDir: string, stat: typeof statSync = statSync): void => {
-	if (process.platform === "win32") return;
+ * files say nothing about later replacement: another local principal who can replace an entry in any
+ * directory the kernel consults while resolving either log filename can redirect the daemon's output over
+ * any file the daemon account can write, Fleet state included, long after apply passed. That is every
+ * existing component of the log directory's chain AND of both log files' chains: the lexical ancestors of
+ * each spelling, the directories a symlink hop's resolution continues through, and the ancestors of the
+ * final destination. A link whose ENTIRE chain is trusted stays allowed. Each existing directory must be
+ * owned by this user or by root and writable by neither group nor other, the same trusted-path rule the
+ * checkout and executable follow (docs/daemon.md), and on macOS must carry no ACL handing entry-replacing
+ * rights to anyone else. Missing components are created by the installer's own private mkdir, so the walk
+ * skips them. POSIX only: Windows has no uid/mode model for this. */
+export const assertLogDirTrustedPath = (logDir: string, stat: typeof statSync = statSync, lstat: typeof lstatSync = lstatSync, readlink: typeof readlinkSync = readlinkSync, spawn: typeof spawnSync = spawnSync, platform: string = process.platform): void => {
+	if (platform === "win32") return;
 	const uid = process.getuid!();
-	for (let d = logDir; ;) {
+	let self: string | undefined;
+	const selfName = (): string => {
+		if (self === undefined) {
+			const who = spawn("/usr/bin/id", ["-un"], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+			const name = who.status === 0 && typeof who.stdout === "string" ? who.stdout.trim() : "";
+			if (name === "") throw new Error("acl_inspection_failed"); // the invoking user cannot be established: no ACE can be cleared
+			self = name;
+		}
+		return self;
+	};
+	const checked = new Set<string>();
+	const check = (d: string): void => {
+		if (checked.has(d)) return;
+		checked.add(d);
 		let st: ReturnType<typeof statSync> | undefined;
 		try { st = stat(d); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; }
-		if (st !== undefined && ((st.uid !== uid && st.uid !== 0) || (Number(st.mode) & 0o022) !== 0)) throw new Error(`log_dir_untrusted:${d}; every directory above the logs must be owned by you or root and writable only by the owner, or another local account can redirect the daemon's output after install`);
-		const parent = dirname(d);
-		if (parent === d) break;
-		d = parent;
-	}
+		if (st === undefined) return; // missing: created by the installer's own private mkdir
+		if ((st.uid !== uid && st.uid !== 0) || (Number(st.mode) & 0o022) !== 0) throw new Error(`log_dir_untrusted:${d}; every directory above the logs must be owned by you or root and writable only by the owner, or another local account can redirect the daemon's output after install`);
+		if (platform === "darwin" && dirAclGrantsUntrustedEntryWrite(d, spawn, selfName)) throw new Error(`log_dir_untrusted_acl:${d}; its ACL lets another account add or remove entries, and launchd reopens the logs through it on every start`);
+	};
+	const walkChain = (p: string, includeLeaf: boolean): void => {
+		const chain = resolveKernelChain(p, lstat, readlink);
+		for (const point of [p, ...chain.hops, chain.dest]) {
+			for (let d = includeLeaf && point === p ? p : dirname(point), prev = ""; d !== prev; prev = d, d = dirname(d)) check(d);
+		}
+	};
+	walkChain(logDir, true);
+	walkChain(`${logDir}/daemon.out.log`, false);
+	walkChain(`${logDir}/daemon.err.log`, false);
 };
 
 /** Planned log mkdir destinations must not occupy a protected file: ensureDirWritable creates the log
@@ -3448,18 +3498,25 @@ const launchctlPrint: Printer = async (domain) => {
 // Bun 1.4.x's os.userInfo().homedir comes from homedir(), which honors $HOME (oven-sh/bun node_os.rs), so
 // it cannot anchor the lock. A lookup failure refuses the apply rather than falling back to an
 // env-derived path.
-const recordedHome = (): string => {
-	if (process.platform === "darwin") {
-		// dscl reads the local directory service: the NFSHomeDirectory of the account running this process.
-		const who = spawnSync("/usr/bin/id", ["-un"], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+export const recordedHome = (spawn: typeof spawnSync = spawnSync, platform: string = process.platform, uid: number = process.getuid?.() ?? 0): string => {
+	if (platform === "darwin") {
+		// dscl reads the directory service: the NFSHomeDirectory of the account running this process.
+		const who = spawn("/usr/bin/id", ["-un"], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
 		const user = who.status === 0 && typeof who.stdout === "string" ? who.stdout.trim() : "";
 		if (user !== "" && !user.includes("/") && !user.includes("\n") && !user.includes("\r")) {
-			const r = spawnSync("/usr/bin/dscl", ["-q", ".", "-read", `/Users/${user}`, "NFSHomeDirectory"], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
-			const m = r.status === 0 && typeof r.stdout === "string" ? /^NFSHomeDirectory:[ \t]*(\/[^\n\r]+?)[ \t]*$/m.exec(r.stdout) : null;
-			if (m !== null) return m[1]!;
+			// The local node first, then the search policy: a directory-backed account (a network or AD user)
+			// has no local record, and `dscl .` alone cannot resolve it. Either way the record's UniqueID must
+			// match this process's uid, or a colliding short name in another domain would hand us its home.
+			for (const node of [".", "/Search"]) {
+				const r = spawn("/usr/bin/dscl", ["-q", node, "-read", `/Users/${user}`, "UniqueID", "NFSHomeDirectory"], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+				if (r.status !== 0 || typeof r.stdout !== "string") continue;
+				const uidMatch = /^UniqueID:[ \t]*(\d+)[ \t]*$/m.exec(r.stdout);
+				const m = /^NFSHomeDirectory:[ \t]*(\/[^\n\r]+?)[ \t]*$/m.exec(r.stdout);
+				if (m !== null && uidMatch !== null && Number(uidMatch[1]) === uid) return m[1]!;
+			}
 		}
 	} else {
-		const r = spawnSync("/usr/bin/getent", ["passwd", `${process.getuid?.() ?? 0}`], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+		const r = spawn("/usr/bin/getent", ["passwd", `${uid}`], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
 		const home = r.status === 0 && typeof r.stdout === "string" ? r.stdout.trimEnd().split(":")[5] : undefined;
 		if (home !== undefined && home.startsWith("/") && !home.includes("\n") && !home.includes("\r")) return home;
 	}

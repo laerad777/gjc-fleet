@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path/posix";
-import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbSameSinceProbe, dbInstallIdentity, assertLogDirsClearOfProtected, assertDbOutsideSources, assertLogDirTrustedPath, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, parseLaunchctlServiceLabels, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
+import { siblingAgents, DEFAULT_LABEL, assertDbFilesUsable, assertDbFormatUsable, assertDbSameSinceProbe, dbInstallIdentity, assertLogDirsClearOfProtected, assertDbOutsideSources, assertLogDirTrustedPath, bunCwdOperand, canonSpelling, plistRoot, loadedServiceField, installDbPreflight, assertLockClearOfSiblings, uninstallLockPrecheck, loadedServiceArguments, foldCase, parseLaunchctlServiceLabels, assertDbSeparateFromLogs, checkLogFiles, ensureDirWritable, counterpartWarning, defaultLogDir, applyLockPath, fileHasAcl, installService, isExecutableFile, isReadableRegularFile, isRegularFile, legacyRegistration, LEGACY_LABEL, loadedServicePath, logDirName, main, plistPath, readRegularFileWithMode, recordedHome, installLogProtection, renderPlist, sharesInode, siblingEntrypoints, uninstallService, withApplyLock } from "../scripts/launchd-daemon";
 
 const options = { label: DEFAULT_LABEL, bun: "/opt/homebrew/bin/bun", repo: "/srv/fleet", db: "/srv/fleet/.local/fleet.sqlite", logDir: "/srv/fleet/logs" };
 
@@ -4616,9 +4616,13 @@ test.skipIf(process.platform === "win32")("a loaded relative --db resolves again
 		mkdirSync(`${d}/newwd`, { recursive: true });
 		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("</dict>", `<key>WorkingDirectory</key><string>${xmlEsc(d)}/newwd</string></dict>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
-		const q = (wd: string | undefined) => () => ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n${wd === undefined ? "" : `\tworking directory = ${wd}\n`}\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\trel.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
+		// Answer by the requested label: B is not loaded (113), only A reports a dump. A label-blind stub
+		// would answer A's plist for B and fail a separate database with sibling_plist_changed:com.example.b
+		// before the format probe.
+		const q = (wd: string | undefined) => (label: string) => label === "com.example.b" ? { status: 113, stdout: "" } : ({ status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n${wd === undefined ? "" : `\tworking directory = ${wd}\n`}\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\trel.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` });
 		const probe = () => {};
 		expect(() => installDbPreflight({ db: `${d}/oldwd/rel.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/oldwd`))).toThrow(/sibling_sidecar|db_overlaps_sibling|overlaps_sibling/);
+		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(`${d}/oldwd`))).not.toThrow(); // a separate database under the same loaded working directory reaches the probe
 		expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, lock, probe, q(undefined))).toThrow("sibling_state_unclear");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4664,6 +4668,23 @@ test.skipIf(process.platform === "win32")("the lock pre-check ignores a sibling 
 		expect(() => assertLockClearOfSiblings(`${d}/lock/launchd-apply.lock`, `${agents}/com.example.b.plist`, NO_SERVICE)).not.toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/lock/.gjc-no-logs`, `${agents}/com.example.b.plist`)).toThrow(/log_shared_with_sibling|log_overlaps_sibling_log_dir|log_dir_overlaps/); // a real install still refuses it
 	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("recordedHome resolves a directory-backed macOS account through the search policy, verifying the uid", () => {
+	const uid = process.getuid?.() ?? 0;
+	const good = `UniqueID: ${uid}\nNFSHomeDirectory: /r/u\n`;
+	const stub = (localOut: { status: number; stdout: string }, searchOut: { status: number; stdout: string }) => ((cmd: string, args: string[]) => {
+		if (cmd === "/usr/bin/id") return { status: 0, stdout: "jerome\n" };
+		return args[1] === "." ? localOut : searchOut;
+	}) as unknown as typeof spawnSync;
+	// Local node hit with the matching uid wins.
+	expect(recordedHome(stub({ status: 0, stdout: good }, { status: 1, stdout: "" }), "darwin", uid)).toBe("/r/u");
+	// A directory-backed account has no local record: the search policy resolves it.
+	expect(recordedHome(stub({ status: 1, stdout: "" }, { status: 0, stdout: good }), "darwin", uid)).toBe("/r/u");
+	// A colliding short name in another domain is refused: the record's uid is not this process's.
+	expect(() => recordedHome(stub({ status: 1, stdout: "" }, { status: 0, stdout: `UniqueID: ${uid + 1}\nNFSHomeDirectory: /r/other\n` }), "darwin", uid)).toThrow("apply_lock_home_unknown");
+	// No record anywhere keeps refusing; never HOME or TMPDIR.
+	expect(() => recordedHome(stub({ status: 1, stdout: "" }, { status: 1, stdout: "" }), "darwin", uid)).toThrow("apply_lock_home_unknown");
 });
 
 test("a --db value that ends in a space survives the loaded-arguments parse", () => {
@@ -6599,6 +6620,28 @@ test("a proposed database on a missing dependency's path is refused by spelling,
 	expect(() => assertDbOutsideSources("/runtime/bin/bun", protection)).toThrow("db_overlaps_executable:/runtime/bin/bun");
 	expect(() => assertDbOutsideSources("/runtime", protection)).toThrow("db_overlaps_executable:/runtime/bin/bun");
 	expect(() => assertDbOutsideSources("/state/b.db", protection)).not.toThrow();
+});
+
+test("a missing dependency name reserves its slot under the parent volume's case rules", () => {
+	if (process.platform === "win32") return;
+	const d = mkdtempSync(tmpdir() + "/launchd-depfold-");
+	try {
+		// The sibling's executable is temporarily absent: no inode exists to compare, so the reservation is by
+		// name under the resolved parent volume's rules. Probe the volume the way the scanfold test does.
+		mkdirSync(`${d}/bin`, { recursive: true });
+		let folds = false;
+		try { folds = statSync(`${d}/bin`).ino === statSync(`${d}/BIN`).ino; } catch { folds = false; }
+		const protection = { protectedPaths: [`${d}/bin/bun`], protectedTrees: [] as string[] };
+		if (folds) {
+			// Case-folding volume: BUN names the sibling's bun slot, and the daemon would create SQLite there.
+			expect(() => assertDbOutsideSources(`${d}/bin/BUN`, protection)).toThrow("db_overlaps_executable:");
+			expect(() => assertDbOutsideSources(`${d}/bin/bUNx`, protection)).not.toThrow(); // a genuinely different name stays allowed
+		} else {
+			// Case-sensitive volume: BUN and bun stay distinct names.
+			expect(() => assertDbOutsideSources(`${d}/bin/BUN`, protection)).not.toThrow();
+			expect(() => assertDbOutsideSources(`${d}/bin/bun`, protection)).toThrow("db_overlaps_executable:");
+		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
 test("the storage scan excludes the selected plist by file origin, not name spelling", () => {
@@ -8690,4 +8733,61 @@ test.skipIf(process.platform === "win32")("the log directory's chain must stay t
 	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r/u/lib": { uid: uid + 1, mode: 0o40755 } }))).toThrow("log_dir_untrusted:/r/u/lib");
 	// A root-owned group-writable component (an admin-group directory) fails the same way.
 	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r": { uid: 0, mode: 0o40775 } }))).toThrow("log_dir_untrusted:/r");
+});
+
+test.skipIf(process.platform === "win32")("the log path's full resolution chain is checked, through every symlink hop", () => {
+	const uid = process.getuid!();
+	const mk = (chain: Record<string, { uid: number; mode: number }>) => ((p: string) => {
+		const hit = chain[p];
+		if (hit === undefined) { const e = new Error("missing") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e; }
+		return { uid: hit.uid, mode: hit.mode } as ReturnType<typeof statSync>;
+	}) as unknown as typeof statSync;
+	// /r/u/priv/logs is a symlink to /r/x/shared/logs; the lexical parents of the spelling are all private.
+	const links: Record<string, string> = { "/r/u/priv/logs": "/r/x/shared/logs" };
+	const lst = ((p: string) => {
+		if (links[p] !== undefined) return { isSymbolicLink: () => true };
+		const e = new Error("missing") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e;
+	}) as unknown as typeof lstatSync;
+	const rdl = ((p: string) => links[p]!) as unknown as typeof readlinkSync;
+	// stat follows the link: the spelling itself stats as the destination.
+	const base = { "/r/u/priv": { uid, mode: 0o40700 }, "/r/u": { uid, mode: 0o40755 }, "/r": { uid: 0, mode: 0o40755 }, "/": { uid: 0, mode: 0o40755 }, "/r/u/priv/logs": { uid, mode: 0o40700 }, "/r/x/shared/logs": { uid, mode: 0o40700 }, "/r/x/shared": { uid, mode: 0o40755 } };
+	// The destination's parent is world-writable: the lexical walk never saw it, but launchd resolves through it.
+	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/x": { uid, mode: 0o40777 } }), lst, rdl)).toThrow("log_dir_untrusted:/r/x");
+	// A link whose entire chain is trusted stays allowed.
+	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/x": { uid: 0, mode: 0o40755 } }), lst, rdl)).not.toThrow();
+	// A symlink on a log FILENAME whose destination sits under another account's directory is caught too.
+	const fileLinks: Record<string, string> = { "/r/u/lib/logs/fleet/daemon.err.log": "/r/y/evil/err.log" };
+	const lst2 = ((p: string) => {
+		if (fileLinks[p] !== undefined) return { isSymbolicLink: () => true };
+		const e = new Error("missing") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e;
+	}) as unknown as typeof lstatSync;
+	const rdl2 = ((p: string) => fileLinks[p]!) as unknown as typeof readlinkSync;
+	const good = { "/r/u/lib/logs/fleet": { uid, mode: 0o40700 }, "/r/u/lib/logs": { uid, mode: 0o40700 }, "/r/u/lib": { uid, mode: 0o40755 }, "/r/u": { uid, mode: 0o40755 }, "/r": { uid: 0, mode: 0o40755 }, "/": { uid: 0, mode: 0o40755 } };
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r/y/evil": { uid: uid + 1, mode: 0o40755 }, "/r/y": { uid, mode: 0o40755 } }), lst2, rdl2)).toThrow("log_dir_untrusted:/r/y/evil");
+});
+
+test.skipIf(process.platform === "win32")("a macOS log directory whose ACL lets another account replace entries is refused", () => {
+	const uid = process.getuid!();
+	const mk = (chain: Record<string, { uid: number; mode: number }>) => ((p: string) => {
+		const hit = chain[p];
+		if (hit === undefined) { const e = new Error("missing") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e; }
+		return { uid: hit.uid, mode: hit.mode } as ReturnType<typeof statSync>;
+	}) as unknown as typeof statSync;
+	const good = { "/r/u/lib/logs": { uid, mode: 0o40755 }, "/r/u/lib": { uid, mode: 0o40755 }, "/r/u": { uid, mode: 0o40755 }, "/r": { uid: 0, mode: 0o40755 }, "/": { uid: 0, mode: 0o40755 } };
+	const lst = ((p: string) => { const e = new Error("missing") as NodeJS.ErrnoException; e.code = "ENOENT"; throw e; }) as unknown as typeof lstatSync;
+	const aclSpawn = (aces: Record<string, string>) => ((cmd: string, args: string[]) => {
+		if (cmd === "/usr/bin/id") return { status: 0, stdout: "jerome\n" };
+		return { status: 0, stdout: `drwxr-xr-x 2 jerome staff 0 Jan 1 00:00 ${args[1]}${aces[args[1]!] ?? ""}` };
+	}) as unknown as typeof spawnSync;
+	// No ACLs anywhere: accepted as before.
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({}), "darwin")).not.toThrow();
+	// An ACE granting entry-replacing rights to another account is refused.
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: user:mallory allow add_file,delete_child" }), "darwin")).toThrow("log_dir_untrusted_acl:/r/u/lib/logs");
+	// A group ACE granting the same rights is refused.
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: group:staff allow add_subdirectory" }), "darwin")).toThrow("log_dir_untrusted_acl:/r/u/lib/logs");
+	// Read-only rights for another account, and entry rights for the invoking user or root, stay accepted.
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: user:mallory allow list,search\n 1: user:jerome allow add_file,delete_child\n 2: user:root inherited allow delete" }), "darwin")).not.toThrow();
+	// An ACE that cannot be parsed, or a failed inspection, is never an "all clear".
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, aclSpawn({ "/r/u/lib/logs": "\n 0: ???" }), "darwin")).toThrow("acl_inspection_failed");
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs", mk(good), lst, undefined, ((cmd: string) => cmd === "/usr/bin/id" ? { status: 0, stdout: "jerome\n" } : { status: 1, stdout: "" }) as unknown as typeof spawnSync, "darwin")).toThrow("acl_inspection_failed");
 });
