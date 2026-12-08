@@ -2224,6 +2224,20 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				if (!hasFleetMeta) throw new Error("db_missing_table:fleet_meta");
 				if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM fleet_meta WHERE id=1").get()!.n !== 1) throw new Error("db_meta_row_missing");
 			}
+			// The resource-return and daemon lease inserts name their columns (src/store/operations.ts), so a
+			// KEPT resource_return_leases table tolerates an extra nullable or defaulted column. An extra NOT
+			// NULL column without a default makes every lease insert skip its row (OR IGNORE swallows the
+			// constraint conflict): no lease is ever written, and every start fails the same way while the
+			// installer reported success. The table is kept on every versioned open (CREATE TABLE IF NOT
+			// EXISTS), so the check applies whenever the table exists. GENERATED extras are computed, never
+			// inserted, and stay valid.
+			if (tables.some((t) => t.name.toLowerCase() === "resource_return_leases")) {
+				for (const c of probe.query<{ name: string; notnull: number; dflt_value: string | null; hidden: number }, []>("SELECT name, [notnull], dflt_value, hidden FROM pragma_table_xinfo('resource_return_leases')").all()) {
+					const n = c.name.toLowerCase();
+					if (n === "node_id" || n === "token" || n === "expires" || c.hidden !== 0) continue;
+					if (c.notnull !== 0 && c.dflt_value === null) throw new Error(`db_extra_notnull_column:resource_return_leases.${n}`);
+				}
+			}
 		} finally { try { probe.query("ROLLBACK").run(); } catch { /* a failed BEGIN leaves nothing to roll back; the verdict stands */ } probe.close(); }
 	};
 	// Only ENOENT confirms the database is absent (ENOTDIR proves the same: a parent component is not a directory, so

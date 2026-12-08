@@ -2965,6 +2965,7 @@ test("a database that reaches another agent's result store is refused", () => {
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>--db</string>
 		<string>${xmlEsc(sibDb)}</string>
 		<string>daemon</string>
@@ -3004,6 +3005,7 @@ test("a repeated --db reserves storage for the effective (last) value", () => {
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>--db</string>
 		<string>${xmlEsc(d)}/state/old.db</string>
 		<string>--db</string>
@@ -3044,6 +3046,7 @@ test("a result directory on a sibling's database or sidecar path is refused", ()
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>--db</string>
 		<string>${xmlEsc(d)}/state/b.db.results</string>
 		<string>daemon</string>
@@ -3114,6 +3117,7 @@ test("a sibling's relative --db resolves from its WorkingDirectory", () => {
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>--db</string>
 		<string>state/a.db</string>
 		<string>daemon</string>
@@ -3155,6 +3159,7 @@ test.skipIf(process.platform === "win32")("a log directory created through a sib
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>--db</string>
 		<string>${xmlEsc(d)}/state/a.db</string>
 		<string>daemon</string>
@@ -3192,6 +3197,7 @@ test("a database beneath or above a sibling's sidecar path is refused", () => {
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>--db</string>
 		<string>${xmlEsc(d)}/state/team/a.db</string>
 		<string>daemon</string>
@@ -3233,6 +3239,7 @@ test("a sibling plist with a whitespace <array > spelling still reserves its res
 	<key>ProgramArguments</key>
 	<array >
 		<string>/usr/local/bin/bun</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>--db</string>
 		<string>${xmlEsc(sibDb)}</string>
 		<string>daemon</string>
@@ -3271,6 +3278,7 @@ test("a database on another agent's SQLite sidecar path is refused, in both dire
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/bun</string>
+		<string>${xmlEsc(d)}/work/src/cli.ts</string>
 		<string>--db</string>
 		<string>${xmlEsc(sibDb)}</string>
 		<string>daemon</string>
@@ -5120,8 +5128,13 @@ test.skipIf(process.platform === "win32")("a jailed sibling's log is reserved un
 		expect(() => assertDbSeparateFromLogs(`${d}/jail/logs/out.log`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).toThrow(/db_overlaps_log/);
 		let storage: string[] = [];
 		assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE, undefined, { collectStorage: (p) => { storage = p; } });
-		expect(storage.some((x) => x.endsWith("/a.db"))).toBe(true); // the resolved spelling can differ (/var vs /private/var)
-		expect(storage.some((x) => x.endsWith("/a.db-wal"))).toBe(true);
+		// The collector must return the JAILED host paths: jail root resolved on the host (realpathSync
+		// keeps this portable when the temporary directory is reached through a symlink, /var vs
+		// /private/var), the in-jail database path spelled as the daemon sees it. A suffix match would
+		// pass on the unjailed host paths too.
+		const jailHost = `${realpathSync(d)}/jail`;
+		expect(storage).toContain(`${jailHost}${d}/a.db`);
+		expect(storage).toContain(`${jailHost}${d}/a.db-wal`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -8850,6 +8863,26 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		} finally { wr.close(); }
 		for (const f of [`${pr}-wal`, `${pr}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(pr, 2)).toThrow("db_meta_extra_row:fleet_meta");
+		// The lease inserts name their columns (src/store/operations.ts), so a KEPT resource_return_leases
+		// table tolerates an extra nullable or defaulted column, but an extra NOT NULL column without a
+		// default makes every lease insert skip its row (OR IGNORE swallows the conflict) and no lease is
+		// ever written: the probe refuses that layout.
+		const pl = `${d}/fleet-lease.db`;
+		new FleetStore(pl, 2).close();
+		const wl = new Database(pl);
+		try {
+			wl.exec(`ALTER TABLE resource_return_leases ADD COLUMN note TEXT;PRAGMA journal_mode=DELETE;`);
+		} finally { wl.close(); }
+		for (const f of [`${pl}-wal`, `${pl}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(pl, 2)).not.toThrow();
+		const pn = `${d}/fleet-lease-notnull.db`;
+		new FleetStore(pn, 2).close();
+		const wn = new Database(pn);
+		try {
+			wn.exec(`ALTER TABLE resource_return_leases ADD COLUMN note TEXT NOT NULL;PRAGMA journal_mode=DELETE;`);
+		} finally { wn.close(); }
+		for (const f of [`${pn}-wal`, `${pn}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(pn, 2)).toThrow("db_extra_notnull_column:resource_return_leases.note");
 		// A GENERATED column is hidden from pragma_table_info (bun:sqlite marks it hidden=2/3 only in
 		// table_xinfo) but the v1 -> v2 rebuild drops it the same: the probe reads table_xinfo.
 		const pg = `${d}/fleet-gen.db`;

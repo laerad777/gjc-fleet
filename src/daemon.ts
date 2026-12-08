@@ -521,15 +521,27 @@ export class FleetDaemon {
 		this.custodyLastAt.set(lane.id, started);
 		this.custodyChecks.delete(row.id);
 		let ok = true;
+		// A store eligibility refusal fires before any node contact: autoCustodyRefusal in
+		// automaticCustody, or the bind-time format step when eligibility changed after the
+		// scheduling-time probe in custodyDue. Keep it task-local like that probe: recording it
+		// as a failed call would back the whole node lane off for a problem no node has.
+		let preContactRefusal: string | undefined;
 		try {
 			await this.fleet.automaticCustody(row.id);
 			this.log("custody_saved", { taskId: row.id, nodeId: lane.id });
 		} catch (error) {
-			ok = false;
-			this.note(row.id, `custody_failed_${errorCode(error)}_operator_recovery_required`);
+			const code = errorCode(error);
+			if (code === "AUTO_CUSTODY_REFUSED" || code === "SCHEMA_VERSION") preContactRefusal = code;
+			else { ok = false; this.note(row.id, `custody_failed_${code}_operator_recovery_required`); }
 		} finally {
 			this.inFlight.delete(row.id);
-			this.finishCall(lane, started, ok);
+			if (preContactRefusal !== undefined) {
+				this.note(row.id, `custody_refused_${preContactRefusal.toLowerCase()}_task_local`);
+				// No call reached the node: release the lane without touching its failure or success
+				// counters, and let the next scan's scheduling-time probe recheck the store.
+				lane.gate.release();
+				this.pumpAt(lane, this.now() + this.gap(lane));
+			} else this.finishCall(lane, started, ok);
 		}
 	}
 	private visit(id: string): Visit {

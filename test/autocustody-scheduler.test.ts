@@ -88,3 +88,19 @@ test("custody call uses the injected scheduler clock for its age and call durati
  expect(d.custodyLastAt.get("node")).toBe(5000);
  expect(lane.lastCallMs).toBe(7);
 });
+
+test("a pre-contact store refusal stays task-local: no lane failure, lane released", async () => {
+ for (const code of ["AUTO_CUSTODY_REFUSED", "SCHEMA_VERSION"]) {
+  const noted: string[] = [];
+  const store = { getOperation: () => undefined, autoCustodyRefusal: () => undefined, recordDaemonNote: (_id: string, note: string) => { noted.push(note); return true; } };
+  const d = new FleetDaemon({ store } as any) as any;
+  d.fleet.automaticCustody = async () => { const e: any = new Error("refused before node contact"); e.code = code; throw e; };
+  const lane = d.lane("node");
+  lane.gate.tryAcquire("custody");
+  lane.failures = 2; // a genuine earlier streak: a no-contact refusal must not reset OR extend it
+  await d.collectCustody(lane, { id: "fresh", nodeId: "node", attemptId: "a", autoCustody: true });
+  expect(lane.failures).toBe(2); // not backed off further for a problem no node has
+  expect(lane.calls).toBe(0); // and not counted as a successful node call either
+  expect(noted.some((n) => n.includes("custody_refused_" + code.toLowerCase()))).toBe(true);
+ }
+});
