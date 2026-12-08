@@ -224,7 +224,7 @@ test("uninstall refuses to remove a plist whose embedded Label belongs to anothe
 		expect(absent.calls).toEqual([]); // refused before any service change
 		expect(existsSync(target)).toBe(true);
 		const spoof = recording(0); // service even looks loaded: still no print, no bootout
-		writeFileSync(target, `<?xml version="1.0"?>\n<!-- <key>Label</key><string>x</string> -->\n` + plistFor("y").replace(`<?xml version="1.0"?>`, ""));
+		writeFileSync(target, `<?xml version="1.0"?>\n<!-- <key>Label</key><string>x</string> -->\n` + plistFor("y").replace(`<?xml version="1.0"?>`,  ""));
 		expect(await uninstallService("x", 501, spoof.fn, remove, home)).toBe(1); // comment-spoofed Label: kept
 		expect(spoof.calls).toEqual([]);
 		expect(existsSync(target)).toBe(true);
@@ -377,7 +377,7 @@ test("install and uninstall reject a plist whose only matching Label is nested i
 		// A nested foreign Label does not block a matching top-level Label.
 		// The nested Label is a different value (z) and the root Label is x, so a parser that wrongly
 		// rejects a foreign nested Label would fail this control.
-		const own = spoofed.replace("<string>x</string>", "<string>z</string>").replace("<string>y</string>", "<string>x</string>");
+		const own = spoofed.replace("<string>x</string>",  "<string>z</string>").replace("<string>y</string>",  "<string>x</string>");
 		writeFileSync(target, own);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
@@ -930,7 +930,7 @@ test("install and uninstall read a Label after one UTF-8 BOM, and reject a DOCTY
 		// rejects the document, so both commands must refuse the file - matching Label or not.
 		const malformed = [
 			`<plist><dict><!DOCTYPE plist><key>Label</key><string>x</string></dict></plist>\n`, // DOCTYPE inside the root
-			`<!DOCTYPE plist>\n<!DOCTYPE plist>\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""), // twice in the prolog
+			`<!DOCTYPE plist>\n<!DOCTYPE plist>\n` + plistFor("x").replace(`<?xml version="1.0"?>`,  ""), // twice in the prolog
 			plistFor("x") + `<!DOCTYPE plist>\n`, // after the root
 		];
 		for (const broken of malformed) {
@@ -944,7 +944,7 @@ test("install and uninstall read a Label after one UTF-8 BOM, and reject a DOCTY
 			expect(readFileSync(target, "utf8")).toBe(broken); // untouched
 		}
 		// The generated Apple DOCTYPE in the prolog stays accepted.
-		writeFileSync(target, `<?xml version="1.0"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + plistFor("x").replace(`<?xml version="1.0"?>`, ""));
+		writeFileSync(target, `<?xml version="1.0"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` + plistFor("x").replace(`<?xml version="1.0"?>`,  ""));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -956,7 +956,7 @@ test("install and uninstall reject a bogus prolog declaration, a self-closed end
 		const dir = join(home, "Library/LaunchAgents");
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
-		const body = plistFor("x").replace(`<?xml version="1.0"?>`, "");
+		const body = plistFor("x").replace(`<?xml version="1.0"?>`,  "");
 		const malformed = [
 			`<!bogus>\n` + body, // not a DOCTYPE
 			`<?xml?>\n` + body, // declaration without version
@@ -988,7 +988,7 @@ test("install and uninstall reject split surrogate references and invalid UTF-8,
 		const withNote = (note: string) => Buffer.from(plistFor("x", `\t<key>N</key><string>${note}</string>\n`));
 		const malformed = [
 			withNote("&#xD800;&#xDC00;"), // two invalid references that would join into a valid pair
-			Buffer.from(withNote("@").toString("latin1").replace("@", "\xff"), "latin1"), // invalid UTF-8 byte inside a well-formed document
+			Buffer.from(withNote("@").toString("latin1").replace("@",  "\xff"), "latin1"), // invalid UTF-8 byte inside a well-formed document
 		];
 		for (const broken of malformed) {
 			writeFileSync(target, broken);
@@ -1027,7 +1027,7 @@ test("a control character in a comment, a '..' database path, and paired empty b
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
 		const bad = [
-			plistFor("x").replace("<dict>", "<!-- \u0001 --><dict>"), // U+0001 inside a comment
+			plistFor("x").replace("<dict>",  "<!-- \u0001 --><dict>"), // U+0001 inside a comment
 			plistFor("x", "\t<key>R</key><true>yes</true>\n"), // boolean with content
 			plistFor("x", "\t<key>R</key><true> </true>\n"),
 		];
@@ -1051,7 +1051,7 @@ test("install and uninstall refuse a declaration naming an encoding other than U
 		const dir = join(home, "Library/LaunchAgents");
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
-		const body = plistFor("x").replace(`<?xml version="1.0"?>`, "");
+		const body = plistFor("x").replace(`<?xml version="1.0"?>`,  "");
 		const broken = `<?xml version="1.0" encoding="X-FLEET-TEST"?>` + body;
 		writeFileSync(target, broken);
 		let calls = 0;
@@ -1059,6 +1059,13 @@ test("install and uninstall refuse a declaration naming an encoding other than U
 		expect(calls).toBe(0);
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
 		expect(readFileSync(target, "utf8")).toBe(broken);
+		// A RECOGNIZED non-UTF-8 encoding is refused the same way: the policy is UTF-8-only, not
+		// reject-only-invented-names. The UTF-8 controls below keep a reject-every-declaration
+		// parser distinguishable.
+		writeFileSync(target, `<?xml version="1.0" encoding="ISO-8859-1"?>` + body);
+		await expect(installService(target, plistFor("x"), async () => { calls++; return 0; }, 501)).rejects.toThrow("target_label_mismatch");
+		expect(calls).toBe(0);
+		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
 		for (const ok of [`<?xml version="1.0" encoding="UTF-8"?>`, `<?xml version="1.0" encoding='utf-8'?>`]) {
 			writeFileSync(target, ok + body);
 			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
@@ -1158,11 +1165,11 @@ test("install and uninstall reject CDATA outside a scalar and an undefined entit
 		const target = join(dir, "x.plist");
 		const good = plistFor("x");
 		const bad = [
-			good.replace("</plist>", "</plist><![CDATA[garbage]]>"), // after the root
-			good.replace("<dict>", "<dict><![CDATA[garbage]]>"), // between tags
-			good.replace('<plist version="1.0">', '<plist version="&unknown;">'), // undefined entity
-			good.replace('<plist version="1.0">', '<plist version="&#xD800;">'), // not an XML Char
-			good.replace('<plist version="1.0">', "<plist version='1.0&'>"), // bare ampersand
+			good.replace("</plist>",  "</plist><![CDATA[garbage]]>"), // after the root
+			good.replace("<dict>",  "<dict><![CDATA[garbage]]>"), // between tags
+			good.replace('<plist version="1.0">',  '<plist version="&unknown;">'), // undefined entity
+			good.replace('<plist version="1.0">',  '<plist version="&#xD800;">'), // not an XML Char
+			good.replace('<plist version="1.0">',  "<plist version='1.0&'>"), // bare ampersand
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
@@ -1174,7 +1181,7 @@ test("install and uninstall reject CDATA outside a scalar and an undefined entit
 			expect(readFileSync(target, "utf8")).toBe(broken);
 		}
 		// Legal attribute references and CDATA inside a scalar stay accepted.
-		writeFileSync(target, good.replace('<plist version="1.0">', '<plist version="1&#x2E;0&amp;">').replace("</dict>", "<key>C</key><string><![CDATA[a<b]]></string></dict>"));
+		writeFileSync(target, good.replace('<plist version="1.0">',  '<plist version="1&#x2E;0&amp;">').replace("</dict>",  "<key>C</key><string><![CDATA[a<b]]></string></dict>"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -1189,13 +1196,13 @@ test("install and uninstall reject an invalid comment and a non-XML space outsid
 		const good = plistFor("x");
 		const nbsp = String.fromCharCode(0xa0);
 		const bad = [
-			good.replace("<dict>", "<dict><!--a--b-->"), // "--" inside a comment
-			good.replace("<dict>", "<dict><!--a--->"), // comment ending in "-"
-			good.replace("</plist>", "</plist><!--a--b-->"),
-			good.replace("</plist>\n", `</plist>${nbsp}`), // U+00A0 is not XML whitespace
-			good.replace("<dict>", `<dict>${nbsp}`),
-			good.replace('<plist version="1.0">', `<plist${nbsp}version="1.0">`),
-			good.replace("</dict>", `<key>I</key><integer>${nbsp}1</integer></dict>`),
+			good.replace("<dict>",  "<dict><!--a--b-->"), // "--" inside a comment
+			good.replace("<dict>",  "<dict><!--a--->"), // comment ending in "-"
+			good.replace("</plist>",  "</plist><!--a--b-->"),
+			good.replace("</plist>\n", () => `</plist>${nbsp}`), // U+00A0 is not XML whitespace
+			good.replace("<dict>", () => `<dict>${nbsp}`),
+			good.replace('<plist version="1.0">', () => `<plist${nbsp}version="1.0">`),
+			good.replace("</dict>", () => `<key>I</key><integer>${nbsp}1</integer></dict>`),
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
@@ -1212,7 +1219,7 @@ test("install and uninstall reject an invalid comment and a non-XML space outsid
 		expect(existsSync(target)).toBe(false);
 		writeFileSync(target, good);
 		// A valid comment with single hyphens and XML whitespace stays accepted.
-		writeFileSync(target, good.replace("<dict>", "<dict><!-- a-b -->\r\n\t").replace("</plist>\n", "</plist>\r\n \t"));
+		writeFileSync(target, good.replace("<dict>",  "<dict><!-- a-b -->\r\n\t").replace("</plist>\n",  "</plist>\r\n \t"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -1226,11 +1233,11 @@ test("install and uninstall reject a processing instruction without a separator 
 		const target = join(dir, "x.plist");
 		const good = plistFor("x");
 		const bad = [
-			good.replace("<dict>", "<dict><?probe=value?>"),
-			good.replace("</plist>", "</plist><?probe=value?>"),
-			good.replace("<plist", '<!DOCTYPE plist [<?probe=value?>]><plist'),
-			good.replace("</dict>", "<key>D</key><date><![CDATA[2026-01-01T00:00:00Z]]></date></dict>"),
-			good.replace("</dict>", "<key>D</key><data><![CDATA[QUJD]]></data></dict>"),
+			good.replace("<dict>",  "<dict><?probe=value?>"),
+			good.replace("</plist>",  "</plist><?probe=value?>"),
+			good.replace("<plist",  '<!DOCTYPE plist [<?probe=value?>]><plist'),
+			good.replace("</dict>",  "<key>D</key><date><![CDATA[2026-01-01T00:00:00Z]]></date></dict>"),
+			good.replace("</dict>",  "<key>D</key><data><![CDATA[QUJD]]></data></dict>"),
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
@@ -1242,7 +1249,7 @@ test("install and uninstall reject a processing instruction without a separator 
 			expect(readFileSync(target, "utf8")).toBe(broken);
 		}
 		// Well-formed processing instructions and a literal date stay accepted; CDATA stays valid in strings.
-		writeFileSync(target, good.replace("<dict>", '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>", "<key>D</key><date>2026-01-01T00:00:00Z</date><key>B</key><data>QUJD</data><key>R</key><real><![CDATA[1.5]]></real><key>R2</key><real>&#49;.5</real><key>R3</key><real> 2.5</real><key>R4</key><real>nan</real><key>R5</key><real>-inf</real><key>S</key><string><![CDATA[a]]></string></dict>"));
+		writeFileSync(target, good.replace("<dict>",  '<dict><?probe?><?xml-stylesheet href="a"?>').replace("</dict>",  "<key>D</key><date>2026-01-01T00:00:00Z</date><key>B</key><data>QUJD</data><key>R</key><real><![CDATA[1.5]]></real><key>R2</key><real>&#49;.5</real><key>R3</key><real> 2.5</real><key>R4</key><real>nan</real><key>R5</key><real>-inf</real><key>S</key><string><![CDATA[a]]></string></dict>"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		expect(existsSync(target)).toBe(false);
 	} finally { rmSync(home, { recursive: true, force: true }); }
@@ -1255,7 +1262,7 @@ test("install and uninstall reject a malformed DOCTYPE and a malformed processin
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
 		const good = plistFor("x");
-		const withDoctype = (d: string) => good.replace("<plist", `${d}<plist`);
+		const withDoctype = (d: string) => good.replace("<plist", () => `${d}<plist`);
 		const bad = [
 			withDoctype("<!DOCTYPE >"), // nameless
 			withDoctype("<!DOCTYPE plist junk>"), // text that is not an external ID
@@ -1263,8 +1270,8 @@ test("install and uninstall reject a malformed DOCTYPE and a malformed processin
 			withDoctype("<!DOCTYPE plist PUBLIC \"a\">"), // PUBLIC needs both literals
 			withDoctype("<!DOCTYPE plist [] junk>"), // junk after the subset
 			withDoctype("<!DOCTYPE plist ]>"), // unbalanced bracket
-			good.replace("<dict>", "<dict><?pi!?>"), // no separator after the target
-			good.replace("</plist>", "</plist><?pi!?>"),
+			good.replace("<dict>",  "<dict><?pi!?>"), // no separator after the target
+			good.replace("</plist>",  "</plist><?pi!?>"),
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
@@ -1279,7 +1286,7 @@ test("install and uninstall reject a malformed DOCTYPE and a malformed processin
 			withDoctype('<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'),
 			withDoctype("<!DOCTYPE plist>"),
 			withDoctype("<!DOCTYPE plist SYSTEM 'a.dtd' [<!-- c -->]>"),
-			good.replace("<dict>", "<dict><?pi !?>"),
+			good.replace("<dict>",  "<dict><?pi !?>"),
 		];
 		for (const ok of valid) {
 			writeFileSync(target, ok);
@@ -1323,7 +1330,7 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
 		const good = plistFor("x");
-		const withDoctype = (d: string) => good.replace("<plist", `${d}<plist`);
+		const withDoctype = (d: string) => good.replace("<plist", () => `${d}<plist`);
 		const bad = [
 			withDoctype("<!DOCTYPE plist [garbage]>"),
 			withDoctype("<!DOCTYPE plist [%missing;]>"), // an undeclared parameter-entity reference is not well-formed
@@ -1331,12 +1338,12 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 			withDoctype("<!DOCTYPE plist [<!BOGUS a>]>"),
 			withDoctype("<!DOCTYPE plist [<!ELEMENT a>]>"), // declarations are refused, not trusted
 			withDoctype("<!DOCTYPE plist [<!ENTITY a 'unterminated>]>"),
-			good.replace("<dict>", '<dict note="a>b">'), // Apple ends the tag at the first ">"
-			good.replace("</dict>", "<key>B</key><true><![CDATA[]]></true></dict>"),
-			good.replace("</dict>", "<key>R</key><real>1.5 </real></dict>"), // trailing whitespace after a real
-			good.replace("</dict>", "<key>R</key><real> nan</real></dict>"), // leading whitespace before a non-finite spelling
-			good.replace("</dict>", "<key>R</key><real> -inf</real></dict>"),
-			good.replace("</dict>", "<key>I</key><integer>  x</integer></dict>"), // whitespace then a nondigit is not an integer
+			good.replace("<dict>",  '<dict note="a>b">'), // Apple ends the tag at the first ">"
+			good.replace("</dict>",  "<key>B</key><true><![CDATA[]]></true></dict>"),
+			good.replace("</dict>",  "<key>R</key><real>1.5 </real></dict>"), // trailing whitespace after a real
+			good.replace("</dict>",  "<key>R</key><real> nan</real></dict>"), // leading whitespace before a non-finite spelling
+			good.replace("</dict>",  "<key>R</key><real> -inf</real></dict>"),
+			good.replace("</dict>",  "<key>I</key><integer>  x</integer></dict>"), // whitespace then a nondigit is not an integer
 		];
 		for (const broken of bad) {
 			expect(broken).not.toBe(good);
@@ -1349,10 +1356,10 @@ test("a malformed DOCTYPE internal subset and an empty-CDATA boolean are refused
 		}
 		const valid = [
 			withDoctype("<!DOCTYPE plist [<!-- c --><?pi data?> ]>"),
-			good.replace("<dict>", '<dict note="a b">'),
-			good.replace("</dict>", `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003)}-${String.fromCharCode(0x2000)}1</integer></dict>`), // Apple whitespace before and after the sign
-			good.replace("</dict>", `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003, 0x7f)}42</integer></dict>`), // unsigned: one Apple-whitespace run, no sign
-			good.replace("</dict>", "<key>B</key><true></true><key>C</key><false/></dict>"),
+			good.replace("<dict>",  '<dict note="a b">'),
+			good.replace("</dict>", () => `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003)}-${String.fromCharCode(0x2000)}1</integer></dict>`), // Apple whitespace before and after the sign
+			good.replace("</dict>", () => `<key>I</key><integer>${String.fromCharCode(0x3000, 0x2003, 0x7f)}42</integer></dict>`), // unsigned: one Apple-whitespace run, no sign
+			good.replace("</dict>",  "<key>B</key><true></true><key>C</key><false/></dict>"),
 		];
 		for (const ok of valid) {
 			writeFileSync(target, ok);
@@ -1385,7 +1392,7 @@ test("a DOCTYPE identifier holding '>' or '[' is refused, and uninstall never re
 		const target = join(dir, "x.plist");
 		const good = plistFor("x");
 		for (const d of ['<!DOCTYPE plist SYSTEM "a>b.dtd">', '<!DOCTYPE plist SYSTEM "a[b.dtd">', "<!DOCTYPE plist SYSTEM 'a>b.dtd'>"]) {
-			writeFileSync(target, good.replace("<plist", `${d}<plist`));
+			writeFileSync(target, good.replace("<plist", () => `${d}<plist`));
 			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
 			expect(existsSync(target)).toBe(true);
 		}
@@ -1408,12 +1415,12 @@ test("an empty <key/> is accepted in key position only, and install keeps the mo
 		mkdirSync(dir, { recursive: true });
 		const target = join(dir, "x.plist");
 		const good = plistFor("x");
-		writeFileSync(target, good.replace("</dict>", "<key/><string>note</string></dict>"));
+		writeFileSync(target, good.replace("</dict>",  "<key/><string>note</string></dict>"));
 		expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(0);
 		for (const broken of [
-			good.replace("</dict>", "<key/></dict>"), // a key with no value
-			good.replace("</dict>", "<key>A</key><key/></dict>"), // <key/> where a value belongs
-			good.replace("</dict>", "<key>A</key><array><key/></array></dict>"), // not in a dict
+			good.replace("</dict>",  "<key/></dict>"), // a key with no value
+			good.replace("</dict>",  "<key>A</key><key/></dict>"), // <key/> where a value belongs
+			good.replace("</dict>",  "<key>A</key><array><key/></array></dict>"), // not in a dict
 		]) {
 			writeFileSync(target, broken);
 			expect(await uninstallService("x", 501, async () => 113, (p) => rmSync(p, { force: true }), home)).toBe(1);
@@ -1878,7 +1885,7 @@ test("uninstall stops a job whose loaded plist path differs only in directory ca
 		rmSync(`${dir}/probe-A.plist`, { force: true });
 		if (!folds) return; // case-sensitive volume: the other spelling names another file
 		writeFileSync(target, plistFor("x"));
-		const otherSpelling = target.replace("/Library/LaunchAgents/", "/LIBRARY/LaunchAgents/");
+		const otherSpelling = target.replace("/Library/LaunchAgents/",  "/LIBRARY/LaunchAgents/");
 		const calls: string[] = [];
 		const run = async (...a: string[]) => { calls.push(a.join(" ")); return 0; };
 		// The registration reports the same file through the upper-case directory spelling: it is still this plist's job.
@@ -2818,7 +2825,7 @@ test("a database that reaches another agent's log is refused", () => {
 		const logDirA = `${d}/a&b`; // real path contains &
 		mkdirSync(logDirA);
 		writeFileSync(`${logDirA}/daemon.err.log`, "");
-		const escapedLogDir = logDirA.replace(/&/g, "&amp;");
+		const escapedLogDir = logDirA.replace(/&/g,  "&amp;");
 		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
@@ -2853,7 +2860,7 @@ test("a database that reaches another agent's log with literal &lt; is refused",
 		mkdirSync(logDirA);
 		writeFileSync(`${logDirA}/daemon.err.log`, "");
 		// Encode & as &amp; for the plist (what renderPlist does).
-		const encodedLogDir = logDirA.replace(/&/g, "&amp;");
+		const encodedLogDir = logDirA.replace(/&/g,  "&amp;");
 		const plistAContent = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
@@ -3282,7 +3289,7 @@ test("a database on another agent's SQLite sidecar path is refused, in both dire
 		expect(() => assertDbSeparateFromLogs(`${sibDb}-journal`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
 		// The reverse direction: A configured at <B's db>-wal would reuse B's database pathname as A's WAL.
 		const plistA2 = `${agents}/com.example.a2.plist`;
-		writeFileSync(plistA2, plistAContent.replace("com.example.a", "com.example.a2").replace(xmlEsc(sibDb), xmlEsc(`${d}/state/b.db-wal`)));
+		writeFileSync(plistA2, plistAContent.replace("com.example.a",  "com.example.a2").replace(xmlEsc(sibDb),  xmlEsc(`${d}/state/b.db-wal`)));
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs`, plistB)).toThrow("db_overlaps_sibling_sidecar:");
 		// A separate database stays valid.
 		writeFileSync(`${d}/fleet.db`, "");
@@ -3835,7 +3842,7 @@ test("a sibling log path that names the managed plist is refused", () => {
 		writeFileSync(`${d}/fleet.db`, "");
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).toThrow("sibling_log_overlaps_plist:");
 		// A separate sibling log stays valid.
-		const plistAContent2 = plistAContent.replace(`<string>${xmlEsc(plistB)}</string>`, `<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>`);
+		const plistAContent2 = plistAContent.replace(`<string>${xmlEsc(plistB)}</string>`, () => `<string>${xmlEsc(d)}/logs-a/daemon.err.log</string>`);
 		writeFileSync(plistA, plistAContent2);
 		expect(() => assertDbSeparateFromLogs(`${d}/fleet.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
@@ -4375,7 +4382,7 @@ test.skipIf(process.platform === "win32")("uninstall's lock setup is checked aga
 
 // No service is registered: path-conflict tests must not depend on (or wait for) the host's launchctl.
 const NO_SERVICE = () => ({ status: 113, stdout: "" });
-const xmlEsc = (x: string) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const xmlEsc = (x: string) => x.replace(/&/g,  "&amp;").replace(/</g,  "&lt;").replace(/>/g,  "&gt;");
 const sibPlist = (label: string, db: string, out: string, err: string, d: string) => `<?xml version="1.0"?><plist version="1.0"><dict>
 	<key>Label</key><string>${xmlEsc(label)}</string>
 	<key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>${xmlEsc(d)}/work/src/cli.ts</string><string>--db</string><string>${xmlEsc(db)}</string><string>daemon</string><string>run</string></array>
@@ -4614,7 +4621,7 @@ test.skipIf(process.platform === "win32")("a loaded relative --db resolves again
 		const plistB = `${agents}/com.example.b.plist`;
 		mkdirSync(`${d}/oldwd`, { recursive: true });
 		mkdirSync(`${d}/newwd`, { recursive: true });
-		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("</dict>", `<key>WorkingDirectory</key><string>${xmlEsc(d)}/newwd</string></dict>`));
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("</dict>", () => `<key>WorkingDirectory</key><string>${xmlEsc(d)}/newwd</string></dict>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		// Answer by the requested label: B is not loaded (113), only A reports a dump. A label-blind stub
 		// would answer A's plist for B and fail a separate database with sibling_plist_changed:com.example.b
@@ -4819,7 +4826,7 @@ test.skipIf(process.platform === "win32")("the loaded job is queried by the sibl
 		mkdirSync(agents, { recursive: true });
 		const plistA = `${agents}/com.example.a.plist`;
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<dict>", "<dict><key>EnvironmentVariables</key><dict><key>Label</key><string>com.example.nested</string></dict>"));
+		writeFileSync(plistA, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<dict>",  "<dict><key>EnvironmentVariables</key><dict><key>Label</key><string>com.example.nested</string></dict>"));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const asked: string[] = [];
 		const q = (label: string) => { asked.push(label); return label !== "com.example.a" ? { status: 113, stdout: "" } : { status: 0, stdout: `gui/501/x = {\n\tpath = ${plistA}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/old-a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` }; };
@@ -5106,7 +5113,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's log is reserved un
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		expect(() => assertDbSeparateFromLogs(`${d}/jail/logs/out.log`, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE)).toThrow(/db_overlaps_log/);
 		let storage: string[] = [];
@@ -5223,7 +5230,7 @@ test.skipIf(process.platform === "win32")("a sibling plist with no readable Labe
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		const a = `${agents}/com.example.a.plist`;
-		writeFileSync(a, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/o.log`, `${d}/logs-a/e.log`, d).replace(/<key>Label<\/key><string>[^<]*<\/string>/, ""));
+		writeFileSync(a, sibPlist("com.example.a", `${d}/new-a.db`, `${d}/logs-a/o.log`, `${d}/logs-a/e.log`, d).replace(/<key>Label<\/key><string>[^<]*<\/string>/,  ""));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const q = (label: string) => label === "com.example.old" ? { status: 0, stdout: `gui/501/x = {\n\tpath = ${a}\n\tstderr path = ${d}/old-logs/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/old-a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		const hooks = { listLoaded: () => ["com.example.old"] };
@@ -5264,7 +5271,7 @@ test.skipIf(process.platform === "win32")("siblingAgents reads the script operan
 		const agents = join(d, "LaunchAgents");
 		mkdirSync(agents);
 		const x = sibPlist("com.example.a", `${d}/a.db`, `${d}/la/o.log`, `${d}/la/e.log`, d)
-			.replace(/<array>[\s\S]*?<\/array>/, `<array><string>${xmlEsc(d)}/tools/cli.ts</string><string>${xmlEsc(d)}/checkout-a/src/cli.ts</string><string>daemon</string><string>run</string></array>`);
+			.replace(/<array>[\s\S]*?<\/array>/, () => `<array><string>${xmlEsc(d)}/tools/cli.ts</string><string>${xmlEsc(d)}/checkout-a/src/cli.ts</string><string>daemon</string><string>run</string></array>`);
 		writeFileSync(`${agents}/com.example.a.plist`, x);
 		const found = siblingAgents(`${agents}/com.example.b.plist`, () => undefined);
 		expect(found.map((a) => a.entry)).toEqual([`${d}/checkout-a/src/cli.ts`]);
@@ -5730,7 +5737,7 @@ test.skipIf(process.platform === "win32")("a sibling plist with an invalid UTF-8
 		const plistA = `${agents}/com.example.a.plist`;
 		const plistB = `${agents}/com.example.b.plist`;
 		const base = sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/o.log`, `${d}/logs-a/e.log`, d);
-		const withNote = (note: Buffer) => Buffer.concat([Buffer.from(base.replace("</dict></plist>", "\t<key>Note</key><string>")), note, Buffer.from("</string>\n</dict></plist>")]);
+		const withNote = (note: Buffer) => Buffer.concat([Buffer.from(base.replace("</dict></plist>",  "\t<key>Note</key><string>")), note, Buffer.from("</string>\n</dict></plist>")]);
 		writeFileSync(plistA, withNote(Buffer.from([0x61, 0xff, 0x62])));
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_plist_unreadable");
 		writeFileSync(plistA, withNote(Buffer.from("a\uFFFDb", "utf8")));
@@ -6265,9 +6272,9 @@ test.skipIf(process.platform === "win32")("a jailed sibling's database, sidecars
 		const plistB = `${agents}/com.example.b.plist`;
 		// The jailed sibling's in-jail --db ${d}/inner/state/a.db names the HOST path ${d}/jail${d}/inner/state/a.db: the
 		// SQLite files the running job writes live under its root, so an install that targets them must be refused...
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		// ...and a relative --db resolves against the jailed WorkingDirectory: on the host, again under the root.
-		writeFileSync(`${agents}/com.example.c.plist`, sibPlist("com.example.c", "rel.db", "/logs-c/out.log", "/logs-c/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail2</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.c.plist`, sibPlist("com.example.c", "rel.db", "/logs-c/out.log", "/logs-c/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail2</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${d}/jail${d}/inner/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
@@ -6288,7 +6295,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's relative log path 
 		const plistB = `${agents}/com.example.b.plist`;
 		// launchd opens a relative StandardErrorPath after changing to the working directory inside the jail: on the
 		// host the destination lives under the root.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${d}/jail/work/logs/err.log`)).toThrow(/db_overlaps_log/);
@@ -6308,7 +6315,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's database path is r
 		// ${d}/jail/data. resolveDest alone would follow the target from the HOST root and reserve /data instead.
 		mkdirSync(`${d}/jail/data`, { recursive: true });
 		symlinkSync("/data", `${d}/jail/state`);
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${d}/jail/data/a.db`)).toThrow("db_overlaps_sibling_sidecar");
@@ -6327,7 +6334,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling whose jail cannot be
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		mkdirSync(`${d}/jail/private`, { recursive: true });
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/private/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/private/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		// Inject EACCES at the lookup of the child inside the jail: a mode-000 directory cannot guarantee it
 		// (root and CAP_DAC_OVERRIDE bypass the mode), but the resolver must treat any inspection failure as
@@ -6351,7 +6358,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling whose loaded definit
 		const plistA = `${agents}/com.example.a.plist`;
 		const plistB = `${agents}/com.example.b.plist`;
 		const lock = `${d}/lock/launchd-apply.lock`;
-		writeFileSync(plistA, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		writeFileSync(plistA, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		const printOut = (db: string) => `gui/501/x = {\n\tpath = ${plistA}\n\tstdout path = /logs/out.log\n\tstderr path = /logs/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${db}\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
 		const run = (db: string, q: (label: string) => { status: number; stdout: string }) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, q);
 		// The loaded definition names a different database than the file: the RootDirectory may have been edited as
@@ -6846,10 +6853,10 @@ test.skipIf(process.platform === "win32")("a sibling whose --db launchd expands 
 		const plistB = `${agents}/com.example.b.plist`;
 		// EnableGlobbing makes launchd expand the operand before every launch: /state/[a].db is not the sibling's
 		// fixed database, so reserving its literal spelling protects nothing.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/[a].db", `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/[a].db", `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// A globbed operand in the LOADED definition is just as unreservable: the file's flag describes its next launch too.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/lit.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/lit.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
 		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/[a].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qGlob)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// Globbing enabled with a LITERAL operand: the destination is fixed and stays accepted.
@@ -6871,7 +6878,7 @@ test.skipIf(process.platform === "win32")("a sibling whose loaded --db globs is 
 		const plistB = `${agents}/com.example.b.plist`;
 		// The file was edited after the load without a reload: its flag now says false and its --db is literal, but
 		// the loaded registration still carries the glob operand with its unreadable loaded flag. The loaded job wins.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/lit.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><false/><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/lit.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><false/><key>StandardOutPath</key>"));
 		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/[a].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qGlob)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// A loaded LITERAL --db with globbing edited off stays accepted: nothing may expand.
@@ -6888,14 +6895,14 @@ test.skipIf(process.platform === "win32")("a same-label reinstall refuses a prev
 		const plistB = `${agents}/com.example.b.plist`;
 		// EnableGlobbing makes launchd expand the operand on every launch (see the sibling scan): the old job's real
 		// database is not the literal spelling, so reserving that spelling protects nothing and the reinstall is refused.
-		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/[o].db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/[o].db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).toThrow("previous_db_glob_uncertain:com.example.b");
 		// The same glob in the own label's LOADED definition refuses too: the loaded EnableGlobbing state is unreadable.
 		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d));
 		const qGlob = (l: string) => l === "com.example.b" ? { status: 0, stdout: `gui/501/com.example.b = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/[o].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB, undefined, true, false, qGlob)).toThrow("previous_db_glob_uncertain:com.example.b");
 		// A literal previous --db under EnableGlobbing, on disk and loaded, stays an ordinary reinstall.
-		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
 		const qLit = (l: string) => l === "com.example.b" ? { status: 0, stdout: `gui/501/com.example.b = {\n\tpath = ${plistB}\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/old.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB, undefined, true, false, qLit)).not.toThrow();
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).not.toThrow();
@@ -7236,16 +7243,19 @@ test.skipIf(process.platform === "win32")("a previous plist's relative log paths
 test("a result directory that cannot be inspected is reported, not treated as absent", () => {
 	if (process.platform === "win32" || process.getuid?.() === 0) return; // Windows has no POSIX modes; root bypasses them
 	const d = mkdtempSync(tmpdir() + "/launchd-reseio-");
+	let modeChanged = false; // restore the mode only after the fixture changed it; the root goes either way
 	try {
 		// A directory nobody can search makes lstatSync fail EACCES: the check cannot establish anything about
 		// <db>.results and must say so instead of installing on a guess.
 		mkdirSync(`${d}/locked`);
 		chmodSync(`${d}/locked`, 0o000);
+		modeChanged = true;
 		expect(() => assertDbFilesUsable(`${d}/locked/x.db`)).toThrow("db_results_unreadable:EACCES");
 		chmodSync(`${d}/locked`, 0o700);
+		modeChanged = false;
 		// A plain missing directory is still fine.
 		expect(() => assertDbFilesUsable(`${d}/ok/x.db`)).not.toThrow();
-	} finally { chmodSync(`${d}/locked`, 0o700); rmSync(d, { recursive: true, force: true }); }
+	} finally { try { if (modeChanged) chmodSync(`${d}/locked`, 0o700); } finally { rmSync(d, { recursive: true, force: true }); } }
 });
 
 test.skipIf(process.platform === "win32")("a sibling working directory inside the proposed result root is caught through a case-alias spelling of the database", () => {
@@ -7364,10 +7374,10 @@ test.skipIf(process.platform === "win32")("a paired <true></true> EnableGlobbing
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		// The tokenizer captures <true></true> as ONE scalar element; it must still be read as the boolean true.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/[a].db", `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true></true><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/[a].db", `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true></true><key>StandardOutPath</key>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// The paired false form is read as false: a bracketed operand is a literal path and stays accepted.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/[a].db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><false></false><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/[a].db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><false></false><key>StandardOutPath</key>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -7385,8 +7395,10 @@ test.skipIf(process.platform === "win32")("a loaded sibling whose entry point la
 		const o = { bun: "/usr/local/bin/bun", repo: `${d}/checkout-b` };
 		expect(() => installLogProtection(o, plistB, undefined, q)).toThrow("sibling_exec_glob_uncertain:com.example.a");
 		// A loaded literal entry point stays protected, not refused.
-		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
-		expect(installLogProtection(o, plistB, undefined, qLit).protectedPaths).toContain(`${d}/work/src/cli.ts`);
+		// The simulated entrypoint and database keep fixed, glob-free spellings: a TMPDIR with glob
+		// characters (Fleet [QA]) must not turn this literal control into the refusal case above.
+		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t/fleet-a/work/src/cli.ts\n\t\t--db\n\t\t/fleet-a/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		expect(installLogProtection(o, plistB, undefined, qLit).protectedPaths).toContain("/fleet-a/work/src/cli.ts");
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -7398,13 +7410,13 @@ test.skipIf(process.platform === "win32")("a sibling whose entry point launchd e
 		const plistB = `${agents}/com.example.b.plist`;
 		// EnableGlobbing makes launchd expand the operand before every launch: /work/sr[c]/cli.ts names no fixed
 		// entry point, so protecting its literal spelling protects nothing.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("/work/src/cli.ts", "/work/sr[c]/cli.ts").replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("/work/src/cli.ts",  "/work/sr[c]/cli.ts").replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
 		expect(() => installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB)).toThrow("sibling_exec_glob_uncertain:com.example.a");
 		// A literal entry point with globbing enabled names a fixed file and stays accepted.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
 		expect(() => installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB)).not.toThrow();
 		// Globbing disabled: the bracketed operand is a literal path and stays accepted (protected literally).
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("/work/src/cli.ts", "/work/sr[c]/cli.ts"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("/work/src/cli.ts",  "/work/sr[c]/cli.ts"));
 		const protLit = installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB);
 		expect(protLit.protectedPaths).toContain(`${d}/work/sr[c]/cli.ts`); // the literal entrypoint is protected, not dropped
 	} finally { rmSync(d, { recursive: true, force: true }); }
@@ -7440,7 +7452,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's storage is reserve
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${d}/jail/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
@@ -7460,7 +7472,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's relative --db reso
 		// ../a.db from there, so its database is the host path ${d}/jail/data/a.db, not ${d}/jail/a.db.
 		mkdirSync(`${d}/jail/data/child`, { recursive: true });
 		symlinkSync("/data/child", `${d}/jail/work`);
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "../a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "../a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>WorkingDirectory</key><string>/work</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${d}/jail/data/a.db`)).toThrow("db_overlaps_sibling_sidecar");
@@ -7477,7 +7489,7 @@ test.skipIf(process.platform === "win32")("a jailed sibling's program and entry 
 		const agents = join(d, "Library", "LaunchAgents");
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		// The jailed sibling runs ${d}/jail${d}/work/src/cli.ts on the host: that file, not the unjailed spelling, is
 		// protected. Reserved paths carry the resolved jail spelling, so compare against the real path (on macOS /tmp
 		// resolves under /private).
@@ -7558,7 +7570,7 @@ test.skipIf(process.platform === "win32")("a previous plist's database is reserv
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		// The stopped agent ran jailed: its database and WAL slot live on the host under ${d}/jail.
-		writeFileSync(plistB, sibPlist("com.example.b", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
+		writeFileSync(plistB, sibPlist("com.example.b", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(d)}/jail</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		// The old WAL slot is under the root: a same-label reinstall must not initialize its new database there.
@@ -7584,8 +7596,8 @@ test.skipIf(process.platform === "win32")("a jailed sibling's default database r
 		mkdirSync(`${jail}/data/child`, { recursive: true });
 		symlinkSync("/data/child", `${jail}/work`);
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "UNUSED", "/logs/out.log", "/logs/err.log", d)
-			.replace("<string>--db</string><string>UNUSED</string>", "")
-			.replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(jail)}</string><key>WorkingDirectory</key><string>/work/..</string><key>StandardOutPath</key>`));
+			.replace("<string>--db</string><string>UNUSED</string>",  "")
+			.replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(jail)}</string><key>WorkingDirectory</key><string>/work/..</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${jail}/data/.local/fleet.sqlite`)).toThrow("db_overlaps_sibling_sidecar");
@@ -7606,8 +7618,8 @@ test.skipIf(process.platform === "win32")("a previous plist's default database r
 		mkdirSync(`${jail}/data/child`, { recursive: true });
 		symlinkSync("/data/child", `${jail}/work`);
 		writeFileSync(plistB, sibPlist("com.example.b", "UNUSED", "/logs/out.log", "/logs/err.log", d)
-			.replace("<string>--db</string><string>UNUSED</string>", "")
-			.replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(jail)}</string><key>WorkingDirectory</key><string>/work/..</string><key>StandardOutPath</key>`));
+			.replace("<string>--db</string><string>UNUSED</string>",  "")
+			.replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(jail)}</string><key>WorkingDirectory</key><string>/work/..</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${jail}/data/.local/fleet.sqlite-wal`)).toThrow("db_overlaps_previous_storage");
@@ -7625,7 +7637,7 @@ test.skipIf(process.platform === "win32")("a sibling with RootDirectory '/' and 
 		mkdirSync(`${d}/wd`, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "live.db", "/logs/out.log", "/logs/err.log", d)
-			.replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>/</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/wd</string><key>StandardOutPath</key>`));
+			.replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>/</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/wd</string><key>StandardOutPath</key>`));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${d}/wd/live.db`)).toThrow("db_overlaps_sibling_sidecar");
@@ -7778,13 +7790,13 @@ test.skipIf(process.platform === "win32")("a sibling with RootDirectory '/' rese
 		mkdirSync(agents, { recursive: true });
 		const plistB = `${agents}/com.example.b.plist`;
 		// A root of "/" is the host: the sibling's --db and sidecars name these same host paths, so they are reserved.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", "<key>RootDirectory</key><string>/</string><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>",  "<key>RootDirectory</key><string>/</string><key>StandardOutPath</key>"));
 		const lock = `${d}/lock/launchd-apply.lock`;
 		const run = (db: string) => () => assertDbSeparateFromLogs(db, `${d}/logs-b`, plistB, lock, true, false, NO_SERVICE);
 		expect(run(`${d}/inner/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
 		expect(run(`${d}/inner/state/a.db-wal`)).toThrow("db_overlaps_sibling_sidecar");
 		// A trailing-slash spelling of the root names the same directory.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", "<key>RootDirectory</key><string>//</string><key>StandardOutPath</key>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/inner/state/a.db`, "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>",  "<key>RootDirectory</key><string>//</string><key>StandardOutPath</key>"));
 		expect(run(`${d}/inner/state/a.db`)).toThrow("db_overlaps_sibling_sidecar");
 		// A path outside the sibling's database stays allowed.
 		expect(run(`${d}/b.db`)).not.toThrow();
@@ -7799,7 +7811,7 @@ test.skipIf(process.platform === "win32")("a sibling whose self-closing <array/>
 		const plistB = `${agents}/com.example.b.plist`;
 		// <array/> is the empty array, exactly like <array></array>: no daemon, no --db, nothing to reserve. A
 		// self-closing array is not an unreadable plist.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace(/<key>ProgramArguments<\/key><array>.*<\/array>/, "<key>ProgramArguments</key><array/>"));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace(/<key>ProgramArguments<\/key><array>.*<\/array>/,  "<key>ProgramArguments</key><array/>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -7855,10 +7867,10 @@ test.skipIf(process.platform === "win32")("a same-label reinstall refuses a prev
 		const plistB = `${agents}/com.example.b.plist`;
 		// EnableGlobbing expands EVERY entry (see the sibling scan): [d]aemon can expand to daemon, so the parsed
 		// command is not the word launchd will run and the old job's storage cannot be reserved. Refused.
-		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<string>daemon</string>", "<string>[d]aemon</string>").replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<string>daemon</string>",  "<string>[d]aemon</string>").replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).toThrow("previous_db_glob_uncertain:com.example.b");
 		// Globbing disabled: [d]aemon is a literal word, the old job is no Fleet daemon, and the reinstall proceeds.
-		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<string>daemon</string>", "<string>[d]aemon</string>").replace("<key>StandardOutPath</key>", "<key>EnableGlobbing</key><false/><key>StandardOutPath</key>"));
+		writeFileSync(plistB, sibPlist("com.example.b", `${d}/state/old.db`, `${d}/logs-old/out.log`, `${d}/logs-old/err.log`, d).replace("<string>daemon</string>",  "<string>[d]aemon</string>").replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><false/><key>StandardOutPath</key>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/new.db`, `${d}/logs-new`, plistB)).not.toThrow();
 		// The globbed command word in the own label's LOADED definition refuses too: the loaded EnableGlobbing state
 		// is unreadable.
@@ -7876,8 +7888,11 @@ test.skipIf(process.platform === "win32")("a sibling's preload modules are prote
 		const plistB = `${agents}/com.example.b.plist`;
 		// Bun loads --preload/-r/--import/--require modules before the entry point: a new database that overwrites
 		// one breaks the sibling's next start just like overwriting its entry script.
+		// Without a WorkingDirectory Bun reads the config from "/": a host /bunfig.toml would add its
+		// preloads to the exact array below. Anchor the job in the fixture directory, which has none.
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d)
-			.replace("<string>/usr/local/bin/bun</string>", `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/first.js</string><string>-r</string><string>${xmlEsc(d)}/mods/second.js</string><string>--import=${xmlEsc(d)}/mods/third.js</string>`));
+			.replace("<string>/usr/local/bin/bun</string>", () => `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/first.js</string><string>-r</string><string>${xmlEsc(d)}/mods/second.js</string><string>--import=${xmlEsc(d)}/mods/third.js</string>`)
+			.replace("<key>StandardOutPath</key>", () => `<key>WorkingDirectory</key><string>${xmlEsc(d)}</string><key>StandardOutPath</key>`));
 		const found = siblingAgents(plistB);
 		expect(found[0]!.preloads).toEqual([`${d}/mods/first.js`, `${d}/mods/second.js`, `${d}/mods/third.js`]);
 		const protection = installLogProtection({ bun: `${d}/bun`, repo: `${d}/b` }, plistB);
@@ -7897,7 +7912,7 @@ test.skipIf(process.platform === "win32")("a sibling's extensionless preload pro
 		// candidate it tries). The literal spelling alone would miss the file Bun actually reads, and a
 		// database accepted there would be initialized over the module the sibling preloads.
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d)
-			.replace("<string>/usr/local/bin/bun</string>", `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/setup</string>`));
+			.replace("<string>/usr/local/bin/bun</string>", () => `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/setup</string>`));
 		const preloads = siblingAgents(plistB)[0]!.preloads;
 		expect(preloads).toContain(`${d}/mods/setup`);
 		expect(preloads).toContain(`${d}/mods/setup.ts`);
@@ -7908,7 +7923,7 @@ test.skipIf(process.platform === "win32")("a sibling's extensionless preload pro
 		expect(() => assertDbOutsideSources(`${d}/mods/other.db`, protection)).not.toThrow();
 		// An explicit-extension operand keeps naming exactly the one file Bun loads.
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d)
-			.replace("<string>/usr/local/bin/bun</string>", `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/explicit.ts</string>`));
+			.replace("<string>/usr/local/bin/bun</string>", () => `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/explicit.ts</string>`));
 		expect(siblingAgents(plistB)[0]!.preloads).toEqual([`${d}/mods/explicit.ts`]);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -8657,7 +8672,7 @@ test.skipIf(process.platform === "win32")("a sibling jail root reaching its targ
 		mkdirSync(`${d}/srv/jail`, { recursive: true });
 		mkdirSync(digest, { recursive: true });
 		symlinkSync(`${d}/srv/jail`, `${digest}/jail-link`);
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", `<key>RootDirectory</key><string>${xmlEsc(digest)}/jail-link</string><key>StandardOutPath</key>`));
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/a.db", "/logs/out.log", "/logs/err.log", d).replace("<key>StandardOutPath</key>", () => `<key>RootDirectory</key><string>${xmlEsc(digest)}/jail-link</string><key>StandardOutPath</key>`));
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB)).toThrow("results_contains_sibling_workdir_link:");
 		// A root whose chain stays outside the result store stays valid.
 		expect(() => assertDbSeparateFromLogs(`${d}/state/other.db`, `${d}/logs-b`, plistB)).not.toThrow();
