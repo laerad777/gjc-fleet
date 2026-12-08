@@ -82,6 +82,24 @@ export abstract class StoreResults extends StoreTasks {
 		else this.db.transaction(() => this.checkResultStoreFormatStep()).deferred();
 	}
 
+	/**
+	 * The refusal an automatic custody claim would hit at the v2 -> v3 format step, as the error's code;
+	 * undefined when a claim can proceed. The daemon probes this in its task-local eligibility check and
+	 * caches the outcome, so a format refusal never reads as a failed NODE call (which would back the
+	 * whole lane off). Read-only like assertFreshResultAdmission; the save-time guard in encodeTask and
+	 * the claim-time check in bindResultCustody stay authoritative.
+	 */
+	resultFormatRefusal(): string | undefined {
+		if (this.resultSwitch() === undefined || this.resultFenced()) return undefined;
+		try {
+			if (this.db.inTransaction) this.checkResultStoreFormatStep();
+			else this.db.transaction(() => this.checkResultStoreFormatStep()).deferred();
+			return undefined;
+		} catch (error) {
+			return error instanceof FleetError ? error.code : "STORE_ERROR";
+		}
+	}
+
 	/** The operator switch row, read in the caller's snapshot; undefined = off. */
 	protected resultSwitch(): { enabledAt: string; enabledBy: string; reason: string } | undefined {
 		if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(RESULT_SWITCH_TABLE)) return undefined;
@@ -452,7 +470,12 @@ export abstract class StoreResults extends StoreTasks {
 			// inline result leaves the manifest inline (encodeTask returns it unchanged before its check),
 			// so the replay fires no check and needs none. An archived task's fresh collection stays inline
 			// the same way (encodeTask keeps archived rows inline), so it takes no step and needs no check.
-			if (task.resultManifest === undefined && task.phase !== "archived" && this.resultSwitch() !== undefined) this.checkResultStoreFormatStep();
+			// The check runs whether or not the switch is armed yet: a claim committed while it was off would
+			// strand when the switch is later armed on a database the step rejects (the final save refuses
+			// after the durable claim, and disarming neither clears the claim nor authorizes a replay).
+			// Custody is the externalisation feature, so a database that can never take the step refuses
+			// the claim up front.
+			if (task.resultManifest === undefined && task.phase !== "archived") this.checkResultStoreFormatStep();
 			demand(task.attemptId && task.result?.executionTerminal && !task.disposition, "RESULT_NOT_READY", "Settled attempt required");
 			if (paths !== null) {
 				// The binding is immutable and saveResult only ever compares it for exact

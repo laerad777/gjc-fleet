@@ -507,6 +507,13 @@ export class FleetDaemon {
 		}
 		const refusal = this.store.autoCustodyRefusal(row.id);
 		if (refusal) { this.note(row.id, `custody_refused_${refusal}`); return remember(false); }
+		// A database the v2 -> v3 format step rejects (an armed v2 store whose fleet_meta gained a column)
+		// refuses the claim before any node contact: keep it task-local eligibility like the refusals
+		// above. Learning it from the failed claim instead would run finishCall(false) and back the whole
+		// node lane off for a problem no node has. The cached outcome rechecks on the observation window,
+		// so an operator fixing the format is picked up without a projection change.
+		const formatRefusal = this.store.resultFormatRefusal?.();
+		if (formatRefusal) { this.note(row.id, `custody_refused_format_${formatRefusal}`); return remember(false); }
 		return remember(true);
 	}
 	private async collectCustody(lane: NodeLane, row: SchedulingRow): Promise<void> {

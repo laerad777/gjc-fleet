@@ -43,6 +43,19 @@ test("unchanged refused scans bound reads, expiry and projection changes recheck
  expect(p.reads()).toBe(3);
 });
 
+test("a format refusal stays task-local: no custody call, no lane backoff, recheck after the window", () => {
+ let refusal: string | undefined = "SCHEMA_VERSION";
+ const store = { getOperation: () => undefined, autoCustodyRefusal: () => undefined, resultFormatRefusal: () => refusal, recordDaemonNote: () => false };
+ const d = new FleetDaemon({ store } as any) as any;
+ const custody = { id: "fresh", nodeId: "node", attemptId: "a", autoCustody: true, phase: "completed_unverified", executionTerminal: true };
+ d.index = [custody];
+ expect(d.next("node", 1000)).toBeUndefined(); // refused before any node call
+ expect(d.lane("node").failures).toBe(0); // the healthy node's lane stays out of backoff
+ refusal = undefined;
+ expect(d.next("node", 1000)).toBeUndefined(); // the cached refusal holds within the observation window
+ expect(d.next("node", 1000 + 60_000)?.kind).toBe("custody"); // a fixed format is picked up after the window
+});
+
 test("change feed invalidates unchanged projection for receipt and cross-task ownership changes", () => {
  for (const changedId of ["fresh", "another-task-owning-the-session"]) {
   const p = probe();

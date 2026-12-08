@@ -20,7 +20,7 @@ function withStore(body: (store: FleetStore) => void) {
 	}
 }
 
-function taskFixture(store: FleetStore, auto = false) {
+function taskFixture(store: FleetStore, auto = false, key = "custody") {
 	const root = tmpdir();
 	store.putNode({
 		id: "fixture", os: process.platform, arch: process.arch, roots: { repo: root }, workspaceRoot: root,
@@ -29,18 +29,18 @@ function taskFixture(store: FleetStore, auto = false) {
 	});
 	const selected = ["answer.txt"];
 	const task = store.reserve(store.submit({
-		schemaVersion: 1, key: "custody", caller: "fixture", repoId: "repo", baseCommit: "a".repeat(40),
+		schemaVersion: 1, key, caller: "fixture", repoId: "repo", baseCommit: "a".repeat(40),
 		prompt: "Synthetic custody fixture", required: {}, ...(auto ? { autoCustody: { paths: selected } } : {}),
 	}).id);
-	const sessionId = "session-fixture";
-	const turnId = "turn-fixture";
+	const sessionId = `session-fixture-${key}`;
+	const turnId = `turn-fixture-${key}`;
 	store.recordSession(task.id, sessionId);
 	store.recordTurn(task.id, turnId);
 	const settle = () => {
 		const body = {
 			sessionId, turnId, status: "completed_unverified" as const, terminal: true, evidence: { native: "fixture" },
 		};
-		store.observe(task.id, { ...body, eventId: "settled-fixture", digest: observationDigest(body) });
+		store.observe(task.id, { ...body, eventId: `settled-fixture-${key}`, digest: observationDigest(body) });
 	};
 	return { id: task.id, attemptId: task.attemptId!, selected, settle };
 }
@@ -219,6 +219,54 @@ test("fresh-result admission refuses a database the format step would reject, be
 		// Switch off: inline results only, there is nothing to probe.
 		const offStore = new FleetStore(join(dir, "off.sqlite"));
 		try { expect(() => offStore.assertFreshResultAdmission()).not.toThrow(); } finally { offStore.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a fresh custody claim refuses a database the format step rejects even with the switch off", () => {
+	// The strand sequence: a claim committed while the switch is off, then the switch armed on a database
+	// the v2 -> v3 step rejects, then the final save refusing after the durable claim (disarming neither
+	// clears the claim nor authorizes a replay). The claim now refuses up front, switch on or off, so the
+	// sequence can never start; a compatible database still binds with the switch off.
+	const dir = mkdtempSync(join(tmpdir(), "store-custody-strand-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		try {
+			const fx = taskFixture(store);
+			fx.settle();
+			store.bindResultCustody(fx.id, fx.selected); // a compatible database binds with the switch off
+		} finally { store.close(); }
+		const raw = new Database(path);
+		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			const fx = taskFixture(store, true, "custody-strand"); // a fresh task: the first block's claim is a different row
+			fx.settle();
+			expect(() => store.bindResultCustody(fx.id, fx.selected)).toThrow(expect.objectContaining({ code: "SCHEMA_VERSION" }));
+			expect(store.task(fx.id)?.resultCustodyRequest).toBeUndefined(); // no durable claim left behind
+		} finally { store.close(); }
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the format-step refusal probe reports the claim-time refusal as a code without throwing", () => {
+	// The daemon's task-local eligibility check reads this instead of learning the refusal from a failed
+	// claim (a failed claim reads as a failed node call and backs the whole lane off). A compatible armed
+	// database, a fenced store and an off switch report no refusal.
+	const dir = mkdtempSync(join(tmpdir(), "store-format-refusal-"));
+	try {
+		const path = join(dir, "fleet.sqlite");
+		let store = new FleetStore(path);
+		try {
+			expect(store.resultFormatRefusal()).toBeUndefined(); // switch off: nothing to probe
+			store.enableResultStore({ actor: "test", reason: "refusal probe" });
+			expect(store.resultFormatRefusal()).toBeUndefined(); // a compatible v2 database can claim
+		} finally { store.close(); }
+		const raw = new Database(path);
+		try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
+		store = new FleetStore(path);
+		try {
+			expect(store.resultFormatRefusal()).toBe("SCHEMA_VERSION"); // the claim-time refusal, as a code
+		} finally { store.close(); }
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
