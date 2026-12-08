@@ -129,6 +129,7 @@ test("a fresh result with no selector refuses an incompatible database before an
 	const raw = new Database(db);
 	try { raw.run("ALTER TABLE fleet_meta ADD COLUMN note TEXT"); } finally { raw.close(); }
 	store = new FleetStore(db, 4);
+	try {
 	const marker = join(f.dir, "worker-ran.txt");
 	// The requested worker test would write this marker if it ran: the refusal must come before its effect,
 	// not after the receipt was recorded (the save-time check stays the authoritative one).
@@ -140,4 +141,5 @@ test("a fresh result with no selector refuses an incompatible database before an
 	expect(existsSync(marker)).toBe(false);
 	expect(store.task(task.id)!.testReceipt).toBeUndefined();
 	expect(store.task(task.id)!.resultManifest).toBeUndefined();
+	} finally { store.close(); } // the reopened handle releases the database before the fixture cleanup removes it
 });
