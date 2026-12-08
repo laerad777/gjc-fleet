@@ -345,7 +345,11 @@ export function siblingAgents(plistDest: string, readBinary: BinaryPlistReader =
 			if (lp === undefined) continue;
 			const lpReal = resolveDest(lp);
 			const name = basename(lpReal);
-			if (!sameDirectoryIdentity(dirname(lpReal), agentsReal) || (name === basename(plistDest) && label === basename(plistDest, ".plist"))) continue; // the selected file is exempt only under the selected label
+			// The selected file is exempt only under the selected label. A registration loaded from ANOTHER
+			// home's directory (a command-local HOME override registers it in the same GUI domain) replaces no
+			// plist here and stops no job, but its executable, entry point and source tree stay live corruption
+			// targets for this install's logs: protect them like a local registration's.
+			if (sameDirectoryIdentity(dirname(lpReal), agentsReal) && name === basename(plistDest) && label === basename(plistDest, ".plist")) continue;
 			protectLoaded(printed.stdout ?? "", label);
 		}
 	}
@@ -1540,6 +1544,10 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (v !== undefined) regLogs.push({ path: v, wd: regWd });
 			}
 			reserveSiblingLogEntries(regLogs);
+			// Its loaded working directory is a directory the job needs on its next start, like a local
+			// sibling's: reserve it against planned destinations and the proposed result root whatever the
+			// command turns out to be (the Fleet filter below decides only the database reservation).
+			if (regWd !== undefined) { sibWorkDirs.add(regWd); if (regWdRaw !== undefined) sibWorkDirRaws.push(regWdRaw); }
 			// Its loaded database is reserved too: an agent registered under a command-local HOME override
 			// keeps its --db live in the same GUI domain, and a database accepted where that file or one of
 			// its SQLite sidecars belongs is claimed by two stores at once. The loaded Fleet storage resolver
@@ -2178,10 +2186,17 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 					if (fkRefs.length > 0) throw new Error(`db_fk_to_fleet_meta:${fkRefs.map((r) => r.tbl).join(",")}`);
 					// The rename retargets VIEWS too (verified against bun:sqlite): a view over fleet_meta is
 					// rewritten to reference fleet_meta_v1, and the DROP then breaks it with
-					// "no such table: main.fleet_meta_v1". Refuse a view whose definition names the table
-					// (LIKE folds ASCII case); unrelated views stay valid.
-					const metaViews = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'view' AND sql LIKE '%fleet_meta%'").all();
+					// "no such table: main.fleet_meta_v1". Refuse a view whose definition references the
+					// table (the GLOB's token boundary keeps a view or trigger merely NAMED fleet_meta_*
+					// valid; lower() folds case like SQLite's ASCII identifier matching).
+					const metaViews = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'view' AND (lower(sql) GLOB '*fleet_meta[^a-z0-9_]*' OR lower(sql) GLOB '*fleet_meta')").all();
 					if (metaViews.length > 0) throw new Error(`db_view_on_fleet_meta:${metaViews.map((r) => r.name).join(",")}`);
+					// TRIGGERS retarget the same way (verified against bun:sqlite): a trigger on another table
+					// whose body reads fleet_meta is rewritten to fleet_meta_v1 at the rename, and the DROP then
+					// breaks every statement that fires it with "no such table: main.fleet_meta_v1". A trigger
+					// ON fleet_meta itself drops with the renamed table and stays valid.
+					const metaTrigs = probe.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'trigger' AND (lower(sql) GLOB '*fleet_meta[^a-z0-9_]*' OR lower(sql) GLOB '*fleet_meta') AND tbl_name <> 'fleet_meta' COLLATE NOCASE").all();
+					if (metaTrigs.length > 0) throw new Error(`db_trigger_on_fleet_meta:${metaTrigs.map((r) => r.name).join(",")}`);
 				}
 				const meta = probe.query<{ schema_version: number; global_cap: number }, []>("SELECT schema_version, global_cap FROM fleet_meta WHERE id=1").get();
 				if (meta && meta.global_cap !== cap) throw new Error(`db_cap_mismatch:stored=${meta.global_cap},requested=${cap}`);

@@ -6467,6 +6467,39 @@ test.skipIf(process.platform === "win32")("a job loaded from another home's Laun
 		expect(() => assertDbSeparateFromLogs(`${d}/state/a.db-wal`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).toThrow("db_overlaps_sibling_sidecar:");
 		// Separate destinations still pass.
 		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).not.toThrow();
+		// The same registration's executable and source tree stay protected from this install's logs even
+		// though its plist lives in another home: B's stdout as a source alias of A's entry is refused,
+		// and a separate log passes.
+		mkdirSync(`${d}/work/src`, { recursive: true });
+		writeFileSync(`${d}/work/src/cli.ts`, "// fleet entry");
+		const prot = installLogProtection({ bun: `${d}/bbin-bun`, repo: `${d}/b` }, plistB, undefined, q, loaded.listLoaded);
+		expect(prot.protectedPaths).toContain(`${d}/work/src/cli.ts`);
+		expect(prot.protectedTrees).toContain(`${d}/work/src`);
+		mkdirSync(`${d}/logs-b`, { recursive: true });
+		linkSync(`${d}/work/src/cli.ts`, `${d}/logs-b/daemon.out.log`);
+		expect(() => checkLogFiles(`${d}/logs-b`, prot.protectedPaths, undefined, prot.protectedTrees, undefined, undefined, [], [], prot.protectedTreeJails)).toThrow("log_path_is_entrypoint:");
+		rmSync(`${d}/logs-b/daemon.out.log`);
+		writeFileSync(`${d}/logs-b/daemon.out.log`, "o");
+		expect(() => checkLogFiles(`${d}/logs-b`, prot.protectedPaths, undefined, prot.protectedTrees, undefined, undefined, [], [], prot.protectedTreeJails)).not.toThrow();
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a job loaded from another home keeps its working directory reserved from the result root", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-otherhomewd-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Agent A was registered under a command-local HOME override with a working directory inside the
+		// digest tree B's result store would claim: the next results gc --apply would delete it, and A
+		// cannot start with its configured working directory.
+		const dump = (wd: string) => `gui/501/com.example.a = {\n\tpath = ${d}/other-home/Library/LaunchAgents/com.example.a.plist\n\tworking directory = ${wd}\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
+		const q = (wd: string) => (l: string) => l === "com.example.a" ? { status: 0, stdout: dump(wd) } : { status: 113, stdout: "" };
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const loaded = { listLoaded: () => ["com.example.a"] };
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q(`${d}/b.db.results/deep/wd`), undefined, loaded)).toThrow("results_contains_sibling_workdir:");
+		// A working directory outside the proposed root stays valid.
+		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, lock, true, false, q(`${d}/elsewhere/wd`), undefined, loaded)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -8842,6 +8875,28 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		} finally { w4w.close(); }
 		for (const f of [`${p4w}-wal`, `${p4w}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p4w, 2)).not.toThrow();
+		// A trigger on another table whose body reads fleet_meta retargets to fleet_meta_v1 at the rename and
+		// the DROP breaks every statement firing it (verified against bun:sqlite): refuse before registration.
+		const p4t = `${d}/fleet4t.db`;
+		new FleetStore(p4t, 2).close();
+		const w4t = new Database(p4t);
+		try {
+			w4t.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE TRIGGER node_cap_fence BEFORE INSERT ON nodes WHEN (SELECT global_cap FROM fleet_meta WHERE id=1) > 1000000 BEGIN SELECT RAISE(ABORT, 'cap'); END;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+
+		} finally { w4t.close(); }
+		for (const f of [`${p4t}-wal`, `${p4t}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p4t, 2)).toThrow("db_trigger_on_fleet_meta:node_cap_fence");
+		// A trigger ON fleet_meta itself drops with the renamed table, and an unrelated trigger never
+		// retargets: both stay valid.
+		const p4u = `${d}/fleet4u.db`;
+		new FleetStore(p4u, 2).close();
+		const w4u = new Database(p4u);
+		try {
+			w4u.exec(`DROP TABLE IF EXISTS fleet_features;ALTER TABLE fleet_meta RENAME TO meta_old;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_old;DROP TABLE meta_old;CREATE TRIGGER meta_guard BEFORE UPDATE ON fleet_meta BEGIN SELECT RAISE(ABORT, 'no'); END;CREATE TRIGGER node_seen AFTER INSERT ON nodes BEGIN SELECT 1; END;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+
+		} finally { w4u.close(); }
+		for (const f of [`${p4u}-wal`, `${p4u}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(p4u, 2)).not.toThrow();
 		// An ordinary extra table without an incoming reference stays installable.
 		const p5 = `${d}/fleet5.db`;
 		new FleetStore(p5, 2).close();
