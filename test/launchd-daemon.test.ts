@@ -4040,31 +4040,28 @@ test("a version-zero database is refused on a blocking name under another case o
 		const { Database } = require("bun:sqlite");
 		// SQLite folds identifier names ASCII case-insensitively: a view named TASKS still blocks
 		// CREATE TABLE IF NOT EXISTS tasks.
+		const withDb = (path: string, setup: (db: InstanceType<typeof Database>) => void): void => {
+			// Close even when a setup statement throws: an open handle makes the directory removal fail on
+			// Windows and hides the original SQL error behind the cleanup error.
+			const db = new Database(path);
+			try { setup(db); } finally { db.close(); }
+		};
 		const casePath = `${d}/v0case.db`;
-		let db = new Database(casePath);
-		db.exec("CREATE VIEW TASKS AS SELECT 1 AS data");
-		db.close();
+		withDb(casePath, (db) => db.exec("CREATE VIEW TASKS AS SELECT 1 AS data"));
 		expect(() => assertDbFilesUsable(casePath)).toThrow("db_blocking_view:TASKS");
 		// Startup also runs CREATE INDEX IF NOT EXISTS audit_global_kind: a view occupying that name blocks it.
 		const idxPath = `${d}/v0idxname.db`;
-		db = new Database(idxPath);
-		db.exec("CREATE VIEW audit_global_kind AS SELECT 1 AS kind");
-		db.close();
+		withDb(idxPath, (db) => db.exec("CREATE VIEW audit_global_kind AS SELECT 1 AS kind"));
 		expect(() => assertDbFilesUsable(idxPath)).toThrow("db_blocking_view:audit_global_kind");
 		// An INDEX named audit_global_kind blocks nothing: startup's CREATE INDEX IF NOT EXISTS
 		// audit_global_kind skips an existing index of that name (verified against bun:sqlite), so the
 		// database stays installable.
 		const okIdx = `${d}/v0okidx.db`;
-		db = new Database(okIdx);
-		db.exec("CREATE TABLE node_health_rows (id TEXT)");
-		db.exec("CREATE INDEX audit_global_kind ON node_health_rows (id)");
-		db.close();
+		withDb(okIdx, (db) => db.exec("CREATE TABLE node_health_rows (id TEXT);CREATE INDEX audit_global_kind ON node_health_rows (id)"));
 		expect(() => assertDbFilesUsable(okIdx)).not.toThrow();
 		// An unrelated view stays valid.
 		const okPath = `${d}/v0ok.db`;
-		db = new Database(okPath);
-		db.exec("CREATE VIEW scratch AS SELECT 1 AS id");
-		db.close();
+		withDb(okPath, (db) => db.exec("CREATE VIEW scratch AS SELECT 1 AS id"));
 		expect(() => assertDbFilesUsable(okPath)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -4927,7 +4924,10 @@ test.skipIf(process.platform === "win32")("a stopped sibling's log written as a 
 	<key>StandardErrorPath</key>${err}
 </dict></plist>`;
 		const q = NO_SERVICE;
-		for (const spelling of [`<string>${xmlEsc(d)}/logs-a/err&#46;log</string>`, `<string><![CDATA[${d}/logs-a/err.log]]></string>`]) {
+		// CDATA cannot contain ]]> : split any such sequence in the temporary path across adjacent sections
+		// (]]]]><![CDATA[> decodes back to the same bytes), so the fixture stays valid wherever TMPDIR points.
+		const cdata = (x: string): string => x.replace(/]]>/g, "]]]]><![CDATA[>");
+		for (const spelling of [`<string>${xmlEsc(d)}/logs-a/err&#46;log</string>`, `<string><![CDATA[${cdata(d)}/logs-a/err.log]]></string>`]) {
 			writeFileSync(`${agents}/com.example.a.plist`, mk(spelling));
 			expect(() => installDbPreflight({ db: `${d}/logs-a/err.log`, logDir: `${d}/logs-b` }, plistB, `${d}/lock/launchd-apply.lock`, () => {}, q)).toThrow(/db_overlaps_log/);
 			expect(() => installDbPreflight({ db: `${d}/b.db`, logDir: `${d}/logs-b` }, plistB, `${d}/lock/launchd-apply.lock`, () => {}, q)).not.toThrow();
@@ -6742,6 +6742,18 @@ test("a proposed database on a missing dependency's path is refused by spelling,
 	expect(() => assertDbOutsideSources("/runtime/bin/bun", protection)).toThrow("db_overlaps_executable:/runtime/bin/bun");
 	expect(() => assertDbOutsideSources("/runtime", protection)).toThrow("db_overlaps_executable:/runtime/bin/bun");
 	expect(() => assertDbOutsideSources("/state/b.db", protection)).not.toThrow();
+	if (process.platform !== "win32") {
+		// The configured path also reaches its slot through a symlink: current -> release with the leaf
+		// temporarily absent. The unresolved spelling compares clean, so the resolved one must refuse too.
+		const d = mkdtempSync(tmpdir() + "/launchd-depresolve-");
+		try {
+			mkdirSync(`${d}/release`, { recursive: true });
+			symlinkSync(`${d}/release`, `${d}/current`);
+			const linked = { protectedPaths: [`${d}/current/bin/bun`], protectedTrees: [] as string[] };
+			expect(() => assertDbOutsideSources(`${d}/release/bin/bun`, linked)).toThrow(`db_overlaps_executable:${d}/current/bin/bun`);
+			expect(() => assertDbOutsideSources(`${d}/release/bin/other.db`, linked)).not.toThrow(); // beside it stays valid
+		} finally { rmSync(d, { recursive: true, force: true }); }
+	}
 });
 
 test("a missing dependency name reserves its slot under the parent volume's case rules", () => {
@@ -8050,6 +8062,8 @@ test.skipIf(process.platform === "win32")("a sibling's extensionless preload pro
 test("launchctl service label rows keep a label with spaces whole, and an unreadable row is unclear", () => {
 	// <pid> <status> [(token)] <label>: the label is the rest of the line after the status column.
 	expect(parseLaunchctlServiceLabels("gui/501 = {\n\tservices = {\n\t\t123\t0\tcom.example my job\n\t\t-\t-\tcom.example.other\n\t\t45\t0 (pe)\tcom.example.pe\n\t}\n}\n")).toEqual(["com.example my job", "com.example.other", "com.example.pe"]);
+	// A service can print a parenthesized marker as its STATUS token: still a valid row, never an unclear listing.
+	expect(parseLaunchctlServiceLabels("gui/501 = {\n\tservices = {\n\t\t0\t(pe)\tcom.apple.siriinferenced\n\t}\n}\n")).toEqual(["com.apple.siriinferenced"]);
 	// A row that matches no known shape makes the listing unclear, never absent.
 	expect(parseLaunchctlServiceLabels("gui/501 = {\n\tservices = {\n\t\tnonsense row\n\t}\n}\n")).toBeUndefined();
 });
@@ -8933,6 +8947,16 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		} finally { wd.close(); }
 		for (const f of [`${pd}-wal`, `${pd}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(pd, 2)).not.toThrow();
+		// A kept table missing a column the lease inserts name (token here) accepts the install and fails the
+		// daemon's first lease read on every start: required columns are probed too.
+		const pm = `${d}/fleet-lease-missing.db`;
+		new FleetStore(pm, 2).close();
+		const wm = new Database(pm);
+		try {
+			wm.exec(`DROP TABLE resource_return_leases;CREATE TABLE resource_return_leases(node_id TEXT PRIMARY KEY, expires INTEGER NOT NULL);PRAGMA journal_mode=DELETE;`);
+		} finally { wm.close(); }
+		for (const f of [`${pm}-wal`, `${pm}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(pm, 2)).toThrow("db_missing_column:resource_return_leases.token");
 		// A VIEW or TABLE named audit_global_kind blocks StoreCore's startup CREATE INDEX on a VERSIONED
 		// database too; the existing INDEX of that name is what IF NOT EXISTS tolerates (the pl control).
 		const pv = `${d}/fleet-indexview.db`;

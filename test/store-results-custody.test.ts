@@ -259,6 +259,24 @@ test("fresh-result admission refuses an occupied fleet_meta_v2 name or an incomi
 		try { raw4.run("DROP TABLE ext"); raw4.run("CREATE TABLE ext (note TEXT)"); } finally { raw4.close(); } // an unrelated extension table stays valid
 		fkStore = new FleetStore(fkPath);
 		try { expect(() => fkStore.assertFreshResultAdmission()).not.toThrow(); } finally { fkStore.close(); }
+
+		// The v2 -> v3 step's CREATE TABLE fleet_features is refused by any table, view or index already
+		// holding that name, and it runs only after encodeTask published the blobs: the preflight refuses the
+		// occupation first. A TRIGGER of that name is a different namespace and stays valid.
+		const ffPath = join(dir, "ff.sqlite");
+		let ffStore = new FleetStore(ffPath);
+		try { ffStore.enableResultStore({ actor: "test", reason: "features preflight" }); } finally { ffStore.close(); }
+		const raw5 = new Database(ffPath);
+		try { raw5.run("CREATE VIEW fleet_features AS SELECT 1 AS name"); } finally { raw5.close(); }
+		ffStore = new FleetStore(ffPath);
+		try {
+			expect(() => ffStore.assertFreshResultAdmission()).toThrow(expect.objectContaining({ code: "SCHEMA_VERSION" }));
+			expect(ffStore.resultFormatRefusal()).toBe("SCHEMA_VERSION");
+		} finally { ffStore.close(); }
+		const raw6 = new Database(ffPath);
+		try { raw6.run("DROP VIEW fleet_features"); raw6.run("CREATE TRIGGER fleet_features AFTER INSERT ON tasks BEGIN SELECT 1; END"); } finally { raw6.close(); }
+		ffStore = new FleetStore(ffPath);
+		try { expect(() => ffStore.assertFreshResultAdmission()).not.toThrow(); } finally { ffStore.close(); }
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

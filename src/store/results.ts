@@ -62,6 +62,14 @@ export abstract class StoreResults extends StoreTasks {
 			"SCHEMA_VERSION",
 			"Unsupported database schemaVersion: a format fence table below ladder version 3",
 		);
+		// The step's CREATE TABLE fleet_features is refused by a table, view or index already holding that
+		// name, and it runs only AFTER encodeTask published the blobs: refuse the occupation here, before any
+		// publication. A trigger of that name is a different namespace and stays valid.
+		demand(
+			this.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'fleet_features' COLLATE NOCASE AND type IN ('table','view','index')").get()!.n === 0,
+			"SCHEMA_VERSION",
+			"Unsupported database schemaVersion: fleet_features name already occupied (v2 to v3)",
+		);
 		this.validateMetadata(ARCHIVE_VERSION);
 		this.assertFleetMetaColumns("v2 to v3");
 		// The step rebuilds fleet_meta through the staging name fleet_meta_v2: a table, view or index already

@@ -715,7 +715,7 @@ export const parseLaunchctlServiceLabels = (stdout: string): string[] | undefine
 		// <pid> <status> [(token)] <label>: the label is the rest of the line after the status column, spaces
 		// included — a label with a space read as its last word would be looked up, missed and treated as absent.
 		// A row that cannot be read at all makes the whole listing unclear, never absent.
-		const l = /^\s*(?:-|\d+)\s+(?:-|-?\d+)(?:\s+\([^)]*\))?\s+(\S.*?)\s*$/.exec(line);
+		const l = /^\s*(?:-|\d+)\s+(?:-|-?\d+|\([^)]*\))(?:\s+\([^)]*\))?\s+(\S.*?)\s*$/.exec(line);
 		if (l === null) return undefined;
 		labels.push(l[1]!);
 	}
@@ -2258,6 +2258,11 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 			// EXISTS), so the check applies whenever the table exists. GENERATED extras are computed, never
 			// inserted, and stay valid.
 			if (tables.some((t) => t.name.toLowerCase() === "resource_return_leases")) {
+				// The inserts name node_id, token and expires: a kept table missing one of them (or holding it
+				// only as a GENERATED column, which rejects every insert) accepts the install and then fails
+				// the daemon's first lease read on every start. Require all three as ordinary columns.
+				const leaseColumns = new Set(probe.query<{ name: string; hidden: number }, []>("SELECT name, hidden FROM pragma_table_xinfo('resource_return_leases')").all().filter((c) => c.hidden === 0).map((c) => c.name.toLowerCase()));
+				for (const req of ["node_id", "token", "expires"]) if (!leaseColumns.has(req)) throw new Error(`db_missing_column:resource_return_leases.${req}`);
 				for (const c of probe.query<{ name: string; notnull: number; dflt_value: string | null; hidden: number }, []>("SELECT name, [notnull], dflt_value, hidden FROM pragma_table_xinfo('resource_return_leases')").all()) {
 					const n = c.name.toLowerCase();
 					if (n === "node_id" || n === "token" || n === "expires" || c.hidden !== 0) continue;
@@ -2915,8 +2920,12 @@ export const assertDbOutsideSources = (db: string, protection: { protectedPaths:
 			// check has nothing to compare. Compare under the name rules of each side's resolved parent
 			// volume: fold when either folds, never by platform alone, so distinct names on a case-sensitive
 			// volume stay distinct.
+			// Resolve the dependency too: a stopped sibling's /runtime/current/bin/bun (current -> release)
+			// with the leaf temporarily absent spells differently from its resolved target, so the database
+			// is refused at either spelling before the daemon creates a file where the executable is restored.
+			const depReal = (() => { try { return resolveKernel(dep); } catch { return dep; } })();
 			const fold = volumeFoldsCase(nearestExistingDir(dep)) || volumeFoldsCase(nearestExistingDir(f)) ? foldCase : (s: string): string => s;
-			if (under(fold(depSpell(dep)), fold(depSpell(f))) || under(fold(depSpell(dep)), fold(depSpell(fReal)))) throw new Error(`db_overlaps_executable:${dep}`);
+			if (under(fold(depSpell(dep)), fold(depSpell(f))) || under(fold(depSpell(dep)), fold(depSpell(fReal))) || under(fold(depSpell(depReal)), fold(depSpell(f))) || under(fold(depSpell(depReal)), fold(depSpell(fReal)))) throw new Error(`db_overlaps_executable:${dep}`);
 		}
 	}
 	// results gc deletes unreferenced hash-named entries under the result root, recursively: a source tree placed there would be deleted with it.
