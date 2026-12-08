@@ -6849,7 +6849,9 @@ test("the default apply lock is keyed by the user, not by HOME or TMPDIR", () =>
 	expect(b.status).toBe(0);
 	expect(a.stdout).toBe(b.stdout);
 	expect(a.stdout.endsWith("/Library/Application Support/gjc-fleet/launchd-apply.lock")).toBe(true);
-	expect(a.stdout.startsWith("/state/")).toBe(false);
+	// No prefix assertion on the path: an account whose RECORDED home is under /state returns that home
+	// from both children, correctly and identically. The equality check already detects a lock path that
+	// followed either override, because the two override values differ between the children.
 	// An explicit home keeps the historical path for tooling and tests.
 	expect(applyLockPath("/srv/home")).toBe("/srv/home/Library/Application Support/gjc-fleet/launchd-apply.lock");
 });
@@ -6925,11 +6927,14 @@ test.skipIf(process.platform === "win32")("a sibling whose --db launchd expands 
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/state/[a].db", `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// A globbed operand in the LOADED definition is just as unreservable: the file's flag describes its next launch too.
-		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/lit.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d).replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
-		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/[a].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		// The passing controls keep glob characters out of the file's literal operand too: a TMPDIR with a
+		// glob character (Fleet [QA]) must not turn a literal control into the refusal case. Fixed glob-free
+		// spellings; the deliberate pattern stays in the refusal case's operand.
+		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", "/fleet-a/state/lit.db", `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, "/fleet-a").replace("<key>StandardOutPath</key>",  "<key>EnableGlobbing</key><true/><key>StandardOutPath</key>"));
+		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t/fleet-a/work/src/cli.ts\n\t\t--db\n\t\t/fleet-a/state/[a].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qGlob)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// Globbing enabled with a LITERAL operand: the destination is fixed and stays accepted.
-		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/lit.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t/fleet-a/work/src/cli.ts\n\t\t--db\n\t\t/fleet-a/state/lit.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qLit)).not.toThrow();
 		// Globbing disabled: the bracketed operand is a literal path and stays accepted (reserved literally).
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/[a].db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d));
@@ -6951,7 +6956,7 @@ test.skipIf(process.platform === "win32")("a sibling whose loaded --db globs is 
 		const qGlob = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/[a].db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qGlob)).toThrow("sibling_db_glob_uncertain:com.example.a");
 		// A loaded LITERAL --db with globbing edited off stays accepted: nothing may expand.
-		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/lit.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
+		const qLit = (l: string) => l === "com.example.a" ? { status: 0, stdout: `gui/501/com.example.a = {\n\tpath = ${agents}/com.example.a.plist\n\tstdout path = ${d}/logs-a/out.log\n\tstderr path = ${d}/logs-a/err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t/fleet-a/work/src/cli.ts\n\t\t--db\n\t\t/fleet-a/state/lit.db\n\t\tdaemon\n\t\trun\n\t}\n}\n` } : { status: 113, stdout: "" };
 		expect(() => assertDbSeparateFromLogs(`${d}/b.db`, `${d}/logs-b`, plistB, undefined, true, false, qLit)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -7981,7 +7986,8 @@ test.skipIf(process.platform === "win32")("a sibling's extensionless preload pro
 		// candidate it tries). The literal spelling alone would miss the file Bun actually reads, and a
 		// database accepted there would be initialized over the module the sibling preloads.
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d)
-			.replace("<string>/usr/local/bin/bun</string>", () => `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/setup</string>`));
+			.replace("<string>/usr/local/bin/bun</string>", () => `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/setup</string>`)
+			.replace("</dict>", () => `<key>WorkingDirectory</key><string>${xmlEsc(d)}</string></dict>`));
 		const preloads = siblingAgents(plistB)[0]!.preloads;
 		expect(preloads).toContain(`${d}/mods/setup`);
 		expect(preloads).toContain(`${d}/mods/setup.ts`);
@@ -7992,7 +7998,8 @@ test.skipIf(process.platform === "win32")("a sibling's extensionless preload pro
 		expect(() => assertDbOutsideSources(`${d}/mods/other.db`, protection)).not.toThrow();
 		// An explicit-extension operand keeps naming exactly the one file Bun loads.
 		writeFileSync(`${agents}/com.example.a.plist`, sibPlist("com.example.a", `${d}/state/a.db`, `${d}/logs-a/out.log`, `${d}/logs-a/err.log`, d)
-			.replace("<string>/usr/local/bin/bun</string>", () => `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/explicit.ts</string>`));
+			.replace("<string>/usr/local/bin/bun</string>", () => `<string>/usr/local/bin/bun</string><string>--preload</string><string>${xmlEsc(d)}/mods/explicit.ts</string>`)
+			.replace("</dict>", () => `<key>WorkingDirectory</key><string>${xmlEsc(d)}</string></dict>`));
 		expect(siblingAgents(plistB)[0]!.preloads).toEqual([`${d}/mods/explicit.ts`]);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -8219,19 +8226,33 @@ test.skipIf(process.platform === "win32")("a bunfig preload is protected at the 
 		expect(protection.protectedPaths).toContain(`${d}/repo-link/setup.ts`);
 		// TMPDIR can sit behind a symlink (macOS): compare the physical spelling bunfigPreloads returns.
 		expect(protection.protectedPaths).toContain(`${realpathSync(`${d}/checkouts/repo`)}/setup.ts`);
+		// An extensionless config entry expands to the candidates Bun resolves, like a command-line preload:
+		// the literal spelling alone would miss setup.ts, the file Bun actually loads.
+		writeFileSync(`${d}/checkouts/repo/bunfig.toml`, `preload = ["./setup"]\n`);
+		const extProt = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo-link` }, plistB);
+		expect(extProt.protectedPaths).toContain(`${d}/repo-link/setup.ts`);
+		expect(extProt.protectedPaths).toContain(`${realpathSync(`${d}/checkouts/repo`)}/setup.ts`);
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
 test.skipIf(process.platform === "win32")("a database swapped for a FIFO is refused without blocking the apply lock", async () => {
 	const d = mkdtempSync(tmpdir() + "/launchd-probefifo-");
 	try {
-		const made = Bun.spawnSync(["mkfifo", `${d}/fleet.db`]);
-		expect(made.exitCode).toBe(0);
+		// Start with a REGULAR file so the initial file-type inspection passes, then swap it for a FIFO inside
+		// the injected open callback, before the simulated SQLite failure sends the probe down the private-copy
+		// path: an initial-guard refusal would otherwise mask a lost O_NONBLOCK in the copy's own open.
+		writeFileSync(`${d}/fleet.db`, "fleet");
 		// The private copy opens the source itself: a FIFO there must refuse, not block on a writerless pipe.
 		// If the nonblocking open is lost, that open hangs the probing thread past any test deadline, so the
 		// probe runs in a child with a parent-side watchdog, like the symlink-chain probes.
 		const probe = `import { assertDbFormatUsable } from ${JSON.stringify(join(process.cwd(), "scripts/launchd-daemon.ts"))};
-const open = () => ({ query: () => { throw new Error("unable to open database file"); }, close: () => {} });
+import { rmSync } from "node:fs";
+const open = () => {
+	rmSync(${JSON.stringify(`${d}/fleet.db`)}, { force: true });
+	const made = Bun.spawnSync(["mkfifo", ${JSON.stringify(`${d}/fleet.db`)}]);
+	if (made.exitCode !== 0) throw new Error("fifo swap failed");
+	return { query: () => { throw new Error("unable to open database file"); }, close: () => {} };
+};
 const out = {};
 try { assertDbFormatUsable(${JSON.stringify(`${d}/fleet.db`)}, 2, open); out.r = "pass"; } catch (e) { out.r = String(e); }
 console.log(JSON.stringify(out));`;
@@ -8246,6 +8267,7 @@ console.log(JSON.stringify(out));`;
 		if (blocked) throw new Error("the private copy opened the FIFO without O_NONBLOCK and hung");
 		const r = JSON.parse(stdout);
 		expect(r.r).toContain("db_not_regular:");
+		expect(lstatSync(`${d}/fleet.db`).isFIFO()).toBe(true); // the swap landed: the copy's own open faced the FIFO
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -8513,13 +8535,14 @@ test.skipIf(process.platform === "win32")("a Bun sibling through `bun run` resol
 		const plistB = `${agents}/com.example.b.plist`;
 		writeFileSync(`${d}/checkout/src/cli.ts`, "// fleet entry");
 		symlinkSync(`${d}/checkout/src/cli.ts`, `${d}/start.ts`); // the alias "points to" cli.ts
-		const mk = (script: string, extra = "") => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>run</string><string>${xmlEsc(script)}</string>${extra === "" ? "" : `<string>${xmlEsc(extra)}</string>`}<string>--db</string><string>a.db</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
+		const mk = (script: string, db = "a.db") => `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string><key>WorkingDirectory</key><string>${xmlEsc(d)}/old</string><key>ProgramArguments</key><array><string>/usr/local/bin/bun</string><string>run</string><string>${xmlEsc(script)}</string><string>--db</string><string>${xmlEsc(db)}</string><string>daemon</string><string>run</string></array><key>StandardOutPath</key><string>${xmlEsc(d)}/logs-a/out.log</string><key>StandardErrorPath</key><string>${xmlEsc(d)}/logs-a/err.log</string></dict></plist>`;
 		// bun run start.ts: the subcommand is not the script; the alias still resolves to cli.ts.
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/start.ts`));
 		const protection = installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB);
 		expect(protection.protectedPaths).toContain(realpathSync(`${d}/checkout/src/cli.ts`));
-		// A cli-named ARGUMENT to the script is not its entrypoint: only the first non-option operand after
-		// the run subcommand is the script, so the alias resolution still fires.
+		// A cli-named --db OPERAND is not the script's entrypoint: the actual CLI consumes cli.ts as the
+		// database path and dispatches daemon run (a bare cli.ts argument would be rejected as the command
+		// before the store opens), and the scanner still resolves the run target's alias.
 		writeFileSync(`${agents}/com.example.a.plist`, mk(`${d}/start.ts`, "cli.ts"));
 		expect(installLogProtection({ bun: "/usr/local/bin/bun", repo: `${d}/repo` }, plistB).protectedPaths).toContain(realpathSync(`${d}/checkout/src/cli.ts`));
 		// A run target that resolves to no cli entry is still refused.
@@ -8815,6 +8838,18 @@ test("a v1 database whose fleet_meta carries an extra column is refused; the sam
 		} finally { w.close(); }
 		for (const f of [`${p}-wal`, `${p}-shm`]) rmSync(f, { force: true });
 		expect(() => assertDbFormatUsable(p, 2)).toThrow("db_extra_column:fleet_meta.note");
+		// A v1 database carrying a SECOND fleet_meta row: the rebuild copies every row into a table with
+		// CHECK(id=1), so the migration fails and rolls back on every start (verified against bun:sqlite).
+		// The id=1 row itself validates; only the count refuses.
+		const pr = `${d}/fleet-rows.db`;
+		new FleetStore(pr, 2).close();
+		const wr = new Database(pr);
+		try {
+			wr.exec(`DROP TRIGGER IF EXISTS archived_phase_fence;ALTER TABLE fleet_meta RENAME TO meta_new;CREATE TABLE fleet_meta(id INTEGER PRIMARY KEY,schema_version INTEGER NOT NULL CHECK(schema_version=1),global_cap INTEGER NOT NULL CHECK(global_cap>0));INSERT INTO fleet_meta SELECT id,1,global_cap FROM meta_new;INSERT INTO fleet_meta VALUES(2,1,2);DROP TABLE meta_new;PRAGMA user_version=1;PRAGMA journal_mode=DELETE;`);
+
+		} finally { wr.close(); }
+		for (const f of [`${pr}-wal`, `${pr}-shm`]) rmSync(f, { force: true });
+		expect(() => assertDbFormatUsable(pr, 2)).toThrow("db_meta_extra_row:fleet_meta");
 		// A GENERATED column is hidden from pragma_table_info (bun:sqlite marks it hidden=2/3 only in
 		// table_xinfo) but the v1 -> v2 rebuild drops it the same: the probe reads table_xinfo.
 		const pg = `${d}/fleet-gen.db`;
@@ -8942,6 +8977,12 @@ test("a database created or replaced between the format probe and bootstrap is r
 	try {
 		const p = `${d}/fleet.db`;
 		expect(() => assertDbSameSinceProbe(p, undefined)).not.toThrow(); // absent at probe, still absent
+		// The sidecar rule runs with the main file absent too: a restore tool leaving a DIRECTORY at -wal
+		// after the probe is refused (StoreCore rejects the sidecar before it ever creates the main file).
+		mkdirSync(`${p}-wal`);
+		expect(() => assertDbSameSinceProbe(p, undefined)).toThrow("db_not_regular_file");
+		rmSync(`${p}-wal`, { recursive: true });
+		expect(() => assertDbSameSinceProbe(p, undefined)).not.toThrow(); // an unchanged fresh path stays eligible
 		// A first install probes an absent database without recording a cap: another Fleet process creating it
 		// in the install window picks its own cap, and the installed daemon would refuse it on every start.
 		writeFileSync(p, "x");

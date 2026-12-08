@@ -416,7 +416,10 @@ const configPreloads = (configPath: string, cwd?: string): string[] => {
 				if (/\\(?!["\\])/.test(sm[1])) throw new Error(`bunfig_preload_unclear:${configPath}`);
 				s = sm[1].replace(/\\(["\\])/g, "$1");
 			} else s = sm[2]!;
-			if (s !== "") { out.push(s.startsWith("/") ? s : lexicalResolve(`${repo}/${s}`)); if (!s.startsWith("/")) { out.push(lexicalResolve(`${repoPhys}/${s}`)); if (cwd !== undefined) { out.push(lexicalResolve(`${cwd}/${s}`)); if (cwdPhys !== undefined && cwdPhys !== cwd) out.push(lexicalResolve(`${cwdPhys}/${s}`)); } } }
+			// An extensionless entry loads the first candidate Bun's module resolution finds (setup.ts and the
+		// like), exactly like a command-line --preload: protect every candidate, or a database accepted at
+		// one is initialized over the module the config preloads.
+		if (s !== "") { const add = (r: string) => out.push(...bunPreloadCandidates(r)); add(s.startsWith("/") ? s : lexicalResolve(`${repo}/${s}`)); if (!s.startsWith("/")) { add(lexicalResolve(`${repoPhys}/${s}`)); if (cwd !== undefined) { add(lexicalResolve(`${cwd}/${s}`)); if (cwdPhys !== undefined && cwdPhys !== cwd) add(lexicalResolve(`${cwdPhys}/${s}`)); } } }
 		}
 	}
 	return out;
@@ -2177,6 +2180,12 @@ export const assertDbFormatUsable = (db: string, cap = 2, open: (path: string, r
 				if (header.user_version === LEGACY_VERSION) {
 					const extra = [...colsOf("fleet_meta")].filter((c) => c !== "id" && c !== "schema_version" && c !== "global_cap");
 					if (extra.length > 0) throw new Error(`db_extra_column:fleet_meta.${extra.join(",")}`);
+					// StoreCore's rebuild copies EVERY row of fleet_meta into the new table, whose CHECK(id=1)
+					// rejects a second row (verified against bun:sqlite: an extra id=2 row fails the rebuild and
+					// rolls the migration back, so the agent refuses on every start). The validated id=1 row
+					// must be the only row before the rebuild is approved. v2 keeps its table: no count check.
+					// A MISSING row keeps its own refusal: the id=1 validation below reports it.
+					if (probe.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM fleet_meta").get()!.n > 1) throw new Error("db_meta_extra_row:fleet_meta");
 					// StoreCore's v1 -> v2 migration renames fleet_meta to fleet_meta_v1: a table, view or index
 					// already holding that name makes the rename fail, and the agent refuses on every start. A
 					// TRIGGER of that name does not: trigger names are their own namespace and a trigger on
@@ -3110,11 +3119,11 @@ export const assertDbSameSinceProbe = (db: string, identityAtProbe: string | und
 	const now = dbInstallIdentity(db, lstat);
 	if (identityAtProbe === undefined) {
 		if (now !== undefined) throw new Error(`db_created_during_install:${db}; another process created it after the format probe: check its cap and format, then run install again`);
-		return;
-	}
-	if (now !== identityAtProbe) throw new Error(`db_replaced_during_install:${db}; the database changed after its format probe: check its cap and format, then run install again`);
+	} else if (now !== identityAtProbe) throw new Error(`db_replaced_during_install:${db}; the database changed after its format probe: check its cap and format, then run install again`);
 	// The identity string covers the main file only: apply the same single-link rule to the WAL/shm sidecars,
-	// or a hard-linked sidecar the store refuses on every start slips past the pre-bootstrap recheck.
+	// or a hard-linked sidecar the store refuses on every start slips past the pre-bootstrap recheck. This
+	// runs on BOTH branches: with the main file still absent a restore tool can leave a directory at -wal
+	// after the probe, and StoreCore rejects the sidecar before it ever creates the main database.
 	for (const suffix of ["-wal", "-shm"]) {
 		let side;
 		try { side = lstat(`${db}${suffix}`); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code !== "ENOENT" && code !== "ENOTDIR") throw error; continue; }
