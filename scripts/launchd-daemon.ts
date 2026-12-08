@@ -1123,6 +1123,9 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 		// EVERY registration loaded from a plist in this directory, listed on disk or not: a file's Label can have been
 		// edited after an earlier load, so several jobs can be running from one file, each with its own destinations.
 		const loadedRegsByFile = new Map<string, { label: string; stdout: string }[]>();
+		// Registrations loaded from a plist OUTSIDE this directory: no sibling for plist replacement or a
+		// job stop, but their loaded log destinations are live across the GUI domain and are reserved below.
+		const outsideLoaded: { label: string; stdout: string }[] = [];
 		if (mayProbe || (hooks?.readLoaded === true && lockFile !== undefined && !existsSync(lockFile))) {
 			const lister = hooks?.listLoaded ?? (usesRealLauncher ? launchctlListLabels : undefined);
 			const labels = lister === undefined ? [] : listOnce(lister);
@@ -1136,16 +1139,73 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (lp === undefined) continue;
 				const lpReal = resolveDest(lp);
 				const name = basename(lpReal);
-				if (sameDirectoryIdentity(dirname(lpReal), agentsReal)) { const regs = loadedRegsByFile.get(name) ?? []; regs.push({ label, stdout: pr.stdout ?? "" }); loadedRegsByFile.set(name, regs); }
-				// The selected plist's own file is exempt only while the job is loaded under the selected label (an ordinary same-database reinstall). A job
-				// loaded from that file under another label, after the file was edited, still holds its old database, sidecars and results: reserve them.
-				if (name === basename(plistDest) && label === basename(plistDest, ".plist")) continue;
-				if (!sameDirectoryIdentity(dirname(lpReal), agentsReal) || siblings.includes(name)) continue;
+				const inAgentsDir = sameDirectoryIdentity(dirname(lpReal), agentsReal);
+				if (inAgentsDir) { const regs = loadedRegsByFile.get(name) ?? []; regs.push({ label, stdout: pr.stdout ?? "" }); loadedRegsByFile.set(name, regs); }
+				// The selected plist's own file is exempt only while the job is loaded from THIS file under the selected label (an ordinary same-database reinstall). A job
+				// loaded from that file under another label, after the file was edited, still holds its old database, sidecars and results: reserve them. The same
+				// label loaded from ANOTHER directory's file is a different job, and the exemption does not reach it.
+				if (inAgentsDir && name === basename(plistDest) && label === basename(plistDest, ".plist")) continue;
+				// A registration whose plist lives outside this directory (another home under a command-local HOME
+				// override shares the GUI domain) is not scanned as a sibling, but its loaded log destinations stay reserved.
+				if (!inAgentsDir) { outsideLoaded.push({ label, stdout: pr.stdout ?? "" }); continue; }
+				if (siblings.includes(name)) continue;
 				const esc = label.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 				virtualPlists.set(name, `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${esc}</string></dict></plist>`);
 			}
 			siblings = [...siblings, ...virtualPlists.keys()];
 		}
+		const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
+		// Every destination a sibling (its file or its loaded definition) appends to is reserved against the
+		// proposed database, logs, result store and plist. Outside-origin loaded registrations below use it too.
+		const reserveSiblingLogEntries = (entries: { path: string; wd: string | undefined; jail?: string }[]): void => {
+				for (const { path: sibLogPath, wd: logWd, jail: logJail } of entries) {
+					// launchd opens relative log paths after changing to WorkingDirectory. On POSIX only a leading
+					// / is absolute; a letter-colon prefix (l:ogs/...) is a relative filename. On Windows a drive
+					// letter is absolute. Inside a jail the whole destination resolves under the root instead.
+					const sibLogIsRel = process.platform === "win32" ? isRel(sibLogPath) : !sibLogPath.startsWith("/");
+					const sibLogAbs = logJail !== undefined ? jailResolve(logJail, sibLogIsRel ? `${logWd ?? ""}/${sibLogPath}` : sibLogPath) : sibLogIsRel ? `${logWd ?? "/"}/${sibLogPath}` : sibLogPath;
+					const sibLogReal = logJail !== undefined ? sibLogAbs : resolveDest(sibLogAbs);
+					sibLogPaths.push(sibLogReal);
+					if (logJail === undefined && process.platform !== "win32") sibLogSpelled.push(sibLogAbs);
+					// Two agents appending to one log file make every diagnostic ambiguous: refuse a new log that is the
+					// sibling's log by resolved path or, for existing files, by device and inode.
+					for (const [ltag, ldest] of dests) {
+						// The lock pre-check passes a placeholder log directory that is never created: a sibling log under it is no conflict.
+						if (!ltag.startsWith("log:") || removingPlist) continue;
+						// Compare on the canonical spelling too: an aliased parent (a path reached through a case-folding
+						// parent on a volume that does not fold) names the same file under another spelling.
+						const ldReal = resolveDest(ldest);
+						const same = norm(ldReal) === norm(sibLogReal) || norm(canonSpelling(ldReal)) === norm(canonSpelling(sibLogReal));
+						const a = (() => { try { return statSync(ldest); } catch { return undefined; } })();
+						const b = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
+						if (same || (a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino)) throw new Error(`log_shared_with_sibling:${sibLogPath}`);
+						// A new log file that is an ancestor of the sibling's log path would be created as a regular file where
+						// the sibling needs a directory (separator-bounded, so distinct files in one directory stay valid).
+						if (norm(sibLogReal).startsWith(`${norm(ldReal)}/`) || norm(canonSpelling(sibLogReal)).startsWith(`${norm(canonSpelling(ldReal))}/`)) throw new Error(`log_overlaps_sibling_log_dir:${sibLogPath}`);
+					}
+					// Check ancestor in both directions: a database below the sibling's log file collides directly,
+					// and a database above it blocks the sibling's log directory when the log is absent.
+					if (!hooks?.lockDestinationsOnly && dbFiles.some((f) => { const k = norm(f), kc = norm(canonSpelling(f)), l = norm(sibLogReal), lc = norm(canonSpelling(sibLogReal)); return k === l || k.startsWith(`${l}/`) || l.startsWith(`${k}/`) || kc === lc || kc.startsWith(`${lc}/`) || lc.startsWith(`${kc}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
+					// The sibling's log destination must not be the new result directory or below it: the sibling
+					// creates a regular file there, and the new daemon then cannot store externalised results.
+					{ const k = norm(sibLogReal), kc = norm(canonSpelling(sibLogReal)); if (!hooks?.lockDestinationsOnly && (k === resultsKey || k.startsWith(`${resultsKey}/`) || kc === resultsKeyC || kc.startsWith(`${resultsKeyC}/`))) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
+					// A sibling's log destination must not name the managed plist: launchd would append the sibling's
+					// output to the plist file, damaging it for the next install or uninstall.
+					if (!removingPlist && plistReal !== undefined && (normAgents(sibLogReal) === normAgents(plistReal) || normAgents(sibLogReal).startsWith(`${normAgents(plistReal)}/`))) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
+					const sibLogTarget = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
+					if (!hooks?.lockDestinationsOnly && sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
+					// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
+					// held open by the running sibling. Refuse a database at any such rotated path. Use norm() for
+					// case-insensitive filesystems: DAEMON.ERR.LOG.1 names the same file as daemon.err.log.1.
+					const sibLogDir = norm(canonSpelling(dirname(sibLogReal)));
+					const sibLogBase = norm(basename(sibLogReal));
+					if (!hooks?.lockDestinationsOnly) for (const dbFile of dbFiles) {
+						const dbDir = norm(canonSpelling(dirname(dbFile)));
+						const dbBase = norm(basename(dbFile));
+						if (dbDir === sibLogDir && dbBase.startsWith(`${sibLogBase}.`)) throw new Error(`db_overlaps_rotated_log:${dbFile}`);
+					}
+				}
+		};
 		for (const sib of siblings) {
 			const sibPath = `${agentsDir}/${sib}`;
 			// Read without blocking on a writerless FIFO; readRegularFileWithMode opens with O_NONBLOCK and
@@ -1258,7 +1318,6 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 			// way once, before any relative path is joined to it. Win32 keeps its own rules.
 			const sibWorkDirRaw = wdMatch === null ? undefined : decodeXml(wdMatch[1]);
 			const sibWorkDir = sibWorkDirRaw === undefined || process.platform === "win32" ? sibWorkDirRaw : resolveDest(sibWorkDirRaw);
-			const isRel = (p: string) => !p.startsWith("/") && !/^[A-Za-z]:/.test(p);
 			const outMatch = rootStr(sibRoot, "StandardOutPath", sib);
 			const errMatch = rootStr(sibRoot, "StandardErrorPath", sib);
 			// A jailed sibling (RootDirectory) opens every log destination inside its root: an absolute path below the
@@ -1294,53 +1353,7 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 				if (!logEntries.some((e) => e.path === lp && e.wd === rec.wd && e.jail === undefined)) logEntries.push({ path: lp, wd: rec.wd });
 				if (jailRoot !== undefined) logEntries.push({ path: lp, wd: rec.wd, jail: jailRoot });
 			}
-			for (const { path: sibLogPath, wd: logWd, jail: logJail } of logEntries) {
-				// launchd opens relative log paths after changing to WorkingDirectory. On POSIX only a leading
-				// / is absolute; a letter-colon prefix (l:ogs/...) is a relative filename. On Windows a drive
-				// letter is absolute. Inside a jail the whole destination resolves under the root instead.
-				const sibLogIsRel = process.platform === "win32" ? isRel(sibLogPath) : !sibLogPath.startsWith("/");
-				const sibLogAbs = logJail !== undefined ? jailResolve(logJail, sibLogIsRel ? `${logWd ?? ""}/${sibLogPath}` : sibLogPath) : sibLogIsRel ? `${logWd ?? "/"}/${sibLogPath}` : sibLogPath;
-				const sibLogReal = logJail !== undefined ? sibLogAbs : resolveDest(sibLogAbs);
-				sibLogPaths.push(sibLogReal);
-				if (logJail === undefined && process.platform !== "win32") sibLogSpelled.push(sibLogAbs);
-				// Two agents appending to one log file make every diagnostic ambiguous: refuse a new log that is the
-				// sibling's log by resolved path or, for existing files, by device and inode.
-				for (const [ltag, ldest] of dests) {
-					// The lock pre-check passes a placeholder log directory that is never created: a sibling log under it is no conflict.
-					if (!ltag.startsWith("log:") || removingPlist) continue;
-					// Compare on the canonical spelling too: an aliased parent (a path reached through a case-folding
-					// parent on a volume that does not fold) names the same file under another spelling.
-					const ldReal = resolveDest(ldest);
-					const same = norm(ldReal) === norm(sibLogReal) || norm(canonSpelling(ldReal)) === norm(canonSpelling(sibLogReal));
-					const a = (() => { try { return statSync(ldest); } catch { return undefined; } })();
-					const b = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
-					if (same || (a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino)) throw new Error(`log_shared_with_sibling:${sibLogPath}`);
-					// A new log file that is an ancestor of the sibling's log path would be created as a regular file where
-					// the sibling needs a directory (separator-bounded, so distinct files in one directory stay valid).
-					if (norm(sibLogReal).startsWith(`${norm(ldReal)}/`) || norm(canonSpelling(sibLogReal)).startsWith(`${norm(canonSpelling(ldReal))}/`)) throw new Error(`log_overlaps_sibling_log_dir:${sibLogPath}`);
-				}
-				// Check ancestor in both directions: a database below the sibling's log file collides directly,
-				// and a database above it blocks the sibling's log directory when the log is absent.
-				if (!hooks?.lockDestinationsOnly && dbFiles.some((f) => { const k = norm(f), kc = norm(canonSpelling(f)), l = norm(sibLogReal), lc = norm(canonSpelling(sibLogReal)); return k === l || k.startsWith(`${l}/`) || l.startsWith(`${k}/`) || kc === lc || kc.startsWith(`${lc}/`) || lc.startsWith(`${kc}/`); })) throw new Error(`db_overlaps_log:${sibLogPath}`);
-				// The sibling's log destination must not be the new result directory or below it: the sibling
-				// creates a regular file there, and the new daemon then cannot store externalised results.
-				{ const k = norm(sibLogReal), kc = norm(canonSpelling(sibLogReal)); if (!hooks?.lockDestinationsOnly && (k === resultsKey || k.startsWith(`${resultsKey}/`) || kc === resultsKeyC || kc.startsWith(`${resultsKeyC}/`))) throw new Error(`results_overlaps_sibling_log:${sibLogPath}`); }
-				// A sibling's log destination must not name the managed plist: launchd would append the sibling's
-				// output to the plist file, damaging it for the next install or uninstall.
-				if (!removingPlist && plistReal !== undefined && (normAgents(sibLogReal) === normAgents(plistReal) || normAgents(sibLogReal).startsWith(`${normAgents(plistReal)}/`))) throw new Error(`sibling_log_overlaps_plist:${sibLogPath}`);
-				const sibLogTarget = (() => { try { return statSync(sibLogAbs); } catch { return undefined; } })();
-				if (!hooks?.lockDestinationsOnly && sibLogTarget !== undefined && dbTargets.some((t) => t !== undefined && t.dev === sibLogTarget.dev && t.ino === sibLogTarget.ino)) throw new Error(`db_overlaps_log:${sibLogPath}`);
-				// Rotated logs: a sibling's log renamed to <path>.<suffix> (e.g., daemon.err.log.1) is still
-				// held open by the running sibling. Refuse a database at any such rotated path. Use norm() for
-				// case-insensitive filesystems: DAEMON.ERR.LOG.1 names the same file as daemon.err.log.1.
-				const sibLogDir = norm(canonSpelling(dirname(sibLogReal)));
-				const sibLogBase = norm(basename(sibLogReal));
-				if (!hooks?.lockDestinationsOnly) for (const dbFile of dbFiles) {
-					const dbDir = norm(canonSpelling(dirname(dbFile)));
-					const dbBase = norm(basename(dbFile));
-					if (dbDir === sibLogDir && dbBase.startsWith(`${sibLogBase}.`)) throw new Error(`db_overlaps_rotated_log:${dbFile}`);
-				}
-			}
+			reserveSiblingLogEntries(logEntries);
 			// Result-store and sidecar conflicts: agent A's database at /state/a.db reserves /state/a.db.results
 				// for its ResultStore, and its WAL/SHM/journal sidecars must not be used as another agent's database.
 				// Read --db from the parsed ProgramArguments array: collect its <string> values in order (accepting
@@ -1495,6 +1508,20 @@ export const assertDbSeparateFromLogs = (db: string, logDir: string, plistDest?:
 						}
 					}
 				}
+		}
+		// A registration loaded from a plist outside this directory keeps writing to its loaded stdout and
+		// stderr (a command-local HOME override registers another home's agents under the same UID, and the
+		// shared apply lock does not move those destinations): a database, log, result store or plist that
+		// lands where such a job writes is damaged on its next write. Distinct destinations still pass.
+		for (const reg of outsideLoaded) {
+			const regWdRaw = loadedServiceField(reg.stdout, "working directory");
+			const regWd = regWdRaw === undefined || process.platform === "win32" ? regWdRaw : resolveDest(regWdRaw);
+			const regLogs: { path: string; wd: string | undefined }[] = [];
+			for (const field of ["stdout path", "stderr path"] as const) {
+				const v = loadedServiceField(reg.stdout, field);
+				if (v !== undefined) regLogs.push({ path: v, wd: regWd });
+			}
+			reserveSiblingLogEntries(regLogs);
 		}
 	}
 	// A reinstall under the same label stops the old job first, but its database, sidecars and result store stay where they are: the new

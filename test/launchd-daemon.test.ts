@@ -6376,8 +6376,9 @@ test.skipIf(process.platform === "win32")("a removed sibling plist found through
 		const lock = `${d}/lock/launchd-apply.lock`;
 		// The loaded registration names its plist through a case-folded spelling of the same directory. On a
 		// case-insensitive volume that is the same origin: the registration must be reserved like one found through
-		// the exact spelling. On a case-sensitive volume the spellings name different directories and the
-		// registration is unrelated.
+		// the exact spelling. On a case-sensitive volume the spellings name different directories, so the file
+		// handling (replacement, stand-in) does not reach it, but its loaded log destinations are still reserved:
+		// a registration anywhere in the GUI domain keeps writing to them.
 		const folded = `${join(d, "LIBRARY", "LaunchAgents")}/com.example.a.plist`;
 		const stdoutA = `gui/501/com.example.a = {\n\tpath = ${folded}\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
 		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: stdoutA } : { status: 113, stdout: "" };
@@ -6388,7 +6389,10 @@ test.skipIf(process.platform === "win32")("a removed sibling plist found through
 			expect(() => run(`${d}/logs-a/daemon.err.log`)).toThrow("db_overlaps_log");
 			expect(() => run(`${d}/fine.db`)).not.toThrow();
 		} else {
-			expect(() => run(`${d}/logs-a/daemon.err.log`)).not.toThrow();
+			// A case-sensitive volume: the folded spelling names a different directory, so the registration is no
+			// sibling of this file, but its loaded stderr destination is reserved across the GUI domain anyway.
+			expect(() => run(`${d}/logs-a/daemon.err.log`)).toThrow("db_overlaps_log");
+			expect(() => run(`${d}/fine.db`)).not.toThrow(); // a separate destination still passes
 		}
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
@@ -6413,9 +6417,34 @@ test.skipIf(process.platform === "win32")("a sibling plist read through a case-f
 			// directory holds this file, so its loaded definition stands in and reserves its stderr log.
 			expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] })).toThrow("db_overlaps_log");
 		} else {
-			// A case-sensitive volume: the folded spelling names a different directory, so nothing of that registration is reserved.
-			expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] })).not.toThrow();
+			// A case-sensitive volume: the folded spelling names a different directory, so the registration is no
+			// sibling of this file, but its loaded stderr destination is reserved across the GUI domain anyway.
+			expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] })).toThrow("db_overlaps_log");
+			expect(() => assertDbSeparateFromLogs(`${d}/fine.db`, `${d}/logs-b`, plistB, lock, true, false, q, vanish, { listLoaded: () => ["com.example.a"] })).not.toThrow(); // a separate destination still passes
 		}
+	} finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("a job loaded from another home's LaunchAgents keeps its log destinations reserved", () => {
+	const d = mkdtempSync(tmpdir() + "/launchd-otherhome-");
+	try {
+		const agents = join(d, "Library", "LaunchAgents");
+		mkdirSync(agents, { recursive: true });
+		const plistB = `${agents}/com.example.b.plist`;
+		// Agent A was registered under a command-local HOME override: its plist lives in ANOTHER home's
+		// LaunchAgents, so it is no sibling of B's directory (nothing replaces its plist or stops its job).
+		// Its loaded stdout/stderr destinations are live across the GUI domain either way: a database accepted
+		// where A appends is initialized over A's log, and A's next write damages B's SQLite file.
+		const stdoutA = `gui/501/com.example.a = {\n\tpath = ${d}/other-home/Library/LaunchAgents/com.example.a.plist\n\tstdout path = ${d}/logs-a/daemon.out.log\n\tstderr path = ${d}/logs-a/daemon.err.log\n\targuments = {\n\t\t/usr/local/bin/bun\n\t\t${d}/work/src/cli.ts\n\t\t--db\n\t\t${d}/state/a.db\n\t\tdaemon\n\t\trun\n\t}\n}\n`;
+		const q = (l: string) => l === "com.example.a" ? { status: 0, stdout: stdoutA } : { status: 113, stdout: "" };
+		const lock = `${d}/lock/launchd-apply.lock`;
+		const loaded = { listLoaded: () => ["com.example.a"] };
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.err.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).toThrow("db_overlaps_log:");
+		expect(() => assertDbSeparateFromLogs(`${d}/logs-a/daemon.out.log`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).toThrow("db_overlaps_log:");
+		// B's own log destinations must not land on A's either.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-a`, plistB, lock, true, false, q, undefined, loaded)).toThrow("log_shared_with_sibling:");
+		// Separate destinations still pass.
+		expect(() => assertDbSeparateFromLogs(`${d}/state/b.db`, `${d}/logs-b`, plistB, lock, true, false, q, undefined, loaded)).not.toThrow();
 	} finally { rmSync(d, { recursive: true, force: true }); }
 });
 
