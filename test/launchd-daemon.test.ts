@@ -8615,13 +8615,16 @@ test("a database created or replaced between the format probe and bootstrap is r
 		expect(() => dbInstallIdentity(p)).toThrow("db_not_regular_file");
 		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_not_regular_file");
 		rmSync(`${d}/linked.db`);
+		// Recapture after the link churn: adding and removing a name moves the inode's ctime, which the
+		// identity string covers. A probe taken now would see this state.
+		const id1b = dbInstallIdentity(p);
 		// A hard-linked WAL passes the main-file identity but the store refuses it on every start: the
 		// pre-bootstrap recheck applies the same single-link rule to the sidecars.
 		writeFileSync(`${p}-wal`, "w");
 		linkSync(`${p}-wal`, `${d}/wal-link`);
-		expect(() => assertDbSameSinceProbe(p, id1)).toThrow("db_not_regular_file");
+		expect(() => assertDbSameSinceProbe(p, id1b)).toThrow("db_not_regular_file");
 		rmSync(`${d}/wal-link`);
-		expect(() => assertDbSameSinceProbe(p, id1)).not.toThrow();
+		expect(() => assertDbSameSinceProbe(p, id1b)).not.toThrow();
 		rmSync(`${p}-wal`);
 		// A REPLACEMENT swaps in a file whose cap and format were never checked: the identity no longer matches.
 		writeFileSync(p, "yy");
@@ -8725,14 +8728,16 @@ test.skipIf(process.platform === "win32")("the log directory's chain must stay t
 		return { uid: hit.uid, mode: hit.mode } as ReturnType<typeof statSync>;
 	}) as unknown as typeof statSync;
 	const good = { "/r/u/lib/logs": { uid, mode: 0o40700 }, "/r/u/lib": { uid, mode: 0o40755 }, "/r/u": { uid, mode: 0o40755 }, "/r": { uid: 0, mode: 0o40755 }, "/": { uid: 0, mode: 0o40755 } };
+	// Mock paths have no real ACL listing: a no-ACL listing stands in so the uid/mode assertions stay hermetic.
+	const noAcl = ((cmd: string) => cmd === "/usr/bin/id" ? { status: 0, stdout: "u\n" } : { status: 0, stdout: "drwxr-xr-x 1 u g 0 Jan 1 00:00 x" }) as unknown as typeof spawnSync;
 	// Missing components are the installer's own private mkdirs: they are skipped.
-	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk(good))).not.toThrow();
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk(good), undefined, undefined, noAcl)).not.toThrow();
 	// A group- or world-writable component lets another local principal replace entries after apply.
-	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r/u/lib/logs": { uid, mode: 0o40775 } }))).toThrow("log_dir_untrusted:/r/u/lib/logs");
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r/u/lib/logs": { uid, mode: 0o40775 } }), undefined, undefined, noAcl)).toThrow("log_dir_untrusted:/r/u/lib/logs");
 	// A component owned by another account is writable by that account even at mode 755.
-	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r/u/lib": { uid: uid + 1, mode: 0o40755 } }))).toThrow("log_dir_untrusted:/r/u/lib");
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r/u/lib": { uid: uid + 1, mode: 0o40755 } }), undefined, undefined, noAcl)).toThrow("log_dir_untrusted:/r/u/lib");
 	// A root-owned group-writable component (an admin-group directory) fails the same way.
-	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r": { uid: 0, mode: 0o40775 } }))).toThrow("log_dir_untrusted:/r");
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r": { uid: 0, mode: 0o40775 } }), undefined, undefined, noAcl)).toThrow("log_dir_untrusted:/r");
 });
 
 test.skipIf(process.platform === "win32")("the log path's full resolution chain is checked, through every symlink hop", () => {
@@ -8751,10 +8756,11 @@ test.skipIf(process.platform === "win32")("the log path's full resolution chain 
 	const rdl = ((p: string) => links[p]!) as unknown as typeof readlinkSync;
 	// stat follows the link: the spelling itself stats as the destination.
 	const base = { "/r/u/priv": { uid, mode: 0o40700 }, "/r/u": { uid, mode: 0o40755 }, "/r": { uid: 0, mode: 0o40755 }, "/": { uid: 0, mode: 0o40755 }, "/r/u/priv/logs": { uid, mode: 0o40700 }, "/r/x/shared/logs": { uid, mode: 0o40700 }, "/r/x/shared": { uid, mode: 0o40755 } };
+	const noAcl = ((cmd: string) => cmd === "/usr/bin/id" ? { status: 0, stdout: "u\n" } : { status: 0, stdout: "drwxr-xr-x 1 u g 0 Jan 1 00:00 x" }) as unknown as typeof spawnSync;
 	// The destination's parent is world-writable: the lexical walk never saw it, but launchd resolves through it.
-	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/x": { uid, mode: 0o40777 } }), lst, rdl)).toThrow("log_dir_untrusted:/r/x");
+	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/x": { uid, mode: 0o40777 } }), lst, rdl, noAcl)).toThrow("log_dir_untrusted:/r/x");
 	// A link whose entire chain is trusted stays allowed.
-	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/x": { uid: 0, mode: 0o40755 } }), lst, rdl)).not.toThrow();
+	expect(() => assertLogDirTrustedPath("/r/u/priv/logs", mk({ ...base, "/r/x": { uid: 0, mode: 0o40755 } }), lst, rdl, noAcl)).not.toThrow();
 	// A symlink on a log FILENAME whose destination sits under another account's directory is caught too.
 	const fileLinks: Record<string, string> = { "/r/u/lib/logs/fleet/daemon.err.log": "/r/y/evil/err.log" };
 	const lst2 = ((p: string) => {
@@ -8763,7 +8769,7 @@ test.skipIf(process.platform === "win32")("the log path's full resolution chain 
 	}) as unknown as typeof lstatSync;
 	const rdl2 = ((p: string) => fileLinks[p]!) as unknown as typeof readlinkSync;
 	const good = { "/r/u/lib/logs/fleet": { uid, mode: 0o40700 }, "/r/u/lib/logs": { uid, mode: 0o40700 }, "/r/u/lib": { uid, mode: 0o40755 }, "/r/u": { uid, mode: 0o40755 }, "/r": { uid: 0, mode: 0o40755 }, "/": { uid: 0, mode: 0o40755 } };
-	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r/y/evil": { uid: uid + 1, mode: 0o40755 }, "/r/y": { uid, mode: 0o40755 } }), lst2, rdl2)).toThrow("log_dir_untrusted:/r/y/evil");
+	expect(() => assertLogDirTrustedPath("/r/u/lib/logs/fleet", mk({ ...good, "/r/y/evil": { uid: uid + 1, mode: 0o40755 }, "/r/y": { uid, mode: 0o40755 } }), lst2, rdl2, noAcl)).toThrow("log_dir_untrusted:/r/y/evil");
 });
 
 test.skipIf(process.platform === "win32")("a macOS log directory whose ACL lets another account replace entries is refused", () => {
