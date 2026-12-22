@@ -438,14 +438,13 @@ const SECRET =
 	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
 const SECRET_KEY = "(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)";
 /**
- * `key=`, `key:` or a quote-wrapped key; the two quote characters may differ. `"key":` is
- * left out: redactJsonSecrets has already masked it.
+ * `key=`, `key:` or a quote-wrapped key. The `loose` forms (`'key':`, or two different quote
+ * characters) also occur in prose: "failed to parse 'token': token = x". `"key":` is left
+ * out: redactJsonSecrets has already masked it.
  */
-const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|["']${SECRET_KEY}["'][ \\t]*=|(?:'${SECRET_KEY}["']|"${SECRET_KEY}')[ \\t]*:)[ \\t]*`, "gi");
-/** The same assignment, starting here and carrying a value. */
-const ASSIGNMENT_HERE = new RegExp(`^${SECRET_ASSIGNMENT.source}(?=[^\\s,;&])`, "i");
+const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|(["'])${SECRET_KEY}\\1[ \\t]*=|(?<loose>'${SECRET_KEY}'[ \\t]*:|(?:'${SECRET_KEY}"|"${SECRET_KEY}')[ \\t]*[=:]))[ \\t]*`, "gi");
 /** A comma that begins another assignment with a value ends an unquoted value. */
-const ASSIGNMENT_AFTER_COMMA = new RegExp(`^,[ \\t]*${SECRET_ASSIGNMENT.source}(?=[^\\s,;&])`, "i");
+const ASSIGNMENT_AFTER_COMMA = new RegExp(`,[ \\t]*(?:${SECRET_KEY}[ \\t]*[=:]|["']${SECRET_KEY}["'][ \\t]*=)[ \\t]*(?=[^\\s,;&])`, "iy");
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
@@ -455,65 +454,61 @@ const ASSIGNMENT_AFTER_COMMA = new RegExp(`^,[ \\t]*${SECRET_ASSIGNMENT.source}(
  * quote (foo="bar"baz) stay covered; stopping early would redact only the prefix
  * and expose the rest. When a quoted value closes and a non-delimiter follows
  * (password="abc"def), the scan continues through the suffix so the tail stays
- * inside the redaction span. The value ends early only where another assignment that
- * carries a value begins: after a comma (password=a, token = b), at a quote-wrapped key,
- * or at a bare key that follows punctuation (password="abc"token = x). Without a value
- * (password=abc-token=) the key-shaped text stays part of the outer value. The scan is a
- * single forward pass - revisiting the suffix per quoted fragment would be quadratic on
- * large diagnostics. Unterminated quotes fail closed to EOS, like the JSON paths,
- * so a redacted key never leaves value bytes behind.
+ * inside the redaction span. Only a comma that starts another assignment with a value
+ * (password=a, token = b) ends the value early. Unterminated quotes fail closed to EOS,
+ * like the JSON paths, so a redacted key never leaves value bytes behind.
+ *
+ * `seen` holds, per unquoted position, the number of the scan of this text that went through
+ * it (0: none) and `ends` the end each scan found. From the same position every scan finds
+ * the same end, so all scans together stay linear even when every value holds more keys.
  */
-function scanAssignmentValueEnd(text: string, start: number): number {
-	if (start >= text.length) return start;
+function scanAssignmentValueEnd(text: string, start: number, seen: Uint32Array, ends: number[]): number {
 	let i = start;
-	const ch = text[i]!;
-	if (ch === '"' || ch === "'") {
-		i = scanQuotedJson(text, start);
-		if (i >= text.length) return i;
-	}
+	if (text[i] === '"' || text[i] === "'") i = scanQuotedJson(text, i);
 	while (i < text.length) {
+		if (seen[i]) {
+			i = ends[seen[i]!]!;
+			break;
+		}
+		seen[i] = ends.length;
 		const c = text[i]!;
-		if (/[\s;&]/.test(c)) return i;
-		if (c === "," && ASSIGNMENT_AFTER_COMMA.test(text.slice(i))) return i;
-		if (
-			i > start &&
-			(c === '"' || c === "'" || (/[taspc]/i.test(c) && !/[A-Za-z0-9_]/.test(text[i - 1]!))) &&
-			ASSIGNMENT_HERE.test(text.slice(i))
-		)
-			return i;
-		if ((c === "=" || c === ":") && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === "'")) {
-			const quoteEnd = scanQuotedJson(text, i + 1);
-			if (quoteEnd >= text.length) return quoteEnd;
-			i = quoteEnd;
-			continue;
+		if (/[\s;&]/.test(c)) break;
+		if (c === ",") {
+			ASSIGNMENT_AFTER_COMMA.lastIndex = i;
+			if (ASSIGNMENT_AFTER_COMMA.test(text)) break;
 		}
 		i++;
+		if ((c === "=" || c === ":") && (text[i] === '"' || text[i] === "'")) i = scanQuotedJson(text, i);
 	}
+	ends.push(i);
 	return i;
 }
 /**
- * Redact every `secret-key=value` span; keys with no value are left untouched. A key right
- * inside a value (password=abc-token=x) may be part of that secret, so it is not printed:
- * only its value end is taken, and both spans are masked.
+ * Redact every `secret-key=value` span; keys with no value are left untouched. A key inside
+ * another key's value is part of that value and is not printed. Its own value is masked too
+ * when it begins after the outer value ("token: token = x"), and always when the outer key is
+ * `loose`: such a key may be prose, so it never decides that a later key can be skipped.
  */
 function redactSecretAssignments(text: string): string {
 	let out = "";
-	let last = 0;
+	let end = 0;
+	/** End of the last value whose inner keys can be skipped. */
+	let certain = 0;
+	const seen = new Uint32Array(text.length);
+	const ends = [0];
 	SECRET_ASSIGNMENT.lastIndex = 0;
 	for (let match = SECRET_ASSIGNMENT.exec(text); match; match = SECRET_ASSIGNMENT.exec(text)) {
+		SECRET_ASSIGNMENT.lastIndex = match.index + 1;
 		const valueAt = match.index + match[0].length;
-		let valueEnd = scanAssignmentValueEnd(text, valueAt);
+		const nested = match.index < certain;
+		if (nested && valueAt <= certain) continue;
+		const valueEnd = scanAssignmentValueEnd(text, valueAt, seen, ends);
 		if (valueEnd === valueAt) continue;
-		out += text.slice(last, valueAt) + "[redacted]";
-		for (let inner; (inner = ASSIGNMENT_HERE.exec(text.slice(valueEnd))); ) {
-			out += "[redacted]";
-			valueEnd = scanAssignmentValueEnd(text, valueEnd + inner[0].length);
-		}
-		last = valueEnd;
-		SECRET_ASSIGNMENT.lastIndex = valueEnd;
-		if (valueEnd >= text.length) break;
+		if (match.index >= end) out += text.slice(end, valueAt) + "[redacted]";
+		end = Math.max(end, valueEnd);
+		if (!nested && match.groups!.loose === undefined) certain = valueEnd;
 	}
-	return out + text.slice(last);
+	return out + text.slice(end);
 }
 /** Decoded JSON object keys that redact their following value (case-insensitive). */
 const SECRET_JSON_KEY_NAME =
