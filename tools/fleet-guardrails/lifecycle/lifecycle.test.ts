@@ -183,6 +183,20 @@ test("a torn final record drops out of reports and blocks appends until an opera
 	expect(JSON.parse(repaired.trim().split("\n").pop()!)).toEqual({ skill: "observed", sessionId: "synthetic-203", ts: daysAgo(0)().toISOString() });
 });
 
+test("an append that another writer is still completing is not mistaken for a torn record", () => {
+	const log = join(fixture, "in-flight.jsonl");
+	const other = `${JSON.stringify({ skill: "관찰", ts: daysAgo(1)().toISOString(), sessionId: "synthetic-601" })}\n`;
+	const bytes = Buffer.from(other);
+	const cut = bytes.indexOf(Buffer.from("관")) + 1; // inside a multi-byte character
+	writeFileSync(log, bytes.subarray(0, cut));
+	const settle = spyOn(Bun, "sleepSync").mockImplementationOnce(() => appendFileSync(log, bytes.subarray(cut)));
+	recordUsage(log, "observed", "synthetic-602", daysAgo(0));
+	expect(settle).toHaveBeenCalledTimes(1);
+	const rows = readFileSync(log, "utf8");
+	expect(rows.startsWith(other)).toBe(true);
+	expect(JSON.parse(rows.slice(other.length))).toMatchObject({ sessionId: "synthetic-602" });
+});
+
 test("a file with no valid usage history is never modified", () => {
 	const root = setupSkills(["observed"]);
 	const log = join(fixture, "foreign.jsonl");

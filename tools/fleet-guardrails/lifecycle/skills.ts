@@ -125,6 +125,9 @@ function parseLog(raw: string): UsageEvent[] {
 export type Clock = () => Date;
 const systemClock: Clock = () => new Date();
 
+const TAIL_SETTLE_TRIES = 25;
+const TAIL_SETTLE_MS = 10;
+
 export function recordUsage(log: string, skill: string, sessionId: string, clock: Clock = systemClock): void {
 	validateIdentifier(skill, "skill name");
 	validateIdentifier(sessionId, "session ID");
@@ -146,7 +149,14 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 			if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
 				throw new Error("usage log changed while opening");
 			}
-			const existing = readFileSync(fd, "utf8");
+			let bytes = readFileSync(fd);
+			// Another writer's append can be visible half-copied. Read on from the same position
+			// for a moment before calling the tail torn; a real tear stays unterminated.
+			for (let wait = 0; wait < TAIL_SETTLE_TRIES && bytes.length > 0 && bytes.at(-1) !== 0x0a; wait++) {
+				Bun.sleepSync(TAIL_SETTLE_MS);
+				bytes = Buffer.concat([bytes, readFileSync(fd)]);
+			}
+			const existing = bytes.toString("utf8");
 			if (existing && !existing.endsWith("\n")) {
 				// No automatic repair: truncating a shared log races concurrent
 				// writers. The operator repair step is to delete the last,
