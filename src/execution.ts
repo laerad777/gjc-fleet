@@ -7,7 +7,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { endWindowsTree, spawnTrusted } from "./spawn";
+import { endWindowsTree, signalProcessGroup, spawnTrusted } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -273,6 +273,8 @@ async function publicSdk(
 				stdout: "pipe",
 				stderr: "pipe",
 				env,
+				// Own process group on POSIX so cleanup also ends transport descendants.
+				detached: process.platform !== "win32",
 			});
 		} catch {
 			// A missing or non-executable transport command: nothing was sent.
@@ -280,8 +282,7 @@ async function publicSdk(
 		}
 	})();
 	// Own the transport only. Its exit does not prove a remote turn was aborted.
-	let didExit = false;
-	void child.exited.then(() => { didExit = true; }, () => {});
+	let settled = false;
 	const readers = new Set<{
 		cancel(reason?: unknown): Promise<void>;
 		releaseLock(): void;
@@ -347,6 +348,7 @@ async function publicSdk(
 			Promise.all([bounded(child.stdout), bounded(child.stderr), child.exited]),
 			deadline,
 		]);
+		settled = true;
 		const response: unknown = JSON.parse(stdout);
 		if (exit !== 0)
 			throw new TransportError(
@@ -366,13 +368,18 @@ async function publicSdk(
 		for (const reader of readers) {
 			try { void reader.cancel().catch(() => {}); } catch {}
 		}
-		if (!didExit) {
+		// A settled reply means both pipes closed and the root exited: nothing is left to end.
+		if (!settled) {
 			// Windows: a launcher root killed alone leaves its real program running, so
 			// the tree is ended first (taskkill /F also ends the root; SIGTERM is then a no-op).
 			const tree = endWindowsTree(child);
 			if (tree) await tree;
+			signalProcessGroup(child, "SIGTERM");
 			try { child.kill("SIGTERM"); } catch {}
-			if (!(await waitForExit(250))) {
+			const exited = await waitForExit(250);
+			// Descendants are force-ended even when the root obeyed SIGTERM or was already gone.
+			signalProcessGroup(child, "SIGKILL");
+			if (!exited) {
 				try { child.kill("SIGKILL"); } catch {}
 				if (!(await waitForExit(750)))
 					throw new TransportError("execution_query_cleanup_timeout", "unknown");

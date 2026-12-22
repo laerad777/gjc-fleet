@@ -366,6 +366,19 @@ export function forceKillTree(child: KillableChild): void {
 }
 
 /**
+ * POSIX only: signal the whole process group of a child started with `detached`. Descendants
+ * stay in that group after the root exits, so this also ends the ones the root left behind.
+ */
+export function signalProcessGroup(child: KillableChild, signal: NodeJS.Signals): void {
+	if (WIN || typeof child.pid !== "number") return;
+	try {
+		process.kill(-child.pid, signal);
+	} catch {
+		/* no process left in the group */
+	}
+}
+
+/**
  * Environment for every Git child. Starts from nothing (callers that merge it
  * into process.env get every inherited GIT_* variable cleared):
  * PATH = trusted PATH (strictly absolute entries outside repo/untrusted);
