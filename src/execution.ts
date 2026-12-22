@@ -437,8 +437,11 @@ const label = (value: unknown): value is string =>
 const SECRET =
 	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
 const SECRET_KEY = "(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)";
-/** `key=`, `key:` or a quote-wrapped `"key"=`; the two quote characters may differ. */
-const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|["']${SECRET_KEY}["'][ \\t]*=)[ \\t]*`, "gi");
+/**
+ * `key=`, `key:` or a quote-wrapped key; the two quote characters may differ. `"key":` is
+ * left out: redactJsonSecrets has already masked it.
+ */
+const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|["']${SECRET_KEY}["'][ \\t]*=|(?:'${SECRET_KEY}["']|"${SECRET_KEY}')[ \\t]*:)[ \\t]*`, "gi");
 /** The same assignment, starting here and carrying a value. */
 const ASSIGNMENT_HERE = new RegExp(`^${SECRET_ASSIGNMENT.source}(?=[^\\s,;&])`, "i");
 /** A comma that begins another assignment with a value ends an unquoted value. */

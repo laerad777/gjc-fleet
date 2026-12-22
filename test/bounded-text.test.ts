@@ -230,3 +230,9 @@ test("boundedText ends a value at a quote-wrapped key that directly follows it",
 	const chained = boundedText(`"password"="a",.'token' = 'b'c'secret' ='hunter2-secret'`);
 	expect(chained).not.toContain("hunter2");
 });
+
+test("boundedText masks single-quoted keys with a colon (Python and JavaScript object dumps)", () => {
+	expect(boundedText(`config {'password': 'hunter2-secret', 'port': 5432}`)).toBe("config {'password': [redacted] 'port': 5432}");
+	expect(boundedText(`{'user':'app','token':'hunter2-secret'}`)).toBe("{'user':'app','token':[redacted]");
+	expect(boundedText(`{"password":"hunter2-secret","ok":1}`)).toBe('{"password":"[redacted]","ok":1}');
+});
