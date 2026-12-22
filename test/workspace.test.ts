@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import {
 	access,
 	chmod,
@@ -1703,4 +1703,22 @@ test("m7-gj-01 run() deadline is final when a descendant holds the pipes", async
 	}
 	const quick = await run(["sh", "-c", "echo ok"], cwd, 4096, undefined, 5000);
 	expect(quick).toMatchObject({ exit: 0, stdout: "ok\n", stderr: "" });
+});
+test.skipIf(process.platform === "win32")("run() keeps the result of a command that finished while the event loop was blocked past the deadline", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "run-late-loop-"));
+	directories.push(cwd);
+	// The first call of a process reads its pipes before the timers; only later ones show the bug.
+	await run(["sh", "-c", "exit 0"], cwd, 4096, undefined, 5000);
+	const started = performance.now();
+	const finished = run(["sh", "-c", 'echo out; echo err >&2; : >"$0"', "done"], cwd, 4096, undefined, 200);
+	// Block until the command is over and the deadline has passed; its pipes and exit stay unread.
+	while (!existsSync(join(cwd, "done")) && performance.now() - started < 5000) Bun.sleepSync(10);
+	Bun.sleepSync(300);
+	expect(await finished).toMatchObject({ exit: 0, stdout: "out\n", stderr: "err\n" });
+	// A command still running when the loop comes back is ended as usual.
+	const hung = run(["sh", "-c", "echo out; exec sleep 30"], cwd, 4096, undefined, 200);
+	Bun.sleepSync(400);
+	const result = await hung;
+	expect(result.exit).not.toBe(0);
+	expect(result.stdout).toBe("out\n");
 });

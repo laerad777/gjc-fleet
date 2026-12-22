@@ -280,8 +280,8 @@ export async function run(
 		cwd,
 		untrusted,
 		...(env ? { env: { ...process.env, ...env } } : {}),
-		...deadlineOptions(timeoutMs),
-		// Own process group on POSIX so the deadline also ends the descendants.
+		// No spawn timeout: collect() owns the deadline. Own process group on POSIX so it also ends
+		// the descendants.
 		detached: timeoutMs !== undefined && process.platform !== "win32",
 		stdin: stdin === undefined ? "ignore" : Buffer.from(stdin, "utf8"),
 		stdout: "pipe",
@@ -329,6 +329,8 @@ export async function runGit(
 		maxBytes,
 	);
 }
+/** How long collect() lets pending output and exits arrive, before a deadline and again after its kill. */
+const DEADLINE_DRAIN_MS = 50;
 async function collect(
 	child: {
 		stdout: ReadableStream<Uint8Array>;
@@ -340,13 +342,13 @@ async function collect(
 	deadlineMs?: number,
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
 	const readers = [child.stdout.getReader(), child.stderr.getReader()];
-	// The deadline is final for the call. The spawn timeout ends only the direct child; `kill` also
-	// ends its process group. A descendant that left the group can still hold the pipes, so once the
-	// child is gone the readers drain briefly and are then cancelled (cancel yields EOF).
+	// The deadline is final for the call: `kill` ends the child and its process group. A descendant
+	// that left the group can still hold the pipes, so once the child is gone the readers drain
+	// briefly and are then cancelled (cancel yields EOF).
 	let deadline: ReturnType<typeof setTimeout> | undefined;
 	let deadlineFired = false;
 	if (deadlineMs) {
-		deadline = setTimeout(() => {
+		const enforce = () => {
 			deadlineFired = true;
 			// On Windows the armed deadline (forceKillTree) owns tree-first termination;
 			// killing the root directly here would race taskkill's enumeration and strand
@@ -355,8 +357,13 @@ async function collect(
 			void child.exited.then(() => {
 				setTimeout(() => {
 					for (const reader of readers) reader.cancel().catch(() => {});
-				}, 50);
+				}, DEADLINE_DRAIN_MS);
 			});
+		};
+		// After a blocked event loop this timer runs before the output and the exit that arrived
+		// meanwhile. Let them in first, or a command that finished in time would report 124.
+		deadline = setTimeout(() => {
+			deadline = setTimeout(enforce, DEADLINE_DRAIN_MS);
 		}, deadlineMs);
 	}
 	const read = async (
