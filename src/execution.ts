@@ -7,7 +7,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { endWindowsTree, signalProcessGroup, spawnTrusted } from "./spawn";
+import { endWindowsTree, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -281,6 +281,7 @@ async function publicSdk(
 			throw new TransportError("execution_spawn_failed", "before_send");
 		}
 	})();
+	using _group = ownProcessGroup(child);
 	// Own the transport only. Its exit does not prove a remote turn was aborted.
 	let settled = false;
 	const readers = new Set<{

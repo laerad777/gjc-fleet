@@ -1,4 +1,4 @@
-import { forceKillTree, signalProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
 /**
  * Discovery-only ordinary asks through the PUBLIC, Broker-bound CLI.
  * A retained action is evidence for display, not proof of a current owned ask.
@@ -178,6 +178,7 @@ async function observe(
 			detached: process.platform !== "win32",
 		},
 	);
+	using _group = ownProcessGroup(child);
 	child.stdin.end();
 	const readers: { cancel(): Promise<void> }[] = [];
 	let settled = false;

@@ -8,6 +8,7 @@ import { canonicalJson, REVIEW_BRANCH } from "./core";
 import {
 	FLEET_GIT_NAME,
 	forceKillTree,
+	ownProcessGroup,
 	signalProcessGroup,
 	isolatedGitEnvironment,
 	resolveProgram,
@@ -276,17 +277,19 @@ export async function run(
 	)
 		throw new Error("invalid_argv");
 	requireCommandLine(argv);
+	const detached = timeoutMs !== undefined && process.platform !== "win32";
 	const child = spawnTrusted(argv, {
 		cwd,
 		untrusted,
 		...(env ? { env: { ...process.env, ...env } } : {}),
 		// No spawn timeout: collect() owns the deadline. Own process group on POSIX so it also ends
 		// the descendants.
-		detached: timeoutMs !== undefined && process.platform !== "win32",
+		detached,
 		stdin: stdin === undefined ? "ignore" : Buffer.from(stdin, "utf8"),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	using _group = detached ? ownProcessGroup(child) : undefined;
 	armWindowsDeadline(child, timeoutMs);
 	children?.add(child.exited);
 	return {

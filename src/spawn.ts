@@ -378,6 +378,45 @@ export function signalProcessGroup(child: KillableChild, signal: NodeJS.Signals)
 	}
 }
 
+/** Children started with `detached` whose call is still in flight (`ownProcessGroup`). */
+const ownedGroups = new Set<KillableChild>();
+/** Not SIGHUP: a listener would undo `nohup`, which has the process ignore it. */
+const OWNED_GROUP_SIGNALS = ["SIGINT", "SIGTERM"] as const;
+function endOwnedGroups(): void {
+	for (const child of ownedGroups) signalProcessGroup(child, "SIGKILL");
+}
+function onOwnedGroupSignal(signal: NodeJS.Signals): void {
+	// Another listener decides whether this process ends; if it does, `exit` ends the groups.
+	if (process.listenerCount(signal) > 1) return;
+	endOwnedGroups();
+	disownGroups();
+	// Without a listener the signal has its default effect again: end this process, by signal.
+	process.kill(process.pid, signal);
+}
+function disownGroups(): void {
+	ownedGroups.clear();
+	process.off("exit", endOwnedGroups);
+	for (const signal of OWNED_GROUP_SIGNALS) process.off(signal, onOwnedGroupSignal);
+}
+/**
+ * POSIX only: tie the process group of a `detached` child to this process until disposed. The
+ * child is outside the terminal's foreground group, so Ctrl-C does not reach it, and nothing
+ * would enforce its deadline once this process is gone.
+ */
+export function ownProcessGroup(child: KillableChild): Disposable {
+	if (!WIN && !ownedGroups.size) {
+		process.on("exit", endOwnedGroups);
+		// First in line, so a `once` listener still counts when ours runs.
+		for (const signal of OWNED_GROUP_SIGNALS) process.prependListener(signal, onOwnedGroupSignal);
+	}
+	if (!WIN) ownedGroups.add(child);
+	return {
+		[Symbol.dispose]() {
+			if (ownedGroups.delete(child) && !ownedGroups.size) disownGroups();
+		},
+	};
+}
+
 /**
  * Environment for every Git child. Starts from nothing (callers that merge it
  * into process.env get every inherited GIT_* variable cleared):
