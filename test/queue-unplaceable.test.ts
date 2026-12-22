@@ -19,6 +19,7 @@ import {
 	PLACEMENT_BLOCKING_LIMIT,
 	PLACEMENT_REASON_CLASSES,
 	PLACEMENT_REASON_PREFIXES,
+	placementSummary,
 	placementVerdict,
 	PREFLIGHT_STAGES,
 	reasonClass,
@@ -687,4 +688,13 @@ test("reconsider selection reads the work-unit switch once for any number of unp
 	// Skipped role tasks (switch off) are never selected; the switch is read once, not once per task.
 	expect(results).toEqual([]);
 	expect(reads).toBe(1);
+});
+
+test("m7-gk-03: the bounded reasons keep the structural reason when eight transient ones sort first", () => {
+	const input = { repoId: "r", required: {} } as TaskInput;
+	const transient = ["brokerSessionListOk", "consecutive_observations", "cpu_busy", "decision_probe_required", "disk_low", "draining", "memory_low", "model_not_ready"];
+	const verdict = placementVerdict(input, [{ nodeId: "n1", reasons: [...transient, "repo_unavailable"] }]);
+	expect(verdict.verdict).toBe("unplaceable");
+	expect(verdict.blocking[0]!.reasons).toEqual(["repo_unavailable", ...transient.slice(0, 7)]);
+	expect(placementSummary(input, verdict as never)).toBe("unplaceable: n1 does not serve repository r; only an operator change clears this (fix the node or task, or queue withdraw)");
 });

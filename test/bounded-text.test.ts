@@ -165,3 +165,96 @@ test("boundedText asserts redacted JSON structure under a large limit", () => {
 	expect(flooded).toContain('"ok":1');
 	expect(flooded).not.toContain("should-mask");
 });
+
+test("boundedText masks a mixed-quote-wrapped key assignment after a comma (pre-existing hole)", () => {
+	const text = boundedText(`cfg password=a,"token' = hunter2-secret end`);
+	expect(text).not.toContain("hunter2");
+	expect(text).toContain("password=[redacted]");
+});
+
+test("boundedText masks an assignment whose key follows a completed quoted value (pre-existing hole)", () => {
+	expect(boundedText(`cfg password="abc"token = hunter2-secret end`)).toBe("cfg password=[redacted] end");
+});
+
+test("boundedText masks a quoted-key assignment after punctuation at a comma boundary (pre-existing hole)", () => {
+	expect(boundedText(`cfg password=a,."token" = hunter2-secret end`)).toBe("cfg password=[redacted] end");
+});
+
+test("boundedText still masks nested and repeated assignments whole", () => {
+	const nested = boundedText(`cfg password=password="first hunter2-secret" end`);
+	expect(nested).not.toContain("hunter2");
+	expect(nested).not.toContain("first");
+	const repeated = boundedText(`cfg password=token=hunter2-secret end`);
+	expect(repeated).not.toContain("hunter2");
+});
+
+test("boundedText assignment scan stays one pass with key-boundary detection", () => {
+	const big = "cfg password=" + 'x=""'.repeat(20000) + "leak end";
+	expect(boundedText(big)).toBe("cfg password=[redacted] end");
+});
+
+test("boundedText keeps an assignment-shaped value inside the outer redaction span", () => {
+	// "token= end" alone masks "end", so it stays masked inside another value too.
+	expect(boundedText(`cfg password=token= end`)).toBe("cfg password=[redacted]");
+	const text = boundedText(`cfg password=token=hunter2-secret end`);
+	expect(text).not.toContain("hunter2");
+	expect(text).not.toContain("token=");
+});
+
+test("boundedText keeps a trailing empty assignment inside the outer redaction span", () => {
+	expect(boundedText(`cfg password=abc-token=`)).toBe("cfg password=[redacted]");
+	expect(boundedText(`cfg password=a,token=`)).toBe("cfg password=[redacted]");
+	expect(boundedText(`cfg password=a,"token"=`)).toBe("cfg password=[redacted]");
+});
+
+test("boundedText masks a following assignment whose value is nonempty", () => {
+	expect(boundedText(`cfg password=abc-token=hunter2-secret end`)).toBe("cfg password=[redacted] end");
+	const quoted = boundedText(`cfg password=a,"token" = hunter2-secret end`);
+	expect(quoted).not.toContain("hunter2");
+	expect(quoted).toContain('"token" = [redacted]');
+});
+
+test("boundedText keeps an empty assignment before a ; or & delimiter inside the outer span", () => {
+	expect(boundedText(`cfg password=x-token=; next`)).toBe("cfg password=[redacted]; next");
+	expect(boundedText(`cfg password=x-token=& next`)).toBe("cfg password=[redacted]& next");
+	expect(boundedText(`cfg password=a,token=; next`)).toBe("cfg password=[redacted]; next");
+	expect(boundedText(`cfg password=a,"token"=; next`)).toBe("cfg password=[redacted]; next");
+});
+
+test("boundedText covers an ambiguous key-shaped fragment inside a value", () => {
+	expect(boundedText(`cfg password=abc-token=xyz end`)).toBe("cfg password=[redacted] end");
+	expect(boundedText(`cfg password=a-token=b-secret=c end`)).toBe("cfg password=[redacted] end");
+});
+
+test("boundedText masks the value of a quote-wrapped key that directly follows another value", () => {
+	expect(boundedText(`cfg password=abc"token" = hunter2-secret end`)).toBe("cfg password=[redacted] end");
+	const chained = boundedText(`"password"="a",.'token' = 'b'c'secret' ='hunter2-secret'`);
+	expect(chained).not.toContain("hunter2");
+});
+
+test("boundedText masks single-quoted keys with a colon (Python and JavaScript object dumps)", () => {
+	expect(boundedText(`config {'password': 'hunter2-secret', 'port': 5432}`)).toBe("config {'password': [redacted] 'port': 5432}");
+	expect(boundedText(`{'user':'app','token':'hunter2-secret'}`)).toBe("{'user':'app','token':[redacted]");
+	expect(boundedText(`{"password":"hunter2-secret","ok":1}`)).toBe('{"password":"[redacted]","ok":1}');
+});
+
+test("boundedText masks a value whose key directly follows another key", () => {
+	expect(boundedText("failed to parse 'token': token = abc123")).toBe("failed to parse 'token': [redacted]");
+	expect(boundedText("invalid field 'password': password: hunter2")).toBe("invalid field 'password': [redacted]");
+	expect(boundedText("KeyError 'password': token: hunter2 at line 3")).toBe("KeyError 'password': [redacted] at line 3");
+	expect(boundedText("invalid token: token = abc123")).toBe("invalid token: [redacted]");
+	expect(boundedText("api_key = [cookie: secret = hunter2")).toBe("api_key = [redacted]");
+});
+
+test("boundedText masks an assignment that starts inside another key's quoted value", () => {
+	// The quotes pair differently for the two keys; both values have to be covered.
+	expect(boundedText(`'token':'a password="b' hunter2" end`)).toBe("'token':[redacted] end");
+});
+
+test("boundedText assignment scan stays linear when every value holds more keys", () => {
+	for (const unit of ["token=", `token="`, `token='password="`, "'token':", "token=,", "token: "]) {
+		const start = performance.now();
+		expect(boundedText(unit.repeat(40_000) + "hunter2")).not.toContain("hunter2");
+		expect(performance.now() - start).toBeLessThan(1000);
+	}
+});
