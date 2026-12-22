@@ -1,9 +1,11 @@
+import { dlopen, FFIType, type Library } from "bun:ffi";
 import {
 	spawn as nodeSpawn,
 	type ChildProcessWithoutNullStreams,
 	type SpawnOptions,
 } from "node:child_process";
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 
 /**
@@ -380,8 +382,23 @@ export function signalProcessGroup(child: KillableChild, signal: NodeJS.Signals)
 
 /** Children started with `detached` whose call is still in flight (`ownProcessGroup`). */
 const ownedGroups = new Set<KillableChild>();
-/** Not SIGHUP: a listener would undo `nohup`, which has the process ignore it. */
-const OWNED_GROUP_SIGNALS = ["SIGINT", "SIGTERM"] as const;
+/** What a terminal or a supervisor ends this process with. */
+const OWNED_GROUP_SIGNALS = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] as const;
+const libcSymbols = {
+	sigaction: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+} as const;
+let libc: Library<typeof libcSymbols>["symbols"] | undefined;
+/**
+ * POSIX only: whether this process ignores the signal, as `nohup` or a script's `command &` start
+ * it. A listener would undo that, and Bun does not restore it when the listener is removed.
+ */
+function signalIgnored(signal: NodeJS.Signals): boolean {
+	libc ??= dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", libcSymbols).symbols;
+	// struct sigaction, at most 152 bytes, begins with the handler; SIG_IGN is 1.
+	const current = new BigUint64Array(32);
+	libc.sigaction(osConstants.signals[signal], null, current);
+	return current[0] === 1n;
+}
 function endOwnedGroups(): void {
 	for (const child of ownedGroups) signalProcessGroup(child, "SIGKILL");
 }
@@ -400,14 +417,15 @@ function disownGroups(): void {
 }
 /**
  * POSIX only: tie the process group of a `detached` child to this process until disposed. The
- * child is outside the terminal's foreground group, so Ctrl-C does not reach it, and nothing
+ * child is outside the terminal's session, so neither Ctrl-C nor a hangup reaches it, and nothing
  * would enforce its deadline once this process is gone.
  */
 export function ownProcessGroup(child: KillableChild): Disposable {
 	if (!WIN && !ownedGroups.size) {
 		process.on("exit", endOwnedGroups);
 		// First in line, so a `once` listener still counts when ours runs.
-		for (const signal of OWNED_GROUP_SIGNALS) process.prependListener(signal, onOwnedGroupSignal);
+		for (const signal of OWNED_GROUP_SIGNALS)
+			if (!signalIgnored(signal)) process.prependListener(signal, onOwnedGroupSignal);
 	}
 	if (!WIN) ownedGroups.add(child);
 	return {
