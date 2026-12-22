@@ -10,11 +10,16 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 // Real processes and signals: nothing here runs on a clock the test could fake, so it polls.
 /** One call in flight on a child that writes its pid and then sleeps, or waits for a file in "ignored" mode. */
 const program = `
+import { dlopen } from "bun:ffi";
 import { readFileSync } from "node:fs";
 import { listSession } from ${JSON.stringify(resolve("src/execution.ts"))};
 import { discoverOrdinary } from ${JSON.stringify(resolve("src/ordinary.ts"))};
 import { run } from ${JSON.stringify(resolve("src/workspace.ts"))};
 const [file, call, mode] = process.argv.slice(-3);
+// SIGQUIT also dumps core. Where core_pattern is a pipe, "ulimit -c 0" does not stop that, and this process
+// ends only after its gigabytes of address space went through the pipe. PR_SET_DUMPABLE (4) 0: no dump.
+if (process.platform === "linux")
+	dlopen("libc.so.6", { prctl: { args: ["i32", "u64", "u64", "u64", "u64"], returns: "i32" } }).symbols.prctl(4, 0, 0, 0, 0);
 const script = 'echo $$ >"' + file + '.tmp"; mv "' + file + '.tmp" "' + file + '"; ' +
 	(mode === "ignored" ? 'until [ -e "' + file + '.go" ]; do sleep 0.05; done' : 'exec sleep 30');
 const transport = { command: "/bin/sh", args: ["-c", script, "sh"] };
