@@ -1544,9 +1544,10 @@ export function startResourceStreams(
 		};
 		entry.release = () => {
 			closeIO();
-			// Hub stop / process exit: SIGKILL immediately. setTimeout grace cannot run on `exit`, and a
-			// child that traps SIGTERM would otherwise outlive the hub. Per-node reconcile drops keep the
-			// grace on POSIX; on Windows there is no SIGTERM, so the whole job ends at once.
+			// Hub stop / process exit: SIGKILL immediately (ssh alone gets SIGTERM first, see
+			// `forceKillTree`). setTimeout grace cannot run on `exit`, and a child that traps SIGTERM would
+			// otherwise outlive the hub. Per-node reconcile drops keep the grace on POSIX; on Windows there
+			// is no SIGTERM, so the whole job ends at once.
 			if (stopped || process.platform === "win32") return end();
 			signalProcessGroup(proc, "SIGTERM");
 			try {
