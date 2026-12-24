@@ -1,6 +1,6 @@
 import type { NodeConfig, Phase, TaskProgress, TaskProgressEntryKind, TaskProgressVerdict, TaskState } from "./contracts";
 import { TransportError } from "./rpc";
-import { spawnTrusted } from "./spawn";
+import { isSshTransportCommand, spawnTrusted } from "./spawn";
 import { terminateWindowsTree } from "./windows-process-tree";
 
 /**
@@ -266,9 +266,9 @@ export function progressInvocation(node: NodeConfig, ids: readonly string[], con
 	const win32 = node.os === "win32";
 	const script = win32 ? win32ProgressScript(ids, agentDir) : posixProgressScript(ids, agentDir);
 	const timeoutMs = win32 ? config.win32TimeoutMs : config.posixTimeoutMs;
-	if (transport.command === "ssh") {
+	if (isSshTransportCommand(transport.command)) {
 		if (transport.args.length < 2) throw new Error("progress_route_unavailable");
-		const head = ["ssh", ...transport.args.slice(0, -1)];
+		const head = [transport.command, ...transport.args.slice(0, -1)];
 		if (win32) {
 			const remote = ["powershell", ...powershellArgs(script)].join(" ");
 			if (remote.length > PROGRESS_WIN32_SSH_COMMAND_LIMIT) throw new Error("progress_command_too_long");
@@ -290,7 +290,7 @@ export function progressInvocation(node: NodeConfig, ids: readonly string[], con
  * (the most whose remote command stays within PROGRESS_WIN32_SSH_COMMAND_LIMIT; session ids have a fixed length).
  */
 export function progressSessionLimit(node: NodeConfig, config: ProgressConfig): number {
-	if (node.os !== "win32" || (node.sdkTransport ?? node.transport).command !== "ssh") return PROGRESS_SESSION_LIMIT;
+	if (node.os !== "win32" || !isSshTransportCommand((node.sdkTransport ?? node.transport).command)) return PROGRESS_SESSION_LIMIT;
 	const id = "00000000-0000-0000-0000-000000000000";
 	for (let n = PROGRESS_SESSION_LIMIT; n > 1; n--)
 		try {

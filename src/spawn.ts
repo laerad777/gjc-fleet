@@ -314,6 +314,13 @@ export function spawnTrustedNode(
 	) as ChildProcessWithoutNullStreams;
 }
 
+/** True when the transport program is OpenSSH (bare, absolute, or `.exe`). */
+export function isSshTransportCommand(command: string): boolean {
+	// Normalize Windows separators so basename works on every host.
+	const base = basename(command.replace(/\\/g, "/")).toLowerCase();
+	return base === "ssh" || base === "ssh.exe";
+}
+
 /** What process-tree teardown needs of a started child. */
 export interface KillableChild {
 	readonly pid?: number;

@@ -1,4 +1,3 @@
-import { basename } from "node:path";
 import type {
 	Json,
 	NodeConfig,
@@ -7,7 +6,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { endWindowsTree, spawnTrusted } from "./spawn";
+import { endWindowsTree, isSshTransportCommand, spawnTrusted } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -22,13 +21,6 @@ export const SAFE_SDK_ARGV_TOKEN = /^[\w.:/=-]+$/;
 /** True when `value` is safe to place in public-SDK argv (including over ssh). */
 export function isSafeSdkArgvToken(value: unknown): value is string {
 	return typeof value === "string" && SAFE_SDK_ARGV_TOKEN.test(value);
-}
-
-/** True when the transport program is OpenSSH (bare, absolute, or `.exe`). */
-export function isSshTransportCommand(command: string): boolean {
-	// Normalize Windows separators so basename works on every host.
-	const base = basename(command.replace(/\\/g, "/")).toLowerCase();
-	return base === "ssh" || base === "ssh.exe";
 }
 
 /** POSIX single-quote so a compound remote (`cd x && gjc`) stays one `sh -c` word. */

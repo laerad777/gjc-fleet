@@ -4,7 +4,6 @@ import {
 	buildSshPublicSdkRemote,
 	closeOwnedSession,
 	isSafeSdkArgvToken,
-	isSshTransportCommand,
 	posixShellSingleQuote,
 	readExecution,
 	readSessionAuthority,
@@ -12,6 +11,7 @@ import {
 } from "../src/execution";
 import type { NodeConfig, SessionAuthority } from "../src/contracts";
 import { TransportError } from "../src/rpc";
+import { isSshTransportCommand } from "../src/spawn";
 function node(result: unknown): NodeConfig {
 	return {
 		sdkTransport: {
