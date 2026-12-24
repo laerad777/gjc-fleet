@@ -6,23 +6,15 @@ import { FleetError, canonicalJson, demand, digest, exportReviewPending, receipt
 import { TransportError } from "../rpc";
 import { NodeReplyError } from "../node";
 import { OutputHeadProof, isRoleTask, recordCached, workUnitState } from "../work-unit";
-import { isSshTransportCommand, spawnTrusted } from "../spawn";
-import { terminateWindowsTree } from "../windows-process-tree";
+import { forceKillTree, isSshTransportCommand, ownProcessGroup, spawnTrusted } from "../spawn";
 import { EXPORT_COMPLETENESS, ResultManifest, WorkspaceIdentity, sha256, validateSelectedOutputs } from "../workspace";
 import { ARCHIVE_TIMEOUT, DisposeBatchItem, DisposeResult, REVIEW_SUBJECT_MAX_BYTES, VERIFIER_OWNER_BOUND_MS, archiveDigest, archiveObservations, artifactDigest, artifactSchema, disposeBatchRequests, effectiveOperation, exportCompleteness, exportReviewSubject, freshSchema, legacyWithheld, liveVerifierOwners, reproducedArtifact, validateOperator, validateResult, validateTestEvidence, verificationEvidence, withResultTest } from "./shared";
 import { FleetInspection } from "./inspection";
 
 
-/** Match node.ts killTree: win32 snapshot tree walk, POSIX process-group SIGKILL. */
+/** Match node.ts killTree: win32 owned job, POSIX process-group SIGKILL. */
 function killArchiveQuery(child: ReturnType<typeof Bun.spawn>): void {
-	if (process.platform === "win32") {
-		if (child.exitCode !== null || child.signalCode !== null) return;
-		try {
-			terminateWindowsTree(child.pid);
-		} catch { /* the root SIGKILL below still ends the helper */ }
-		try { child.kill("SIGKILL"); } catch { /* already gone */ }
-		return;
-	}
+	if (process.platform === "win32") return forceKillTree(child);
 	try {
 		process.kill(-child.pid, "SIGKILL");
 	} catch { /* The child may already have exited. */ }
@@ -74,6 +66,7 @@ export abstract class FleetResults extends FleetInspection {
 				stderr: "pipe",
 				detached: process.platform !== "win32",
 			});
+			using _group = ownProcessGroup(child);
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const deadline = new Promise<never>((_, reject) => {
 				timer = setTimeout(

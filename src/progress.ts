@@ -1,7 +1,6 @@
 import type { NodeConfig, Phase, TaskProgress, TaskProgressEntryKind, TaskProgressVerdict, TaskState } from "./contracts";
 import { TransportError } from "./rpc";
-import { isSshTransportCommand, spawnTrusted } from "./spawn";
-import { terminateWindowsTree } from "./windows-process-tree";
+import { forceKillTree, isSshTransportCommand, ownProcessGroup, spawnTrusted } from "./spawn";
 
 /**
  * Lane progress, read on the node from the GJC session transcript `<agentDir>/sessions/<dir>/<ts>_<sessionId>.jsonl`.
@@ -303,17 +302,8 @@ export function progressSessionLimit(node: NodeConfig, config: ProgressConfig): 
 
 // ---- bounded one-shot run ------------------------------------------------------------------------------
 function killTree(child: ReturnType<typeof Bun.spawn>): void {
-	// Match node.ts killTree: Windows ends the snapshot tree in place; POSIX kills the process group.
-	if (process.platform === "win32") {
-		if (child.exitCode !== null || child.signalCode !== null) return;
-		try {
-			terminateWindowsTree(child.pid);
-		} catch {}
-		// The tree walk already ended the root; still SIGKILL the Bun handle so a
-		// root the walk could not open cannot outlive the deadline (matches POSIX killTree).
-		child.kill("SIGKILL");
-		return;
-	}
+	// Match node.ts killTree: Windows ends the owned job; POSIX kills the process group.
+	if (process.platform === "win32") return forceKillTree(child);
 	try {
 		process.kill(-child.pid, "SIGKILL");
 	} catch {}
@@ -333,6 +323,7 @@ export async function runProgressCommand(argv: string[], timeoutMs: number): Pro
 	} catch {
 		throw new TransportError("progress_spawn_failed", "before_send");
 	}
+	using _group = ownProcessGroup(child);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_, reject) => {
 		timer = setTimeout(() => reject(new TransportError("progress_timeout", "unknown")), timeoutMs);

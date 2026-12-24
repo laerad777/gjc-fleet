@@ -5,6 +5,7 @@ const ENTRY_SIZE = 568;
 const TH32CS_SNAPPROCESS = 2;
 const PROCESS_TERMINATE = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const PROCESS_SET_QUOTA = 0x0100;
 const kernelSymbols = {
 	CreateToolhelp32Snapshot: { args: [FFIType.u32, FFIType.u32], returns: FFIType.i64 },
 	Process32FirstW: { args: [FFIType.i64, FFIType.ptr], returns: FFIType.i32 },
@@ -14,8 +15,43 @@ const kernelSymbols = {
 	GetSystemTimeAsFileTime: { args: [FFIType.ptr], returns: FFIType.void },
 	TerminateProcess: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
 	CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
+	CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i64 },
+	AssignProcessToJobObject: { args: [FFIType.i64, FFIType.i64], returns: FFIType.i32 },
+	TerminateJobObject: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
 } as const;
 let kernel: Library<typeof kernelSymbols>["symbols"] | undefined;
+
+export interface WindowsJob {
+	/** Force-end every process still in the job. */
+	terminate(): void;
+	/** Release the job; processes in it keep running. */
+	close(): void;
+}
+
+/**
+ * Put a process into a new job object. Everything it starts from then on stays in the job, even
+ * after it or an intermediate parent has exited and no parent link leads there any more.
+ * Undefined when the process cannot be assigned (it is already gone).
+ */
+export function createWindowsJob(pid: number): WindowsJob | undefined {
+	const k = (kernel ??= dlopen("kernel32.dll", kernelSymbols).symbols);
+	const target = BigInt(k.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid));
+	if (target === 0n) return undefined;
+	try {
+		const job = BigInt(k.CreateJobObjectW(null, null));
+		if (job === 0n) return undefined;
+		if (!k.AssignProcessToJobObject(job, target)) {
+			k.CloseHandle(job);
+			return undefined;
+		}
+		return {
+			terminate: () => void k.TerminateJobObject(job, 1),
+			close: () => void k.CloseHandle(job),
+		};
+	} finally {
+		k.CloseHandle(target);
+	}
+}
 
 /**
  * Force-end a Windows process and every descendant now. Returns false when the root

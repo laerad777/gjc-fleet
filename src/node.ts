@@ -7,8 +7,7 @@ import { TransportError } from "./rpc";
 import { applyInput, importRepository, validateInputPackage } from "./inputs";
 import { validateNode, canonicalJson, demand, object, REVIEW_BRANCH } from "./core";
 import type { NodeConfig } from "./contracts";
-import { spawnTrusted } from "./spawn";
-import { terminateWindowsTree } from "./windows-process-tree";
+import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
 import {
 	checkPreparation,
 	materializeWorkspace,
@@ -555,25 +554,11 @@ function legacyAnswer(result: any): boolean {
 }
 /**
  * Best-effort termination of the helper and every descendant. POSIX helpers run in their own
- * process group (see oneShot); Windows walks the tree from one process snapshot and ends it in place.
+ * process group, Windows helpers in an owned job (see oneShot).
  * Never awaited: a deadline must not depend on how long cleanup takes.
  */
-function killTree(child: ReturnType<typeof Bun.spawn>, rootAliveAtDeadline?: boolean): void {
-	if (process.platform === "win32") {
-		// Liveness is judged by the caller at the deadline. A deferred call must act
-		// on that judgment instead of re-checking: a root that exited in between
-		// leaves its descendants running (Windows never ends children with their
-		// parent), so a stale exitCode here must not cancel the tree kill.
-		const alive = rootAliveAtDeadline ?? (child.exitCode === null && child.signalCode === null);
-		if (!alive) return;
-		try {
-			terminateWindowsTree(child.pid);
-		} catch {}
-		// The tree walk already ended the root; still SIGKILL the Bun handle so a
-		// root the walk could not open cannot outlive the deadline (matches POSIX killTree).
-		child.kill("SIGKILL");
-		return;
-	}
+function killTree(child: ReturnType<typeof Bun.spawn>): void {
+	if (process.platform === "win32") return forceKillTree(child);
 	try {
 		process.kill(-child.pid, "SIGKILL");
 	} catch {}
@@ -601,6 +586,7 @@ export async function oneShot(
 	} catch {
 		throw new TransportError("node_transport_failed", "before_send");
 	}
+	const group = ownProcessGroup(child);
 	const readers = [
 		(child.stdout as ReadableStream<Uint8Array>).getReader(),
 		(child.stderr as ReadableStream<Uint8Array>).getReader(),
@@ -670,23 +656,22 @@ export async function oneShot(
 		clearTimeout(timer);
 		// Destroy our pipe ends; never wait for a descendant to close them.
 		for (const reader of readers) reader.cancel().catch(() => {});
-		if (!completed) {
-			if (process.platform === "win32") {
-				// Windows cleanup runs after the outcome reaches the caller. killTree is
-				// never awaited, but the tree walk is synchronous (a process snapshot and
-				// a handle per descendant) and must not delay an on-time deadline past
-				// its slack on a loaded runner. Deferring to a zero-delay timer keeps the
-				// tree kill guaranteed (it fires before natural process exit) without
-				// blocking the deadline result. Judge root liveness now, synchronously;
-				// the deferred cleanup acts on it. POSIX needs no deferral: two kill()
-				// syscalls cost microseconds, so the tree dies before the caller
-				// regains control — no survival window even across a synchronous
-				// event-loop block.
-				const rootAlive = child.exitCode === null && child.signalCode === null;
-				setTimeout(() => killTree(child, rootAlive), 0);
-			} else {
+		if (completed) group[Symbol.dispose]();
+		else if (process.platform === "win32") {
+			// Windows cleanup runs after the outcome reaches the caller. killTree is never
+			// awaited, but it walks the live tree synchronously (a process snapshot and a
+			// handle per descendant) and must not delay an on-time deadline past its slack on
+			// a loaded runner. Deferring to a zero-delay timer keeps the kill guaranteed (it
+			// fires before natural process exit); the job stays owned until then, so a root
+			// that exits in between does not hide its descendants. POSIX needs no deferral:
+			// two kill() syscalls cost microseconds, so the tree dies before the caller
+			// regains control — no survival window even across a synchronous event-loop block.
+			setTimeout(() => {
 				killTree(child);
-			}
+				group[Symbol.dispose]();
+			}, 0);
+		} else {
+			killTree(child);
 		}
 	}
 }
