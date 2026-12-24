@@ -400,7 +400,7 @@ export function endWindowsTree(child: KillableChild): Promise<void> | undefined 
 /** How long ssh gets after SIGTERM to turn terminal echo back on before SIGKILL. */
 const TERMINAL_RESTORE_MS = 500;
 /** How long a child with process groups of its own gets to end them before SIGKILL. */
-const NESTED_GRACE_MS = 200;
+const NESTED_GRACE_MS = 2000;
 /** How long ssh is given to leave the terminal before this process does. */
 const SSH_EXIT_MS = 50;
 /** POSIX: the children that get SIGTERM before SIGKILL, each with how long it then has. */
@@ -496,6 +496,7 @@ const ownedGroups = new Map<KillableChild, boolean>();
 const OWNED_GROUP_SIGNALS = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] as const;
 const libcSymbols = {
 	sigaction: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+	waitid: { args: [FFIType.i32, FFIType.u32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
 } as const;
 let libc: Library<typeof libcSymbols>["symbols"] | undefined;
 /**
@@ -509,23 +510,40 @@ function signalIgnored(signal: NodeJS.Signals): boolean {
 	libc.sigaction(osConstants.signals[signal], null, current);
 	return current[0] === 1n;
 }
+/** waitid's `WNOHANG | WEXITED | WNOWAIT`: ask without waiting and leave an ended child to Bun. */
+const WAIT_PEEK = 1 | 4 | (process.platform === "darwin" ? 0x20 : 0x01000000);
+/** POSIX: whether the child has not ended, asked without the event loop. */
+function stillRuns(child: KillableChild): boolean {
+	if (typeof child.pid !== "number") return false;
+	// siginfo_t, at most 128 bytes: si_signo, si_errno, si_code.
+	const info = new Int32Array(32);
+	// 1 is P_PID. A failure means the child is already reaped. A child exists only after
+	// armOwnedGroupSignals, which has loaded libc.
+	if (libc!.waitid(1, child.pid, info, WAIT_PEEK) !== 0) return false;
+	// si_code stays 0 while it runs; 1-3 are exited, killed and dumped. macOS also reports a stop here.
+	return info[2]! < 1 || info[2]! > 3;
+}
 function endOwnedGroups(): void {
 	// A child already sent SIGTERM is given its moment too.
 	let wait = ending.size ? NESTED_GRACE_MS : 0;
+	const signalled = [...ending];
 	for (const [child, leadsGroup] of ownedGroups) {
 		if (!leadsGroup) {
 			if (child.exitCode !== null || child.signalCode) continue;
 			// SIGTERM, not SIGKILL: ssh turns terminal echo back on if it was asking for a passphrase.
 			// It cannot once the shell has taken the terminal back, so this process waits below.
 			child.kill("SIGTERM");
+			signalled.push(child);
 			wait = Math.max(wait, SSH_EXIT_MS);
 		} else if (graces.has(child) && child.exitCode === null && !child.signalCode) {
 			signalProcessGroup(child, "SIGTERM");
+			signalled.push(child);
 			wait = NESTED_GRACE_MS;
 		}
 	}
-	// Synchronous: this process ends right after, by signal or by `exit`.
-	if (wait) Bun.sleepSync(wait);
+	// Synchronous: this process ends right after, by signal or by `exit`. It waits only while a child
+	// it signalled runs.
+	for (const until = performance.now() + wait; signalled.some(stillRuns) && performance.now() < until; ) Bun.sleepSync(5);
 	for (const [child, leadsGroup] of ownedGroups) if (leadsGroup) signalProcessGroup(child, "SIGKILL");
 	for (const child of ending) signalWithGroup(child, "SIGKILL");
 }

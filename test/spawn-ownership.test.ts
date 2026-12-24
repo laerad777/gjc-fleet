@@ -247,6 +247,53 @@ await run(${JSON.stringify(tree(pidFile, "hang"))}, ".", 4096);
 	});
 }, 30_000);
 
+// A helper that does not run for a moment (swap, a long synchronous step) still ends its own groups,
+// and the hub goes as soon as it has, not after the whole grace.
+test.skipIf(!posix).each(["SIGTERM", "deadline"] as const)("node helper that does not run for 0.6 s: %s of the hub ends what it runs", async (end) => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		const helper = join(dir, "helper.ts");
+		const helperPid = join(dir, "helper.pid");
+		// For the deadline the helper blocks itself until 0.6 s after it.
+		const block = `while (!existsSync(${JSON.stringify(pidFile)})) await Bun.sleep(10);
+Bun.sleepSync(Math.max(0, started + 2600 - Date.now()));`;
+		writeFileSync(
+			helper,
+			`import { existsSync, writeFileSync } from "node:fs";
+import { run } from ${JSON.stringify(resolve(root, "src", "workspace.ts"))};
+const started = Date.now();
+writeFileSync(${JSON.stringify(helperPid)}, String(process.pid));
+const running = run(${JSON.stringify(tree(pidFile, "hang"))}, ".", 4096);
+${end === "deadline" ? block : ""}
+await running;
+`,
+		);
+		const owner = join(dir, "owner.ts");
+		writeFileSync(
+			owner,
+			`import { oneShot } from ${JSON.stringify(resolve(root, "src", "node.ts"))};
+await oneShot(process.execPath, [${JSON.stringify(helper)}], {}, ${end === "deadline" ? 2000 : 30_000}).catch(() => {});
+`,
+		);
+		const child = Bun.spawn([process.execPath, owner], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			expect(await until(() => recorded(pidFile) > 0)).toBe(true);
+			if (end === "SIGTERM") {
+				process.kill(recorded(helperPid), "SIGSTOP");
+				const signalled = Date.now();
+				child.kill(end);
+				// Real time on purpose: how long the helper's process does not run is what is tested.
+				await Bun.sleep(600);
+				process.kill(recorded(helperPid), "SIGCONT");
+				await child.exited;
+				expect(child.signalCode).toBe(end);
+				expect(Date.now() - signalled).toBeLessThan(1800);
+			}
+		} finally {
+			await child.exited;
+		}
+	});
+}, 30_000);
+
 // SIGKILL is still to come when the deadline has sent SIGTERM: ending the process must not lose it.
 test.skipIf(!posix)("node helper: a hub that exits right after the deadline still ends it", async () => {
 	await expectDescendantEnded(async (pidFile, dir) => {
