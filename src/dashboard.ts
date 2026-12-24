@@ -1509,13 +1509,7 @@ export function startResourceStreams(
 				// A frozen transport must not block reconnect on stdout EOF or ignore SIGTERM.
 				stalled = true;
 				closeIO();
-				// POSIX: the transport and its group. Windows: the transport only, because a job would also
-				// end a helper meant to outlive the client, as an ssh ControlPersist master does.
-				if (process.platform !== "win32") forceKillTree(proc);
-				else
-					try {
-						proc.kill("SIGKILL");
-					} catch {}
+				forceKillTree(proc);
 				return;
 			}
 			if (!command.script) return; // Windows loops sample on their own; only the watchdog applies.
@@ -1594,11 +1588,11 @@ export function startResourceStreams(
 			await proc.exited;
 			closeIO();
 			if (stopped || entries.get(nodeId) !== entry || entry.proc !== proc) return;
-			// This launch is over. POSIX: end what stayed in its group. A helper that left it, as an ssh
-			// ControlPersist master does, is left alone; so is, on Windows, whatever an exited root left,
-			// because a job cannot tell the two apart.
+			// This launch is over: end what stayed in its group, on Windows in its job. POSIX: a helper
+			// that left the group, as an ssh ControlPersist master does, is left alone. Windows OpenSSH has
+			// none, and what a source left there would hold its ports and files, one more per reconnect.
 			entry.release = undefined;
-			signalProcessGroup(proc, "SIGKILL");
+			forceKillTree(proc);
 			proc[Symbol.dispose]();
 			if (!stalled && proc.exitCode === 0 && sampled) {
 				// Planned end (lifetime cap): reconnect at once; the stale check covers the gap.

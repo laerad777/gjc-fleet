@@ -149,9 +149,7 @@ test.each(shapes)("onboarding discovery: the deadline ends what a transport that
 	});
 }, 40_000);
 
-// Not on Windows for a source that exits by itself: what it leaves is deliberately left alone there,
-// because a job cannot tell it from an ssh ControlPersist master (dashboard-sampling-exit.test.ts).
-test.each(posix ? shapes : (["hang"] as const))("resource stream: stop ends what a source that will %s started", async (shape) => {
+test.each(shapes)("resource stream: stop ends what a source that will %s started", async (shape) => {
 	await expectDescendantEnded(async (pidFile) => {
 		const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
 		const node = { id: "n" } as NodeConfig;

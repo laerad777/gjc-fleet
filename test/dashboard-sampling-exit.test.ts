@@ -111,7 +111,8 @@ async function until(predicate: () => boolean | Promise<boolean>, timeoutMs: num
 }
 
 for (const mode of ["stall", "planned exit"] as const) {
-	test(`resource streams reconnect after ${mode} while a pipe holder stays alive`, async () => {
+	// Windows ends the holder with the source's job: nothing there is meant to outlive the source.
+	test(`resource streams reconnect after ${mode} while a pipe holder stays alive (ended on Windows)`, async () => {
 		const { startResourceStreams } = await import("../src/dashboard");
 		const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-sampling-reconnect-"));
 		const ready = join(dir, "holder-ready");
@@ -121,7 +122,7 @@ for (const mode of ["stall", "planned exit"] as const) {
 		const first = join(dir, "first.ts");
 		const recovered = join(dir, "recovered.ts");
 		// The first sample comes from the holder, proving it really inherited stdout. Only
-		// that synthetic child detaches, so it can outlive the client on Windows as well.
+		// that synthetic child detaches, which leaves the client's group on POSIX but not its Windows job.
 		await writeFile(holder, `
 process.stdout.write("L 4 0.50 900 1000 8000000 6000000\\n");
 process.stderr.write("synthetic pipe holder\\n");
@@ -163,8 +164,8 @@ ${mode === "stall" ? "await Bun.sleep(14_000);" : ""}
 			holderAcknowledged = await until(async () => (await Bun.file(ack).text().catch(() => "")) === "ack", 2_000);
 			await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		}
-		// Reconnect did not kill the simulated ControlPersist process.
-		expect(holderAcknowledged).toBe(true);
+		// POSIX: reconnect did not kill the simulated ControlPersist process.
+		expect(holderAcknowledged).toBe(process.platform !== "win32");
 	}, 13_000);
 }
 
