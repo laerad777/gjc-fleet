@@ -1,4 +1,3 @@
-import { basename } from "node:path";
 import type {
 	Json,
 	NodeConfig,
@@ -7,7 +6,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { endWindowsTree, leadsProcessGroup, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
+import { endWindowsTree, isSshTransportCommand, leadsProcessGroup, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -24,13 +23,6 @@ export function isSafeSdkArgvToken(value: unknown): value is string {
 	return typeof value === "string" && SAFE_SDK_ARGV_TOKEN.test(value);
 }
 
-/** True when the transport program is OpenSSH (bare, absolute, or `.exe`). */
-export function isSshTransportCommand(command: string): boolean {
-	// Normalize Windows separators so basename works on every host.
-	const base = basename(command.replace(/\\/g, "/")).toLowerCase();
-	return base === "ssh" || base === "ssh.exe";
-}
-
 /** POSIX single-quote so a compound remote (`cd x && gjc`) stays one `sh -c` word. */
 export function posixShellSingleQuote(value: string): string {
 	return `'${value.replace(/'/g, `'\"'\"'`)}'`;
@@ -39,6 +31,7 @@ export function posixShellSingleQuote(value: string): string {
 /**
  * Last ssh argv element: the remote command OpenSSH hands to the node shell.
  * Disables broker autostart for the whole remote (including `cd … && gjc`).
+ * A win32 remote not starting with `cmd.exe /c ` cannot be guarded that way: refused.
  */
 export function buildSshPublicSdkRemote(
 	os: NodeConfig["os"],
@@ -47,10 +40,9 @@ export function buildSshPublicSdkRemote(
 ): string {
 	const suffix = args.length ? ` ${args.join(" ")}` : "";
 	if (os === "win32") {
-		if (/^cmd\.exe \/c /i.test(remote)) {
-			return `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(/^cmd\.exe \/c /i, "")}${suffix}"`;
-		}
-		return remote + suffix;
+		const prefix = /^cmd\.exe \/c /i;
+		demand(prefix.test(remote), "SDK_TRANSPORT_UNGUARDED", "Cannot disable remote broker autostart");
+		return `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(prefix, "")}${suffix}"`;
 	}
 	return `env GJC_SDK_BROKER_AUTOSTART=0 sh -c ${posixShellSingleQuote(remote + suffix)}`;
 }
@@ -373,7 +365,7 @@ async function publicSdk(
 		// A settled reply means both pipes closed and the root exited: nothing is left to end.
 		if (!settled) {
 			// Windows: a launcher root killed alone leaves its real program running, so
-			// the tree is ended first (taskkill /F also ends the root; SIGTERM is then a no-op).
+			// the tree is ended first (the root with it; SIGTERM is then a no-op).
 			const tree = endWindowsTree(child);
 			if (tree) await tree;
 			signalProcessGroup(child, "SIGTERM");

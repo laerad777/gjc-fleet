@@ -246,15 +246,45 @@ export function requireCommandLine(argv: readonly string[], platform: string = p
  * Spawn options for a deadline. Bun's own `timeout` kills only the root; on Windows a
  * launcher root (Git's `cmd\git.exe` starts `mingw64\bin\git.exe`) then leaves the real
  * program holding the pipes and the collection never ends, so there `armWindowsDeadline`
- * ends the whole tree instead.
+ * ends the whole job instead.
  */
 function deadlineOptions(timeoutMs: number | undefined) {
 	return timeoutMs && process.platform !== "win32" ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {};
 }
-function armWindowsDeadline(child: KillableChild & { readonly exited: Promise<number> }, timeoutMs: number | undefined): void {
-	if (!timeoutMs || process.platform !== "win32") return;
-	const timer = setTimeout(() => forceKillTree(child), timeoutMs);
-	void child.exited.then(() => clearTimeout(timer));
+/** How long pending output and exits may arrive, before a Windows deadline fires and again after its kill. */
+const DEADLINE_DRAIN_MS = 50;
+/**
+ * Windows deadline of one call, undefined elsewhere. It stays armed until the call disposes it,
+ * not until the root exits: descendants of an exited root still hold the pipes.
+ */
+function armWindowsDeadline(child: KillableChild & { readonly exited: Promise<number> }, timeoutMs: number | undefined) {
+	if (!timeoutMs || process.platform !== "win32") return undefined;
+	const owned = ownProcessGroup(child);
+	// A process outside the job can still hold the pipes: the call must then abandon them.
+	const abandoned = Promise.withResolvers<void>();
+	let fired = false;
+	let disposed = false;
+	// After a blocked event loop this timer runs before the output and the exit that arrived
+	// meanwhile. Let them in first, or a command that finished in time would be reported cut off.
+	let timer = setTimeout(() => {
+		timer = setTimeout(() => {
+			fired = true;
+			forceKillTree(child);
+			void child.exited.then(() => {
+				if (!disposed) timer = setTimeout(abandoned.resolve, DEADLINE_DRAIN_MS);
+			});
+		}, DEADLINE_DRAIN_MS);
+	}, timeoutMs);
+	return {
+		abandoned: abandoned.promise,
+		/** The exit code to report: output cut off at the deadline is never a success. */
+		exit: (code: number) => (fired && code === 0 ? 124 : code),
+		[Symbol.dispose]() {
+			disposed = true;
+			clearTimeout(timer);
+			owned[Symbol.dispose]();
+		},
+	};
 }
 /**
  * Run argv in cwd. argv[0] comes from the trusted PATH only (`spawnTrusted`);
@@ -333,8 +363,6 @@ export async function runGit(
 		maxBytes,
 	);
 }
-/** How long collect() lets pending output and exits arrive, before a deadline and again after its kill. */
-const DEADLINE_DRAIN_MS = 50;
 async function collect(
 	child: {
 		stdout: ReadableStream<Uint8Array>;
@@ -516,10 +544,16 @@ async function gitRecords(
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	armWindowsDeadline(child, spec.timeoutMs);
+	using deadline = armWindowsDeadline(child, spec.timeoutMs);
 	spec.children?.add(child.exited);
+	// Taken up front so that an abandoned deadline can cancel them.
+	const stderrReader = child.stderr.getReader();
+	const stdoutReader = child.stdout.getReader();
+	void deadline?.abandoned.then(() => {
+		for (const reader of [stderrReader, stdoutReader]) reader.cancel().catch(() => {});
+	});
 	const drainStderr = async () => {
-		const reader = child.stderr.getReader();
+		const reader = stderrReader;
 		const chunks: Uint8Array[] = [];
 		let size = 0;
 		for (;;) {
@@ -537,7 +571,7 @@ async function gitRecords(
 	const readRecords = async () => {
 		const hash = createHash("sha256");
 		const records: string[] = [];
-		const reader = child.stdout.getReader();
+		const reader = stdoutReader;
 		let size = 0;
 		let pending = Buffer.alloc(0);
 		for (;;) {
@@ -560,7 +594,8 @@ async function gitRecords(
 		if (pending.length) throw new Error("git_failed");
 		return { records, digest: hash.digest("hex") };
 	};
-	const [result, stderr, exit] = await Promise.all([readRecords(), drainStderr(), child.exited]);
+	const [result, stderr, rootExit] = await Promise.all([readRecords(), drainStderr(), child.exited]);
+	const exit = deadline ? deadline.exit(rootExit) : rootExit;
 	if (!okExits.includes(exit)) throw new Error(gitFailedMessage(exit));
 	return result;
 }
@@ -2116,6 +2151,21 @@ export async function prepareWorkspace(
 	return materializeWorkspace(await checkPreparation(input));
 }
 /**
+ * Refuses, without creating anything, a workspace root that materialization would refuse after
+ * creating it: the part of the path that already exists must be canonical (on Windows also in
+ * drive letter and name case).
+ */
+export async function requireCanonicalWorkspaceRoot(workspaceRoot: string): Promise<void> {
+	for (let existing = resolve(workspaceRoot); ; existing = dirname(existing)) {
+		try {
+			if ((await realpath(existing)) !== existing) throw new Error("workspace_root_symlink_forbidden");
+			return;
+		} catch (error: any) {
+			if (error?.code !== "ENOENT" || dirname(existing) === existing) throw error;
+		}
+	}
+}
+/**
  * Every check prepareWorkspace makes before its first effect, and nothing else. It reads only the
  * request, the repository configuration, the operator's ignore rule files (`sourceFacts`:
  * `info/exclude`, the effective and the node's `core.excludesFile`) and the committed tree of `baseCommit`:
@@ -2223,6 +2273,7 @@ export async function checkPreparation(
 			if (!row.startsWith("100644 ") && !row.startsWith("100755 "))
 				throw new Error("unsupported_tree_entry:" + name);
 		}
+		await requireCanonicalWorkspaceRoot(input.workspaceRoot);
 		return { ...input, repo, sourceFacts: await factsRead, [checked]: true };
 	}
 }

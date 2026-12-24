@@ -1,14 +1,63 @@
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import { Database, SQLiteError } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { Json, TaskProgress, TaskRecord, TaskState } from "../contracts";
 import { FleetError, canonicalJson, demand, positiveCap, text } from "../core";
 import { FailureDiagnostic, failureDiagnostic, normalizeDiagnostic } from "../diagnostic";
 import { ExternalManifest, ResultStore, syncDirectory } from "../result-store";
 import { NODE_HEALTH_TABLE } from "../node-health";
 import { ARCHIVE_VERSION, BACKUP_OWNER, BACKUP_PUBLISH_INTENT, BACKUP_RESULTS_INTENT, BACKUP_RESULTS_OWNER, BACKUP_TOOL, DurationOperation, DurationOutcome, FEATURES_VERSION, FailureContext, KNOWN_FEATURES, LEGACY_VERSION, RESULT_STORE_FEATURE, durationBounds, fileIdentity, nodeFailureCode, observableRefusalCodes, recoverBackupLeftovers, removeBackupResults, removeBackupStaging, resultValidationCodes, safeFailureContext } from "./shared";
+
+/**
+ * Give a directory this process just created its own Windows ACL: full control for the current user,
+ * SYSTEM and Administrators, inherited by everything in it and nothing inherited from its parent.
+ * A file mode sets no ACL there, so the database and result blobs would keep the parent's readers.
+ */
+function restrictWindowsDirectory(directory: string): void {
+	const advapi = dlopen("advapi32.dll", {
+		GetTokenInformation: { args: [FFIType.i64, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
+		ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+		GetSecurityDescriptorDacl: { args: [FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+		SetNamedSecurityInfoW: { args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.u32 },
+	});
+	const kernel = dlopen("kernel32.dll", {
+		LocalFree: { args: [FFIType.u64], returns: FFIType.u64 },
+		GetLastError: { args: [], returns: FFIType.u32 },
+	});
+	let descriptor = 0n;
+	const refuse = (code: number) =>
+		new FleetError("UNSAFE_DB_PATH", `Cannot restrict access to the new database directory (Windows error ${code})`);
+	try {
+		// TOKEN_USER (class 1) of this process (pseudo handle -4): a pointer to the SID stored behind it.
+		const user = Buffer.from(new ArrayBuffer(256));
+		const userAddress = ptr(user);
+		const length = new Uint32Array(1);
+		if (!advapi.symbols.GetTokenInformation(-4n, 1, user, user.length, length)) throw refuse(kernel.symbols.GetLastError());
+		const sid = Number(user.readBigUInt64LE(0)) - userAddress;
+		const subAuthorities = Array.from({ length: user[sid + 1]! }, (_, i) => user.readUInt32LE(sid + 8 + 4 * i));
+		const account = `S-${user[sid]}-${user.readUIntBE(sid + 2, 6)}-${subAuthorities.join("-")}`;
+		const sddl = Buffer.from(`D:P(A;OICI;FA;;;${account})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0`, "utf16le");
+		const out = new BigUint64Array(1);
+		if (!advapi.symbols.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out, null)) throw refuse(kernel.symbols.GetLastError());
+		descriptor = out[0]!;
+		const present = new Int32Array(1);
+		const dacl = new BigUint64Array(1);
+		const defaulted = new Int32Array(1);
+		if (!advapi.symbols.GetSecurityDescriptorDacl(descriptor, present, dacl, defaulted)) throw refuse(kernel.symbols.GetLastError());
+		// SE_FILE_OBJECT; DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION. Unlike
+		// SetFileSecurityW this also updates what a concurrent opener has already created inside.
+		const name = Buffer.from(win32.toNamespacedPath(directory) + "\0", "utf16le");
+		const status = advapi.symbols.SetNamedSecurityInfoW(name, 1, 0x80000004, 0n, 0n, dacl[0]!, 0n);
+		if (status) throw refuse(status);
+	} finally {
+		if (descriptor) kernel.symbols.LocalFree(descriptor);
+		advapi.close();
+		kernel.close();
+	}
+}
 
 export abstract class StoreCore {
 	protected readonly results: ResultStore;
@@ -145,8 +194,19 @@ export abstract class StoreCore {
 			"INVALID_INPUT",
 			"A durable local database path is required",
 		);
-		if (!this.readOnly)
-			mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+		if (
+			!this.readOnly &&
+			mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 }) !== undefined &&
+			process.platform === "win32"
+		) {
+			try {
+				restrictWindowsDirectory(dirname(dbPath));
+			} catch (error) {
+				// Left in place, the next open would take it for a directory the operator set up.
+				rmdirSync(dirname(dbPath));
+				throw error;
+			}
+		}
 		const checkFile = (path: string, required = false) => {
 			try {
 				const stat = lstatSync(path);

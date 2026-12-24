@@ -1,4 +1,4 @@
-import { dlopen, FFIType } from "bun:ffi";
+import { dlopen, FFIType, type Library } from "bun:ffi";
 import { win32 } from "node:path";
 
 export interface WindowsFileInfo {
@@ -16,6 +16,11 @@ export interface WindowsFileApi {
 	path(handle: bigint): string;
 	read(handle: bigint, limit: number): Buffer;
 	close(handle: bigint): void;
+}
+/** A `windows_*` refusal: the file it was about (relative to the root) and, for a failed call, `GetLastError`. */
+export interface WindowsRefusal extends Error {
+	relativePath?: string;
+	win32Error?: number;
 }
 function canonicalPath(path: string): string {
 	const value = path.startsWith("\\\\?\\") ? path.slice(4) : path;
@@ -81,9 +86,48 @@ export function readWindowsAnchoredFile(
 		)
 			throw new Error("windows_artifact_changed");
 		return { bytes, mode: before.mode };
+	} catch (error) {
+		if (error instanceof Error && error.message.startsWith("windows_"))
+			(error as WindowsRefusal).relativePath = parts.join("/");
+		throw error;
 	} finally {
 		for (const handle of handles.reverse()) api.close(handle);
 	}
+}
+const appendSymbols = {
+	CreateFileW: {
+		args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.i64],
+		returns: FFIType.i64,
+	},
+	WriteFile: {
+		args: [FFIType.i64, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.i32,
+	},
+} as const;
+let appendKernel: Library<typeof appendSymbols>["symbols"] | undefined;
+/**
+ * Append to a file, creating it when missing, without following a link at its name: a reparse point
+ * is opened as itself. `admit` sees what was opened and throws to refuse it; nothing is written then.
+ * Writers share the file and each write lands whole at its end.
+ */
+export async function appendWindowsFile(path: string, bytes: Buffer, admit: (info: WindowsFileInfo) => unknown): Promise<void> {
+	const api = kernelApi();
+	const symbols = (appendKernel ??= dlopen("kernel32.dll", appendSymbols).symbols);
+	// FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, share read|write, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT.
+	const handle = BigInt(symbols.CreateFileW(Buffer.from(nativePath(path) + "\0", "utf16le"), 0x84, 3, null, 4, 0x00200000, 0n));
+	if (handle === -1n || handle === 0n) throw new Error("windows_open_refused");
+	try {
+		await admit(api.info(handle));
+		const written = Buffer.alloc(4);
+		if (!symbols.WriteFile(handle, bytes, bytes.length, written, null) || written.readUInt32LE(0) !== bytes.length)
+			throw new Error("windows_write_refused");
+	} finally {
+		api.close(handle);
+	}
+}
+/** CreateFileW otherwise relies on the host's long-path opt-in for local drives. */
+function nativePath(path: string): string {
+	return path.length >= 260 && /^[A-Za-z]:\\/.test(path) ? win32.toNamespacedPath(path) : path;
 }
 let implementation: WindowsFileApi | undefined;
 export function kernelApi(): WindowsFileApi {
@@ -120,7 +164,10 @@ export function kernelApi(): WindowsFileApi {
 			returns: FFIType.i32,
 		},
 		CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
+		GetLastError: { args: [], returns: FFIType.u32 },
 	});
+	/** Call right after the failed kernel call, before anything else can replace the error code. */
+	const failed = (reason: string) => Object.assign(new Error(reason), { win32Error: symbols.GetLastError() });
 	// Scratch buffers are safe to reuse across synchronous FFI calls because
 	// every method copies out its result before returning.
 	const infoBuffer = Buffer.alloc(52);
@@ -128,11 +175,7 @@ export function kernelApi(): WindowsFileApi {
 	const countBuffer = Buffer.alloc(4);
 	implementation = {
 		open(path, directory, access) {
-			// CreateFileW otherwise relies on the host's long-path opt-in for local drives.
-			const nativePath = path.length >= 260 && /^[A-Za-z]:\\/.test(path)
-				? win32.toNamespacedPath(path)
-				: path;
-			const utf16 = Buffer.from(nativePath + "\0", "utf16le");
+			const utf16 = Buffer.from(nativePath(path) + "\0", "utf16le");
 			// No write/delete sharing: existing or new writers/renamers conflict.
 			// OPEN_REPARSE_POINT refuses to follow a leaf reparse point; final
 			// handle paths below also detect any intermediate junction redirect.
@@ -148,15 +191,13 @@ export function kernelApi(): WindowsFileApi {
 				),
 			);
 			if (handle === -1n || handle === 0n)
-				throw new Error("windows_open_refused");
+				throw failed("windows_open_refused");
 			return handle;
 		},
 		info(handle) {
-			if (
-				symbols.GetFileType(handle) !== 1 ||
-				!symbols.GetFileInformationByHandle(handle, infoBuffer)
-			)
-				throw new Error("windows_file_info_refused");
+			if (symbols.GetFileType(handle) !== 1) throw new Error("windows_file_info_refused");
+			if (!symbols.GetFileInformationByHandle(handle, infoBuffer))
+				throw failed("windows_file_info_refused");
 			return {
 				attributes: infoBuffer.readUInt32LE(0),
 				volume: infoBuffer.readUInt32LE(28),
@@ -174,8 +215,8 @@ export function kernelApi(): WindowsFileApi {
 				32768,
 				0,
 			) as number;
-			if (!count || count >= 32768)
-				throw new Error("windows_final_path_refused");
+			if (!count) throw failed("windows_final_path_refused");
+			if (count >= 32768) throw new Error("windows_final_path_refused");
 			return pathBuffer.subarray(0, count * 2).toString("utf16le");
 		},
 		read(handle, limit) {
@@ -191,7 +232,7 @@ export function kernelApi(): WindowsFileApi {
 						null,
 					)
 				)
-					throw new Error("windows_read_refused");
+					throw failed("windows_read_refused");
 				const n = countBuffer.readUInt32LE(0);
 				if (!n) break;
 				total += n;

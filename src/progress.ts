@@ -1,7 +1,6 @@
 import type { NodeConfig, Phase, TaskProgress, TaskProgressEntryKind, TaskProgressVerdict, TaskState } from "./contracts";
 import { TransportError } from "./rpc";
-import { spawnTrusted } from "./spawn";
-import { terminateWindowsTree } from "./windows-process-tree";
+import { forceKillTree, isSshTransportCommand, ownProcessGroup, spawnTrusted } from "./spawn";
 
 /**
  * Lane progress, read on the node from the GJC session transcript `<agentDir>/sessions/<dir>/<ts>_<sessionId>.jsonl`.
@@ -136,7 +135,7 @@ export type NodeProgressReply = Map<string, SessionReading>;
  * escaped embedded value, or one holding a shell operator (`&`, `|`, `<`, `>`: cmd's `set NAME=value&& gjc`), cannot
  * be split unambiguously here: refused (never a truncated or extended path).
  */
-function agentDirOf(node: NodeConfig): string | undefined {
+export function agentDirOf(node: NodeConfig): string | undefined {
 	const transport = node.sdkTransport ?? node.transport;
 	for (const arg of transport.args) {
 		if (arg.startsWith("GJC_CODING_AGENT_DIR=")) return arg.slice("GJC_CODING_AGENT_DIR=".length);
@@ -212,14 +211,19 @@ export function posixProgressScript(ids: readonly string[], agentDir?: string): 
 	if (script.includes("'")) throw new Error("progress_script_quote");
 	return script;
 }
+/**
+ * PowerShell expression of a Windows node's GJC agent directory: the route's override, else the node's own
+ * GJC_CODING_AGENT_DIR or profile. Throws `progress_agent_dir_invalid` for an override that cannot be quoted.
+ */
+export function win32AgentDir(agentDir: string | undefined): string {
+	if (agentDir === undefined) return "$(if($env:GJC_CODING_AGENT_DIR){$env:GJC_CODING_AGENT_DIR}else{Join-Path $env:USERPROFILE '.gjc\\agent'})";
+	if (!new RegExp(String.raw`^[A-Za-z]:[\\/][${AGENT_DIR_CHARS}\\/]*$`, "u").test(agentDir)) throw new Error("progress_agent_dir_invalid");
+	return "'" + agentDir + "'";
+}
 /** Windows PowerShell (5.1 compatible): the same protocol, reading with FileShare ReadWrite|Delete so GJC keeps writing. */
 export function win32ProgressScript(ids: readonly string[], agentDir?: string): string {
 	for (const id of ids) if (!UUID.test(id)) throw new Error("progress_session_id_invalid");
-	let dir = "$(if($env:GJC_CODING_AGENT_DIR){$env:GJC_CODING_AGENT_DIR}else{Join-Path $env:USERPROFILE '.gjc\\agent'})";
-	if (agentDir !== undefined) {
-		if (!new RegExp(String.raw`^[A-Za-z]:[\\/][${AGENT_DIR_CHARS}\\/]*$`, "u").test(agentDir)) throw new Error("progress_agent_dir_invalid");
-		dir = "'" + agentDir + "'";
-	}
+	const dir = win32AgentDir(agentDir);
 	const ps = [
 		String.raw`$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$env:GJC_SDK_BROKER_AUTOSTART='0';`,
 		String.raw`$d=${dir};$e=New-Object DateTime 1970,1,1,0,0,0,([DateTimeKind]::Utc);`,
@@ -266,9 +270,9 @@ export function progressInvocation(node: NodeConfig, ids: readonly string[], con
 	const win32 = node.os === "win32";
 	const script = win32 ? win32ProgressScript(ids, agentDir) : posixProgressScript(ids, agentDir);
 	const timeoutMs = win32 ? config.win32TimeoutMs : config.posixTimeoutMs;
-	if (transport.command === "ssh") {
+	if (isSshTransportCommand(transport.command)) {
 		if (transport.args.length < 2) throw new Error("progress_route_unavailable");
-		const head = ["ssh", ...transport.args.slice(0, -1)];
+		const head = [transport.command, ...transport.args.slice(0, -1)];
 		if (win32) {
 			const remote = ["powershell", ...powershellArgs(script)].join(" ");
 			if (remote.length > PROGRESS_WIN32_SSH_COMMAND_LIMIT) throw new Error("progress_command_too_long");
@@ -290,7 +294,7 @@ export function progressInvocation(node: NodeConfig, ids: readonly string[], con
  * (the most whose remote command stays within PROGRESS_WIN32_SSH_COMMAND_LIMIT; session ids have a fixed length).
  */
 export function progressSessionLimit(node: NodeConfig, config: ProgressConfig): number {
-	if (node.os !== "win32" || (node.sdkTransport ?? node.transport).command !== "ssh") return PROGRESS_SESSION_LIMIT;
+	if (node.os !== "win32" || !isSshTransportCommand((node.sdkTransport ?? node.transport).command)) return PROGRESS_SESSION_LIMIT;
 	const id = "00000000-0000-0000-0000-000000000000";
 	for (let n = PROGRESS_SESSION_LIMIT; n > 1; n--)
 		try {
@@ -303,17 +307,8 @@ export function progressSessionLimit(node: NodeConfig, config: ProgressConfig): 
 
 // ---- bounded one-shot run ------------------------------------------------------------------------------
 function killTree(child: ReturnType<typeof Bun.spawn>): void {
-	// Match node.ts killTree: Windows ends the snapshot tree in place; POSIX kills the process group.
-	if (process.platform === "win32") {
-		if (child.exitCode !== null || child.signalCode !== null) return;
-		try {
-			terminateWindowsTree(child.pid);
-		} catch {}
-		// The tree walk already ended the root; still SIGKILL the Bun handle so a
-		// root the walk could not open cannot outlive the deadline (matches POSIX killTree).
-		child.kill("SIGKILL");
-		return;
-	}
+	// Match node.ts killTree: Windows ends the owned job; POSIX kills the process group.
+	if (process.platform === "win32") return forceKillTree(child);
 	try {
 		process.kill(-child.pid, "SIGKILL");
 	} catch {}
@@ -333,6 +328,7 @@ export async function runProgressCommand(argv: string[], timeoutMs: number): Pro
 	} catch {
 		throw new TransportError("progress_spawn_failed", "before_send");
 	}
+	using _group = ownProcessGroup(child);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_, reject) => {
 		timer = setTimeout(() => reject(new TransportError("progress_timeout", "unknown")), timeoutMs);

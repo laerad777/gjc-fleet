@@ -1,4 +1,5 @@
 import type { NodeConfig, Phase } from "./contracts";
+import { isSshTransportCommand } from "./spawn";
 
 export type DashboardTaskAttention =
 	| "running" | "queued" | "failed" | "needs_confirmation" | "approval_required"
@@ -48,7 +49,7 @@ export function dashboardSshLinks(
 	evidence?: (node: NodeConfig) => DashboardSshEvidence | undefined,
 ): DashboardSshLink[] {
 	return nodes.flatMap((node): DashboardSshLink[] => {
-		if ((node.sdkTransport ?? node.transport).command !== "ssh") return [];
+		if (!isSshTransportCommand((node.sdkTransport ?? node.transport).command)) return [];
 		const sample = evidence?.(node);
 		return [{
 			nodeId: node.id,

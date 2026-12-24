@@ -4,11 +4,11 @@ import { DASHBOARD_HTML } from "./dashboard-page";
 import { EXECUTION_FAILURE_REPORTED } from "./execution";
 import { executionOutcome, exportReviewPending, placementView, reasonClass, shownPlacement } from "./core";
 import { diagnosticErrorClass } from "./diagnostic";
-import { progressShown } from "./progress";
+import { agentDirOf, progressShown, win32AgentDir } from "./progress";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 import type { NodeHealthHistory } from "./node-health";
 import { type DeliverableView, withDeliverables } from "./work-unit";
-import { forceKillTree, leadsProcessGroup, ownProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, isSshTransportCommand, leadsProcessGroup, ownProcessGroup, spawnTrusted } from "./spawn";
 import { killProcessGroup } from "./rpc";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
@@ -468,7 +468,7 @@ const sshQueues = new Map<string, Promise<unknown>>();
  * command that is not `ssh` runs at once.
  */
 export function sshSerialized<T>(cmd: string[], task: () => Promise<T>): Promise<T> {
-	if (cmd[0] !== "ssh") return task();
+	if (!isSshTransportCommand(cmd[0]!)) return task();
 	const destination = cmd.slice(0, -1).join("\u0000");
 	const next = (sshQueues.get(destination) ?? Promise.resolve()).then(task, task);
 	sshQueues.set(destination, next);
@@ -480,7 +480,7 @@ function run(
 	timeoutMs: number,
 	env?: Record<string, string | undefined>,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
-	if (cmd[0] !== "ssh") return spawnOnce(cmd, timeoutMs, env);
+	if (!isSshTransportCommand(cmd[0]!)) return spawnOnce(cmd, timeoutMs, env);
 	// Exit 255 is SSH's own connection failure, seen intermittently on back-to-back logins.
 	// Every command sent here is a read-only query, so one retry cannot duplicate an effect.
 	const attempt = async () => {
@@ -605,7 +605,7 @@ function gjcInvocation(
 	const transport = node.sdkTransport;
 	if (!transport) return undefined;
 	const env = { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" };
-	if (transport.command !== "ssh") return { cmd: [transport.command, ...transport.args, ...args], env, guarded: true };
+	if (!isSshTransportCommand(transport.command)) return { cmd: [transport.command, ...transport.args, ...args], env, guarded: true };
 	const head = transport.args.slice(0, -1);
 	const remote = transport.args.at(-1) ?? "";
 	const suffix = ` ${args.join(" ")}`;
@@ -615,9 +615,9 @@ function gjcInvocation(
 		const guardedRemote = guarded
 			? `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(cmdPrefix, "")}${suffix}"`
 			: remote + suffix;
-		return { cmd: ["ssh", ...head, guardedRemote], env, guarded };
+		return { cmd: [transport.command, ...head, guardedRemote], env, guarded };
 	}
-	return { cmd: ["ssh", ...head, `env GJC_SDK_BROKER_AUTOSTART=0 ${remote}${suffix}`], env, guarded: true };
+	return { cmd: [transport.command, ...head, `env GJC_SDK_BROKER_AUTOSTART=0 ${remote}${suffix}`], env, guarded: true };
 }
 
 /**
@@ -631,7 +631,7 @@ function gjcBatch(node: NodeConfig, calls: string[][]): { cmd: string[]; env: Re
 	const env = { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" };
 	const safe = calls.every((call) => call.every((arg) => /^[\w.:/=-]+$/.test(arg)));
 	if (!safe) return undefined;
-	if (transport.command !== "ssh") {
+	if (!isSshTransportCommand(transport.command)) {
 		const base = [transport.command, ...transport.args].join(" ");
 		if (!/^[\w.:/= -]+$/.test(base)) return undefined;
 		return { cmd: ["sh", "-c", calls.map((call) => `${base} ${call.join(" ")}`).join(`; echo ${BATCH_SEP}; `)], env };
@@ -643,10 +643,10 @@ function gjcBatch(node: NodeConfig, calls: string[][]): { cmd: string[]; env: Re
 		if (!prefix.test(remote)) return undefined;
 		const exe = remote.replace(prefix, "");
 		const body = calls.map((call) => `${exe} ${call.join(" ")}`).join(` & echo ${BATCH_SEP} & `);
-		return { cmd: ["ssh", ...head, `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${body}"`], env };
+		return { cmd: [transport.command, ...head, `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${body}"`], env };
 	}
 	const body = calls.map((call) => `env GJC_SDK_BROKER_AUTOSTART=0 ${remote} ${call.join(" ")}`).join(`; echo ${BATCH_SEP}; `);
-	return { cmd: ["ssh", ...head, body], env };
+	return { cmd: [transport.command, ...head, body], env };
 }
 
 /** How long a live session may go without a broker heartbeat before it is shown as not responding. */
@@ -718,8 +718,8 @@ export function sessionState(
 /** How to run a fixed read-only shell command on the node's host (not through GJC). */
 function hostShell(node: NodeConfig): { remote: boolean; argv: (command: string) => string[] } {
 	const transport = node.sdkTransport ?? node.transport;
-	if (transport.command !== "ssh") return { remote: false, argv: (command) => ["sh", "-c", command] };
-	const head = ["ssh", ...transport.args.slice(0, -1)];
+	if (!isSshTransportCommand(transport.command)) return { remote: false, argv: (command) => ["sh", "-c", command] };
+	const head = [transport.command, ...transport.args.slice(0, -1)];
 	const wsl = /^(wsl\.exe .*? -- )/i.exec(transport.args.at(-1) ?? "")?.[1] ?? "";
 	return { remote: true, argv: (command) => [...head, wsl + command] };
 }
@@ -780,8 +780,9 @@ async function sessionTitles(node: NodeConfig, sessionIds: string[]): Promise<Ma
 		if (!shell.remote) return titles;
 		const script =
 			`$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;` +
+			`$d=${win32AgentDir(agentDirOf(node))};` +
 			`foreach($i in @(${ids.map((id) => `'${id}'`).join(",")})){` +
-			`$f=Get-ChildItem "$env:USERPROFILE\\.gjc\\agent\\sessions\\*\\*_$i.jsonl" -ErrorAction SilentlyContinue|Select-Object -First 1;` +
+			`$f=Get-ChildItem -Path (Join-Path (Join-Path $d 'sessions') ('*\\*_'+$i+'.jsonl')) -ErrorAction SilentlyContinue|Select-Object -First 1;` +
 			`if($f){$m=Select-String -LiteralPath $f.FullName -Pattern '"role":"user"' -SimpleMatch -List;` +
 			`if($m){$l=$m.Line;if($l.Length -gt 900){$l=$l.Substring(0,900)};"_$i.jsonl:$l"}}}`;
 		stdout = (await run(shell.argv(powershell(script)), 25000)).stdout;
@@ -1424,7 +1425,7 @@ export function parseResourceLine(
 export function streamCommand(node: NodeConfig): { argv: string[]; script?: string } | undefined {
 	const shell = hostShell(node);
 	const keepalive = (argv: string[]) =>
-		argv[0] === "ssh" ? ["ssh", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2", ...argv.slice(1)] : argv;
+		isSshTransportCommand(argv[0]!) ? [argv[0]!, "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2", ...argv.slice(1)] : argv;
 	if (node.os === "win32") return shell.remote ? { argv: keepalive(shell.argv(powershell(WINDOWS_STREAM))) } : undefined;
 	// bash, not sh: the loop needs `read -t` to end itself when ticks stop.
 	if (node.os === "linux") return { argv: keepalive(shell.argv("bash -s")), script: LINUX_STREAM };
@@ -1476,7 +1477,7 @@ export function startResourceStreams(
 		const node = nodes().find((candidate) => candidate.id === nodeId);
 		if (stopped || !entry || !node) return;
 		const command = commandFor(node);
-		const sshRoute = options.command === undefined && command?.argv[0] === "ssh" ? dashboardSshRoute(node) : undefined;
+		const sshRoute = options.command === undefined && command && isSshTransportCommand(command.argv[0]!) ? dashboardSshRoute(node) : undefined;
 		if (!command) {
 			publish(nodeId, entry, { ok: false, error: "resource_stream_refused" });
 			return;

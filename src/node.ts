@@ -7,10 +7,11 @@ import { TransportError } from "./rpc";
 import { applyInput, importRepository, validateInputPackage } from "./inputs";
 import { validateNode, canonicalJson, demand, object, REVIEW_BRANCH } from "./core";
 import type { NodeConfig } from "./contracts";
-import { spawnTrusted } from "./spawn";
-import { terminateWindowsTree } from "./windows-process-tree";
+import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
+import { appendWindowsFile, type WindowsRefusal } from "./windows-reader";
 import {
 	checkPreparation,
+	requireCanonicalWorkspaceRoot,
 	materializeWorkspace,
 	collectResult,
 	validateSelectedOutputs,
@@ -62,6 +63,9 @@ type Refusal =
 			detail: string;
 			certainty: "before_send" | "unknown";
 			correlationId?: string;
+			/** `unsafe_path` of a Windows refusal only: the file, relative to the workspace, and `GetLastError`. */
+			path?: string;
+			win32Error?: number;
 	  }
 	| typeof legacyReply;
 /** Per-operation fact: set once any step that may have an effect has begun. Never cleared. */
@@ -78,6 +82,8 @@ export async function nodeFailure(
 	);
 	return logged(reply);
 }
+/** Longest relative path a refusal carries. */
+const REFUSED_PATH_LIMIT = 1024;
 /**
  * Local correlation log next to the helper.
  * Soft 1 MiB cap: in-process writers are serialized; cross-process writers may briefly
@@ -97,9 +103,6 @@ function withNodeErrorLogLock<T>(fn: () => Promise<T>): Promise<T> {
 	return run;
 }
 
-/** True when this platform can open without following symlinks. */
-export const nodeErrorLogSupportsNoFollow = (fsConstants.O_NOFOLLOW ?? 0) !== 0;
-
 /** Test hooks: afterLstat (symlink race), beforeWrite (delayed create overwrite). */
 export const nodeErrorLogTestHooks: {
 	afterLstat?: () => void | Promise<void>;
@@ -110,10 +113,20 @@ export const nodeErrorLogTestHooks: {
 export async function appendNodeErrorLog(line: string): Promise<void> {
 	await withNodeErrorLogLock(async () => {
 		const path = join(import.meta.dir, ".node-errors.log");
+		const bytes = Buffer.byteLength(line);
+		// Windows has no O_NOFOLLOW: open the name itself and judge what was opened.
+		if (process.platform === "win32") {
+			await appendWindowsFile(path, Buffer.from(line), async (info) => {
+				// 0x10 directory, 0x400 reparse point.
+				if (info.attributes & (0x10 | 0x400) || info.links !== 1) throw new Error("unsafe_node_error_log");
+				if (info.size + bytes > NODE_ERROR_LOG_MAX_BYTES) throw new Error("node_error_log_full");
+				await nodeErrorLogTestHooks.beforeWrite?.();
+			});
+			return;
+		}
 		const noFollow = fsConstants.O_NOFOLLOW ?? 0;
 		// Without O_NOFOLLOW an intervening symlink can be followed; refuse file logging (stderr fallback).
 		if (noFollow === 0) throw new Error("unsafe_node_error_log");
-		const bytes = Buffer.byteLength(line);
 		const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
 			if (error?.code === "ENOENT") return null;
 			throw error;
@@ -199,6 +212,12 @@ export class NodeReplyError extends TransportError {
 		);
 	}
 }
+function refusedFile({ relativePath, win32Error }: Partial<WindowsRefusal>): { path?: string; win32Error?: number } {
+	return {
+		...(relativePath !== undefined ? { path: relativePath.slice(0, REFUSED_PATH_LIMIT) } : {}),
+		...(win32Error !== undefined ? { win32Error } : {}),
+	};
+}
 function classify(
 	error: any,
 	certainty: "before_send" | "unknown",
@@ -270,7 +289,7 @@ function classify(
 	)
 		category = "invalid_request";
 	else if (
-		/^(unsafe_relative_path|unsafe_artifact|unsafe_artifact_path|unsafe_artifact_root|unsafe_artifact_parent|artifact_unavailable_or_unsafe|unsafe_windows_root|unsafe_windows_artifact|root_symlink|repository_symlink_forbidden|workspace_root_symlink_forbidden|reserved_identity_path|role_base_has_review_dir|case_collision)$/.test(
+		/^(unsafe_relative_path|unsafe_artifact|unsafe_artifact_path|unsafe_artifact_root|unsafe_artifact_parent|artifact_unavailable_or_unsafe|unsafe_windows_root|unsafe_windows_artifact|root_symlink|repository_symlink_forbidden|workspace_root_symlink_forbidden|reserved_identity_path|role_base_has_review_dir|case_collision|windows_open_refused|windows_file_info_refused|windows_final_path_refused|windows_read_refused|windows_artifact_changed)$/.test(
 			message,
 		) ||
 		message === "workspace_scan_unreadable" ||
@@ -283,6 +302,7 @@ function classify(
 		detail: details[category],
 		certainty,
 		...(category === "internal" ? { correlationId: randomUUID() } : {}),
+		...(category === "unsafe_path" ? refusedFile(error) : {}),
 	};
 }
 /**
@@ -387,6 +407,7 @@ async function operate(
 			if (pkg.objects) {
 				// A Git program inside the workspace root is refused before any effect, never run.
 				gitProgram([node.workspaceRoot]);
+				await requireCanonicalWorkspaceRoot(node.workspaceRoot);
 				if (preflight) return PREFLIGHT_PASSED;
 				started();
 				await mkdir(node.workspaceRoot, { recursive: true, mode: 0o700 });
@@ -534,8 +555,11 @@ function typedReply(result: any): boolean {
 		// A reply-encoding failure happens after execution by definition.
 		(result.error !== "executed_reply_failed" || result.certainty === "unknown") &&
 		Object.keys(result).every((k) =>
-			["ok", "error", "detail", "certainty", "correlationId"].includes(k),
+			["ok", "error", "detail", "certainty", "correlationId"].includes(k) ||
+			(result.error === "unsafe_path" && ["path", "win32Error"].includes(k)),
 		) &&
+		(result.path === undefined || (typeof result.path === "string" && result.path.length <= REFUSED_PATH_LIMIT)) &&
+		(result.win32Error === undefined || Number.isSafeInteger(result.win32Error)) &&
 		(correlated.has(result.error)
 			? typeof result.correlationId === "string" &&
 				/^[a-f0-9-]{36}$/.test(result.correlationId)
@@ -555,25 +579,11 @@ function legacyAnswer(result: any): boolean {
 }
 /**
  * Best-effort termination of the helper and every descendant. POSIX helpers run in their own
- * process group (see oneShot); Windows walks the tree from one process snapshot and ends it in place.
+ * process group, Windows helpers in an owned job (see oneShot).
  * Never awaited: a deadline must not depend on how long cleanup takes.
  */
-function killTree(child: ReturnType<typeof Bun.spawn>, rootAliveAtDeadline?: boolean): void {
-	if (process.platform === "win32") {
-		// Liveness is judged by the caller at the deadline. A deferred call must act
-		// on that judgment instead of re-checking: a root that exited in between
-		// leaves its descendants running (Windows never ends children with their
-		// parent), so a stale exitCode here must not cancel the tree kill.
-		const alive = rootAliveAtDeadline ?? (child.exitCode === null && child.signalCode === null);
-		if (!alive) return;
-		try {
-			terminateWindowsTree(child.pid);
-		} catch {}
-		// The tree walk already ended the root; still SIGKILL the Bun handle so a
-		// root the walk could not open cannot outlive the deadline (matches POSIX killTree).
-		child.kill("SIGKILL");
-		return;
-	}
+function killTree(child: ReturnType<typeof Bun.spawn>): void {
+	if (process.platform === "win32") return forceKillTree(child);
 	try {
 		process.kill(-child.pid, "SIGKILL");
 	} catch {}
@@ -601,6 +611,7 @@ export async function oneShot(
 	} catch {
 		throw new TransportError("node_transport_failed", "before_send");
 	}
+	const group = ownProcessGroup(child);
 	const readers = [
 		(child.stdout as ReadableStream<Uint8Array>).getReader(),
 		(child.stderr as ReadableStream<Uint8Array>).getReader(),
@@ -670,23 +681,22 @@ export async function oneShot(
 		clearTimeout(timer);
 		// Destroy our pipe ends; never wait for a descendant to close them.
 		for (const reader of readers) reader.cancel().catch(() => {});
-		if (!completed) {
-			if (process.platform === "win32") {
-				// Windows cleanup runs after the outcome reaches the caller. killTree is
-				// never awaited, but the tree walk is synchronous (a process snapshot and
-				// a handle per descendant) and must not delay an on-time deadline past
-				// its slack on a loaded runner. Deferring to a zero-delay timer keeps the
-				// tree kill guaranteed (it fires before natural process exit) without
-				// blocking the deadline result. Judge root liveness now, synchronously;
-				// the deferred cleanup acts on it. POSIX needs no deferral: two kill()
-				// syscalls cost microseconds, so the tree dies before the caller
-				// regains control — no survival window even across a synchronous
-				// event-loop block.
-				const rootAlive = child.exitCode === null && child.signalCode === null;
-				setTimeout(() => killTree(child, rootAlive), 0);
-			} else {
+		if (completed) group[Symbol.dispose]();
+		else if (process.platform === "win32") {
+			// Windows cleanup runs after the outcome reaches the caller. killTree is never
+			// awaited, but it walks the live tree synchronously (a process snapshot and a
+			// handle per descendant) and must not delay an on-time deadline past its slack on
+			// a loaded runner. Deferring to a zero-delay timer keeps the kill guaranteed (it
+			// fires before natural process exit); the job stays owned until then, so a root
+			// that exits in between does not hide its descendants. POSIX needs no deferral:
+			// two kill() syscalls cost microseconds, so the tree dies before the caller
+			// regains control — no survival window even across a synchronous event-loop block.
+			setTimeout(() => {
 				killTree(child);
-			}
+				group[Symbol.dispose]();
+			}, 0);
+		} else {
+			killTree(child);
 		}
 	}
 }
