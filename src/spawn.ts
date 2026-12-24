@@ -380,8 +380,17 @@ export function signalProcessGroup(child: KillableChild, signal: NodeJS.Signals)
 	}
 }
 
-/** Children started with `detached` whose call is still in flight (`ownProcessGroup`). */
-const ownedGroups = new Set<KillableChild>();
+/**
+ * POSIX only: whether a child of `command` gets its own process group, with `detached`. That also
+ * starts a new session, which has no controlling terminal, so `ssh` stays in this one: it has to
+ * be able to ask for a passphrase. Ending `ssh` itself closes the pipes of what it started.
+ */
+export function leadsProcessGroup(command: string): boolean {
+	return !WIN && basename(command) !== "ssh";
+}
+
+/** Children whose call is still in flight (`ownProcessGroup`), each with whether it leads a group. */
+const ownedGroups = new Map<KillableChild, boolean>();
 /** What a terminal or a supervisor ends this process with. */
 const OWNED_GROUP_SIGNALS = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] as const;
 const libcSymbols = {
@@ -400,7 +409,11 @@ function signalIgnored(signal: NodeJS.Signals): boolean {
 	return current[0] === 1n;
 }
 function endOwnedGroups(): void {
-	for (const child of ownedGroups) signalProcessGroup(child, "SIGKILL");
+	for (const [child, leadsGroup] of ownedGroups) {
+		if (leadsGroup) signalProcessGroup(child, "SIGKILL");
+		// SIGTERM, not SIGKILL: ssh turns terminal echo back on if it was asking for a passphrase.
+		else child.kill("SIGTERM");
+	}
 }
 function onOwnedGroupSignal(signal: NodeJS.Signals): void {
 	// Another listener decides whether this process ends; if it does, `exit` ends the groups.
@@ -416,18 +429,19 @@ function disownGroups(): void {
 	for (const signal of OWNED_GROUP_SIGNALS) process.off(signal, onOwnedGroupSignal);
 }
 /**
- * POSIX only: tie the process group of a `detached` child to this process until disposed. The
- * child is outside the terminal's session, so neither Ctrl-C nor a hangup reaches it, and nothing
- * would enforce its deadline once this process is gone.
+ * POSIX only: tie a child to this process until disposed. A `detached` one leads a group outside
+ * the terminal's session, so neither Ctrl-C nor a hangup reaches it, and nothing would enforce its
+ * deadline once this process is gone. One without a group of its own (`leadsProcessGroup`) gets no
+ * signal sent to this process alone.
  */
-export function ownProcessGroup(child: KillableChild): Disposable {
+export function ownProcessGroup(child: KillableChild, leadsGroup = true): Disposable {
 	if (!WIN && !ownedGroups.size) {
 		process.on("exit", endOwnedGroups);
 		// First in line, so a `once` listener still counts when ours runs.
 		for (const signal of OWNED_GROUP_SIGNALS)
 			if (!signalIgnored(signal)) process.prependListener(signal, onOwnedGroupSignal);
 	}
-	if (!WIN) ownedGroups.add(child);
+	if (!WIN) ownedGroups.set(child, leadsGroup);
 	return {
 		[Symbol.dispose]() {
 			if (ownedGroups.delete(child) && !ownedGroups.size) disownGroups();

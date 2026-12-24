@@ -1,6 +1,6 @@
 import type { NodeConfig } from "./contracts";
 import { nodeObservationTimeoutMs, nodeRpcTimeoutMs } from "./core";
-import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, leadsProcessGroup, ownProcessGroup, spawnTrusted } from "./spawn";
 import { sha256 } from "./workspace";
 
 export class TransportError extends Error {
@@ -103,15 +103,16 @@ export class StdioRpc {
 		for (const [key, value] of Object.entries(process.env)) {
 			if (typeof value === "string") env[key] = value;
 		}
+		// Own process group on POSIX so tear-down also ends the server's descendants.
+		const detached = leadsProcessGroup(command);
 		this.child = spawnTrusted([command, ...args], {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 			env,
-			// Own process group on POSIX so tear-down also ends the server's descendants.
-			detached: process.platform !== "win32",
+			detached,
 		});
-		this.group = ownProcessGroup(this.child);
+		this.group = ownProcessGroup(this.child, detached);
 		this.readOutput();
 		this.drainStderr();
 		this.child.exited.then(() =>
