@@ -153,10 +153,13 @@ test.each(shapes)("onboarding discovery: the deadline ends what a transport that
 // because a job cannot tell it from an ssh ControlPersist master (dashboard-sampling-exit.test.ts).
 test.each(posix ? shapes : (["hang"] as const))("resource stream: stop ends what a source that will %s started", async (shape) => {
 	await expectDescendantEnded(async (pidFile) => {
+		const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
 		const node = { id: "n" } as NodeConfig;
 		const streams = startResourceStreams(() => [node], () => {}, { command: () => ({ argv: tree(pidFile, shape) }) });
 		try {
 			expect(await until(() => recorded(pidFile) > 0)).toBe(true);
+			// A listener would keep a caller without one of its own alive through Ctrl-C (Windows).
+			if (!posix) expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
 			if (shape === "exit") await Bun.sleep(500);
 		} finally {
 			streams.stop();

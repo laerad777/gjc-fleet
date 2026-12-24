@@ -1638,28 +1638,18 @@ export function startResourceStreams(
 	};
 	reconcile();
 	const reconcileTimer = setInterval(reconcile, 15_000);
-	const onSignal = () => {
-		stop();
-	};
 	const stop = () => {
 		if (stopped) return;
 		stopped = true;
 		clearInterval(reconcileTimer);
 		process.off("exit", stop);
-		process.off("SIGINT", onSignal);
-		process.off("SIGTERM", onSignal);
 		for (const entry of entries.values()) drop(entry);
 		entries.clear();
 	};
-	// `exit` alone is not enough for a trapped-SIGTERM child (grace timers never run). Eager stop on
-	// hub signals matches #53 option 2; release then SIGKILLs immediately because `stopped` is set.
-	// Windows only: on POSIX src/spawn.ts ends the streams when a signal ends this process, and a
-	// listener here would swallow that signal (`run` went on to dispatch after SIGTERM).
+	// No signal listener here: it would replace the signal's default effect and leave the caller running
+	// (`run` went on to dispatch after SIGTERM). A caller with its own listener calls `stop`; otherwise
+	// the signal ends this process, and ownership (src/spawn.ts, on Windows the jobs) ends the streams.
 	process.once("exit", stop);
-	if (process.platform === "win32") {
-		process.once("SIGINT", onSignal);
-		process.once("SIGTERM", onSignal);
-	}
 
 	return {
 		sshEvidence(node) {
