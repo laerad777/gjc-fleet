@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -548,6 +548,9 @@ describe("#5 verification conflicts are final, bounded and visible; owner-gone c
 		// The test was still running and writes after its claimer died.
 		const workspace = join((f.store.task(f.task.id)!.workspace as any).path, late);
 		const deadline = Date.now() + 10_000;
+		// Windows: the claimer's death now ends the writer too (its job nests in Bun's kill-on-close job),
+		// so the test stands in for a writer that escaped. The refusal below must not depend on it.
+		if (process.platform === "win32") writeFileSync(workspace, "late");
 		while (!existsSync(workspace) && Date.now() < deadline) await Bun.sleep(25);
 		expect(existsSync(workspace)).toBe(true);
 		await expect(f.fleet.result(f.task.id)).rejects.toThrow("TEST_UNKNOWN");
