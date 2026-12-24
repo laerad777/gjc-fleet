@@ -53,8 +53,8 @@ export function demandGuarded(
 	if (guarded !== undefined) return;
 	const message = `Cannot disable remote broker autostart. In the node file of ${nodeId}, change the last sdkTransport.args entry from ${JSON.stringify(remote)} to ${JSON.stringify(`cmd.exe /c ${remote}`)}, then run: node add NODE_FILE`;
 	// Only the code crosses the CLI boundary, and a poll keeps the error to itself: print the line here.
-	if (!printedRefusals.has(message)) {
-		printedRefusals.add(message);
+	if (!printedRefusals.has(`${code} ${message}`)) {
+		printedRefusals.add(`${code} ${message}`);
 		console.error(`fleet: ${code}: ${boundedText(message)}`);
 	}
 	throw new FleetError(code, message);

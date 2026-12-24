@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { publicCliError } from "../src/cli";
 import type { NodeConfig } from "../src/contracts";
 import { FleetError } from "../src/core";
-import { win32SshCommand } from "../src/execution";
+import { demandGuarded, win32SshCommand } from "../src/execution";
 import { Fleet } from "../src/index";
 import { FleetStore } from "../src/store";
 
@@ -31,6 +31,17 @@ test.each(["powershell -c gjc", "pwsh", "wsl", "cmd.exe", "C:\\Windows\\System32
 		expect(guard(remote)).toBeUndefined();
 	},
 );
+
+test("a refusal under one code does not silence the same line under the other", () => {
+	const printed = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		for (const code of ["ARCHIVE_TRANSPORT", "SDK_TRANSPORT_UNGUARDED", "SDK_TRANSPORT_UNGUARDED"] as const)
+			expect(() => demandGuarded(undefined, code, "print-once", "pwsh")).toThrow(FleetError);
+		expect(printed.mock.calls.map(([line]) => String(line).split(": ")[1])).toEqual(["ARCHIVE_TRANSPORT", "SDK_TRANSPORT_UNGUARDED"]);
+	} finally {
+		printed.mockRestore();
+	}
+});
 
 test("the refusal code crosses the CLI boundary", () => {
 	expect(publicCliError(new FleetError("SDK_TRANSPORT_UNGUARDED", "text"))).toBe("SDK_TRANSPORT_UNGUARDED");
