@@ -7,7 +7,7 @@ import type { NodeConfig } from "./contracts";
 import type { ReadinessCheck } from "./placement-preflight";
 import { canonicalJson, digest, validateNode } from "./core";
 import { nodeRpc, type StdioRpc } from "./rpc";
-import { forceKillTree, type KillableChild, type Owned, spawnGit, spawnTrusted } from "./spawn";
+import { endsItsOwn, forceKillTree, type KillableChild, type Owned, spawnGit, spawnTrusted } from "./spawn";
 
 /**
  * Public onboarding stderr: allowlisted fixed codes only (never Error.message
@@ -115,6 +115,8 @@ export async function discover(value: Registration) {
  if (checks.some(c => !c.ok)) return { checks, executionProven: false as const };
  const nonce = randomUUID();
  const child = spawnTrusted([value.discovery.command, ...value.discovery.args], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+ // A local probe runs Git and the configured programs in groups of their own.
+ endsItsOwn(child);
  try {
   child.stdin.write(canonicalJson({ nonce, digest: digest(value), registration: value })); child.stdin.end();
   const result = JSON.parse(await settle(child, 15000));

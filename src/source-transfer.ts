@@ -6,7 +6,7 @@ import { nodeOperation } from "./node";
 import type { NodeConfig } from "./contracts";
 import { sha256, type WorkspaceIdentity } from "./workspace";
 import { parseWire, serializeWire, wireText, WIRE_LIMIT, type Wire } from "./transfer-wire";
-import { spawnTrustedNode } from "./spawn";
+import { endsItsOwn, forceKillTree, spawnTrustedNode } from "./spawn";
 const DEADLINE = 30_000;
 export interface SourceDelivery {
  schemaVersion: 2;
@@ -66,9 +66,8 @@ export async function boundedLocal(command: string, args: string[], request: Wir
   detached: true, stdio: ["pipe", "pipe", "pipe"],
   ...(tempRoot === undefined ? {} : {env:{...process.env, TMPDIR:tempRoot, TMP:tempRoot, TEMP:tempRoot}}),
  });
- const kill = () => {
-  if (child.pid) try { process.kill(-child.pid, "SIGKILL"); } catch (e: any) { if (e.code !== "ESRCH") throw e; }
- };
+ // The helper runs Git in groups of their own.
+ endsItsOwn(child);
  let timer: ReturnType<typeof setTimeout> | undefined;
  const exited = new Promise<number | null>((res, rej) => { child.once("error", rej); child.once("exit", res); });
  const output = new Promise<Buffer>((res, rej) => {
@@ -87,7 +86,7 @@ export async function boundedLocal(command: string, args: string[], request: Wir
   return decodeSourceReply(response);
  } finally {
   if (timer) clearTimeout(timer);
-  kill();
+  forceKillTree(child);
   child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
   await exited.catch(() => {});
  }

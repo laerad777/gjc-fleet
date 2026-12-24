@@ -201,7 +201,12 @@ setInterval(() => {}, 1000);
 
 // Fleet's own helpers start Git and verification commands in groups of their own: a SIGKILL of the
 // helper's group alone left them running.
-const helpers = (["SIGINT", "SIGTERM", "SIGHUP", "deadline"] as const).map((end) => ["node", end] as const);
+const helpers = [
+	...(["SIGINT", "SIGTERM", "SIGHUP", "deadline"] as const).map((end) => ["node", end] as const),
+	["source", "SIGTERM"],
+	["source", "deadline"],
+	["discovery", "SIGTERM"],
+] as const;
 test.skipIf(!posix).each(helpers)("%s helper: %s of the hub ends what the helper runs", async (kind, end) => {
 	await expectDescendantEnded(async (pidFile, dir) => {
 		const helper = join(dir, "helper.ts");
@@ -214,9 +219,20 @@ await run(${JSON.stringify(tree(pidFile, "hang"))}, ".", 4096);
 		const owner = join(dir, "owner.ts");
 		const from = (file: string) => JSON.stringify(resolve(root, "src", file));
 		const args = `process.execPath, [${JSON.stringify(helper)}]`;
+		// boundedLocal refuses more than 30 s.
 		const deadlineMs = end === "deadline" ? 2000 : 30_000;
+		const registration = {
+			node: { id: "synthetic", os: process.platform, arch: process.arch, roots: { repo: join(dir, "repo") }, workspaceRoot: join(dir, "work"), enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: ["configured"], transport: { command: process.execPath, args: [] }, operations: [] },
+			physicalHostId: "physical-1",
+			authenticatedTransport: true,
+			paths: { executable: process.execPath, bun: process.execPath, git: process.execPath, helper: process.execPath },
+			source: { repoId: "repo", baseCommit: "a".repeat(40) },
+			discovery: { command: process.execPath, args: [helper] },
+		};
 		const call = {
 			node: `import { oneShot } from ${from("node.ts")};\nawait oneShot(${args}, {}, ${deadlineMs}).catch(() => {});`,
+			source: `import { boundedLocal } from ${from("source-transfer.ts")};\nawait boundedLocal(${args}, "{}", ${deadlineMs}).catch(() => {});`,
+			discovery: `import { discover } from ${from("onboarding.ts")};\nawait discover(${JSON.stringify(registration)});`,
 		}[kind];
 		writeFileSync(owner, call);
 		const child = Bun.spawn([process.execPath, owner], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
