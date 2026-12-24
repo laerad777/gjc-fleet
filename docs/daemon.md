@@ -189,7 +189,7 @@ launchd (`~/Library/LaunchAgents/dev.gjc.fleet-daemon.plist`, `launchctl bootstr
 	</array>
 	<key>WorkingDirectory</key><string>/Users/YOU/fleet</string>
 	<key>RunAtLoad</key><true/>
-	<!-- Restart after a crash, not after a clean stop or a refused second instance. -->
+	<!-- Restart after a crash or a refused second instance, not after a clean stop. -->
 	<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 	<key>ThrottleInterval</key><integer>30</integer>
 	<!-- launchd sends SIGTERM, then SIGKILL after this many seconds: keep it above --grace-ms. -->

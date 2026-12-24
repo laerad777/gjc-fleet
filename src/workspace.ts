@@ -8,6 +8,8 @@ import { canonicalJson, REVIEW_BRANCH } from "./core";
 import {
 	FLEET_GIT_NAME,
 	forceKillTree,
+	ownProcessGroup,
+	signalProcessGroup,
 	isolatedGitEnvironment,
 	resolveProgram,
 	spawnGit,
@@ -275,15 +277,19 @@ export async function run(
 	)
 		throw new Error("invalid_argv");
 	requireCommandLine(argv);
+	const detached = timeoutMs !== undefined && process.platform !== "win32";
 	const child = spawnTrusted(argv, {
 		cwd,
 		untrusted,
 		...(env ? { env: { ...process.env, ...env } } : {}),
-		...deadlineOptions(timeoutMs),
+		// No spawn timeout: collect() owns the deadline. Own process group on POSIX so it also ends
+		// the descendants.
+		detached,
 		stdin: stdin === undefined ? "ignore" : Buffer.from(stdin, "utf8"),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	using _group = detached ? ownProcessGroup(child) : undefined;
 	armWindowsDeadline(child, timeoutMs);
 	children?.add(child.exited);
 	return {
@@ -293,9 +299,13 @@ export async function run(
 				stdout: child.stdout!,
 				stderr: child.stderr!,
 				exited: child.exited,
-				kill: (signal) => child.kill(signal),
+				kill: (signal) => {
+					child.kill(signal);
+					if (timeoutMs !== undefined) signalProcessGroup(child, "SIGKILL");
+				},
 			},
 			maxBytes,
+			timeoutMs,
 		)),
 	};
 }
@@ -322,6 +332,8 @@ export async function runGit(
 		maxBytes,
 	);
 }
+/** How long collect() lets pending output and exits arrive, before a deadline and again after its kill. */
+const DEADLINE_DRAIN_MS = 50;
 async function collect(
 	child: {
 		stdout: ReadableStream<Uint8Array>;
@@ -330,8 +342,33 @@ async function collect(
 		kill(signal?: "SIGKILL" | NodeJS.Signals | number): void;
 	},
 	maxBytes: number,
+	deadlineMs?: number,
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
 	const readers = [child.stdout.getReader(), child.stderr.getReader()];
+	// The deadline is final for the call: `kill` ends the child and its process group. A descendant
+	// that left the group can still hold the pipes, so once the child is gone the readers drain
+	// briefly and are then cancelled (cancel yields EOF).
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	let deadlineFired = false;
+	if (deadlineMs) {
+		const enforce = () => {
+			deadlineFired = true;
+			// On Windows the armed deadline (forceKillTree) owns tree-first termination;
+			// killing the root directly here would race taskkill's enumeration and strand
+			// descendants. The exited hook below still releases the readers once the tree is gone.
+			if (process.platform !== "win32") child.kill("SIGKILL");
+			void child.exited.then(() => {
+				setTimeout(() => {
+					for (const reader of readers) reader.cancel().catch(() => {});
+				}, DEADLINE_DRAIN_MS);
+			});
+		};
+		// After a blocked event loop this timer runs before the output and the exit that arrived
+		// meanwhile. Let them in first, or a command that finished in time would report 124.
+		deadline = setTimeout(() => {
+			deadline = setTimeout(enforce, DEADLINE_DRAIN_MS);
+		}, deadlineMs);
+	}
 	const read = async (
 		reader: ReadableStreamDefaultReader<Uint8Array> | { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> },
 	) => {
@@ -352,13 +389,17 @@ async function collect(
 			read(readers[1]!),
 			child.exited,
 		]);
-		return { exit, stdout, stderr };
+		// A deadline that cancelled the readers means truncated output: never report a
+		// successful exit for it, even when the root itself had already exited zero.
+		return { exit: deadlineFired && exit === 0 ? 124 : exit, stdout, stderr };
 	} catch (error) {
 		child.kill("SIGKILL");
 		// A locked reader over a pipe that still holds unread bytes keeps Bun's event loop alive on
 		// POSIX, so the calling process would never exit. Release both pipe ends explicitly.
 		for (const reader of readers) reader.cancel().catch(() => {});
 		throw error;
+	} finally {
+		if (deadline) clearTimeout(deadline);
 	}
 }
 /**

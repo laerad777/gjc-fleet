@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import {
 	access,
 	chmod,
@@ -1672,4 +1672,53 @@ describe("round-5 review regressions: robust ignore classification", () => {
 			expect([String(mutate), error === undefined]).toEqual([String(mutate), false]);
 		}
 	});
+});
+
+/** Exists and is not a zombie waiting for its parent (containers may have no reaping init). */
+function processRunning(pid: number): boolean {
+	const state = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
+	return state !== "" && !state.startsWith("Z");
+}
+test("m7-gj-01 run() deadline is final when a descendant holds the pipes", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "m7gj01-"));
+	const started = performance.now();
+	const script = (root: string) => ["sh", "-c", `echo out; sleep 5 & echo $! >"$0"; ${root}`];
+	const [hung, orphaned] = await Promise.all([
+		run([...script("exec sleep 30"), "hung"], cwd, 4096, undefined, 200),
+		run([...script("exit 0"), "orphaned"], cwd, 4096, undefined, 200),
+	]);
+	expect(performance.now() - started).toBeLessThan(1000);
+	expect(hung.exit).not.toBe(0);
+	// The root exited zero, but its output was cut at the deadline: never a success.
+	expect(orphaned.exit).not.toBe(0);
+	expect([hung.stdout, orphaned.stdout]).toEqual(["out\n", "out\n"]);
+	if (process.platform !== "win32") {
+		directories.push(cwd);
+		for (const name of ["hung", "orphaned"]) {
+			const pid = Number(readFileSync(join(cwd, name), "utf8"));
+			// SIGKILL was sent before run() settled; only the reaping by init is asynchronous.
+			for (let wait = 0; wait < 100 && processRunning(pid); wait++) await Bun.sleep(10);
+			expect(processRunning(pid)).toBe(false);
+		}
+	}
+	const quick = await run(["sh", "-c", "echo ok"], cwd, 4096, undefined, 5000);
+	expect(quick).toMatchObject({ exit: 0, stdout: "ok\n", stderr: "" });
+});
+test.skipIf(process.platform === "win32")("run() keeps the result of a command that finished while the event loop was blocked past the deadline", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "run-late-loop-"));
+	directories.push(cwd);
+	// The first call of a process reads its pipes before the timers; only later ones show the bug.
+	await run(["sh", "-c", "exit 0"], cwd, 4096, undefined, 5000);
+	const started = performance.now();
+	const finished = run(["sh", "-c", 'echo out; echo err >&2; : >"$0"', "done"], cwd, 4096, undefined, 200);
+	// Block until the command is over and the deadline has passed; its pipes and exit stay unread.
+	while (!existsSync(join(cwd, "done")) && performance.now() - started < 5000) Bun.sleepSync(10);
+	Bun.sleepSync(300);
+	expect(await finished).toMatchObject({ exit: 0, stdout: "out\n", stderr: "err\n" });
+	// A command still running when the loop comes back is ended as usual.
+	const hung = run(["sh", "-c", "echo out; exec sleep 30"], cwd, 4096, undefined, 200);
+	Bun.sleepSync(400);
+	const result = await hung;
+	expect(result.exit).not.toBe(0);
+	expect(result.stdout).toBe("out\n");
 });
