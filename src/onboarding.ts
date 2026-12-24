@@ -64,7 +64,7 @@ export async function probeRegistration(value: Registration) {
  }
  checks.push(check(value.node.os === process.platform && value.node.arch === process.arch, "target_platform", "Run discovery on the configured target OS and architecture."));
  const repo = value.node.roots[value.source.repoId]!;
- const run = async (argv: string[]) => (await settle(spawnTrusted(argv, { untrusted: [repo, value.node.workspaceRoot], stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" }, detached: process.platform !== "win32" }), 5000)).trim();
+ const run = async (argv: string[]) => (await settle(spawnTrusted(argv, { untrusted: [repo, value.node.workspaceRoot], stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" } }), 5000)).trim();
  for (const key of ["bun", "git"] as const) {
   try { await run([value.paths[key], "--version"]); checks.push(check(true, `${key}_runs`, "")); }
   catch { checks.push(check(false, `${key}_failed`, `Repair paths.${key}; accessibility alone does not prove it runs.`)); }
@@ -120,7 +120,7 @@ export async function discover(value: Registration) {
   const result = JSON.parse(await settle(child, 15000));
   if (result.nonce !== nonce || result.digest !== digest(value) || !Array.isArray(result.checks) || !result.checks.length || !result.checks.every((c: any) => typeof c.ok === "boolean" && typeof c.code === "string" && typeof c.action === "string")) throw Error();
   return { checks: result.checks as ReadinessCheck[], executionProven: false as const };
- } catch { return { checks: [check(false, "discovery_failed", "Run the explicit authenticated discovery command with onboarding.ts probe; verify target paths and protocol. No username or host trust is inferred.")], executionProven: false as const }; }
+ } catch { return { checks: [check(false, "discovery_failed", "Run the explicit authenticated discovery command with onboarding.ts probe; verify target paths and protocol. No username or host trust is inferred. A wrapper around ssh has no terminal and cannot prompt: use ssh-agent.")], executionProven: false as const }; }
  // settle ends the child; this covers a failed stdin write before it.
  finally { forceKillTree(child); child[Symbol.dispose](); }
 }

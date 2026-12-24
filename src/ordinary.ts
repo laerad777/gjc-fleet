@@ -1,4 +1,4 @@
-import { forceKillTree, spawnTrusted } from "./spawn";
+import { forceKillTree, hintSshPrompt, spawnTrusted } from "./spawn";
 /**
  * Discovery-only ordinary asks through the PUBLIC, Broker-bound CLI.
  * A retained action is evidence for display, not proof of a current owned ask.
@@ -174,8 +174,6 @@ async function observe(
 			stdout: "pipe",
 			stderr: "pipe",
 			env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" },
-			// Own process group on POSIX so a deadline or limit also ends the descendants.
-			detached: process.platform !== "win32",
 		},
 	);
 	child.stdin.end();
@@ -209,7 +207,7 @@ async function observe(
 		return Buffer.concat(chunks).toString("utf8");
 	}
 	try {
-		const [stdout, , exit] = await Promise.race([
+		const [stdout, stderr, exit] = await Promise.race([
 			Promise.all([
 				bounded(child.stdout, 1024 * 1024),
 				bounded(child.stderr, 65536),
@@ -218,6 +216,7 @@ async function observe(
 			deadline,
 		]);
 		settled = true;
+		if (exit !== 0) hintSshPrompt(transport.command, stderr);
 		const envelope: unknown = JSON.parse(stdout);
 		if (exit !== 0) {
 			// Only one fixed public code is needed; do not leak subprocess output.

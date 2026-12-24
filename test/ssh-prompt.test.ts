@@ -12,10 +12,12 @@ import { StdioRpc } from ${JSON.stringify(resolve("src/rpc.ts"))};
 import { probeNode } from ${JSON.stringify(resolve("src/dashboard.ts"))};
 import { discover } from ${JSON.stringify(resolve("src/onboarding.ts"))};
 import { listSession } from ${JSON.stringify(resolve("src/execution.ts"))};
+import { discoverOrdinary } from ${JSON.stringify(resolve("src/ordinary.ts"))};
 const [command, site] = process.argv.slice(-2);
 if (site === "rpc") await new StdioRpc(command).request("ping", {}, 25000).catch(() => {});
 if (site === "probeNode") await probeNode({ id: "synthetic", os: "linux", sdkTransport: { command, args: [] } });
 if (site === "sdk") await listSession({ os: "linux", sdkTransport: { command, args: ["synthetic-host", "gjc"] } }, "s1").catch(() => {});
+if (site === "ordinary") await discoverOrdinary({ command, args: [] }, { sessionId: "s1", coordinatorTurnId: "c1", runtimeTurnId: "r1" });
 if (site === "discover") await discover({
 	node: { id: "synthetic", os: process.platform, arch: process.arch, roots: { repo: ${JSON.stringify(join(dir, "repo"))} }, workspaceRoot: ${JSON.stringify(join(dir, "work"))}, enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: ["configured"], transport: { command: "/usr/bin/true", args: [] }, operations: [] },
 	physicalHostId: "physical-1",
@@ -42,7 +44,7 @@ const until = async (done: () => boolean) => {
 };
 const posix = test.skipIf(process.platform === "win32");
 
-posix.each(["rpc", "probeNode", "discover", "sdk"])("%s: ssh can prompt on the caller's terminal", async (site) => {
+posix.each(["rpc", "probeNode", "discover", "sdk", "ordinary"])("%s: ssh can prompt on the caller's terminal", async (site) => {
 	// Like ssh asking for a passphrase: it opens /dev/tty, not stdin.
 	const { command, out } = fakeSsh(`prompt-${site}`, `printf 'Enter passphrase: ' >/dev/tty || exit 1
 read -r answer </dev/tty && printf '%s' "$answer" >"$out"`);
@@ -63,8 +65,25 @@ read -r answer </dev/tty && printf '%s' "$answer" >"$out"`);
 	}
 }, 15_000);
 
+// The terminal sends Ctrl-C to ssh too, which exits and settles the call before the parent's listener runs.
+posix("Ctrl-C that also ends ssh still ends the parent", async () => {
+	for (let run = 0; run < 8; run++) {
+		const { command, out } = fakeSsh(`ctrlc-${run}`, `echo $$ >"$out.tmp"; mv "$out.tmp" "$out"; exec sleep 8`);
+		const owner = Bun.spawn([process.execPath, "-e", `${program}\nawait Bun.sleep(8000);`, command, "rpc"], { terminal: { data: () => {} } });
+		try {
+			await until(() => existsSync(out));
+			owner.terminal!.write("\x03");
+			await owner.exited;
+			expect(owner.signalCode).toBe("SIGINT");
+		} finally {
+			owner.kill("SIGKILL");
+			owner.terminal!.close();
+		}
+	}
+}, 90_000);
+
 // ssh leads no process group of its own, so a signal to the parent alone has to end it by pid.
-const signalled = ["rpc", "sdk"].flatMap((site) => (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((signal) => [site, signal] as const));
+const signalled = ["rpc", "sdk", "ordinary"].flatMap((site) => (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((signal) => [site, signal] as const));
 posix.each(signalled)("%s: %s to the parent ends an ssh client", async (site, signal) => {
 	const { command, out } = fakeSsh(`${site}-${signal}`, `echo $$ >"$out.tmp"; mv "$out.tmp" "$out"; exec sleep 30`);
 	const owner = Bun.spawn([process.execPath, "-e", program, command, site], { stdout: "ignore", stderr: "ignore" });

@@ -437,6 +437,16 @@ export function leadsProcessGroup(command: string): boolean {
 	return !WIN && !isSshTransportCommand(command);
 }
 
+/** What ssh writes when it wanted to ask something and has no terminal. */
+const SSH_NEEDED_TERMINAL = /read_passphrase: can't open \/dev\/tty|Host key verification failed|Permission denied \([a-z,-]*publickey/;
+let sshHinted = false;
+/** A wrapper around ssh runs without a terminal: say why, once, without repeating its output. */
+export function hintSshPrompt(command: string, stderr: string): void {
+	if (sshHinted || !leadsProcessGroup(command) || !SSH_NEEDED_TERMINAL.test(stderr)) return;
+	sshHinted = true;
+	console.error(`fleet: ${basename(command)} runs without a terminal, so ssh behind it cannot ask for a passphrase or host key; load the key into ssh-agent and accept the host key once`);
+}
+
 /** POSIX: the owned children (`ownProcessGroup`), each with whether it leads a group. */
 const ownedGroups = new Map<KillableChild, boolean>();
 /** What a terminal or a supervisor ends this process with. */

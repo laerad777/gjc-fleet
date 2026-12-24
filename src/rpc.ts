@@ -1,6 +1,6 @@
 import type { NodeConfig } from "./contracts";
 import { nodeObservationTimeoutMs, nodeRpcTimeoutMs } from "./core";
-import { forceKillTree, type Owned, spawnTrusted } from "./spawn";
+import { forceKillTree, hintSshPrompt, type Owned, spawnTrusted } from "./spawn";
 import { sha256 } from "./workspace";
 
 export class TransportError extends Error {
@@ -81,7 +81,7 @@ export class StdioRpc {
 	private stderrBytes = 0;
 	private stderrHash = "";
 	constructor(
-		command: string,
+		private readonly command: string,
 		args: string[] = [],
 		private timeoutMs = 30000,
 		private observationTimeoutMs = timeoutMs,
@@ -124,6 +124,7 @@ export class StdioRpc {
 				const { done, value } = await reader.read();
 				if (done) break;
 				this.stderrBytes += value.length;
+				hintSshPrompt(this.command, Buffer.from(value).toString());
 				this.stderrHash = sha256(this.stderrHash + sha256(value));
 				if (this.stderrBytes > 1024 * 1024) {
 					this.fail(new TransportError("stderr_limit", "unknown"));

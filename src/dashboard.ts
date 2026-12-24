@@ -8,7 +8,7 @@ import { agentDirOf, progressShown, win32AgentDir } from "./progress";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 import type { NodeHealthHistory } from "./node-health";
 import { type DeliverableView, withDeliverables } from "./work-unit";
-import { forceKillTree, isSshTransportCommand, type Owned, signalProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, hintSshPrompt, isSshTransportCommand, type Owned, signalProcessGroup, spawnTrusted } from "./spawn";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import { dashboardTaskAttention, type DashboardTaskAttention, type DashboardSshEvidence, dashboardSshEvidence, dashboardSshLinks, dashboardSshRoute } from "./dashboard-map-view";
@@ -517,6 +517,7 @@ async function spawnOnce(
 			}),
 		);
 		await proc.exited;
+		if (proc.exitCode !== 0) hintSshPrompt(cmd[0]!, stderr!);
 		// Cancelled readers report EOF, so what was read by then may be cut short.
 		return expired ? { code: null, stdout: "", stderr: "" } : { code: proc.exitCode, stdout: stdout!, stderr: stderr! };
 	} finally {

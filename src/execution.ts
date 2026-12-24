@@ -6,7 +6,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { endWindowsTree, isSshTransportCommand, signalProcessGroup, spawnTrusted } from "./spawn";
+import { endWindowsTree, hintSshPrompt, isSshTransportCommand, signalProcessGroup, spawnTrusted } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -334,11 +334,12 @@ async function publicSdk(
 				throw error;
 			}
 		}
-		const [stdout, , exit] = await Promise.race([
+		const [stdout, stderr, exit] = await Promise.race([
 			Promise.all([bounded(child.stdout), bounded(child.stderr), child.exited]),
 			deadline,
 		]);
 		settled = true;
+		if (exit !== 0) hintSshPrompt(argv[0]!, stderr);
 		const response: unknown = JSON.parse(stdout);
 		if (exit !== 0)
 			throw new TransportError(
