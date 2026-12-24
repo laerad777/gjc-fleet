@@ -72,3 +72,54 @@ test("public export failures inherit the redaction", () => {
 	const line = publicExportFailure("task-1", new FleetError("EXPORT_FAILED", `git ssh://u:kkk111@host.example.com/r Basic ${BASIC} Cookie: a=1; b=lll222`));
 	for (const secret of ["kkk111", BASIC.slice(0, 12), "lll222"]) expect(line).not.toContain(secret);
 });
+
+test.each([
+	// A password with a quote or angle bracket, a slash or a space is still userinfo.
+	`https://u:pa"S3CRET@h.example.com/x`,
+	"https://u:pa<S3CRET@h.example.com/x",
+	"https://u:pa>S3CRET@h.example.com/x",
+	"postgres://u:pa/S3CRET@h.example.com/db",
+	"postgres://u:pa S3CRET@h.example.com/db",
+	// A cookie list whose first part has no value.
+	"Cookie: flag; sid=S3CRET",
+	"Set-Cookie: HttpOnly; sid=S3CRET",
+	"Cookie: ; sid=S3CRET",
+	// Authorization schemes and signatures.
+	"Authorization: token S3CRET",
+	"Authorization: ApiKey S3CRET",
+	'Authorization: Digest username="u", realm="r", response="S3CRET"',
+	'Digest username="u", response="S3CRET"',
+	"Authorization: AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host, Signature=S3CRET",
+	"https://h.example/blob?sv=1&sig=S3CRET",
+	// Header and environment names around a secret word.
+	'{"x-api-key":"S3CRET"}',
+	'{"proxy-authorization":"S3CRET"}',
+	"DB_PASSWORD=S3CRET",
+	"GITHUB_TOKEN=S3CRET",
+	"AWS_SECRET_ACCESS_KEY=S3CRET",
+	// Command lines and argument arrays.
+	"curl -b sid=S3CRET https://h.example",
+	'curl --cookie "sid=S3CRET" https://h.example',
+	"curl -u deploy:S3CRET https://h.example",
+	'["curl","-u","deploy:S3CRET"]',
+	"tool --client-secret S3CRET",
+	"mysql -u root -pS3CRET db",
+	'["--password","S3CRET"]',
+	// Structures.
+	String.raw`{"body":"{\"cookie\":\"sid=S3CRET\"}"}`,
+	'["Authorization","Bearer-less S3CRET","Cookie","sid=S3CRET"]',
+	"cookies: {sid: S3CRET}",
+	"apikey: [ 'S3CRET' ]",
+])("boundedText masks: %s", (text) => {
+	expect(boundedText(text)).not.toContain("S3CRET");
+});
+
+test.each([
+	"http://localhost:8080/path reported by ops@example.com",
+	"git push -u origin main",
+	"curl --cookie-jar jar.txt https://h.example",
+	"mysql -h db.example failed",
+	"max_tokens=200 next",
+])("boundedText leaves diagnostics alone: %s", (text) => {
+	expect(boundedText(text)).toBe(text);
+});

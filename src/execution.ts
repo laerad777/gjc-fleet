@@ -476,7 +476,8 @@ const label = (value: unknown): value is string =>
 	typeof value === "string" && value.trim().length > 0;
 const SECRET =
 	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
-const SECRET_KEY = "(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|(?:set-)?cookie|session[_-]?key)";
+/** A secret word, alone or ending a header or environment name (`x-api-key`, `DB_PASSWORD`). */
+const SECRET_KEY = "(?:[A-Za-z0-9]{1,32}[_-]){0,4}(?:token|access[_-]?token|api[_-]?key|apikey|secret|(?:secret[_-])?access[_-]key|password|passwd|authorization|cookies?|session[_-]?key)";
 /**
  * `key=`, `key:` or a quote-wrapped key. The `loose` forms (`'key':`, or two different quote
  * characters) also occur in prose: "failed to parse 'token': token = x". `"key":` is left
@@ -542,8 +543,9 @@ function redactSecretAssignments(text: string): string {
 		const valueAt = match.index + match[0].length;
 		const nested = match.index < certain;
 		if (nested && valueAt <= certain) continue;
-		// Header objects list cookies in an array, which the value scan would cut at its first space.
-		const valueEnd = text[valueAt] === "[" && /cookie/i.test(match[0]) ? scanJsonContainer(text, valueAt) : scanAssignmentValueEnd(text, valueAt, seen, ends);
+		// Header objects list values in an array or object, which the value scan would cut at its first space.
+		const structured = (text[valueAt] === "[" || text[valueAt] === "{") && (/cookie/i.test(match[0]) || /^.[ \t]{0,8}["']/.test(text.slice(valueAt, valueAt + 10)));
+		const valueEnd = structured ? scanJsonContainer(text, valueAt) : scanAssignmentValueEnd(text, valueAt, seen, ends);
 		if (valueEnd === valueAt) continue;
 		if (match.index >= end) out += text.slice(end, valueAt) + "[redacted]";
 		end = Math.max(end, valueEnd);
@@ -552,8 +554,7 @@ function redactSecretAssignments(text: string): string {
 	return out + text.slice(end);
 }
 /** Decoded JSON object keys that redact their following value (case-insensitive). */
-const SECRET_JSON_KEY_NAME =
-	/^(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|(?:set-)?cookie|session[_-]?key)$/i;
+const SECRET_JSON_KEY_NAME = new RegExp(`^${SECRET_KEY}$`, "i");
 /** Max chars inside a JSON []/{} value (excluding the opening bracket). Overflow fail-closes. */
 const JSON_CONTAINER_CHARS = 256;
 /** Max nesting depth for JSON []/{} under a secret key. Overflow fail-closes. */
@@ -563,11 +564,32 @@ const JSON_CONTAINER_DEPTH = 32;
  * so a stray earlier `"` cannot swallow a later secret key.
  */
 const SECRET_JSON_KEY_SPAN = /"((?:\\.|[^"\\]){1,256})"([ \t]*:[ \t]*)/g;
-const SECRET_FLAG =
-	/(--(?:password|passwd|token|api-?key|secret)|-(?:p|t))([ \t]{1,64})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)/gi;
-// Userinfo is everything between :// and @ before the first /, under any scheme (includes empty user `https://:pw@`).
-// A URL cannot contain `"`, `<` or `>`: those end it, so a later e-mail address is not read as its host.
-const URL_USERINFO = /(:\/\/)[^/\s"<>]+@/g;
+const SECRET_LONG_FLAG = "--(?:[a-z]{1,16}-){0,3}(?:password|passwd|token|api-?key|secret|secret-access-key)";
+const SECRET_FLAG = new RegExp(
+	String.raw`(${SECRET_LONG_FLAG}|-(?:p|t))([ \t]{1,64})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)`,
+	"gi",
+);
+/** `"name", "value"` in an argument or raw header array. */
+const pairOf = (name: string) => new RegExp(String.raw`(["'])(${name})\1([ \t\r\n]{0,64},[ \t\r\n]{0,64})(["'])(?:\\.|(?!\4)[^\\])*(?:\4|$)`, "gi");
+const SECRET_PAIR = pairOf(`${SECRET_LONG_FLAG}|-p|(?:proxy-)?authorization|(?:set-)?cookie|x-api-key`);
+/** Only beside curl: elsewhere these name no secret (`git push -u`). */
+const CURL_PAIR = pairOf("-u|-b|--user|--cookie|--proxy-user");
+const CURL_COMMAND = /\bcurl(?:\.exe)?\b[^\r\n]*/g;
+const CURL_SECRET = /(?<=\s)(-[ubU]|--(?:user|cookie|proxy-user)(?![\w-]))([ \t]*=?[ \t]*)(?:"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|[^\s"']+)/g;
+const MYSQL_COMMAND = /\b(?:mysql|mariadb)[\w-]*[ \t][^\r\n]*/g;
+const MYSQL_PASSWORD = /(?<=\s-p)(?:"[^"]*"|'[^']*'|[^\s"']+)/g;
+/** Digest and AWS4 spread the secret over parameters: the rest of the line goes. */
+const AUTH_PARAMETERS = /\b(authorization[ \t]{0,8}[:=][ \t]{0,8}["']?(?:digest|aws4-hmac-sha256)|digest(?=[ \t]+username=))[ \t]+[^\r\n]*/gi;
+const AUTH_SCHEME = /\b(authorization[ \t]{0,8}[:=][ \t]{0,8})(?:token|api-?key|oauth|sso-key|key|negotiate)[ \t]+[^\s,;"']+/gi;
+const SIGNATURE = /([?&][\w-]{0,32}(?:sig|signature)=|\bSignature=(?=[0-9a-f]{32}))[^&\s"'<>]+/gi;
+/** A secret key and its string value inside JSON that is itself a string: the quotes are escaped. */
+const ENCODED_JSON_SECRET = new RegExp(String.raw`((\\{1,8}")${SECRET_KEY}\2[ \t]{0,8}:[ \t]{0,8}\2)[\s\S]*?(?=(?<!\\)\2|$)`, "gi");
+// Userinfo is everything between :// and @, under any scheme (includes empty user `https://:pw@`). A
+// password may hold `"`, `<` or `>`; without one those end the URL, so a later e-mail address is not
+// read as its host.
+const URL_USERINFO = /(:\/\/)(?:[^/\s:"<>]*:(?!\d+["<>])[^/\s]+|[^/\s"<>]+)@/g;
+// A password written with `/` or a space; `host:port/` is not one.
+const URL_PASSWORD_SPACED = /(:\/\/)[^/\s:"<>@[\]]{0,128}:(?!\d*(?:[/?#"<>]|[ \t]|$))[^@\r\n"<>]{1,256}@(?=[\w[])/g;
 const BEARER = /\bbearer[ \t]+[A-Za-z0-9._~+/-]+=*/gi;
 // Basic credentials are base64("user:password"); the decoded colon tells them from the word in prose.
 const BASIC = /\bbasic[ \t]+([A-Za-z0-9+/_-]+={0,2})/gi;
@@ -585,6 +607,14 @@ const COOKIE_LIST = new RegExp(
 	String.raw`\b(cookie[ \t]*[:=][ \t]*)(?:${COOKIE_NAME}${COOKIE_VALUE}|${COOKIE_QUOTED})` +
 		String.raw`((?:(?:[ \t]*;[ \t]*|(?<=,)[ \t]+(?=${COOKIE_NAME}))(?:expires=[a-z]{3,9},[ \t][\w :+-]{0,40}GMT,?|(?:${COOKIE_NAME})?${COOKIE_VALUE}))*)`,
 	"gi",
+);
+/**
+ * A cookie list whose first part has no value: empty, a known flag, or anything after the header's
+ * own capitalised name, so `cookie: EACCES; path=/x` stays a diagnostic.
+ */
+const VALUELESS_COOKIE = new RegExp(
+	String.raw`((?:Set-)?Cookie:[ \t]{0,8}(?=[^;,="'\s\[]{0,256}[ \t]{0,8};[ \t]{0,8}${COOKIE_NAME})|[Cc]ookie:[ \t]{0,8}(?=(?:HttpOnly|Secure|Partitioned)?[ \t]{0,8};[ \t]{0,8}${COOKIE_NAME}))[^;,="'\s\[]{0,256}(?:[ \t]{0,8};[ \t]{0,8}(?:${COOKIE_NAME})?${COOKIE_VALUE})+`,
+	"g",
 );
 const JSON_SCALAR = /^(true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/;
 
@@ -741,15 +771,26 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
 		.replace(/\u001b\][^\u0007\u001b]*(\u0007|\u001b\\)?/g, "")
 		.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
+		// Line-bound rules, while lines still end somewhere.
+		.replace(AUTH_PARAMETERS, "$1 [redacted]")
+		.replace(CURL_COMMAND, (command) => command.replace(CURL_SECRET, "$1$2[redacted]"))
+		.replace(MYSQL_COMMAND, (command) => command.replace(MYSQL_PASSWORD, "[redacted]"))
 		.replace(/[\t\n]+/g, " ")
 		// Collapse runs of spaces once (linear) so secret patterns never backtrack across them.
 		.replace(/ {2,}/g, " ")
 		.replace(URL_USERINFO, "$1[redacted]@")
+		.replace(URL_PASSWORD_SPACED, "$1[redacted]@")
+		.replace(ENCODED_JSON_SECRET, "$1[redacted]")
+		.replace(SECRET_PAIR, "$1$2$1$3$4[redacted]$4")
+		.replace(AUTH_SCHEME, "$1[redacted]")
+		.replace(SIGNATURE, "$1[redacted]")
 		// Capture flag + separator; emit a fixed redacted token (do not re-search the value).
 		.replace(SECRET_FLAG, (_m, flag: string, sep: string) => flag + sep + "[redacted]")
 		.replace(BEARER, "Bearer [redacted]")
 		.replace(BASIC, (match, credentials: string) => (Buffer.from(credentials, "base64").includes(":") ? "Basic [redacted]" : match))
-		.replace(COOKIE_LIST, (match, key: string, rest: string) => (rest ? key + "[redacted]" : match));
+		.replace(COOKIE_LIST, (match, key: string, rest: string) => (rest ? key + "[redacted]" : match))
+		.replace(VALUELESS_COOKIE, "$1[redacted]");
+	if (/\bcurl\b/.test(text)) text = text.replace(CURL_PAIR, "$1$2$1$3$4[redacted]$4");
 	text = redactJsonSecrets(text);
 	text = redactSecretAssignments(text).replace(SECRET, "[redacted]");
 	if (text.length > limit) {
