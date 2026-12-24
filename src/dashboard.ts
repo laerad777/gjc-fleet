@@ -10,6 +10,8 @@ import type { NodeHealthHistory } from "./node-health";
 import { type DeliverableView, withDeliverables } from "./work-unit";
 import { forceKillTree, spawnTrusted } from "./spawn";
 import { killProcessGroup } from "./rpc";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import { dashboardTaskAttention, type DashboardTaskAttention, type DashboardSshEvidence, dashboardSshEvidence, dashboardSshLinks, dashboardSshRoute } from "./dashboard-map-view";
 import { dashboardHealthFreshness, dashboardHubLease, dashboardNodeCondition, dashboardOverall, type DashboardHealthFreshness, type DashboardHubLease, type DashboardNodeStatus, type DashboardOverall, type DashboardTasksAtRisk } from "./dashboard-status";
 import { publicCommandError, publicExitError, publicLateReceipt, publicSettlement } from "./dashboard-poll-view";
@@ -1720,6 +1722,43 @@ export interface DashboardPushTimer {
 	clearInterval(handle: unknown): void;
 }
 
+const isLoopbackBind = (hostname: string): boolean => hostname === "127.0.0.1" || hostname === "::1" || hostname === "localhost";
+
+/**
+ * DNS rebinding makes another site's page same-origin with a loopback server, but only under a DNS
+ * name it controls. An IP literal or `localhost` in Host cannot be rebound.
+ */
+function loopbackHostAllowed(req: Request): boolean {
+	const host = req.headers.get("host");
+	if (!host) return false;
+	let name: string;
+	try {
+		name = new URL("http://" + host).hostname;
+	} catch {
+		return false;
+	}
+	return name === "localhost" || isIP(name.replace(/^\[|\]$/g, "")) !== 0;
+}
+
+/**
+ * A non-loopback bind is reachable by anyone on the network, so every request needs this run's token:
+ * opening `/?token=…` once stores it in a cookie. Returns the response for a request that stops here.
+ */
+function tokenGate(token: string, req: Request, url: URL, cookieName: string): Response | undefined {
+	const expected = Buffer.from(token);
+	const matches = (candidate: string | null | undefined) => {
+		const given = Buffer.from(candidate ?? "");
+		return given.length === expected.length && timingSafeEqual(given, expected);
+	};
+	if (url.pathname === "/" && matches(url.searchParams.get("token")))
+		return new Response(null, {
+			status: 303,
+			headers: { Location: "/", "Set-Cookie": `${cookieName}=${token}; HttpOnly; SameSite=Lax; Path=/`, "Cache-Control": "no-store" },
+		});
+	if (matches(new Bun.CookieMap(req.headers.get("cookie") ?? "").get(cookieName))) return undefined;
+	return new Response("Unauthorized: open the sign-in path the dashboard printed at start", { status: 401 });
+}
+
 /**
  * WebSocket upgrades must be same-origin with the page Host, or (Origin omitted) only when the
  * server itself is bound to loopback. A missing Origin check would let a remote page open `/ws`
@@ -1727,9 +1766,7 @@ export interface DashboardPushTimer {
  */
 export function dashboardWsOriginAllowed(req: Request, bindHostname: string): boolean {
 	const origin = req.headers.get("origin");
-	if (!origin) {
-		return bindHostname === "127.0.0.1" || bindHostname === "::1" || bindHostname === "localhost";
-	}
+	if (!origin) return isLoopbackBind(bindHostname);
 	let parsed: URL;
 	try {
 		parsed = new URL(origin);
@@ -1843,12 +1880,20 @@ export function startDashboardServer(
 		clearTimeout(healthTimer);
 		streams?.stop();
 	};
+	const token = isLoopbackBind(hostname) ? undefined : randomBytes(32).toString("base64url");
 	try {
 		server = Bun.serve({
 			port,
 			hostname,
 			fetch(req: Request, srv: any) {
 				const url = new URL(req.url);
+				if (token === undefined) {
+					if (!loopbackHostAllowed(req)) return new Response("Forbidden", { status: 403 });
+				} else {
+					// Cookies are not separated by port: name it per dashboard.
+					const stopped = tokenGate(token, req, url, `gjc_fleet_dashboard_${srv.port}`);
+					if (stopped) return stopped;
+				}
 				if (url.pathname === "/ws") {
 					if (!dashboardWsOriginAllowed(req, hostname)) return new Response("Forbidden", { status: 403 });
 					if (srv.upgrade(req)) return undefined;
@@ -1910,6 +1955,8 @@ export function startDashboardServer(
 		stopBackground();
 		throw error;
 	}
+	// Printed once, on the operator's console only; a new token on every start.
+	if (token !== undefined) console.error(JSON.stringify({ ok: true, dashboardAccess: "token", signInPath: `/?token=${token}` }));
 	const stopServer = server.stop.bind(server);
 	server.stop = (...args: unknown[]) => {
 		stopBackground();
