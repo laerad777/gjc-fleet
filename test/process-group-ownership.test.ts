@@ -78,12 +78,12 @@ test.skipIf(process.platform === "win32")("a process that handles the signal kee
 	expect(await interrupt("graceful", "run", "SIGINT", "graceful")).toEqual({ left: false, signal: null, exit: 7, out: "child alive\n" });
 }, 20_000);
 
-test("a settled call leaves no process listener behind", async () => {
+// A signal that arrives as the last call settles is dispatched later, so the listeners stay.
+test("calls share one set of process listeners", async () => {
 	const count = () => (["SIGTERM", "exit", "SIGHUP", "SIGINT", "SIGQUIT"] as const).map((event) => process.listenerCount(event));
-	const before = count();
-	const calls = [run(["sh", "-c", "exit 0"], dir, 4096, undefined, 5000), run(["sh", "-c", "exec sleep 5"], dir, 4096, undefined, 200)];
-	// The others get no listener when this test run itself started with them ignored.
-	if (process.platform !== "win32") expect(count().slice(0, 2)).toEqual(before.slice(0, 2).map((n) => n + 1));
-	await Promise.all(calls);
-	expect(count()).toEqual(before);
+	const call = () => run(["sh", "-c", "exit 0"], dir, 4096, undefined, 5000);
+	await call();
+	const installed = count();
+	await Promise.all([call(), run(["sh", "-c", "exec sleep 5"], dir, 4096, undefined, 200)]);
+	expect(count()).toEqual(installed);
 });

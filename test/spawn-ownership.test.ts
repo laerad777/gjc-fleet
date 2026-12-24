@@ -62,7 +62,7 @@ async function expectDescendantEnded(body: (pidFile: string, dir: string) => Pro
 	} finally {
 		const pid = recorded(pidFile);
 		if (pid && alive(pid)) process.kill(pid, "SIGKILL");
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 }
 
@@ -151,6 +151,29 @@ test("run() without a time limit: the output limit ends everything", async () =>
 		await expect(run(tree(pidFile, "hang"), dir, 1)).rejects.toThrow("command_output_limit");
 	});
 }, 20_000);
+
+// POSIX only: the child signals its parent before that has run another line.
+test.skipIf(!posix).each(["rpc", "run"])("%s: a signal that arrives as the child starts leaves no child", async (site) => {
+	for (let attempt = 0; attempt < 8; attempt++) {
+		await expectDescendantEnded(async (pidFile, dir) => {
+			const owner = join(dir, "owner.ts");
+			writeFileSync(
+				owner,
+				`import { StdioRpc } from ${JSON.stringify(resolve(root, "src", "rpc.ts"))};
+import { run } from ${JSON.stringify(resolve(root, "src", "workspace.ts"))};
+const [site, pidFile] = process.argv.slice(2);
+const args = ["-c", 'echo $$ >"$0"; kill -TERM $PPID; exec sleep 30', pidFile];
+if (site === "rpc") void new StdioRpc("sh", args).request("ping", {}, 60000).catch(() => {});
+else void run(["sh", ...args], ".", 4096);
+setInterval(() => {}, 1000);
+`,
+			);
+			const child = Bun.spawn([process.execPath, owner, site, pidFile], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+			await child.exited;
+			expect(child.signalCode).toBe("SIGTERM");
+		});
+	}
+}, 60_000);
 
 // The owner is a real second process. TERM on POSIX: nothing can run when a process is SIGKILLed.
 test.each(["rpc", "ordinary", "probe", "stream", "run"])("%s: a killed parent leaves nothing behind", async (site) => {

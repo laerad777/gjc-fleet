@@ -310,6 +310,7 @@ export function spawnTrusted<
 		cwd: typeof rest.cwd === "string" ? rest.cwd : undefined,
 		untrusted,
 	});
+	armOwnedGroupSignals();
 	const child = Bun.spawn([program, ...argv.slice(1)], { ...rest, detached });
 	return own(child, !WIN && detached, child.exited);
 }
@@ -322,6 +323,7 @@ export function spawnTrustedNode(
 ): Owned<ChildProcessWithoutNullStreams> {
 	const { untrusted, detached = leadsProcessGroup(command), ...rest } = options;
 	const cwd = typeof rest.cwd === "string" ? rest.cwd : rest.cwd?.toString();
+	armOwnedGroupSignals();
 	const child = nodeSpawn(
 		resolveProgram(command, { cwd, untrusted }),
 		args,
@@ -475,6 +477,18 @@ function disownGroups(): void {
 	for (const signal of OWNED_GROUP_SIGNALS) process.off(signal, onOwnedGroupSignal);
 }
 /**
+ * POSIX only, once, and before a child is started: a signal that arrives between the start and
+ * `ownProcessGroup` must find the listener, and one that arrives as the last call settles (a terminal
+ * ends ssh and this process together) is dispatched later. So the listeners stay.
+ */
+function armOwnedGroupSignals(): void {
+	if (WIN || process.listeners("exit").includes(endOwnedGroups)) return;
+	process.on("exit", endOwnedGroups);
+	// First in line, so a `once` listener still counts when ours runs.
+	for (const signal of OWNED_GROUP_SIGNALS)
+		if (!signalIgnored(signal)) process.prependListener(signal, onOwnedGroupSignal);
+}
+/**
  * The one owner of what a just-started child starts; returns its release. Never call it twice for
  * one child.
  *
@@ -494,15 +508,9 @@ function ownProcessGroup(child: KillableChild, leadsGroup: boolean): () => void 
 			if (ownedJobs.delete(child)) job!.close();
 		};
 	}
-	if (!ownedGroups.size) {
-		process.on("exit", endOwnedGroups);
-		// First in line, so a `once` listener still counts when ours runs.
-		for (const signal of OWNED_GROUP_SIGNALS)
-			if (!signalIgnored(signal)) process.prependListener(signal, onOwnedGroupSignal);
-	}
 	ownedGroups.set(child, leadsGroup);
 	return () => {
-		if (ownedGroups.delete(child) && !ownedGroups.size) disownGroups();
+		ownedGroups.delete(child);
 	};
 }
 
@@ -620,6 +628,7 @@ function gitArgv(repo: string, args: string[], options: GitSpawnOptions = {}) {
  */
 export function spawnGit(repo: string, args: string[], options: GitSpawnOptions = {}) {
 	const prepared = gitArgv(repo, args, options);
+	armOwnedGroupSignals();
 	const child = Bun.spawn(prepared.argv, {
 		// Never the repository: the trusted directory holding git (checked above).
 		cwd: prepared.cwd,
