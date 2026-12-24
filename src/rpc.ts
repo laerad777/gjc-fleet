@@ -64,6 +64,18 @@ export function classifyCreateRefusal(error: unknown): { class: "failed_before_e
 	const known = Object.hasOwn(CREATE_REFUSAL_CLASSES, reason) ? CREATE_REFUSAL_CLASSES[reason]! : "unknown";
 	return { class: exact ? known : "unknown", reason };
 }
+/**
+ * SIGKILL the process group a `detached` POSIX child leads, the descendants it left behind included.
+ * No-op on Windows, where `forceKillTree` walks the live tree instead.
+ */
+export function killProcessGroup(pid: number): void {
+	if (process.platform === "win32") return;
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		/* no process left in the group */
+	}
+}
 /** Authenticated local process or an explicitly configured SSH stdio command; no shell or PTY. */
 export class StdioRpc {
 	private child: ReturnType<typeof Bun.spawn>;
@@ -95,6 +107,8 @@ export class StdioRpc {
 			stdout: "pipe",
 			stderr: "pipe",
 			env,
+			// Own process group on POSIX so tear-down also ends the server's descendants.
+			detached: process.platform !== "win32",
 		});
 		this.readOutput();
 		this.drainStderr();
@@ -112,6 +126,8 @@ export class StdioRpc {
 		this.pending.clear();
 		// Tear-down is final: SIGKILL immediately so a SIGTERM trap (or a stuck SSH child) cannot
 		// outlive close()/timeout the way a grace-only kill would. Matches dashboard stream stop.
+		// The group first: it also covers descendants of a root that has already exited.
+		killProcessGroup(this.child.pid);
 		if (closing) {
 			// An ordinary close: a stdio server behind a launcher root (a `.cmd` shim) sees its
 			// stdin end with the root and exits, so no taskkill (a process start per close, ~0.5 s).
