@@ -77,6 +77,15 @@ test.each([
 	expect(boundedText(text)).toBe(expected);
 });
 
+// A list must not take a later key and leave its value behind.
+test.each(["cookie: a=b", "cookie: flag; a=b", "Cookie: flag; a=b", "cookie=missing; node=alpha"])(
+	"boundedText masks the value of a secret key that follows `%s`",
+	(list) => {
+		for (const rest of ["token: S3CRET", "token = S3CRET", "token= S3CRET", '"token": "S3CRET"', '{"password": "S3CRET"}', "x-api-key: S3CRET", "Authorization: S3CRET", "X-API-KEY: S3CRET"])
+			expect(boundedText(`${list}; ${rest}`)).not.toContain("S3CRET");
+	},
+);
+
 test("boundedText keeps masking a later assignment after a cookie list", () => {
 	const out = boundedText("Cookie: a=hhh888; b=iii999 password=jjj000");
 	for (const secret of ["hhh888", "iii999", "jjj000"]) expect(out).not.toContain(secret);

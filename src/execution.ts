@@ -597,8 +597,17 @@ const BASIC = /\bbasic[ \t]+([A-Za-z0-9+/_-]+={0,2})/gi;
 const COOKIE_QUOTED = String.raw`(?:"(?:\\.|[^"\\]){0,4096}(?:"|$)|'(?:\\.|[^'\\]){0,4096}(?:'|$))`;
 const COOKIE_NAME = String.raw`[^;,="'\s]{1,256}=`;
 const COOKIE_VALUE = String.raw`${COOKIE_QUOTED}?[^;\s]*`;
-/** What follows a `;` in a list: an `Expires` date, which has spaces, or `name=value`, or a value. */
-const COOKIE_PART = String.raw`(?:expires=[a-z]{3,9},[ \t][\w :+-]{0,40}GMT,?|(?:${COOKIE_NAME})?${COOKIE_VALUE})`;
+/**
+ * A secret key whose value is not attached to it (`token: x`, `"token": "x"`, `token = x`). Spelled
+ * out in both cases: VALUELESS_COOKIE has no `i` flag.
+ */
+const DETACHED_SECRET = String.raw`[^;\s]{0,256}?${SECRET_KEY.replace(/\[[^\]]*\]|[a-z]/g, (part) => (part.length > 1 ? part : `[${part}${part.toUpperCase()}]`))}["']?(?:[ \t]*:|[ \t]+=|=[ \t])`;
+/**
+ * What follows a `;` in a list: an `Expires` date, which has spaces, or `name=value`, or a value. A
+ * part holding such a key ends the list: taken as a cookie, the key would go and its value stay, and
+ * the assignment scan could no longer find it.
+ */
+const COOKIE_PART = String.raw`(?:expires=[a-z]{3,9},[ \t][\w :+-]{0,40}GMT,?|(?!${DETACHED_SECRET})(?:${COOKIE_NAME})?${COOKIE_VALUE})`;
 /**
  * A `Cookie:` / `Set-Cookie:` list, which the assignment scan would cut at the first separator: it
  * starts with `name=value` or a quoted value (so `cookie: EACCES; path=/x` is not one) and goes on
@@ -615,7 +624,7 @@ const COOKIE_LIST = new RegExp(
  * own capitalised name, so `cookie: EACCES; path=/x` stays a diagnostic.
  */
 const VALUELESS_COOKIE = new RegExp(
-	String.raw`((?:Set-)?Cookie:[ \t]{0,8}(?=[^;,="'\s\[]{0,256}[ \t]{0,8};[ \t]{0,8}${COOKIE_NAME})|[Cc]ookie:[ \t]{0,8}(?=(?:HttpOnly|Secure|Partitioned)?[ \t]{0,8};[ \t]{0,8}${COOKIE_NAME}))[^;,="'\s\[]{0,256}(?:[ \t]{0,8};[ \t]{0,8}(?:${COOKIE_NAME})?${COOKIE_VALUE})+`,
+	String.raw`((?:Set-)?Cookie:[ \t]{0,8}(?=[^;,="'\s\[]{0,256}[ \t]{0,8};[ \t]{0,8}${COOKIE_NAME})|[Cc]ookie:[ \t]{0,8}(?=(?:HttpOnly|Secure|Partitioned)?[ \t]{0,8};[ \t]{0,8}${COOKIE_NAME}))[^;,="'\s\[]{0,256}(?:[ \t]{0,8};[ \t]{0,8}${COOKIE_PART})+`,
 	"g",
 );
 /** A name a cookie carries beside its own: after a word without a value it proves no list. */
