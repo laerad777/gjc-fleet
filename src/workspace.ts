@@ -2120,6 +2120,21 @@ export async function prepareWorkspace(
 	return materializeWorkspace(await checkPreparation(input));
 }
 /**
+ * Refuses, without creating anything, a workspace root that materialization would refuse after
+ * creating it: the part of the path that already exists must be canonical (on Windows also in
+ * drive letter and name case).
+ */
+export async function requireCanonicalWorkspaceRoot(workspaceRoot: string): Promise<void> {
+	for (let existing = resolve(workspaceRoot); ; existing = dirname(existing)) {
+		try {
+			if ((await realpath(existing)) !== existing) throw new Error("workspace_root_symlink_forbidden");
+			return;
+		} catch (error: any) {
+			if (error?.code !== "ENOENT" || dirname(existing) === existing) throw error;
+		}
+	}
+}
+/**
  * Every check prepareWorkspace makes before its first effect, and nothing else. It reads only the
  * request, the repository configuration, the operator's ignore rule files (`sourceFacts`:
  * `info/exclude`, the effective and the node's `core.excludesFile`) and the committed tree of `baseCommit`:
@@ -2227,6 +2242,7 @@ export async function checkPreparation(
 			if (!row.startsWith("100644 ") && !row.startsWith("100755 "))
 				throw new Error("unsupported_tree_entry:" + name);
 		}
+		await requireCanonicalWorkspaceRoot(input.workspaceRoot);
 		return { ...input, repo, sourceFacts: await factsRead, [checked]: true };
 	}
 }

@@ -11,6 +11,7 @@ import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
 import { appendWindowsFile, type WindowsRefusal } from "./windows-reader";
 import {
 	checkPreparation,
+	requireCanonicalWorkspaceRoot,
 	materializeWorkspace,
 	collectResult,
 	validateSelectedOutputs,
@@ -406,6 +407,7 @@ async function operate(
 			if (pkg.objects) {
 				// A Git program inside the workspace root is refused before any effect, never run.
 				gitProgram([node.workspaceRoot]);
+				await requireCanonicalWorkspaceRoot(node.workspaceRoot);
 				if (preflight) return PREFLIGHT_PASSED;
 				started();
 				await mkdir(node.workspaceRoot, { recursive: true, mode: 0o700 });
