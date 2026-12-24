@@ -7,7 +7,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { endWindowsTree, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
+import { endWindowsTree, leadsProcessGroup, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -266,6 +266,8 @@ async function publicSdk(
 	} else {
 		argv = [transport.command, ...transport.args, ...args];
 	}
+	// Own process group on POSIX so cleanup also ends transport descendants.
+	const detached = leadsProcessGroup(argv[0]!);
 	const child = (() => {
 		try {
 			return spawnTrusted(argv, {
@@ -273,15 +275,14 @@ async function publicSdk(
 				stdout: "pipe",
 				stderr: "pipe",
 				env,
-				// Own process group on POSIX so cleanup also ends transport descendants.
-				detached: process.platform !== "win32",
+				detached,
 			});
 		} catch {
 			// A missing or non-executable transport command: nothing was sent.
 			throw new TransportError("execution_spawn_failed", "before_send");
 		}
 	})();
-	using _group = ownProcessGroup(child);
+	using _group = ownProcessGroup(child, detached);
 	// Own the transport only. Its exit does not prove a remote turn was aborted.
 	let settled = false;
 	const readers = new Set<{
