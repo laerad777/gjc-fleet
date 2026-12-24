@@ -65,6 +65,9 @@ test("boundedText masks a Telegram bot token", () => {
 test.each([
 	[`setx GITHUB_TOKEN "${SECRET}"`, SECRET],
 	[`aws configure set aws_secret_access_key ${SECRET} --profile x`, "S3cr3tQ7"],
+	[`aws --profile x configure set aws_secret_access_key ${SECRET}`, "S3cr3tQ7"],
+	[`aws --profile=x --no-verify-ssl configure set aws_secret_access_key ${SECRET}`, "S3cr3tQ7"],
+	[`SSHPASS=${SECRET} sshpass -e ssh host`, "S3cr3tQ7"],
 	[`openssl rsa -passin pass:${SECRET}`, "pass:"],
 	[`openssl rsa -passout pass:${SECRET}`, "pass:"],
 	[`sshpass -p${SECRET} ssh host`, "S3cr3tQ7"],
@@ -79,6 +82,38 @@ test("boundedText masks Docker config and bare auth base64 credentials", () => {
 	const base64 = Buffer.from(`user:${SECRET}`).toString("base64");
 	for (const text of [`{"auth":"${base64}"}`, `auth: ${base64}`])
 		expect(boundedText(text)).not.toContain(base64);
+	const longCredentials = Buffer.from(`user:${"p".repeat(300)}${SECRET}`).toString("base64");
+	expect(boundedText(`{"auth":"${longCredentials}"}`)).not.toContain(longCredentials);
+});
+
+test.each([
+	[`curl -H "Authorization: NTLM ${SECRET}" https://h.example`],
+	[`curl -H 'Authorization: Custom ${SECRET}' https://h.example`],
+	[`"Authorization: HMAC ${SECRET}"`],
+	[`{"msg":"Authorization: Custom ${SECRET}","level":"info"}`],
+	[`{"msg":"Authorization: NTLM ${SECRET}","level":"info"}`],
+])("boundedText masks a quoted Authorization header: %s", (text) => {
+	expect(boundedText(text)).not.toContain(SECRET);
+});
+
+test("boundedText keeps fields after a quoted Authorization header", () => {
+	const out = boundedText(`{"msg":"Authorization: NTLM ${SECRET}","level":"info"}`);
+	expect(out).not.toContain(SECRET);
+	expect(out).toContain('"level":"info"');
+});
+
+test.each([
+	[`<password><![CDATA[${SECRET}]]></password>`],
+	[`<password><![CDATA[x</password>${SECRET}]]></password>`],
+	[`<password><!-- note -->${SECRET}</password>`],
+	[`<password><value>${SECRET}</value></password>`],
+])("boundedText masks an XML secret element with markup in its value: %s", (text) => {
+	expect(boundedText(text)).not.toContain(SECRET);
+});
+
+test("boundedText masks a long XML secret element value", () => {
+	const text = `<password>${"x".repeat(5000)}${SECRET}</password>`;
+	expect(boundedText(text, 8000)).not.toContain(SECRET);
 });
 
 test.each([
@@ -96,6 +131,15 @@ test.each([
 	"SG.abc.def note",
 	"key-short value",
 	"authorization failed to connect",
+	"task_test_abcdef",
+	"risk_live_abcdef",
+	`bipypi-${"Q7".repeat(20)}`,
+	"MSG.abcdef.ghijkl",
+	"my-hvs.abcdef123456",
+	"monkey-0123456789abcdef0123456789abcdef",
+	"DISK0123456789abcdef0123456789abcdef",
+	"sshpass: command not found",
+	"aws s3 ls",
 ])("boundedText leaves ordinary text alone: %s", (text) => {
 	expect(boundedText(text)).toBe(text);
 });
