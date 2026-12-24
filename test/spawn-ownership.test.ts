@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import type { NodeConfig } from "../src/contracts";
 import { startResourceStreams, probeNode } from "../src/dashboard";
+import { discover } from "../src/onboarding";
 import { discoverOrdinary } from "../src/ordinary";
 import { StdioRpc } from "../src/rpc";
 import { run } from "../src/workspace";
@@ -62,7 +63,15 @@ async function expectDescendantEnded(body: (pidFile: string, dir: string) => Pro
 	} finally {
 		const pid = recorded(pidFile);
 		if (pid && alive(pid)) process.kill(pid, "SIGKILL");
-		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		// Windows releases a killed process's working directory a moment after it has gone.
+		await until(() => {
+			try {
+				rmSync(dir, { recursive: true, force: true });
+				return true;
+			} catch {
+				return false;
+			}
+		});
 	}
 }
 
@@ -124,6 +133,21 @@ test.each(shapes)("dashboard probe: the deadline ends what a transport that will
 		await probeNode({ id: "n", os: process.platform, sdkTransport: { command, args } } as unknown as NodeConfig);
 	});
 }, 30_000);
+
+test.each(shapes)("onboarding discovery: the deadline ends what a transport that will %s started", async (shape) => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		const [command, ...args] = tree(pidFile, shape);
+		const result = await discover({
+			node: { id: "synthetic", os: process.platform as NodeConfig["os"], arch: process.arch, roots: { repo: join(dir, "repo") }, workspaceRoot: join(dir, "work"), enabled: true, draining: false, reachable: true, sdkReady: true, modelReady: true, models: ["configured"], transport: { command: command!, args: [] }, operations: [] },
+			physicalHostId: "physical-1",
+			authenticatedTransport: true,
+			paths: { executable: command!, bun: command!, git: command!, helper: command! },
+			source: { repoId: "repo", baseCommit: "a".repeat(40) },
+			discovery: { command: command!, args },
+		});
+		expect(result.checks.map((check) => check.code)).toEqual(["discovery_failed"]);
+	});
+}, 40_000);
 
 // Not on Windows for a source that exits by itself: what it leaves is deliberately left alone there,
 // because a job cannot tell it from an ssh ControlPersist master (dashboard-sampling-exit.test.ts).
