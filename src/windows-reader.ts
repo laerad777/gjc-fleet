@@ -1,4 +1,4 @@
-import { dlopen, FFIType } from "bun:ffi";
+import { dlopen, FFIType, type Library } from "bun:ffi";
 import { win32 } from "node:path";
 
 export interface WindowsFileInfo {
@@ -94,6 +94,41 @@ export function readWindowsAnchoredFile(
 		for (const handle of handles.reverse()) api.close(handle);
 	}
 }
+const appendSymbols = {
+	CreateFileW: {
+		args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.i64],
+		returns: FFIType.i64,
+	},
+	WriteFile: {
+		args: [FFIType.i64, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.i32,
+	},
+} as const;
+let appendKernel: Library<typeof appendSymbols>["symbols"] | undefined;
+/**
+ * Append to a file, creating it when missing, without following a link at its name: a reparse point
+ * is opened as itself. `admit` sees what was opened and throws to refuse it; nothing is written then.
+ * Writers share the file and each write lands whole at its end.
+ */
+export async function appendWindowsFile(path: string, bytes: Buffer, admit: (info: WindowsFileInfo) => unknown): Promise<void> {
+	const api = kernelApi();
+	const symbols = (appendKernel ??= dlopen("kernel32.dll", appendSymbols).symbols);
+	// FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, share read|write, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT.
+	const handle = BigInt(symbols.CreateFileW(Buffer.from(nativePath(path) + "\0", "utf16le"), 0x84, 3, null, 4, 0x00200000, 0n));
+	if (handle === -1n || handle === 0n) throw new Error("windows_open_refused");
+	try {
+		await admit(api.info(handle));
+		const written = Buffer.alloc(4);
+		if (!symbols.WriteFile(handle, bytes, bytes.length, written, null) || written.readUInt32LE(0) !== bytes.length)
+			throw new Error("windows_write_refused");
+	} finally {
+		api.close(handle);
+	}
+}
+/** CreateFileW otherwise relies on the host's long-path opt-in for local drives. */
+function nativePath(path: string): string {
+	return path.length >= 260 && /^[A-Za-z]:\\/.test(path) ? win32.toNamespacedPath(path) : path;
+}
 let implementation: WindowsFileApi | undefined;
 export function kernelApi(): WindowsFileApi {
 	if (
@@ -140,11 +175,7 @@ export function kernelApi(): WindowsFileApi {
 	const countBuffer = Buffer.alloc(4);
 	implementation = {
 		open(path, directory, access) {
-			// CreateFileW otherwise relies on the host's long-path opt-in for local drives.
-			const nativePath = path.length >= 260 && /^[A-Za-z]:\\/.test(path)
-				? win32.toNamespacedPath(path)
-				: path;
-			const utf16 = Buffer.from(nativePath + "\0", "utf16le");
+			const utf16 = Buffer.from(nativePath(path) + "\0", "utf16le");
 			// No write/delete sharing: existing or new writers/renamers conflict.
 			// OPEN_REPARSE_POINT refuses to follow a leaf reparse point; final
 			// handle paths below also detect any intermediate junction redirect.

@@ -9,7 +9,6 @@ import {
 	NODE_ERROR_LOG_MAX_BYTES,
 	appendNodeErrorLog,
 	nodeErrorLogTestHooks,
-	nodeErrorLogSupportsNoFollow,
 } from "../src/node";
 import { prepareWorkspace, run, sha256 } from "../src/workspace";
 import { Fleet } from "../src/fleet";
@@ -230,36 +229,6 @@ test("actual helper: unknown exception has bounded correlation and local log", a
 	const correlationId = "correlationId" in reply ? reply.correlationId : undefined;
 	expect(correlationId).toMatch(/^[a-f0-9-]{36}$/);
 	expect(JSON.stringify(reply)).not.toContain("node-refusal-");
-	// Without O_NOFOLLOW (Windows), file logging is fail-closed. stderr must carry the
-	// correlation id and error code together, not the id alone.
-	if (!nodeErrorLogSupportsNoFollow) {
-		const child = Bun.spawn([process.execPath, ...f.args], {
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		child.stdin.write(JSON.stringify(request));
-		child.stdin.end();
-		const [stdout, stderr, exit] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-			child.exited,
-		]);
-		expect(exit).toBe(1);
-		const helperReply = JSON.parse(stdout.trim());
-		expect(helperReply).toMatchObject({
-			ok: false,
-			error: "internal",
-			certainty: "unknown",
-		});
-		expect(helperReply.correlationId).toMatch(/^[a-f0-9-]{36}$/);
-		expect(JSON.stringify(helperReply)).not.toContain("node-refusal-");
-		const logLine = JSON.stringify({ correlationId: helperReply.correlationId, error: "internal" });
-		expect(stderr.split(/\r?\n/).filter((line) => line.length > 0)).toContain(logLine);
-		expect(stderr).not.toContain(f.dir);
-		expect(stderr).not.toContain("node-refusal-");
-		return;
-	}
 	const log = await readFile(resolve(import.meta.dir, "../src/.node-errors.log"), "utf8");
 	expect(log).toContain(correlationId!);
 	expect(log).not.toContain(f.dir);
@@ -518,26 +487,13 @@ test("node error log refuses symlinks and stops growing past the size bound", as
 		await rename(logPath, backup).then(() => { moved = true; }).catch(() => {});
 		const f = await fixture();
 
-		if (!nodeErrorLogSupportsNoFollow) {
-			// Capability branch: file logging is fail-closed; sink stays untouched; refusal still correlates.
-			await writeFile(target, "untouched\n");
-			await expect(appendNodeErrorLog('{"correlationId":"no-nofollow"}\n')).rejects.toThrow(/unsafe_node_error_log/);
-			expect(await readFile(target, "utf8")).toBe("untouched\n");
-			const reply = await refusal(f.call({ action: "test", identity: f.identity, argv: [f.dir] }), "internal", "unknown");
-			expect("correlationId" in reply ? reply.correlationId : undefined).toMatch(/^[a-f0-9-]{36}$/);
-			expect(await readFile(target, "utf8")).toBe("untouched\n");
-			return;
-		}
-
-		if (process.platform !== "win32") {
-			await writeFile(target, "untouched\n");
-			await symlink(target, logPath);
-			const reply = await refusal(f.call({ action: "test", identity: f.identity, argv: [f.dir] }), "internal", "unknown");
-			const correlationId = "correlationId" in reply ? reply.correlationId : undefined;
-			expect(correlationId).toMatch(/^[a-f0-9-]{36}$/);
-			expect(await readFile(target, "utf8")).toBe("untouched\n");
-			await rm(logPath, { force: true });
-		}
+		await writeFile(target, "untouched\n");
+		await rm(logPath, { force: true });
+		await symlink(target, logPath, "file");
+		const linked = await refusal(f.call({ action: "test", identity: f.identity, argv: [f.dir] }), "internal", "unknown");
+		expect("correlationId" in linked ? linked.correlationId : undefined).toMatch(/^[a-f0-9-]{36}$/);
+		expect(await readFile(target, "utf8")).toBe("untouched\n");
+		await rm(logPath, { force: true });
 
 		await writeFile(logPath, "x".repeat(NODE_ERROR_LOG_MAX_BYTES));
 		const before = (await stat(logPath)).size;
@@ -650,6 +606,7 @@ test("node error log refuses symlinks and stops growing past the size bound", as
 		}
 
 		// ENOENT then intervening symlink via afterLstat hook (never follow into the sink).
+		// Windows has no lstat step to race: the open itself does not follow (above).
 		if (process.platform !== "win32") {
 			await rm(logPath, { force: true });
 			await writeFile(target, "sink-body\n");

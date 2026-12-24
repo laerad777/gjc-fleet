@@ -8,7 +8,7 @@ import { applyInput, importRepository, validateInputPackage } from "./inputs";
 import { validateNode, canonicalJson, demand, object, REVIEW_BRANCH } from "./core";
 import type { NodeConfig } from "./contracts";
 import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
-import type { WindowsRefusal } from "./windows-reader";
+import { appendWindowsFile, type WindowsRefusal } from "./windows-reader";
 import {
 	checkPreparation,
 	materializeWorkspace,
@@ -102,9 +102,6 @@ function withNodeErrorLogLock<T>(fn: () => Promise<T>): Promise<T> {
 	return run;
 }
 
-/** True when this platform can open without following symlinks. */
-export const nodeErrorLogSupportsNoFollow = (fsConstants.O_NOFOLLOW ?? 0) !== 0;
-
 /** Test hooks: afterLstat (symlink race), beforeWrite (delayed create overwrite). */
 export const nodeErrorLogTestHooks: {
 	afterLstat?: () => void | Promise<void>;
@@ -115,10 +112,20 @@ export const nodeErrorLogTestHooks: {
 export async function appendNodeErrorLog(line: string): Promise<void> {
 	await withNodeErrorLogLock(async () => {
 		const path = join(import.meta.dir, ".node-errors.log");
+		const bytes = Buffer.byteLength(line);
+		// Windows has no O_NOFOLLOW: open the name itself and judge what was opened.
+		if (process.platform === "win32") {
+			await appendWindowsFile(path, Buffer.from(line), async (info) => {
+				// 0x10 directory, 0x400 reparse point.
+				if (info.attributes & (0x10 | 0x400) || info.links !== 1) throw new Error("unsafe_node_error_log");
+				if (info.size + bytes > NODE_ERROR_LOG_MAX_BYTES) throw new Error("node_error_log_full");
+				await nodeErrorLogTestHooks.beforeWrite?.();
+			});
+			return;
+		}
 		const noFollow = fsConstants.O_NOFOLLOW ?? 0;
 		// Without O_NOFOLLOW an intervening symlink can be followed; refuse file logging (stderr fallback).
 		if (noFollow === 0) throw new Error("unsafe_node_error_log");
-		const bytes = Buffer.byteLength(line);
 		const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
 			if (error?.code === "ENOENT") return null;
 			throw error;
