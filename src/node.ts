@@ -277,6 +277,8 @@ function classify(
 		category = "workspace_path_too_long";
 	else if (
 		code === "INVALID_INPUT" ||
+		// Bun refuses an argument it cannot pass on, as to a `.cmd` shim; its message quotes the argument.
+		code === "ERR_INVALID_ARG_VALUE" ||
 		error instanceof SyntaxError ||
 		[
 			"invalid_argv",
