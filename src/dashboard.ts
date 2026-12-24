@@ -1652,9 +1652,13 @@ export function startResourceStreams(
 	};
 	// `exit` alone is not enough for a trapped-SIGTERM child (grace timers never run). Eager stop on
 	// hub signals matches #53 option 2; release then SIGKILLs immediately because `stopped` is set.
+	// Windows only: on POSIX src/spawn.ts ends the streams when a signal ends this process, and a
+	// listener here would swallow that signal (`run` went on to dispatch after SIGTERM).
 	process.once("exit", stop);
-	process.once("SIGINT", onSignal);
-	process.once("SIGTERM", onSignal);
+	if (process.platform === "win32") {
+		process.once("SIGINT", onSignal);
+		process.once("SIGTERM", onSignal);
+	}
 
 	return {
 		sshEvidence(node) {

@@ -66,6 +66,41 @@ test.skipIf(process.platform === "win32")("sampleResourcesOnce lets the process 
 	expect(result.ms).toBeLessThan(8_000);
 }, 20_000);
 
+// `run` samples before it dispatches: the signal has to end it there.
+test.skipIf(process.platform === "win32").each(["SIGINT", "SIGTERM", "SIGHUP"] as const)("%s during sampling ends the process, which does not go on", async (signal) => {
+	const dir = await mkdtemp(join(tmpdir(), "gjc-fleet-sampling-signal-"));
+	try {
+		const started = join(dir, "started");
+		// Never answers, and ends by itself if nothing ends it.
+		await writeFile(join(dir, "ssh"), `#!/bin/sh\n: >'${started}'\nexec sleep ${HELPER_SECONDS}\n`);
+		await chmod(join(dir, "ssh"), 0o755);
+		await writeFile(
+			join(dir, "child.ts"),
+			`import { sampleResourcesOnce } from ${JSON.stringify(DASHBOARD)};
+await sampleResourcesOnce([{ id: "a", os: "linux", transport: { command: "ssh", args: ["fake-host", "gjc"] } }], 2_000);
+console.log("went on");
+`,
+		);
+		const child = Bun.spawn([process.execPath, join(dir, "child.ts")], {
+			env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		try {
+			expect(await until(() => Bun.file(started).exists(), 5_000)).toBe(true);
+			child.kill(signal);
+			await child.exited;
+			expect(child.signalCode).toBe(signal);
+			expect(await new Response(child.stdout).text()).toBe("");
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 20_000);
+
 async function until(predicate: () => boolean | Promise<boolean>, timeoutMs: number): Promise<boolean> {
 	const deadline = performance.now() + timeoutMs;
 	do {
