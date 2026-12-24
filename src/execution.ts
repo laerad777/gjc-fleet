@@ -597,6 +597,8 @@ const BASIC = /\bbasic[ \t]+([A-Za-z0-9+/_-]+={0,2})/gi;
 const COOKIE_QUOTED = String.raw`(?:"(?:\\.|[^"\\]){0,4096}(?:"|$)|'(?:\\.|[^'\\]){0,4096}(?:'|$))`;
 const COOKIE_NAME = String.raw`[^;,="'\s]{1,256}=`;
 const COOKIE_VALUE = String.raw`${COOKIE_QUOTED}?[^;\s]*`;
+/** What follows a `;` in a list: an `Expires` date, which has spaces, or `name=value`, or a value. */
+const COOKIE_PART = String.raw`(?:expires=[a-z]{3,9},[ \t][\w :+-]{0,40}GMT,?|(?:${COOKIE_NAME})?${COOKIE_VALUE})`;
 /**
  * A `Cookie:` / `Set-Cookie:` list, which the assignment scan would cut at the first separator: it
  * starts with `name=value` or a quoted value (so `cookie: EACCES; path=/x` is not one) and goes on
@@ -605,7 +607,7 @@ const COOKIE_VALUE = String.raw`${COOKIE_QUOTED}?[^;\s]*`;
  */
 const COOKIE_LIST = new RegExp(
 	String.raw`\b(cookie[ \t]*[:=][ \t]*)(?:${COOKIE_NAME}${COOKIE_VALUE}|${COOKIE_QUOTED})` +
-		String.raw`((?:(?:[ \t]*;[ \t]*|(?<=,)[ \t]+(?=${COOKIE_NAME}))(?:expires=[a-z]{3,9},[ \t][\w :+-]{0,40}GMT,?|(?:${COOKIE_NAME})?${COOKIE_VALUE}))*)`,
+		String.raw`((?:(?:[ \t]*;[ \t]*|(?<=,)[ \t]+(?=${COOKIE_NAME}))${COOKIE_PART})*)`,
 	"gi",
 );
 /**
@@ -615,6 +617,16 @@ const COOKIE_LIST = new RegExp(
 const VALUELESS_COOKIE = new RegExp(
 	String.raw`((?:Set-)?Cookie:[ \t]{0,8}(?=[^;,="'\s\[]{0,256}[ \t]{0,8};[ \t]{0,8}${COOKIE_NAME})|[Cc]ookie:[ \t]{0,8}(?=(?:HttpOnly|Secure|Partitioned)?[ \t]{0,8};[ \t]{0,8}${COOKIE_NAME}))[^;,="'\s\[]{0,256}(?:[ \t]{0,8};[ \t]{0,8}(?:${COOKIE_NAME})?${COOKIE_VALUE})+`,
 	"g",
+);
+/** A name a cookie carries beside its own: after a word without a value it proves no list. */
+const COOKIE_ATTRIBUTE = String.raw`(?:(?:path|domain|expires|max-age|samesite)=|(?:httponly|secure|partitioned)(?![\w-]))`;
+/**
+ * The same list in any letter case and also with `=`, when a later pair names a cookie, not only an
+ * attribute, so `cookie: EACCES; path=/x` stays a diagnostic.
+ */
+const VALUELESS_COOKIE_PAIRS = new RegExp(
+	String.raw`(cookie[ \t]{0,8}[:=][ \t]{0,8}(?=[^;,="'\s\[]{0,256}[ \t]{0,8};[ \t]{0,8}(?:${COOKIE_ATTRIBUTE}[^;]{0,256};[ \t]{0,8}){0,8}(?!${COOKIE_ATTRIBUTE})${COOKIE_NAME}))[^;,="'\s\[]{0,256}(?:[ \t]{0,8};[ \t]{0,8}${COOKIE_PART})+`,
+	"gi",
 );
 const JSON_SCALAR = /^(true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/;
 
@@ -789,7 +801,8 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(BEARER, "Bearer [redacted]")
 		.replace(BASIC, (match, credentials: string) => (Buffer.from(credentials, "base64").includes(":") ? "Basic [redacted]" : match))
 		.replace(COOKIE_LIST, (match, key: string, rest: string) => (rest ? key + "[redacted]" : match))
-		.replace(VALUELESS_COOKIE, "$1[redacted]");
+		.replace(VALUELESS_COOKIE, "$1[redacted]")
+		.replace(VALUELESS_COOKIE_PAIRS, "$1[redacted]");
 	if (/\bcurl\b/.test(text)) text = text.replace(CURL_PAIR, "$1$2$1$3$4[redacted]$4");
 	text = redactJsonSecrets(text);
 	text = redactSecretAssignments(text).replace(SECRET, "[redacted]");

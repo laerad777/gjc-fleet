@@ -54,9 +54,23 @@ test.each([
 	expect(boundedText(text)).not.toContain("S3CRET");
 });
 
+// Small letters and `=` hide a list exactly as the capital header form does, its following pairs too.
 test.each([
-	["cookie=missing; node=alpha; exit=7", "cookie=[redacted]; node=alpha; exit=7"],
+	["cookie: flag; sid=S3CRET", "cookie: [redacted]"],
+	["set-cookie: flag; sid=S3CRET", "set-cookie: [redacted]"],
+	["Cookie=flag; sid=S3CRET", "Cookie=[redacted]"],
+	["cookie=flag; sid=S3CRET", "cookie=[redacted]"],
+	["Cookie : flag; sid=S3CRET", "Cookie : [redacted]"],
+	["cookie: flag; Path=/; HttpOnly; sid=S3CRET", "cookie: [redacted]"],
+	["cookie: flag; Expires=Wed, 21 Oct 2026 07:28:00 GMT; sid=S3CRET", "cookie: [redacted]"],
+	["cookie=missing; node=alpha; exit=7", "cookie=[redacted]"],
+])("boundedText masks a cookie list without a first value: %s", (text, expected) => {
+	expect(boundedText(text)).toBe(expected);
+});
+
+test.each([
 	["Failed to set cookie: EACCES; path=/var/lib/x", "Failed to set cookie: [redacted]; path=/var/lib/x"],
+	["cookie=missing; Path=/var/lib/x; Secure", "cookie=[redacted]; Path=/var/lib/x; Secure"],
 	[`{"repo":"ssh://host","email":"x@example.com"}`, `{"repo":"ssh://host","email":"x@example.com"}`],
 	["remote ssh://host<admin@example.com> refused", "remote ssh://host<admin@example.com> refused"],
 ])("boundedText keeps the diagnostics around a secret: %s", (text, expected) => {
