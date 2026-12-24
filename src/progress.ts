@@ -135,7 +135,7 @@ export type NodeProgressReply = Map<string, SessionReading>;
  * escaped embedded value, or one holding a shell operator (`&`, `|`, `<`, `>`: cmd's `set NAME=value&& gjc`), cannot
  * be split unambiguously here: refused (never a truncated or extended path).
  */
-function agentDirOf(node: NodeConfig): string | undefined {
+export function agentDirOf(node: NodeConfig): string | undefined {
 	const transport = node.sdkTransport ?? node.transport;
 	for (const arg of transport.args) {
 		if (arg.startsWith("GJC_CODING_AGENT_DIR=")) return arg.slice("GJC_CODING_AGENT_DIR=".length);
@@ -211,14 +211,19 @@ export function posixProgressScript(ids: readonly string[], agentDir?: string): 
 	if (script.includes("'")) throw new Error("progress_script_quote");
 	return script;
 }
+/**
+ * PowerShell expression of a Windows node's GJC agent directory: the route's override, else the node's own
+ * GJC_CODING_AGENT_DIR or profile. Throws `progress_agent_dir_invalid` for an override that cannot be quoted.
+ */
+export function win32AgentDir(agentDir: string | undefined): string {
+	if (agentDir === undefined) return "$(if($env:GJC_CODING_AGENT_DIR){$env:GJC_CODING_AGENT_DIR}else{Join-Path $env:USERPROFILE '.gjc\\agent'})";
+	if (!new RegExp(String.raw`^[A-Za-z]:[\\/][${AGENT_DIR_CHARS}\\/]*$`, "u").test(agentDir)) throw new Error("progress_agent_dir_invalid");
+	return "'" + agentDir + "'";
+}
 /** Windows PowerShell (5.1 compatible): the same protocol, reading with FileShare ReadWrite|Delete so GJC keeps writing. */
 export function win32ProgressScript(ids: readonly string[], agentDir?: string): string {
 	for (const id of ids) if (!UUID.test(id)) throw new Error("progress_session_id_invalid");
-	let dir = "$(if($env:GJC_CODING_AGENT_DIR){$env:GJC_CODING_AGENT_DIR}else{Join-Path $env:USERPROFILE '.gjc\\agent'})";
-	if (agentDir !== undefined) {
-		if (!new RegExp(String.raw`^[A-Za-z]:[\\/][${AGENT_DIR_CHARS}\\/]*$`, "u").test(agentDir)) throw new Error("progress_agent_dir_invalid");
-		dir = "'" + agentDir + "'";
-	}
+	const dir = win32AgentDir(agentDir);
 	const ps = [
 		String.raw`$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$env:GJC_SDK_BROKER_AUTOSTART='0';`,
 		String.raw`$d=${dir};$e=New-Object DateTime 1970,1,1,0,0,0,([DateTimeKind]::Utc);`,
