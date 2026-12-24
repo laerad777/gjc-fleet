@@ -143,3 +143,66 @@ test.each([
 ])("boundedText leaves ordinary text alone: %s", (text) => {
 	expect(boundedText(text)).toBe(text);
 });
+
+test("boundedText masks an unclosed XML secret only to the end of its line", () => {
+	const out = boundedText(`<password>${SECRET}mK4p\nERROR exit=2 path=/tmp/a.ts:10`);
+	expect(out).not.toContain(`${SECRET}mK4p`);
+	expect(out).toBe("<password>[redacted] ERROR exit=2 path=/tmp/a.ts:10");
+});
+
+test("boundedText masks an unclosed XML secret on the next line, including a long cut-off value", () => {
+	expect(boundedText(`<password>\n${SECRET}`)).toBe("<password>[redacted]");
+	const long = `<password>\n${"x".repeat(2000)}${SECRET}`;
+	const out = boundedText(long);
+	expect(out).not.toContain(SECRET);
+	expect(out).not.toContain("xxx");
+	expect(out).toBe("<password>[redacted]");
+});
+
+test("boundedText masks a closed XML secret element whose value spans lines", () => {
+	const out = boundedText(`<password>\n${SECRET}\n</password>`);
+	expect(out).not.toContain(SECRET);
+	expect(out).toBe("<password>[redacted]</password>");
+	expect(boundedText("<password></password>")).toBe("<password></password>");
+});
+
+test.each([
+	["비밀번호", "="],
+	["비밀번호", ": "],
+	["비밀번호", " = "],
+	["암호", "="],
+	["암호", ": "],
+	["패스워드", "="],
+	["토큰", ": "],
+	["인증키", "="],
+])("boundedText masks a Korean secret key assignment: %s%s", (key, sep) => {
+	const out = boundedText(`${key}${sep}${SECRET}`);
+	expect(out).not.toContain(SECRET);
+	expect(out).toBe(`${key}${sep}[redacted]`);
+});
+
+test("boundedText masks a Korean secret key inside a sentence and keeps the rest", () => {
+	const out = boundedText(`오류: 비밀번호=${SECRET} 실패`);
+	expect(out).not.toContain(SECRET);
+	expect(out).toBe("오류: 비밀번호=[redacted] 실패");
+	const json = boundedText(`{"비밀번호":"${SECRET}"}`);
+	expect(json).not.toContain(SECRET);
+	expect(json).toBe('{"비밀번호":"[redacted]"}');
+	const escaped = boundedText(String.raw`{"body":"{\"비밀번호\":\"${SECRET}\"}"}`);
+	expect(escaped).not.toContain(SECRET);
+	const python = boundedText(`{'비밀번호': '${SECRET}', 'ok': 1}`);
+	expect(python).not.toContain(SECRET);
+	expect(python).toBe("{'비밀번호': [redacted] 'ok': 1}");
+});
+
+test.each([
+	"비밀번호를 잊어버렸습니다",
+	"비밀번호가 일치하지 않습니다",
+	"토큰이 만료되었습니다",
+	"암호를 입력하세요",
+	"패스워드 변경 완료",
+	"인증키가 없습니다",
+	"안내: 비밀번호는 abc 입니다",
+])("boundedText leaves an ordinary Korean sentence alone: %s", (text) => {
+	expect(boundedText(text)).toBe(text);
+});

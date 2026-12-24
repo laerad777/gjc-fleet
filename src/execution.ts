@@ -490,14 +490,16 @@ const SECRET =
 const PRIVATE_KEY = /(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)(?:[^"'[\]{}]*?(?=-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)|[\s\S]*)/g;
 /** A secret word, alone or ending a header or environment name (`x-api-key`, `DB_PASSWORD`). */
 const SECRET_KEY = "(?:[A-Za-z0-9]{1,32}[_-]){0,4}(?:token|access[_-]?token|(?:id|refresh|session)[_-]?token|_?auth[_-]?token|api[_-]?key|apikey|secret|secret[_-]?key|client[_-]?secret|(?:secret[_-]?)?access[_-]?key|password|passwd|pass[_-]?phrase|pgpassword|authorization|cookies?|session[_-]?key|x-auth)";
+/** Korean key words our texts use as labels (`비밀번호=`, `토큰:`); only a following `=`/`:` makes one a key. */
+const KOREAN_SECRET_KEY = "비밀번호|암호|패스워드|토큰|인증키";
 /**
  * `key=`, `key:` or a quote-wrapped key. The `loose` forms (`'key':`, or two different quote
  * characters) also occur in prose: "failed to parse 'token': token = x". `"key":` is left
  * out: redactJsonSecrets has already masked it.
  */
-const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|(["'])${SECRET_KEY}\\1[ \\t]*=|(?<loose>'${SECRET_KEY}'[ \\t]*:|(?:'${SECRET_KEY}"|"${SECRET_KEY}')[ \\t]*[=:]))[ \\t]*`, "gi");
+const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|(?:${KOREAN_SECRET_KEY})[ \\t]*[=:]|(?:["'])(?:${KOREAN_SECRET_KEY})(?:["'])[ \\t]*=|'(?:${KOREAN_SECRET_KEY})'[ \\t]*:|(["'])${SECRET_KEY}\\1[ \\t]*=|(?<loose>'${SECRET_KEY}'[ \\t]*:|(?:'${SECRET_KEY}"|"${SECRET_KEY}')[ \\t]*[=:]))[ \\t]*`, "gi");
 /** A comma that begins another assignment with a value ends an unquoted value. */
-const ASSIGNMENT_AFTER_COMMA = new RegExp(`,[ \\t]*(?:${SECRET_KEY}[ \\t]*[=:]|["']${SECRET_KEY}["'][ \\t]*=)[ \\t]*(?=[^\\s,;&])`, "iy");
+const ASSIGNMENT_AFTER_COMMA = new RegExp(`,[ \\t]*(?:${SECRET_KEY}[ \\t]*[=:]|(?:${KOREAN_SECRET_KEY})[ \\t]*[=:]|["'](?:${SECRET_KEY}|${KOREAN_SECRET_KEY})["'][ \\t]*=)[ \\t]*(?=[^\\s,;&])`, "iy");
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
@@ -566,7 +568,7 @@ function redactSecretAssignments(text: string): string {
 	return out + text.slice(end);
 }
 /** Decoded JSON object keys that redact their following value (case-insensitive). */
-const SECRET_JSON_KEY_NAME = new RegExp(`^${SECRET_KEY}$`, "i");
+const SECRET_JSON_KEY_NAME = new RegExp(`^(?:${SECRET_KEY}|${KOREAN_SECRET_KEY})$`, "i");
 /** Max chars inside a JSON []/{} value (excluding the opening bracket). Overflow fail-closes. */
 const JSON_CONTAINER_CHARS = 256;
 /** Max nesting depth for JSON []/{} under a secret key. Overflow fail-closes. */
@@ -608,11 +610,132 @@ const AUTH_HEADER_OTHER_SCHEME = String.raw`(?!["'[{]|(?:bearer|basic|digest|aws
 /** A quoted inline header ends at its unescaped closing quote; keeping the quote and dropping the name leaves later fields and assignments alone. */
 const AUTH_HEADER_OTHER_QUOTED = new RegExp(String.raw`(["'])\b(?:proxy-)?authorization[ \t]{0,8}:[ \t]{0,8}${AUTH_HEADER_OTHER_SCHEME}(?:[^"'\\\r\n]|\\.)*`, "gi");
 const AUTH_HEADER_OTHER = new RegExp(String.raw`\b((?:proxy-)?authorization[ \t]{0,8}:[ \t]{0,8})${AUTH_HEADER_OTHER_SCHEME}[^\r\n]*`, "gi");
-/** XML elements named like a secret carry the value directly; markup inside the value is consumed up to the matching close. */
-const XML_SECRET = /(<(password|passwd|pass[-_]?phrase|token|access[-_]?token|(?:id|refresh|session)[-_]?token|api[-_]?key|apikey|secret|secret[-_]?key|client[-_]?secret|(?:secret[-_]?)?access[-_]?key|session[-_]?key|x-auth)(?=[\s>])[^>]{0,255}(?<!\/)>)(?:(?:<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->)|(?!<\/\2[ \t\r\n]*>)[\s\S])+/gi;
+/** Secret-named XML elements: markup inside a value is skipped when looking for the matching close. */
+const XML_SECRET_OPEN = /<(password|passwd|pass[-_]?phrase|token|access[-_]?token|(?:id|refresh|session)[-_]?token|api[-_]?key|apikey|secret|secret[-_]?key|client[-_]?secret|(?:secret[-_]?)?access[-_]?key|session[-_]?key|x-auth)(?=[\s>])[^>]{0,255}(?<!\/)>/gi;
+const xmlWhitespace = (c: string | undefined): boolean => c === " " || c === "\t" || c === "\r" || c === "\n";
+/** Case-insensitive comparison of `name` starting at `at` (ASCII case folding is enough for tag names). */
+function xmlTagNameEquals(text: string, at: number, name: string): boolean {
+	if (at + name.length > text.length) return false;
+	for (let k = 0; k < name.length; k++) {
+		let c = text.charCodeAt(at + k);
+		if (c >= 65 && c <= 90) c += 32;
+		let n = name.charCodeAt(k);
+		if (n >= 65 && n <= 90) n += 32;
+		if (c !== n) return false;
+	}
+	return true;
+}
+/** Start index of `</name[ \t\r\n]*>` at or after `from`, skipping CDATA and comments; -1 when absent. */
+function findXmlClose(text: string, from: number, name: string): number {
+	let i = from;
+	const len = text.length;
+	let commentCloseAbsent = false;
+	let cdataCloseAbsent = false;
+	while (i < len) {
+		const lt = text.indexOf("<", i);
+		if (lt < 0) return -1;
+		if (text[lt + 1] === "!") {
+			if (!commentCloseAbsent && text.startsWith("<!--", lt)) {
+				const end = text.indexOf("-->", lt + 4);
+				if (end >= 0) {
+					i = end + 3;
+					continue;
+				}
+				commentCloseAbsent = true;
+			} else if (!cdataCloseAbsent && text.slice(lt, lt + 9).toUpperCase() === "<![CDATA[") {
+				const end = text.indexOf("]]>", lt + 9);
+				if (end >= 0) {
+					i = end + 3;
+					continue;
+				}
+				cdataCloseAbsent = true;
+			}
+		}
+		if (text[lt + 1] === "/" && xmlTagNameEquals(text, lt + 2, name)) {
+			let j = lt + 2 + name.length;
+			while (j < len && xmlWhitespace(text[j])) j++;
+			if (text[j] === ">") return lt;
+		}
+		i = lt + 1;
+	}
+	return -1;
+}
+function xmlCloseEnd(text: string, start: number, name: string): number {
+	let i = start + 2 + name.length;
+	while (xmlWhitespace(text[i])) i++;
+	return i + 1;
+}
+/** Closed secret elements keep their close tag; the value between the tags becomes [redacted]. */
+function redactXmlClosed(text: string): string {
+	let out = "";
+	let last = 0;
+	const noClose = new Set<string>();
+	XML_SECRET_OPEN.lastIndex = 0;
+	for (let match = XML_SECRET_OPEN.exec(text); match; match = XML_SECRET_OPEN.exec(text)) {
+		const name = match[1]!;
+		const key = name.toLowerCase();
+		if (noClose.has(key)) continue;
+		const openEnd = match.index + match[0].length;
+		const closeStart = findXmlClose(text, openEnd, name);
+		if (closeStart < 0) {
+			noClose.add(key);
+			continue;
+		}
+		if (closeStart === openEnd) continue;
+		out += text.slice(last, openEnd) + "[redacted]";
+		last = closeStart;
+		XML_SECRET_OPEN.lastIndex = xmlCloseEnd(text, closeStart, name);
+	}
+	return out + text.slice(last);
+}
+/** End of the line an unclosed opening tag masks; with only blanks after the tag, the next non-empty line too. */
+function xmlUnclosedMaskEnd(text: string, openEnd: number): number {
+	const len = text.length;
+	let lineEnd = openEnd;
+	while (lineEnd < len && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd++;
+	let k = openEnd;
+	while (k < lineEnd && (text[k] === " " || text[k] === "\t")) k++;
+	if (k < lineEnd) return lineEnd;
+	let i = lineEnd;
+	while (i < len) {
+		while (i < len && (text[i] === "\n" || text[i] === "\r")) i++;
+		let e = i;
+		while (e < len && text[e] !== "\n" && text[e] !== "\r") e++;
+		let s = i;
+		while (s < e && (text[s] === " " || text[s] === "\t")) s++;
+		if (s < e) return e;
+		i = e;
+	}
+	return len;
+}
+/** An opening tag with no matching close later masks to the end of its line (or the next non-empty one). */
+function redactXmlUnclosed(text: string): string {
+	let out = "";
+	let last = 0;
+	const noClose = new Set<string>();
+	XML_SECRET_OPEN.lastIndex = 0;
+	for (let match = XML_SECRET_OPEN.exec(text); match; match = XML_SECRET_OPEN.exec(text)) {
+		const name = match[1]!;
+		const key = name.toLowerCase();
+		const openEnd = match.index + match[0].length;
+		if (!noClose.has(key)) {
+			if (findXmlClose(text, openEnd, name) >= 0) continue;
+			noClose.add(key);
+		}
+		const maskEnd = xmlUnclosedMaskEnd(text, openEnd);
+		if (maskEnd <= openEnd) continue;
+		out += text.slice(last, openEnd) + "[redacted]";
+		last = maskEnd;
+		XML_SECRET_OPEN.lastIndex = maskEnd;
+	}
+	return out + text.slice(last);
+}
+function redactXmlSecrets(text: string): string {
+	return text.includes("<") ? redactXmlUnclosed(redactXmlClosed(text)) : text;
+}
 const SIGNATURE = /([?&][\w-]{0,32}(?:sig|signature|credential)=|\bSignature=(?=[0-9a-f]{32}))[^&\s"'<>]+/gi;
 /** A secret key and its string value inside JSON that is itself a string: the quotes are escaped. */
-const ENCODED_JSON_SECRET = new RegExp(String.raw`((\\{1,8}")${SECRET_KEY}\2[ \t]{0,8}:[ \t]{0,8}\2)[\s\S]*?(?=(?<!\\)\2|$)`, "gi");
+const ENCODED_JSON_SECRET = new RegExp(String.raw`((\\{1,8}")(?:${SECRET_KEY}|${KOREAN_SECRET_KEY})\2[ \t]{0,8}:[ \t]{0,8}\2)[\s\S]*?(?=(?<!\\)\2|$)`, "gi");
 // Userinfo is everything between :// and @, under any scheme (includes empty user `https://:pw@`). A
 // password may hold `"`, `<` or `>`; without one those end the URL, so a later e-mail address is not
 // read as its host.
@@ -825,13 +948,14 @@ function redactJsonSecrets(text: string): string {
  * Also covers URL userinfo, CLI secret flags, and JSON secret keys (review-found gap).
  */
 export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
-	let text = String(value)
-		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
-		.replace(/\u001b\][^\u0007\u001b]*(\u0007|\u001b\\)?/g, "")
-		.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
-		// First: the assignment scan would take the BEGIN line's first word and leave the key.
-		.replace(PRIVATE_KEY, "$1[redacted]")
-		.replace(XML_SECRET, "$1[redacted]")
+	let text = redactXmlSecrets(
+		String(value)
+			.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+			.replace(/\u001b\][^\u0007\u001b]*(\u0007|\u001b\\)?/g, "")
+			.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
+			// First: the assignment scan would take the BEGIN line's first word and leave the key.
+			.replace(PRIVATE_KEY, "$1[redacted]"),
+	)
 		// Line-bound rules, while lines still end somewhere.
 		.replace(AUTH_PARAMETERS, "$1 [redacted]")
 		.replace(AUTH_HEADER_OTHER_QUOTED, "$1[redacted]")
