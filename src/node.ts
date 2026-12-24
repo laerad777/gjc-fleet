@@ -640,17 +640,24 @@ export async function oneShot(
 		}
 		return Buffer.concat(parts);
 	}
+	async function send() {
+		const input = child.stdin as Bun.FileSink;
+		try {
+			await input.write(JSON.stringify({ ...(request as object), readsRefusedFile: true }));
+			await input.end();
+		} catch (error) {
+			// A helper may refuse and exit without reading: its reply and exit status decide, not the pipe.
+			if ((error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
+		}
+	}
 	try {
-		const [stdout, , exit] = await Promise.race([
-			(async () => {
-				(child.stdin as any).write(JSON.stringify({ ...(request as object), readsRefusedFile: true }));
-				(child.stdin as any).end();
-				return Promise.all([
-					bounded(readers[0]! as unknown as ReadableStreamDefaultReader<Uint8Array>, 32 * 1024 * 1024),
-					bounded(readers[1]! as unknown as ReadableStreamDefaultReader<Uint8Array>, 1024 * 1024),
-					child.exited,
-				]);
-			})(),
+		const [, stdout, , exit] = await Promise.race([
+			Promise.all([
+				send(),
+				bounded(readers[0]! as unknown as ReadableStreamDefaultReader<Uint8Array>, 32 * 1024 * 1024),
+				bounded(readers[1]! as unknown as ReadableStreamDefaultReader<Uint8Array>, 1024 * 1024),
+				child.exited,
+			]),
 			deadline,
 		]);
 		let result: any;

@@ -445,6 +445,15 @@ test("R3: older helper's bare failure envelopes are answered refused/legacy_unsp
 			await caught(oneShot(process.execPath, ["-e", script], {})),
 		).toMatchObject({ code: "node_transport_failed", certainty: "unknown" });
 }, 30000);
+// A helper that refuses early exits without reading; on a loaded hub even a short request then meets
+// a closed pipe. 4 MB does so at any load.
+test("R3: the answer of a helper that exits without reading the request is kept", async () => {
+	const error = await caught(
+		oneShot(process.execPath, ["-e", "console.log(JSON.stringify({ok:false,error:'node_operation_refused'}));process.exitCode=1"], { blob: "x".repeat(4 * 1024 * 1024) }),
+	);
+	expect(error).toBeInstanceOf(NodeReplyError);
+	expect(error.code).toBe("node_failed:refused:legacy_unspecified");
+}, 30000);
 test("R3: caller treats a legacy answer as unknown outcome: held, audited, never redispatched", async () => {
 	const f = await fixture();
 	const counter = join(f.dir, "legacy-dispatches");
@@ -478,7 +487,9 @@ test("R3: caller treats a legacy answer as unknown outcome: held, audited, never
 // A detached descendant escapes the helper's job object (Windows) or process group (POSIX)
 // and keeps the inherited pipes open; the deadline must not wait for it.
 const deadlineMs = 400;
-const slackMs = 300;
+// Scheduling on a loaded host. Far below the 3000 ms for which a descendant holds the pipes, which is
+// what these tests tell apart.
+const slackMs = 1500;
 function holder(lifetimeMs: number, detached: boolean, marker?: string) {
 	const body = `${marker ? `setTimeout(()=>require('fs').writeFileSync(${JSON.stringify(marker)},'x'),1500);` : ""}setTimeout(()=>{},${lifetimeMs})`;
 	return `Bun.spawn([process.execPath,'-e',${JSON.stringify(body)}],{stdout:'inherit',stderr:'inherit',detached:${detached}});`;
