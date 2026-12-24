@@ -5,7 +5,7 @@ export function outputPath(path: string): string {
 	const name = basename(path);
 	// Reject Windows ADS, device names and aliases even when running on POSIX.
 	if (/[<>:"/\\|?*\x00-\x1f]|[. ]$/u.test(name) || !name ||
-		/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/iu.test(name) ||
+		/^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/iu.test(name) ||
 		/^(?:memory|skill|soul)\.md$/iu.test(name)) {
 		throw new Error("unsafe output filename (MEMORY.md, SKILL.md and SOUL.md are read-only)");
 	}
