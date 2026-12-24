@@ -8,7 +8,8 @@ import { progressShown } from "./progress";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 import type { NodeHealthHistory } from "./node-health";
 import { type DeliverableView, withDeliverables } from "./work-unit";
-import { spawnTrusted } from "./spawn";
+import { forceKillTree, spawnTrusted } from "./spawn";
+import { killProcessGroup } from "./rpc";
 import { dashboardTaskAttention, type DashboardTaskAttention, type DashboardSshEvidence, dashboardSshEvidence, dashboardSshLinks, dashboardSshRoute } from "./dashboard-map-view";
 import { dashboardHealthFreshness, dashboardHubLease, dashboardNodeCondition, dashboardOverall, type DashboardHealthFreshness, type DashboardHubLease, type DashboardNodeStatus, type DashboardOverall, type DashboardTasksAtRisk } from "./dashboard-status";
 import { publicCommandError, publicExitError, publicLateReceipt, publicSettlement } from "./dashboard-poll-view";
@@ -494,10 +495,34 @@ async function spawnOnce(
 	timeoutMs: number,
 	env?: Record<string, string | undefined>,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
-	const proc = spawnTrusted(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: timeoutMs, env: env ?? process.env });
-	const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-	await proc.exited;
-	return { code: proc.exitCode, stdout: stdout.trim(), stderr: stderr.trim() };
+	// Own process group on POSIX so the deadline also ends descendants that hold our pipes.
+	const proc = spawnTrusted(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: env ?? process.env, detached: process.platform !== "win32" });
+	const readers = [proc.stdout.getReader(), proc.stderr.getReader()];
+	// The deadline does not wait for EOF: a descendant that left the group can keep a pipe open.
+	let expired = false;
+	const timer = setTimeout(() => {
+		expired = true;
+		killProcessGroup(proc.pid);
+		forceKillTree(proc);
+		for (const reader of readers) reader.cancel().catch(() => {});
+	}, timeoutMs);
+	try {
+		const [stdout, stderr] = await Promise.all(
+			readers.map(async (reader) => {
+				const chunks: Uint8Array[] = [];
+				for (;;) {
+					const { done, value } = await reader.read();
+					if (done) return Buffer.concat(chunks).toString().trim();
+					chunks.push(value);
+				}
+			}),
+		);
+		await proc.exited;
+		// Cancelled readers report EOF, so what was read by then may be cut short.
+		return expired ? { code: null, stdout: "", stderr: "" } : { code: proc.exitCode, stdout: stdout!, stderr: stderr! };
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 function failure(result: { code: number | null; stderr: string }): string {
