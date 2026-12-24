@@ -401,6 +401,8 @@ export function endWindowsTree(child: KillableChild): Promise<void> | undefined 
 const TERMINAL_RESTORE_MS = 500;
 /** How long a child with process groups of its own gets to end them before SIGKILL. */
 const NESTED_GRACE_MS = 200;
+/** How long ssh is given to leave the terminal before this process does. */
+const SSH_EXIT_MS = 50;
 /** POSIX: the children that get SIGTERM before SIGKILL, each with how long it then has. */
 const graces = new WeakMap<KillableChild, number>();
 /** POSIX: sent SIGTERM with SIGKILL still to come, which this process sends if it ends first. */
@@ -511,9 +513,13 @@ function endOwnedGroups(): void {
 	// A child already sent SIGTERM is given its moment too.
 	let wait = ending.size ? NESTED_GRACE_MS : 0;
 	for (const [child, leadsGroup] of ownedGroups) {
-		// SIGTERM, not SIGKILL: ssh turns terminal echo back on if it was asking for a passphrase.
-		if (!leadsGroup) child.kill("SIGTERM");
-		else if (graces.has(child) && child.exitCode === null && !child.signalCode) {
+		if (!leadsGroup) {
+			if (child.exitCode !== null || child.signalCode) continue;
+			// SIGTERM, not SIGKILL: ssh turns terminal echo back on if it was asking for a passphrase.
+			// It cannot once the shell has taken the terminal back, so this process waits below.
+			child.kill("SIGTERM");
+			wait = Math.max(wait, SSH_EXIT_MS);
+		} else if (graces.has(child) && child.exitCode === null && !child.signalCode) {
 			signalProcessGroup(child, "SIGTERM");
 			wait = NESTED_GRACE_MS;
 		}
