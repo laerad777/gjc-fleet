@@ -1,12 +1,13 @@
 // OpenSSH configured as `ssh.exe` or by full path is as remote as a bare `ssh`: nothing meant for the
 // node may run on the hub. No command here reaches a network: they are built, or refused, only.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { NodeConfig } from "../src/contracts";
 import { sshSerialized, streamCommand } from "../src/dashboard";
 import { dashboardSshLinks } from "../src/dashboard-map-view";
+import { listSession } from "../src/execution";
 import { Fleet } from "../src/index";
 import { progressConfig, progressInvocation, progressSessionLimit } from "../src/progress";
 import { FleetStore } from "../src/store";
@@ -67,5 +68,16 @@ test("archive refuses a win32 ssh remote it cannot guard, whatever the spelling 
 	} finally {
 		store.close();
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a public SDK call over a win32 ssh remote it cannot guard starts nothing", async () => {
+	const spawn = spyOn(Bun, "spawn");
+	try {
+		const unguarded = { os: "win32", sdkTransport: { command: process.execPath.replace(/[^\\/]+$/, "ssh.exe"), args: ["node.example", "gjc"] } } as unknown as NodeConfig;
+		await expect(listSession(unguarded, "s1")).rejects.toThrow("Cannot disable remote broker autostart");
+		expect(spawn).not.toHaveBeenCalled();
+	} finally {
+		spawn.mockRestore();
 	}
 });

@@ -31,6 +31,7 @@ export function posixShellSingleQuote(value: string): string {
 /**
  * Last ssh argv element: the remote command OpenSSH hands to the node shell.
  * Disables broker autostart for the whole remote (including `cd … && gjc`).
+ * A win32 remote not starting with `cmd.exe /c ` cannot be guarded that way: refused.
  */
 export function buildSshPublicSdkRemote(
 	os: NodeConfig["os"],
@@ -39,10 +40,9 @@ export function buildSshPublicSdkRemote(
 ): string {
 	const suffix = args.length ? ` ${args.join(" ")}` : "";
 	if (os === "win32") {
-		if (/^cmd\.exe \/c /i.test(remote)) {
-			return `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(/^cmd\.exe \/c /i, "")}${suffix}"`;
-		}
-		return remote + suffix;
+		const prefix = /^cmd\.exe \/c /i;
+		demand(prefix.test(remote), "SDK_TRANSPORT_UNGUARDED", "Cannot disable remote broker autostart");
+		return `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(prefix, "")}${suffix}"`;
 	}
 	return `env GJC_SDK_BROKER_AUTOSTART=0 sh -c ${posixShellSingleQuote(remote + suffix)}`;
 }
