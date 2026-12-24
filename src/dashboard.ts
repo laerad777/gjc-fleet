@@ -1511,10 +1511,11 @@ export function startResourceStreams(
 				closeIO();
 				// POSIX: the transport and its group. Windows: the transport only, because a job would also
 				// end a helper meant to outlive the client, as an ssh ControlPersist master does.
-				signalProcessGroup(proc, "SIGKILL");
-				try {
-					proc.kill("SIGKILL");
-				} catch {}
+				if (process.platform !== "win32") forceKillTree(proc);
+				else
+					try {
+						proc.kill("SIGKILL");
+					} catch {}
 				return;
 			}
 			if (!command.script) return; // Windows loops sample on their own; only the watchdog applies.

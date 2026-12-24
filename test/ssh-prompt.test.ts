@@ -82,6 +82,33 @@ posix("Ctrl-C that also ends ssh still ends the parent", async () => {
 	}
 }, 90_000);
 
+// Real ssh turns echo back on when it gets SIGTERM; SIGKILL at its prompt left echo off for as long
+// as this process ran (Bun restores the terminal only when it exits).
+posix.each(["rpc", "probeNode", "ordinary"])("%s: a deadline at the prompt leaves terminal echo on", async (site) => {
+	const { command } = fakeSsh(`echo-${site}`, `stty -echo </dev/tty
+trap 'stty echo </dev/tty; exit 1' TERM
+printf 'Enter passphrase: ' >/dev/tty
+while :; do sleep 0.05; done`);
+	// The stand-in restores echo some time after the call has returned: poll for it, a real process.
+	const after = `const echo = () => Bun.spawnSync(["/bin/sh", "-c", "stty -a </dev/tty"]).stdout.toString().split(/\\s+/).find((word) => word === "echo" || word === "-echo");
+for (let wait = 0; wait < 200 && echo() !== "echo"; wait++) await Bun.sleep(10);
+console.log("AFTER " + echo());`;
+	const body = site === "rpc" ? program.replace('request("ping", {}, 25000)', 'request("ping", {}, 1000)') : program;
+	let screen = "";
+	const owner = Bun.spawn([process.execPath, "-e", `${body}\n${after}`, command, site], {
+		terminal: { data: (_terminal, chunk) => void (screen += new TextDecoder().decode(chunk)) },
+	});
+	try {
+		await owner.exited;
+		await until(() => /AFTER \S+/.test(screen));
+		expect(screen).toContain("Enter passphrase:");
+		expect(screen).toContain("AFTER echo");
+	} finally {
+		owner.kill("SIGKILL");
+		owner.terminal!.close();
+	}
+}, 30_000);
+
 // ssh leads no process group of its own, so a signal to the parent alone has to end it by pid.
 const signalled = ["rpc", "sdk", "ordinary"].flatMap((site) => (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((signal) => [site, signal] as const));
 posix.each(signalled)("%s: %s to the parent ends an ssh client", async (site, signal) => {

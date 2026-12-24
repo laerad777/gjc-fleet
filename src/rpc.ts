@@ -110,8 +110,8 @@ export class StdioRpc {
 			p.reject(error);
 		}
 		this.pending.clear();
-		// Tear-down is final, an ordinary close included: SIGKILL immediately, so neither a SIGTERM
-		// trap (or a stuck SSH child) nor anything the server started outlives it.
+		// Tear-down is final, an ordinary close included: SIGKILL, so neither a SIGTERM trap nor
+		// anything the server started outlives it. ssh alone gets SIGTERM and a moment first.
 		forceKillTree(this.child);
 		this.child[Symbol.dispose]();
 	}

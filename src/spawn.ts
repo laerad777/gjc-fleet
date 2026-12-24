@@ -397,6 +397,8 @@ export function endWindowsTree(child: KillableChild): Promise<void> | undefined 
 	return promise;
 }
 
+/** How long ssh gets after SIGTERM to turn terminal echo back on before SIGKILL. */
+const TERMINAL_RESTORE_MS = 500;
 /** How long a child with process groups of its own gets to end them before SIGKILL. */
 const NESTED_GRACE_MS = 200;
 /** POSIX: the children that get SIGTERM before SIGKILL, each with how long it then has. */
@@ -408,7 +410,7 @@ const exits = new WeakMap<KillableChild, Promise<unknown>>();
 
 /** `child` starts process groups of its own, which a SIGKILL of its group does not reach. */
 export function endsItsOwn(child: KillableChild): void {
-	if (!WIN) graces.set(child, NESTED_GRACE_MS);
+	if (!WIN && !graces.has(child)) graces.set(child, NESTED_GRACE_MS);
 }
 
 function signalWithGroup(child: KillableChild, signal: NodeJS.Signals): void {
@@ -435,8 +437,8 @@ function endAfterGrace(child: KillableChild, grace: number): void {
 
 /**
  * SIGKILL the child and what it started: its POSIX process group, on Windows its job or tree, which
- * is ended first (`endWindowsTree`). Never awaited. On POSIX a running child with a grace
- * (`endsItsOwn`) gets SIGTERM first and SIGKILL only if it stays.
+ * is ended first (`endWindowsTree`). Never awaited. On POSIX a running child with a grace (ssh, and
+ * what `endsItsOwn`) gets SIGTERM first and SIGKILL only if it stays.
  */
 export function forceKillTree(child: KillableChild): void {
 	const grace = graces.get(child);
@@ -587,6 +589,8 @@ function leftBehind(child: KillableChild, leadsGroup: boolean): boolean {
 
 function own<T extends KillableChild>(child: T, leadsGroup: boolean, exited: Promise<unknown>): Owned<T> {
 	exits.set(child, exited);
+	// ssh: it shares this terminal and may be asking for a passphrase with echo off.
+	if (!WIN && !leadsGroup) graces.set(child, TERMINAL_RESTORE_MS);
 	const release = ownProcessGroup(child, leadsGroup);
 	// Nothing left to end: release now, so a call that never disposes holds nothing.
 	void exited.then(() => {
