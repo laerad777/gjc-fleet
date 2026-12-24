@@ -771,7 +771,7 @@ async function sessionTitles(node: NodeConfig, sessionIds: string[]): Promise<Ma
 			`$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;` +
 			`$d=${win32AgentDir(agentDirOf(node))};` +
 			`foreach($i in @(${ids.map((id) => `'${id}'`).join(",")})){` +
-			`$f=Get-ChildItem -Path (Join-Path (Join-Path $d 'sessions') ('*\\*_'+$i+'.jsonl')) -ErrorAction SilentlyContinue|Select-Object -First 1;` +
+			`$f=Get-ChildItem -Path (Join-Path (Join-Path ([WildcardPattern]::Escape($d)) 'sessions') ('*\\*_'+$i+'.jsonl')) -ErrorAction SilentlyContinue|Select-Object -First 1;` +
 			`if($f){$m=Select-String -LiteralPath $f.FullName -Pattern '"role":"user"' -SimpleMatch -List;` +
 			`if($m){$l=$m.Line;if($l.Length -gt 900){$l=$l.Substring(0,900)};"_$i.jsonl:$l"}}}`;
 		stdout = (await run(shell.argv(powershell(script)), 25000)).stdout;

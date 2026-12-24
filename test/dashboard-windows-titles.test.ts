@@ -35,10 +35,11 @@ async function titleScript(remote: string): Promise<string> {
 }
 
 windowsOnly.each([
-	["the node's own GJC_CODING_AGENT_DIR", false],
-	["the GJC_CODING_AGENT_DIR of its route", true],
-])("session titles honour %s", async (_name, inRoute) => {
-	const agentDir = mkdtempSync(join(tmpdir(), "fleet-titles-"));
+	["the node's own GJC_CODING_AGENT_DIR", false, "fleet-titles-"],
+	["the GJC_CODING_AGENT_DIR of its route", true, "fleet-titles-"],
+	["a directory name with wildcard characters", false, "fleet-titles-[a]-"],
+])("session titles honour %s", async (_name, inRoute, prefix) => {
+	const agentDir = mkdtempSync(join(tmpdir(), prefix));
 	try {
 		mkdirSync(join(agentDir, "sessions", "project"), { recursive: true });
 		writeFileSync(
