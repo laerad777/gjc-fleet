@@ -1674,37 +1674,44 @@ describe("round-5 review regressions: robust ignore classification", () => {
 	});
 });
 
-/** Exists and is not a zombie waiting for its parent (containers may have no reaping init). */
+/** Exists and, on POSIX, is not a zombie waiting for its parent (containers may have no reaping init). */
 function processRunning(pid: number): boolean {
+	if (process.platform === "win32") {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	}
 	const state = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
 	return state !== "" && !state.startsWith("Z");
 }
 test("m7-gj-01 run() deadline is final when a descendant holds the pipes", async () => {
 	const cwd = mkdtempSync(join(tmpdir(), "m7gj01-"));
+	directories.push(cwd);
+	const fixture = join(import.meta.dir, "fixtures", "orphaning-root.ts");
 	const started = performance.now();
-	const script = (root: string) => ["sh", "-c", `echo out; sleep 5 & echo $! >"$0"; ${root}`];
-	const [hung, orphaned] = await Promise.all([
-		run([...script("exec sleep 30"), "hung"], cwd, 4096, undefined, 200),
-		run([...script("exit 0"), "orphaned"], cwd, 4096, undefined, 200),
-	]);
-	expect(performance.now() - started).toBeLessThan(1000);
-	expect(hung.exit).not.toBe(0);
+	const [hung, orphaned] = await Promise.all(
+		["hang", "exit"].map((root) => run([process.execPath, fixture, join(cwd, root), root, "20000"], cwd, 4096, undefined, 1500)),
+	);
+	expect(performance.now() - started).toBeLessThan(6000);
+	expect(hung!.exit).not.toBe(0);
 	// The root exited zero, but its output was cut at the deadline: never a success.
-	expect(orphaned.exit).not.toBe(0);
-	expect([hung.stdout, orphaned.stdout]).toEqual(["out\n", "out\n"]);
-	if (process.platform !== "win32") {
-		directories.push(cwd);
-		for (const name of ["hung", "orphaned"]) {
-			const pid = Number(readFileSync(join(cwd, name), "utf8"));
-			// SIGKILL was sent before run() settled; only the reaping by init is asynchronous.
-			for (let wait = 0; wait < 100 && processRunning(pid); wait++) await Bun.sleep(10);
-			expect(processRunning(pid)).toBe(false);
-		}
+	expect(orphaned!.exit).toBe(124);
+	expect([hung!.stdout, orphaned!.stdout]).toEqual(["out\n", "out\n"]);
+	for (const root of ["hang", "exit"]) {
+		const pid = Number(readFileSync(join(cwd, root), "utf8"));
+		// The kill was sent before run() settled; only the process teardown is asynchronous.
+		for (let wait = 0; wait < 100 && processRunning(pid); wait++) await Bun.sleep(10);
+		const leaked = processRunning(pid);
+		if (leaked) process.kill(pid, "SIGKILL");
+		expect([root, leaked]).toEqual([root, false]);
 	}
-	const quick = await run(["sh", "-c", "echo ok"], cwd, 4096, undefined, 5000);
+	const quick = await run([process.execPath, "-e", "console.log('ok')"], cwd, 4096, undefined, 5000);
 	expect(quick).toMatchObject({ exit: 0, stdout: "ok\n", stderr: "" });
 });
-test.skipIf(process.platform === "win32")("run() keeps the result of a command that finished while the event loop was blocked past the deadline", async () => {
+test("run() keeps the result of a command that finished while the event loop was blocked past the deadline", async () => {
 	const cwd = mkdtempSync(join(tmpdir(), "run-late-loop-"));
 	directories.push(cwd);
 	// The first call of a process reads its pipes before the timers; only later ones show the bug.

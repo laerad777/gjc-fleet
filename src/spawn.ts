@@ -7,6 +7,7 @@ import {
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
+import { createWindowsJob, terminateWindowsTree, type WindowsJob } from "./windows-process-tree";
 
 /**
  * The single process-start choke point.
@@ -325,16 +326,29 @@ export interface KillableChild {
 
 /** In-flight taskkill per child: repeated teardown of one child starts at most one. */
 const endingTrees = new WeakMap<KillableChild, Promise<void>>();
+/** Windows job of each child whose call is still in flight (`ownProcessGroup`). */
+const ownedJobs = new WeakMap<KillableChild, WindowsJob>();
 /**
- * Windows only: force-end a live child and every descendant with `taskkill /T /F`.
- * Windows never ends children with their parent, and a launcher root (Git's
- * `cmd\git.exe`, a `.cmd` shim run by cmd.exe) killed alone leaves the real program
- * running and holding the inherited pipes. taskkill walks live parent links, so this
- * must run before the root is killed. Settles when taskkill ends or cannot start;
- * undefined when there is no tree to end (other platforms, an exited root, no pid).
+ * Windows only: force-end a child and every descendant. Windows never ends children with their
+ * parent, and a launcher root (Git's `cmd\git.exe`, a `.cmd` shim run by cmd.exe) killed alone
+ * leaves the real program running and holding the inherited pipes.
+ *
+ * An owned child (`ownProcessGroup`) is ended at once through its job, which also reaches the
+ * descendants of an exited root; undefined then. Any other live child is ended with
+ * `taskkill /T /F`, which walks live parent links, so this must run before the root is killed.
+ * Settles when taskkill ends or cannot start; undefined when there is no tree to end (other
+ * platforms, an exited root, no pid).
  */
 export function endWindowsTree(child: KillableChild): Promise<void> | undefined {
-	if (!WIN || typeof child.pid !== "number" || child.exitCode !== null) return undefined;
+	if (!WIN || typeof child.pid !== "number") return undefined;
+	const job = ownedJobs.get(child);
+	if (job) {
+		// A descendant started before the job was assigned is outside it; the live root still leads there.
+		if (child.exitCode === null) terminateWindowsTree(child.pid);
+		job.terminate();
+		return undefined;
+	}
+	if (child.exitCode !== null) return undefined;
 	const running = endingTrees.get(child);
 	if (running) return running;
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -429,19 +443,33 @@ function disownGroups(): void {
 	for (const signal of OWNED_GROUP_SIGNALS) process.off(signal, onOwnedGroupSignal);
 }
 /**
- * POSIX only: tie a child to this process until disposed. A `detached` one leads a group outside
- * the terminal's session, so neither Ctrl-C nor a hangup reaches it, and nothing would enforce its
- * deadline once this process is gone. One without a group of its own (`leadsProcessGroup`) gets no
- * signal sent to this process alone.
+ * Own what a just-started child starts, until disposed. Never call it twice for one child.
+ *
+ * Windows: put the child in a job object, so `endWindowsTree`/`forceKillTree` also reach the
+ * descendants of an exited root.
+ *
+ * POSIX: tie a child to this process. A `detached` one leads a group outside the terminal's
+ * session, so neither Ctrl-C nor a hangup reaches it, and nothing would enforce its deadline once
+ * this process is gone. One without a group of its own (`leadsProcessGroup`) gets no signal sent
+ * to this process alone.
  */
 export function ownProcessGroup(child: KillableChild, leadsGroup = true): Disposable {
-	if (!WIN && !ownedGroups.size) {
+	if (WIN) {
+		const job = typeof child.pid === "number" && child.exitCode === null ? createWindowsJob(child.pid) : undefined;
+		if (job) ownedJobs.set(child, job);
+		return {
+			[Symbol.dispose]() {
+				if (ownedJobs.delete(child)) job!.close();
+			},
+		};
+	}
+	if (!ownedGroups.size) {
 		process.on("exit", endOwnedGroups);
 		// First in line, so a `once` listener still counts when ours runs.
 		for (const signal of OWNED_GROUP_SIGNALS)
 			if (!signalIgnored(signal)) process.prependListener(signal, onOwnedGroupSignal);
 	}
-	if (!WIN) ownedGroups.set(child, leadsGroup);
+	ownedGroups.set(child, leadsGroup);
 	return {
 		[Symbol.dispose]() {
 			if (ownedGroups.delete(child) && !ownedGroups.size) disownGroups();
