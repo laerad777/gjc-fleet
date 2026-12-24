@@ -62,7 +62,7 @@ test("archive refuses a win32 ssh remote it cannot guard, whatever the spelling 
 	try {
 		const fleet = new Fleet(store);
 		const observe = (fleet as unknown as { archiveObservation(task: unknown, request: object): Promise<object> }).archiveObservation.bind(fleet);
-		const registered = { id: "n", os: "win32", sdkTransport: { command, args: ["node.example", "gjc"] } };
+		const registered = { id: "n", os: "win32", sdkTransport: { command, args: ["node.example", "powershell -c gjc"] } };
 		Object.defineProperty(store, "nodes", { value: () => [registered] });
 		await expect(observe({ nodeId: "n", nodeSnapshot: registered }, {})).rejects.toThrow("Cannot disable remote broker autostart");
 	} finally {
@@ -74,7 +74,7 @@ test("archive refuses a win32 ssh remote it cannot guard, whatever the spelling 
 test("a public SDK call over a win32 ssh remote it cannot guard starts nothing", async () => {
 	const spawn = spyOn(Bun, "spawn");
 	try {
-		const unguarded = { os: "win32", sdkTransport: { command: process.execPath.replace(/[^\\/]+$/, "ssh.exe"), args: ["node.example", "gjc"] } } as unknown as NodeConfig;
+		const unguarded = { os: "win32", sdkTransport: { command: process.execPath.replace(/[^\\/]+$/, "ssh.exe"), args: ["node.example", "powershell -c gjc"] } } as unknown as NodeConfig;
 		await expect(listSession(unguarded, "s1")).rejects.toThrow("Cannot disable remote broker autostart");
 		expect(spawn).not.toHaveBeenCalled();
 	} finally {

@@ -4,6 +4,7 @@ import { Json, NodeConfig, OperationIntent, TaskInput, TaskRecord, TaskState } f
 import { FleetError, canonicalJson, demand, digest, object, placementRecord, selectNodeWithReason, sendRefusals, subjectNodeId, text, validateNode, validateTaskInput } from "../core";
 import { DEFAULT_ADMISSION_POLICY, HeldCharge } from "../admission";
 import { progressSettled } from "../progress";
+import { correctsSdkTransport } from "../execution";
 import { ExternalManifest } from "../result-store";
 import { assertFleetCommit, fleetCommitSubject, inputOptions } from "../work-unit";
 import { assertSubject, EXTERNAL_RESULT_SQL, subjectLinks } from "../subject";
@@ -190,7 +191,22 @@ export abstract class StoreTasks extends StoreCore {
 				)
 				.run(node.id, canonicalJson(node));
 			this.audit("node_updated", { nodeId: node.id });
+			this.adoptCorrectedSdkTransport(node);
 		});
+	}
+
+	/**
+	 * A task admitted with a line that cannot disable broker autostart could never be observed or
+	 * ended: the corrected registration replaces that line in its admission snapshot.
+	 */
+	private adoptCorrectedSdkTransport(node: NodeConfig): void {
+		for (const { id, nodeSnapshot } of this.taskStates()) {
+			if (nodeSnapshot?.id !== node.id || !correctsSdkTransport(nodeSnapshot, node)) continue;
+			const task = this.requireTask(id);
+			task.nodeSnapshot!.sdkTransport = node.sdkTransport;
+			this.save(task);
+			this.audit("task_sdk_transport_corrected", { nodeId: node.id }, id);
+		}
 	}
 
 	/** Remove a node from the inventory. Refused while any task record still points at it. */

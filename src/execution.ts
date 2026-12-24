@@ -4,7 +4,7 @@ import type {
 	ReceiptlessSettlement,
 	SessionAuthority,
 } from "./contracts";
-import { demand, digest } from "./core";
+import { canonicalJson, demand, digest, FleetError } from "./core";
 import { TransportError } from "./rpc";
 import { endWindowsTree, hintSshPrompt, isSshTransportCommand, signalProcessGroup, spawnTrusted } from "./spawn";
 
@@ -29,20 +29,69 @@ export function posixShellSingleQuote(value: string): string {
 }
 
 /**
+ * A win32 ssh remote with broker autostart disabled for what `command` makes of its program, in
+ * either default shell of the node. Only `cmd /c ...` and a bare program path can be guarded that
+ * way; undefined for anything else.
+ */
+export function win32SshCommand(remote: string, command: (program: string) => string): string | undefined {
+	const cmd = /^cmd(?:\.exe)?( \/d)? \/c /i.exec(remote);
+	const bare =
+		/^[A-Za-z0-9_][\w.:\\/-]*$/.test(remote) && !/(?:^|[\\/])(?:cmd|powershell|pwsh|wsl)(?:\.exe)?$/i.test(remote);
+	if (!cmd && !bare) return undefined;
+	const program = remote.slice(cmd?.[0].length ?? 0);
+	return `cmd.exe${cmd?.[1] ?? ""} /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${command(program)}"`;
+}
+
+const printedRefusals = new Set<string>();
+/** Refuses a win32 ssh remote that cannot be guarded, naming once the line to change and how. */
+export function demandGuarded(
+	guarded: string | undefined,
+	code: "SDK_TRANSPORT_UNGUARDED" | "ARCHIVE_TRANSPORT",
+	nodeId: string,
+	remote: string,
+): asserts guarded is string {
+	if (guarded !== undefined) return;
+	const message = `Cannot disable remote broker autostart. In the node file of ${nodeId}, change the last sdkTransport.args entry from ${JSON.stringify(remote)} to ${JSON.stringify(`cmd.exe /c ${remote}`)}, then run: node add NODE_FILE`;
+	// Only the code crosses the CLI boundary, and a poll keeps the error to itself: print the line here.
+	if (!printedRefusals.has(message)) {
+		printedRefusals.add(message);
+		console.error(`fleet: ${code}: ${boundedText(message)}`);
+	}
+	throw new FleetError(code, message);
+}
+
+/**
+ * `to` is the corrected registration of `from`: both win32 over the same ssh call up to the remote
+ * command, which only `to` can guard.
+ */
+export function correctsSdkTransport(from: NodeConfig, to: NodeConfig): boolean {
+	const old = from.sdkTransport;
+	const next = to.sdkTransport;
+	if (from.os !== "win32" || to.os !== "win32" || !old || !next || !isSshTransportCommand(old.command)) return false;
+	const guardable = (args: string[]) => win32SshCommand(args.at(-1) ?? "", (program) => program) !== undefined;
+	return (
+		old.command === next.command &&
+		canonicalJson(old.args.slice(0, -1)) === canonicalJson(next.args.slice(0, -1)) &&
+		!guardable(old.args) &&
+		guardable(next.args)
+	);
+}
+
+/**
  * Last ssh argv element: the remote command OpenSSH hands to the node shell.
  * Disables broker autostart for the whole remote (including `cd … && gjc`).
- * A win32 remote not starting with `cmd.exe /c ` cannot be guarded that way: refused.
+ * A win32 remote that cannot be guarded is refused (`demandGuarded`).
  */
 export function buildSshPublicSdkRemote(
-	os: NodeConfig["os"],
+	node: Pick<NodeConfig, "id" | "os">,
 	remote: string,
 	args: string[],
 ): string {
 	const suffix = args.length ? ` ${args.join(" ")}` : "";
-	if (os === "win32") {
-		const prefix = /^cmd\.exe \/c /i;
-		demand(prefix.test(remote), "SDK_TRANSPORT_UNGUARDED", "Cannot disable remote broker autostart");
-		return `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(prefix, "")}${suffix}"`;
+	if (node.os === "win32") {
+		const guarded = win32SshCommand(remote, (program) => program + suffix);
+		demandGuarded(guarded, "SDK_TRANSPORT_UNGUARDED", node.id, remote);
+		return guarded;
 	}
 	return `env GJC_SDK_BROKER_AUTOSTART=0 sh -c ${posixShellSingleQuote(remote + suffix)}`;
 }
@@ -253,7 +302,7 @@ async function publicSdk(
 		argv = [
 			transport.command,
 			...head,
-			buildSshPublicSdkRemote(node.os, remote, args),
+			buildSshPublicSdkRemote(node, remote, args),
 		];
 	} else {
 		argv = [transport.command, ...transport.args, ...args];

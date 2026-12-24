@@ -404,7 +404,7 @@ test("ssh transport detection uses basename (absolute path and .exe)", () => {
 test("posix ssh wraps compound remotes so env covers the whole command", () => {
 	const remote = "cd /tmp/agent && gjc";
 	const args = ["sdk", "session", "raw", "query", "owned-session"];
-	const guarded = buildSshPublicSdkRemote("linux", remote, args);
+	const guarded = buildSshPublicSdkRemote({ id: "n", os: "linux" }, remote, args);
 	expect(guarded).toBe(
 		`env GJC_SDK_BROKER_AUTOSTART=0 sh -c ${posixShellSingleQuote(`${remote} ${args.join(" ")}`)}`,
 	);
@@ -413,7 +413,7 @@ test("posix ssh wraps compound remotes so env covers the whole command", () => {
 });
 test("win32 ssh injects broker env inside cmd.exe /c remotes", () => {
 	expect(
-		buildSshPublicSdkRemote("win32", "cmd.exe /c gjc", ["sdk", "session", "list"]),
+		buildSshPublicSdkRemote({ id: "n", os: "win32" }, "cmd.exe /c gjc", ["sdk", "session", "list"]),
 	).toBe('cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& gjc sdk session list"');
 });
 test("over ssh, public SDK argv tokens must be shell-safe before remote join", async () => {
@@ -506,7 +506,7 @@ test("positive ssh path: absolute ssh keeps command path and wraps a safe remote
 	expect(seen[0]![0]).toBe(sshAbs);
 	expect(seen[0]![1]).toBe("node.example");
 	expect(seen[0]![2]).toBe(
-		buildSshPublicSdkRemote("linux", "cd /tmp/agent && gjc", [
+		buildSshPublicSdkRemote({ id: "n", os: "linux" }, "cd /tmp/agent && gjc", [
 			"sdk",
 			"session",
 			"raw",

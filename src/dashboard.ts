@@ -1,7 +1,7 @@
 import { type HeldCharge, type ResourceSample, resourceReasons, unmeasuredTasks } from "./admission";
 import { SELECTED_NODE_REASONS, type AuditEvent, type DispositionKind, type LateReceipt, type NodeConfig, type Phase, type ReceiptlessSettlement, type SelectedNodeReason, type TaskProgress, type TaskRecord, type TaskState } from "./contracts";
 import { DASHBOARD_HTML } from "./dashboard-page";
-import { EXECUTION_FAILURE_REPORTED } from "./execution";
+import { EXECUTION_FAILURE_REPORTED, win32SshCommand } from "./execution";
 import { executionOutcome, exportReviewPending, placementView, reasonClass, shownPlacement } from "./core";
 import { diagnosticErrorClass } from "./diagnostic";
 import { agentDirOf, progressShown, win32AgentDir } from "./progress";
@@ -606,12 +606,8 @@ function gjcInvocation(
 	const remote = transport.args.at(-1) ?? "";
 	const suffix = ` ${args.join(" ")}`;
 	if (node.os === "win32") {
-		const cmdPrefix = /^cmd\.exe \/c /i;
-		const guarded = cmdPrefix.test(remote);
-		const guardedRemote = guarded
-			? `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${remote.replace(cmdPrefix, "")}${suffix}"`
-			: remote + suffix;
-		return { cmd: [transport.command, ...head, guardedRemote], env, guarded };
+		const guardedRemote = win32SshCommand(remote, (program) => program + suffix);
+		return { cmd: [transport.command, ...head, guardedRemote ?? remote + suffix], env, guarded: guardedRemote !== undefined };
 	}
 	return { cmd: [transport.command, ...head, `env GJC_SDK_BROKER_AUTOSTART=0 ${remote}${suffix}`], env, guarded: true };
 }
@@ -635,11 +631,8 @@ function gjcBatch(node: NodeConfig, calls: string[][]): { cmd: string[]; env: Re
 	const head = transport.args.slice(0, -1);
 	const remote = transport.args.at(-1) ?? "";
 	if (node.os === "win32") {
-		const prefix = /^cmd\.exe \/c /i;
-		if (!prefix.test(remote)) return undefined;
-		const exe = remote.replace(prefix, "");
-		const body = calls.map((call) => `${exe} ${call.join(" ")}`).join(` & echo ${BATCH_SEP} & `);
-		return { cmd: [transport.command, ...head, `cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${body}"`], env };
+		const batch = win32SshCommand(remote, (exe) => calls.map((call) => `${exe} ${call.join(" ")}`).join(` & echo ${BATCH_SEP} & `));
+		return batch === undefined ? undefined : { cmd: [transport.command, ...head, batch], env };
 	}
 	const body = calls.map((call) => `env GJC_SDK_BROKER_AUTOSTART=0 ${remote} ${call.join(" ")}`).join(`; echo ${BATCH_SEP}; `);
 	return { cmd: [transport.command, ...head, body], env };
