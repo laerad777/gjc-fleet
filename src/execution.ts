@@ -506,9 +506,16 @@ const JSON_CONTAINER_DEPTH = 32;
 const SECRET_JSON_KEY_SPAN = /"((?:\\.|[^"\\]){1,256})"([ \t]*:[ \t]*)/g;
 const SECRET_FLAG =
 	/(--(?:password|passwd|token|api-?key|secret)|-(?:p|t))([ \t]{1,64})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)/gi;
-// Userinfo is everything between :// and @ before the first / (includes empty user `https://:pw@`).
-const URL_USERINFO = /(https?:\/\/)[^/\s]+@/gi;
+// Userinfo is everything between :// and @ before the first /, under any scheme (includes empty user `https://:pw@`).
+const URL_USERINFO = /(:\/\/)[^/\s]+@/g;
 const BEARER = /\bbearer[ \t]+[A-Za-z0-9._~+/-]+=*/gi;
+// Basic credentials are base64("user:password"); the decoded colon tells them from the word in prose.
+const BASIC = /\bbasic[ \t]+([A-Za-z0-9+/_-]+={0,2})/gi;
+/**
+ * A `Cookie:` / `Set-Cookie:` list of two or more `;`-separated parts, which the assignment scan would
+ * cut at the first `;`. A quoted value is left to that scan. Parts are bounded so repeated keys stay linear.
+ */
+const COOKIE_LIST = /\b(cookie[ \t]*[:=][ \t]*)(?![ \t"'])(?:[^;\s]{0,4096};[ \t]*)+[^;\s]{0,4096}/gi;
 const JSON_SCALAR = /^(true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/;
 
 /**
@@ -670,7 +677,9 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(URL_USERINFO, "$1[redacted]@")
 		// Capture flag + separator; emit a fixed redacted token (do not re-search the value).
 		.replace(SECRET_FLAG, (_m, flag: string, sep: string) => flag + sep + "[redacted]")
-		.replace(BEARER, "Bearer [redacted]");
+		.replace(BEARER, "Bearer [redacted]")
+		.replace(BASIC, (match, credentials: string) => (Buffer.from(credentials, "base64").includes(":") ? "Basic [redacted]" : match))
+		.replace(COOKIE_LIST, "$1[redacted]");
 	text = redactJsonSecrets(text);
 	text = redactSecretAssignments(text).replace(SECRET, "[redacted]");
 	if (text.length > limit) {
