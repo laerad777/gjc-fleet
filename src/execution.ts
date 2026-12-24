@@ -481,7 +481,7 @@ const label = (value: unknown): value is string =>
 // The last four take the rest of the word and a dotted tail: ending at their usual length they could
 // cut into a token that an earlier shape masks whole.
 const SECRET =
-	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,}|(?:glpat-[\w-]{20}|npm_[A-Za-z0-9]{36}|AIza[\w-]{35}|ASIA[0-9A-Z]{16})[\w-]*(?:\.[\w.-]{8,})?)/g;
+	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{6,}|whsec_[A-Za-z0-9]{6,}|SG\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|xox[abprsce]-[A-Za-z0-9-]{6,}|xapp-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,}|(?:glpat-[\w-]{20}|npm_[A-Za-z0-9]{36}|AIza[\w-]{35}|ASIA[0-9A-Z]{16})[\w-]*(?:\.[\w.-]{8,})?|do[po]_v1_[A-Za-z0-9_-]{6,}|hvs\.[A-Za-z0-9_-]{6,}|ya29\.[A-Za-z0-9_-]{6,}|pypi-[A-Za-z0-9_-]{30,}|key-[A-Za-z0-9]{32}|SK[0-9a-fA-F]{32}|\b\d{6,12}:[A-Za-z0-9_-]{16,}\b)/g;
 /**
  * The inside of a private key block. The BEGIN and END lines stay, so every other rule finds its keys
  * and words around the block where they were. A block that is cut off, or holds a quote or bracket and
@@ -489,7 +489,7 @@ const SECRET =
  */
 const PRIVATE_KEY = /(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)(?:[^"'[\]{}]*?(?=-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)|[\s\S]*)/g;
 /** A secret word, alone or ending a header or environment name (`x-api-key`, `DB_PASSWORD`). */
-const SECRET_KEY = "(?:[A-Za-z0-9]{1,32}[_-]){0,4}(?:token|access[_-]?token|api[_-]?key|apikey|secret|(?:secret[_-])?access[_-]key|password|passwd|authorization|cookies?|session[_-]?key)";
+const SECRET_KEY = "(?:[A-Za-z0-9]{1,32}[_-]){0,4}(?:token|access[_-]?token|(?:id|refresh|session)[_-]?token|_?auth[_-]?token|api[_-]?key|apikey|secret|secret[_-]?key|client[_-]?secret|(?:secret[_-]?)?access[_-]?key|password|passwd|pass[_-]?phrase|pgpassword|authorization|cookies?|session[_-]?key|x-auth)";
 /**
  * `key=`, `key:` or a quote-wrapped key. The `loose` forms (`'key':`, or two different quote
  * characters) also occur in prose: "failed to parse 'token': token = x". `"key":` is left
@@ -576,24 +576,36 @@ const JSON_CONTAINER_DEPTH = 32;
  * so a stray earlier `"` cannot swallow a later secret key.
  */
 const SECRET_JSON_KEY_SPAN = /"((?:\\.|[^"\\]){1,256})"([ \t]*:[ \t]*)/g;
-const SECRET_LONG_FLAG = "--(?:[a-z]{1,16}-){0,3}(?:password|passwd|token|api-?key|secret|secret-access-key)";
+const SECRET_LONG_FLAG = "--(?:[a-z0-9]{1,16}[-_]){0,3}(?:password|passwd|token|(?:access|auth|id|refresh|session)[-_]?token|api[-_]?key|apikey|pass[-_]?phrase|secret|secret[-_]?key|client[-_]?secret|(?:secret[-_]?)?access[-_]?key|pgpassword|x-auth)";
 const SECRET_FLAG = new RegExp(
-	String.raw`(${SECRET_LONG_FLAG}|-(?:p|t))([ \t]{1,64})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)`,
+	String.raw`(${SECRET_LONG_FLAG}|-(?:p|t))([ \t]{0,64}=[ \t]{0,64}|[ \t]{1,64})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)`,
 	"gi",
 );
 /** `"name", "value"` in an argument or raw header array. */
 const pairOf = (name: string) => new RegExp(String.raw`(["'])(${name})\1([ \t\r\n]{0,64},[ \t\r\n]{0,64})(["'])(?:\\.|(?!\4)[^\\])*(?:\4|$)`, "gi");
 const SECRET_PAIR = pairOf(`${SECRET_LONG_FLAG}|-p|(?:proxy-)?authorization|(?:set-)?cookie|x-api-key`);
 /** Only beside curl: elsewhere these name no secret (`git push -u`). */
-const CURL_PAIR = pairOf("-u|-b|--user|--cookie|--proxy-user");
+const CURL_PAIR = pairOf("-u|-b|--user|--cookie|--proxy-user|--oauth2-bearer");
 const CURL_COMMAND = /\bcurl(?:\.exe)?\b[^\r\n]*/g;
-const CURL_SECRET = /(?<=\s)(-[ubU]|--(?:user|cookie|proxy-user)(?![\w-]))([ \t]*=?[ \t]*)(?:"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|[^\s"']+)/g;
+const CURL_SECRET = /(?<=\s)(-[ubU]|--(?:user|cookie|proxy-user|oauth2-bearer)(?![\w-]))([ \t]*=?[ \t]*)(?:"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|[^\s"']+)/g;
 const MYSQL_COMMAND = /\b(?:mysql|mariadb)[\w-]*[ \t][^\r\n]*/g;
 const MYSQL_PASSWORD = /(?<=\s-p)(?:"[^"]*"|'[^']*'|[^\s"']+)/g;
+/** `setx NAME value` and `aws configure set name value` put the secret after a space. */
+const SPACED_SECRET_COMMAND = /\b(?:setx(?:\.exe)?|aws(?:\.exe)?[ \t]+configure[ \t]+set)\b[^\r\n]*/gi;
+const SPACED_SECRET_ASSIGNMENT = new RegExp(String.raw`(\b${SECRET_KEY}[ \t]{1,16})(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s]+)`, "gi");
+/** OpenSSL `-passin pass:...` / `-passout pass:...`. */
+const OPENSSL_PASS = /(\s-pass(?:in|out)[ \t]+)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s]+)/gi;
+/** `sshpass -p...` names a password flag, not an ssh port. */
+const SSHPASS_COMMAND = /\bsshpass(?:\.exe)?\b[^\r\n]*/gi;
+const SSHPASS_PASSWORD = /(\s-p[ \t]*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s]+)/g;
 /** Digest and AWS4 spread the secret over parameters: the rest of the line goes. */
 const AUTH_PARAMETERS = /\b(authorization[ \t]{0,8}[:=][ \t]{0,8}["']?(?:digest|aws4-hmac-sha256)|digest(?=[ \t]+username=))[ \t]+[^\r\n]*/gi;
 const AUTH_SCHEME = /\b(authorization[ \t]{0,8}[:=][ \t]{0,8})(?:token|api-?key|oauth|sso-key|key|negotiate)[ \t]+[^\s,;"']+/gi;
-const SIGNATURE = /([?&][\w-]{0,32}(?:sig|signature)=|\bSignature=(?=[0-9a-f]{32}))[^&\s"'<>]+/gi;
+/** An Authorization header whose scheme is not handled above: the whole value is a credential. */
+const AUTH_HEADER_OTHER = /(?<!["'])\b((?:proxy-)?authorization[ \t]{0,8}:[ \t]{0,8})(?!["'[{]|(?:bearer|basic|digest|aws4-hmac-sha256|token|api[-_]?key|oauth|sso-key|key|negotiate)\b)[a-z0-9_-]{1,32}[ \t]{1,32}[^\r\n]*/gi;
+/** XML elements named like a secret carry the value directly. */
+const XML_SECRET = /(<(?:password|passwd|pass[-_]?phrase|token|access[-_]?token|(?:id|refresh|session)[-_]?token|api[-_]?key|apikey|secret|secret[-_]?key|client[-_]?secret|(?:secret[-_]?)?access[-_]?key|session[-_]?key|x-auth)(?=[\s>])[^>]{0,256}>)[^<]{1,4096}/gi;
+const SIGNATURE = /([?&][\w-]{0,32}(?:sig|signature|credential)=|\bSignature=(?=[0-9a-f]{32}))[^&\s"'<>]+/gi;
 /** A secret key and its string value inside JSON that is itself a string: the quotes are escaped. */
 const ENCODED_JSON_SECRET = new RegExp(String.raw`((\\{1,8}")${SECRET_KEY}\2[ \t]{0,8}:[ \t]{0,8}\2)[\s\S]*?(?=(?<!\\)\2|$)`, "gi");
 // Userinfo is everything between :// and @, under any scheme (includes empty user `https://:pw@`). A
@@ -605,6 +617,14 @@ const URL_PASSWORD_SPACED = /(:\/\/)[^/\s:"<>@[\]]{0,128}:(?!\d*(?:[/?#"<>]|[ \t
 const BEARER = /\bbearer[ \t]+[A-Za-z0-9._~+/-]+=*/gi;
 // Basic credentials are base64("user:password"); the decoded colon tells them from the word in prose.
 const BASIC = /\bbasic[ \t]+([A-Za-z0-9+/_-]+={0,2})/gi;
+/** Base64 credentials under `auth`/`authorization` (Docker config, raw header), told by the decoded colon. */
+const AUTH_BASE64 = /((?:["']?(?:proxy-)?\bauth(?:orization)?["']?[ \t]{0,8}[:=][ \t]{0,8})["']?)([A-Za-z0-9+/_-]+={0,2})/gi;
+/** Printable `user:password` after base64 decode; keeps arbitrary `"auth"` values from matching by chance. */
+function isBase64Credential(value: string): boolean {
+	const decoded = Buffer.from(value, "base64");
+	return decoded.length > 0 && decoded.length <= 256 && decoded.includes(0x3a) &&
+		decoded.every((byte) => byte === 0x3a || (byte >= 0x20 && byte <= 0x7e));
+}
 /** A quoted cookie value; unterminated, it fails closed to the end of the text. */
 const COOKIE_QUOTED = String.raw`(?:"(?:\\.|[^"\\]){0,4096}(?:"|$)|'(?:\\.|[^'\\]){0,4096}(?:'|$))`;
 const COOKIE_NAME = String.raw`[^;,="'\s]{1,256}=`;
@@ -806,10 +826,15 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
 		// First: the assignment scan would take the BEGIN line's first word and leave the key.
 		.replace(PRIVATE_KEY, "$1[redacted]")
+		.replace(XML_SECRET, "$1[redacted]")
 		// Line-bound rules, while lines still end somewhere.
 		.replace(AUTH_PARAMETERS, "$1 [redacted]")
+		.replace(AUTH_HEADER_OTHER, "$1[redacted]")
 		.replace(CURL_COMMAND, (command) => command.replace(CURL_SECRET, "$1$2[redacted]"))
 		.replace(MYSQL_COMMAND, (command) => command.replace(MYSQL_PASSWORD, "[redacted]"))
+		.replace(SPACED_SECRET_COMMAND, (command) => command.replace(SPACED_SECRET_ASSIGNMENT, "$1[redacted]"))
+		.replace(OPENSSL_PASS, "$1[redacted]")
+		.replace(SSHPASS_COMMAND, (command) => command.replace(SSHPASS_PASSWORD, "$1[redacted]"))
 		.replace(/[\t\n]+/g, " ")
 		// Collapse runs of spaces once (linear) so secret patterns never backtrack across them.
 		.replace(/ {2,}/g, " ")
@@ -823,6 +848,7 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(SECRET_FLAG, (_m, flag: string, sep: string) => flag + sep + "[redacted]")
 		.replace(BEARER, "Bearer [redacted]")
 		.replace(BASIC, (match, credentials: string) => (Buffer.from(credentials, "base64").includes(":") ? "Basic [redacted]" : match))
+		.replace(AUTH_BASE64, (match, prefix: string, credentials: string) => (isBase64Credential(credentials) ? prefix + "[redacted]" : match))
 		.replace(COOKIE_LIST, (match, key: string, rest: string) => (rest ? key + "[redacted]" : match))
 		.replace(VALUELESS_COOKIE, "$1[redacted]")
 		.replace(VALUELESS_COOKIE_PAIRS, "$1[redacted]");
