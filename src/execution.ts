@@ -474,8 +474,16 @@ const instant = (value: unknown): value is string =>
 	Number.isFinite(Date.parse(value));
 const label = (value: unknown): value is string =>
 	typeof value === "string" && value.trim().length > 0;
+// The last four take the rest of the word and a dotted tail: ending at their usual length they could
+// cut into a token that an earlier shape masks whole.
 const SECRET =
-	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
+	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,}|(?:glpat-[\w-]{20}|npm_[A-Za-z0-9]{36}|AIza[\w-]{35}|ASIA[0-9A-Z]{16})[\w-]*(?:\.[\w.-]{8,})?)/g;
+/**
+ * The inside of a private key block. The BEGIN and END lines stay, so every other rule finds its keys
+ * and words around the block where they were. A block that is cut off, or holds a quote or bracket and
+ * so is no bare key, is masked to the end of the text.
+ */
+const PRIVATE_KEY = /(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)(?:[^"'[\]{}]*?(?=-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)|[\s\S]*)/g;
 /** A secret word, alone or ending a header or environment name (`x-api-key`, `DB_PASSWORD`). */
 const SECRET_KEY = "(?:[A-Za-z0-9]{1,32}[_-]){0,4}(?:token|access[_-]?token|api[_-]?key|apikey|secret|(?:secret[_-])?access[_-]key|password|passwd|authorization|cookies?|session[_-]?key)";
 /**
@@ -792,6 +800,8 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
 		.replace(/\u001b\][^\u0007\u001b]*(\u0007|\u001b\\)?/g, "")
 		.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
+		// First: the assignment scan would take the BEGIN line's first word and leave the key.
+		.replace(PRIVATE_KEY, "$1[redacted]")
 		// Line-bound rules, while lines still end somewhere.
 		.replace(AUTH_PARAMETERS, "$1 [redacted]")
 		.replace(CURL_COMMAND, (command) => command.replace(CURL_SECRET, "$1$2[redacted]"))

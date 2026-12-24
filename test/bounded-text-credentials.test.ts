@@ -137,6 +137,67 @@ test.each([
 	expect(boundedText(text)).not.toContain("S3CRET");
 });
 
+// Built at run time so no scanner reads the fixtures as credentials.
+test.each([
+	["glpat-", 20],
+	["npm_", 36],
+	["AIza", 35],
+	["ASIA", 16],
+] as const)("boundedText masks a bare %s token of the usual length", (prefix, length) => {
+	const token = prefix + "Q7".repeat(length).slice(0, length);
+	expect(boundedText(`push refused for ${token} (403)`)).toBe("push refused for [redacted] (403)");
+	const short = `see ${token.slice(0, -1)} here`;
+	expect(boundedText(short)).toBe(short);
+	// A JSON web token glued on is still masked whole.
+	expect(boundedText(`${token}eyJhbGciOiJ9.c3ludGhldGljLXBheWxvYWQ`)).toBe("[redacted]");
+});
+
+const BEGIN = (kind: string) => `-----BEGIN ${kind}-----`;
+const END = (kind: string) => `-----END ${kind}-----`;
+const BODY = "c3ludGhldGljLWtleS1ib2R5\nbm90LWEtcmVhbC1rZXk=";
+
+test.each(["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "PGP PRIVATE KEY BLOCK"])(
+	"boundedText masks a %s block and keeps what follows it",
+	(kind) => {
+		for (const before of ["load failed: ", "secret: ", "password=", "Cookie: a=b; "]) {
+			const out = boundedText(`${before}${BEGIN(kind)}\n${BODY}\n${END(kind)}\nexit 1`);
+			expect(out).not.toContain("c3ludGhl");
+			expect(out).not.toContain("bm90LWEt");
+			expect(out).toEndWith(`${END(kind)} exit 1`);
+		}
+	},
+);
+
+test("boundedText masks a private key inside a JSON string", () => {
+	const key = JSON.stringify(`${BEGIN("PRIVATE KEY")}\n${BODY}\n${END("PRIVATE KEY")}\n`);
+	expect(boundedText(`{"private_key":${key},"type":"service_account"}`)).toBe(
+		String.raw`{"private_key":"-----BEGIN PRIVATE KEY-----[redacted]-----END PRIVATE KEY-----\n","type":"service_account"}`,
+	);
+});
+
+// A flag or key before the block must not reach past it.
+test.each(["-p ", "--token ", "password: ", "token="])("boundedText masks a value glued to a key block that follows `%s`", (before) => {
+	const block = `${BEGIN("PRIVATE KEY")} c3ludGhldGlj ${END("PRIVATE KEY")}`;
+	for (const after of ["password: S3CRET", "--token S3CRET", "Authorization: S3CRET"])
+		expect(boundedText(`${before}${block}${after}`)).not.toContain("S3CRET");
+});
+
+test.each([
+	`${BEGIN("RSA PRIVATE KEY")}\n${BODY}`,
+	`${BEGIN("PRIVATE KEY")}\\n${BODY}…[900 chars truncated]`,
+	`${BEGIN("PRIVATE KEY")}\n[log] ${BODY}\n${END("PRIVATE KEY")}`,
+	`${BEGIN("PRIVATE KEY")} token: " ${END("PRIVATE KEY")} ${BODY}"`,
+])("boundedText masks to the end of the text a key block that is cut off or not bare: %s", (block) => {
+	expect(boundedText(`read ${block}`)).toBe(`read ${block.slice(0, block.indexOf("KEY-----") + 8)}[redacted]`);
+});
+
+test("boundedText leaves a public key and a certificate", () => {
+	for (const kind of ["PUBLIC KEY", "CERTIFICATE"]) {
+		const text = `${BEGIN(kind)} c3ludGhldGlj ${END(kind)}`;
+		expect(boundedText(text)).toBe(text);
+	}
+});
+
 test.each([
 	"http://localhost:8080/path reported by ops@example.com",
 	"git push -u origin main",
