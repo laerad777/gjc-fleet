@@ -68,8 +68,12 @@ type Refusal =
 			win32Error?: number;
 	  }
 	| typeof legacyReply;
-/** Per-operation fact: set once any step that may have an effect has begun. Never cleared. */
-export type OperationProgress = { executed: boolean };
+/**
+ * Per-operation facts. `executed`: set once any step that may have an effect has begun, never
+ * cleared. `readsRefusedFile`: the hub that sent the request accepts `path`/`win32Error`; an older one
+ * rejects a reply that carries them, so they are left out for it.
+ */
+export type OperationProgress = { executed: boolean; readsRefusedFile?: boolean };
 export async function nodeFailure(
 	error: unknown,
 	certainty: "before_send" | "unknown",
@@ -198,6 +202,10 @@ export async function answer(
 		else reply = await nodeFailure(error, "before_send");
 		if (progress.executed && reply.certainty === "before_send")
 			reply = { ...reply, certainty: "unknown" } as Refusal;
+		if (!progress.readsRefusedFile && reply.ok === false && "detail" in reply && reply.error === "unsafe_path") {
+			const { path: _path, win32Error: _win32Error, ...older } = reply;
+			reply = older;
+		}
 		return { line: JSON.stringify(reply), exitCode: 1 };
 	}
 }
@@ -205,7 +213,7 @@ export class NodeReplyError extends TransportError {
 	constructor(public readonly reply: Refusal) {
 		// Code prefix states certainty: node_refused = proven before_send, node_failed = unknown.
 		super(
-			`node_${reply.certainty === "before_send" ? "refused" : "failed"}:${reply.error}:${reply.detail}${"correlationId" in reply && reply.correlationId ? ":" + reply.correlationId : ""}`,
+			`node_${reply.certainty === "before_send" ? "refused" : "failed"}:${reply.error}:${reply.detail}${"correlationId" in reply && reply.correlationId ? ":" + reply.correlationId : ""}${"win32Error" in reply && reply.win32Error !== undefined ? ":win32=" + reply.win32Error : ""}`,
 			reply.certainty,
 			undefined,
 			reply,
@@ -559,7 +567,7 @@ function typedReply(result: any): boolean {
 			(result.error === "unsafe_path" && ["path", "win32Error"].includes(k)),
 		) &&
 		(result.path === undefined || (typeof result.path === "string" && result.path.length <= REFUSED_PATH_LIMIT)) &&
-		(result.win32Error === undefined || Number.isSafeInteger(result.win32Error)) &&
+		(result.win32Error === undefined || (Number.isInteger(result.win32Error) && result.win32Error >= 0 && result.win32Error <= 0xffffffff)) &&
 		(correlated.has(result.error)
 			? typeof result.correlationId === "string" &&
 				/^[a-f0-9-]{36}$/.test(result.correlationId)
@@ -631,7 +639,7 @@ export async function oneShot(
 	try {
 		const [stdout, , exit] = await Promise.race([
 			(async () => {
-				(child.stdin as any).write(JSON.stringify(request));
+				(child.stdin as any).write(JSON.stringify({ ...(request as object), readsRefusedFile: true }));
 				(child.stdin as any).end();
 				return Promise.all([
 					bounded(readers[0]! as unknown as ReadableStreamDefaultReader<Uint8Array>, 32 * 1024 * 1024),
@@ -704,7 +712,8 @@ if (import.meta.main && (typeof __GJC_FLEET_SKIP_EMBEDDED_NODE_ENTRY__ === "unde
 			if (size > 32 * 1024 * 1024) throw new Error("node_request_limit");
 			chunks.push(part);
 		}
-		const request = parseWireJson(Buffer.concat(chunks));
+		const request: any = parseWireJson(Buffer.concat(chunks));
+		progress.readsRefusedFile = request?.readsRefusedFile === true;
 		const value = await nodeOperation(node, request, progress);
 		// Encoding stays inside the certainty boundary: after execution it can only be unknown.
 		return canonicalJson({ ok: true, value });

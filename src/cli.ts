@@ -7,6 +7,7 @@ import { digest, executionOutcome, exportReviewPending, FleetError, nodeRpcTimeo
 import type { TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
+import { NodeReplyError } from "./node";
 import { NodeHealthHistory } from "./node-health";
 import type { NodeHealthAccess } from "./node-health-gate";
 import { deliverableCommand, workUnitsCommand } from "./work-unit-cli";
@@ -1070,7 +1071,9 @@ if (import.meta.main) {
 		process.exitCode = await cli(process.argv.slice(2));
 	} catch (error) {
 		const code = publicCliError(error);
-		console.error(JSON.stringify({ ok: false, error: code }));
+		// The file of a Windows refusal, relative to the workspace: without it nothing says what to close.
+		const reply = error instanceof NodeReplyError ? error.reply : undefined;
+		console.error(JSON.stringify({ ok: false, error: code, ...(reply && "path" in reply ? { path: reply.path } : {}) }));
 		process.exitCode = 1;
 	}
 }

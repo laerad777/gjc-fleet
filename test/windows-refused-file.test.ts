@@ -4,7 +4,8 @@ import { expect, test } from "bun:test";
 import { closeSync, mkdtempSync, openSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { nodeFailure, NodeReplyError, oneShot } from "../src/node";
+import { publicCliError } from "../src/cli";
+import { answer, nodeFailure, NodeReplyError, oneShot } from "../src/node";
 import { readWindowsAnchoredFile, type WindowsFileApi } from "../src/windows-reader";
 import { prepareWorkspace, run, sha256 } from "../src/workspace";
 
@@ -41,6 +42,9 @@ windowsOnly("collect names the file held open for writing and GetLastError", asy
 				path: "server.log",
 				win32Error: ERROR_SHARING_VIOLATION,
 			});
+			// A hub from before these two fields sends no `readsRefusedFile` and rejects unknown keys.
+			const older = Bun.spawnSync([process.execPath, join(import.meta.dir, "../src/node.ts"), config], { stdin: Buffer.from(JSON.stringify({ action: "collect", identity })) });
+			expect(JSON.parse(older.stdout.toString())).toEqual({ ok: false, error: "unsafe_path", detail: "unsafe_entry", certainty: "unknown" });
 		} finally {
 			closeSync(held);
 		}
@@ -67,4 +71,25 @@ test("a file that changed while it was read is named in an unsafe_path reply, no
 		error = caught;
 	}
 	expect(await nodeFailure(error, "unknown")).toEqual({ ok: false, error: "unsafe_path", detail: "unsafe_entry", certainty: "unknown", path: "out/server.log" });
+});
+
+test("the helper names a refused file only to a hub that reads it", async () => {
+	const reply = { ok: false, error: "unsafe_path", detail: "unsafe_entry", certainty: "unknown", path: "out/server.log", win32Error: ERROR_SHARING_VIOLATION } as const;
+	const refuse = async () => {
+		throw new NodeReplyError(reply);
+	};
+	const older = await answer({ executed: true }, refuse);
+	expect(JSON.parse(older.line)).toEqual({ ok: false, error: "unsafe_path", detail: "unsafe_entry", certainty: "unknown" });
+	const current = await answer({ executed: true, readsRefusedFile: true }, refuse);
+	expect(JSON.parse(current.line)).toEqual(reply);
+});
+
+test("the Win32 code of a refusal reaches the public error code", () => {
+	const error = new NodeReplyError({ ok: false, error: "unsafe_path", detail: "unsafe_entry", certainty: "unknown", path: "out/server.log", win32Error: ERROR_SHARING_VIOLATION });
+	expect(publicCliError(error)).toBe("node_failed:unsafe_path:unsafe_entry:win32=32");
+});
+
+test("an argument a command shim cannot carry is an invalid request, not an internal failure", async () => {
+	const error = Object.assign(new TypeError("synthetic argument"), { code: "ERR_INVALID_ARG_VALUE" });
+	expect(await nodeFailure(error, "unknown")).toEqual({ ok: false, error: "invalid_request", detail: "request", certainty: "unknown" });
 });

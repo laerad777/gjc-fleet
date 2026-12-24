@@ -412,14 +412,14 @@ export const SEND_CLAIM_KINDS: ReadonlySet<string> = new Set(["prepare", "create
 export const RELEASABLE_CLAIM_KINDS: ReadonlySet<string> = new Set(["verify-test", "result-test"]);
 
 export const nodePairs =
-	"unsafe_path:unsafe_entry|nested_repository:git_entry|identity_mismatch:identity|root_denied:allowlist|workspace_missing:workspace|output_limit:bytes|timeout:deadline|git_failed:git_exit|workspace_path_too_long:path_budget|invalid_request:request|internal:exception:[a-f0-9-]{36}";
+	"unsafe_path:unsafe_entry(?::win32=\\d{1,10})?|nested_repository:git_entry|identity_mismatch:identity|root_denied:allowlist|workspace_missing:workspace|output_limit:bytes|timeout:deadline|git_failed:git_exit|workspace_path_too_long:path_budget|invalid_request:request|internal:exception:[a-f0-9-]{36}";
 
 export const nodeFailureCode = new RegExp(
 	`^(?:node_refused:(?:${nodePairs})|node_failed:(?:${nodePairs}|executed_reply_failed:reply:[a-f0-9-]{36}|refused:legacy_unspecified))$`,
 );
 
 export function refusalCode(refusal: any): string {
-	return `node_refused:${refusal?.error}:${refusal?.detail}${refusal?.correlationId ? ":" + refusal.correlationId : ""}`;
+	return `node_refused:${refusal?.error}:${refusal?.detail}${refusal?.correlationId ? ":" + refusal.correlationId : ""}${refusal?.win32Error !== undefined ? ":win32=" + refusal.win32Error : ""}`;
 }
 
 export const preparationReevaluationOutcomes = new Set(["still_refused", "unavailable"]);

@@ -334,6 +334,7 @@ if (import.meta.main) {
 			chunks.push(part);
 		}
 		const request = JSON.parse(Buffer.concat(chunks).toString());
+		progress.readsRefusedFile = request.readsRefusedFile === true;
 		let value: unknown;
 		if (request.action === "placement-preflight") {
 			if (request.nodeDigest !== digest(node) || typeof request.nonce !== "string" || request.nonce.length > 128 || typeof request.input?.repoId !== "string" || typeof request.input?.baseCommit !== "string") throw new Error("probe_identity_required");
