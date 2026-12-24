@@ -653,12 +653,13 @@ test("public SDK spawn failure (missing transport command) is a before-send Tran
 	expect(error.code).toBe("execution_spawn_failed");
 	expect(error.certainty).toBe("before_send");
 });
-test.skipIf(process.platform === "win32")("m7-gj-06 public SDK deadline ends transport descendants, not only the direct child", async () => {
+test("m7-gj-06 public SDK deadline ends transport descendants, not only the direct child", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "m7gj06-"));
 	const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-	const probe = async (name: string, seconds: number, root: string) => {
+	const fixture = join(import.meta.dir, "fixtures", "orphaning-root.ts");
+	const probe = async (name: string, seconds: number, root: "exit" | "hang") => {
 		const file = join(dir, name);
-		const transport = { command: "/bin/sh", args: ["-c", `sleep ${seconds} & echo $! > "${file}"; ${root}`, "sh"] };
+		const transport = { command: process.execPath, args: [fixture, file, root, String(seconds * 1000)] };
 		const error = await listSession({ os: process.platform, sdkTransport: transport } as unknown as NodeConfig, "s1")
 			.catch((caught: unknown) => caught);
 		expect(error).toBeInstanceOf(TransportError);
@@ -673,9 +674,9 @@ test.skipIf(process.platform === "win32")("m7-gj-06 public SDK deadline ends tra
 	};
 	try {
 		expect(await Promise.all([
-			probe("edge", 30, "exec sleep 60"),
-			probe("orphaned", 30, "exit 0"), // the root is already gone at the deadline
-			probe("control", 1, "exec sleep 60"),
+			probe("edge", 30, "hang"),
+			probe("orphaned", 30, "exit"), // the root is already gone at the deadline
+			probe("control", 1, "hang"),
 		])).toEqual([false, false, false]);
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 }, 20_000);

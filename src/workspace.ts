@@ -289,8 +289,7 @@ export async function run(
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	using _group = detached ? ownProcessGroup(child) : undefined;
-	armWindowsDeadline(child, timeoutMs);
+	using _group = timeoutMs !== undefined ? ownProcessGroup(child) : undefined;
 	children?.add(child.exited);
 	return {
 		argv,
@@ -300,8 +299,10 @@ export async function run(
 				stderr: child.stderr!,
 				exited: child.exited,
 				kill: (signal) => {
-					child.kill(signal);
-					if (timeoutMs !== undefined) signalProcessGroup(child, "SIGKILL");
+					if (timeoutMs === undefined) return child.kill(signal);
+					// Windows: the job (the root may be gone already); POSIX: the root, then its group.
+					forceKillTree(child);
+					signalProcessGroup(child, "SIGKILL");
 				},
 			},
 			maxBytes,
@@ -345,18 +346,15 @@ async function collect(
 	deadlineMs?: number,
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
 	const readers = [child.stdout.getReader(), child.stderr.getReader()];
-	// The deadline is final for the call: `kill` ends the child and its process group. A descendant
-	// that left the group can still hold the pipes, so once the child is gone the readers drain
-	// briefly and are then cancelled (cancel yields EOF).
+	// The deadline is final for the call: `kill` ends the child and its process group (Windows: its
+	// job). A descendant that left the group can still hold the pipes, so once the child is gone the
+	// readers drain briefly and are then cancelled (cancel yields EOF).
 	let deadline: ReturnType<typeof setTimeout> | undefined;
 	let deadlineFired = false;
 	if (deadlineMs) {
 		const enforce = () => {
 			deadlineFired = true;
-			// On Windows the armed deadline (forceKillTree) owns tree-first termination;
-			// killing the root directly here would race taskkill's enumeration and strand
-			// descendants. The exited hook below still releases the readers once the tree is gone.
-			if (process.platform !== "win32") child.kill("SIGKILL");
+			child.kill("SIGKILL");
 			void child.exited.then(() => {
 				setTimeout(() => {
 					for (const reader of readers) reader.cancel().catch(() => {});

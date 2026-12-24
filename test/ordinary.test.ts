@@ -269,9 +269,9 @@ describe("controlled public CLI ordinary discovery (not live GJC)", () => {
 	});
 });
 
-test.skipIf(process.platform === "win32")(
-	"m7-gj-05 deadline ends the whole observation process tree",
-	async () => {
+test.each(["hang", "exit"])(
+	"m7-gj-05 deadline ends the whole observation process tree (root: %s)",
+	async (root) => {
 		const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
 		const { tmpdir } = await import("node:os");
 		const dir = mkdtempSync(`${tmpdir()}/m7gj05-`);
@@ -279,8 +279,8 @@ test.skipIf(process.platform === "win32")(
 			const file = `${dir}/pid`;
 			const result = await discoverOrdinary(
 				{
-					command: "/bin/sh",
-					args: ["-c", `sleep 20 & echo $! > "${file}"; exec sleep 60`, "sh"],
+					command: process.execPath,
+					args: [`${import.meta.dir}/fixtures/orphaning-root.ts`, file, root, "20000"],
 				},
 				binding,
 			);
