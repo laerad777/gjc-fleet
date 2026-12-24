@@ -8,7 +8,7 @@
 //
 // Every refusal is a CandidateRefusal whose message starts with "[rule-name]".
 import { createHash } from "node:crypto";
-import { accessSync, constants as fsConstants, createReadStream, closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { accessSync, constants as fsConstants, createReadStream, closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { once } from "node:events";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -1242,14 +1242,22 @@ export async function packageCandidate(workspace: string, output: string, limits
 		try {
 			const gz = createGzip({ level: 9 });
 			let written = 0;
-			const sink = new Promise<void>((res, rej) => {
-				gz.on("data", (c: Buffer) => {
-					writeSync(fd, c, 0, c.length, written);
+			let writeFailure: unknown;
+			const { promise: sink, resolve: finished, reject: failed } = Promise.withResolvers<void>();
+			gz.on("data", (c: Buffer) => {
+				if (writeFailure) return;
+				try {
+					// writeSync may write less than asked and only return the count (full disk, quota);
+					// writeFileSync continues until all is written or the failure is thrown.
+					writeFileSync(fd, c);
 					written += c.length;
-				});
-				gz.on("end", res);
-				gz.on("error", rej);
+				} catch (error) {
+					// A throw here would be an uncaught exception; report it when the stream ends.
+					writeFailure = error;
+				}
 			});
+			gz.on("end", () => (writeFailure ? failed(writeFailure) : finished()));
+			gz.on("error", failed);
 			// Honour backpressure so at most a few chunks are buffered (constant memory).
 			const put = async (b: Buffer) => {
 				if (!gz.write(Buffer.from(b))) await once(gz, "drain");
@@ -1281,7 +1289,7 @@ export async function packageCandidate(workspace: string, output: string, limits
 		const mfd = openSync(sidecar, "wx");
 		created.push(sidecar);
 		try {
-			writeSync(mfd, manifestBytes);
+			writeFileSync(mfd, manifestBytes);
 		} finally {
 			closeSync(mfd);
 		}
