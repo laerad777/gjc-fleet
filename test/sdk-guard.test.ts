@@ -21,6 +21,7 @@ test.each([
 	["cmd.exe /d /c gjc", 'cmd.exe /d /c "set GJC_SDK_BROKER_AUTOSTART=0&& gjc sdk"'],
 	["gjc", 'cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& gjc sdk"'],
 	["C:\\tools\\gjc.exe", 'cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& C:\\tools\\gjc.exe sdk"'],
+	["C:\\도구\\gjc.exe", 'cmd.exe /c "set GJC_SDK_BROKER_AUTOSTART=0&& C:\\도구\\gjc.exe sdk"'],
 ])("guards %s", (remote, expected) => {
 	expect(guard(remote)).toBe(expected);
 });

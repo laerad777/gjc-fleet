@@ -36,7 +36,7 @@ export function posixShellSingleQuote(value: string): string {
 export function win32SshCommand(remote: string, command: (program: string) => string): string | undefined {
 	const cmd = /^cmd(?:\.exe)?( \/d)? \/c /i.exec(remote);
 	const bare =
-		/^[A-Za-z0-9_][\w.:\\/-]*$/.test(remote) && !/(?:^|[\\/])(?:cmd|powershell|pwsh|wsl)(?:\.exe)?$/i.test(remote);
+		/^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.:\\/-]*$/u.test(remote) && !/(?:^|[\\/])(?:cmd|powershell|pwsh|wsl)(?:\.exe)?$/i.test(remote);
 	if (!cmd && !bare) return undefined;
 	const program = remote.slice(cmd?.[0].length ?? 0);
 	return `cmd.exe${cmd?.[1] ?? ""} /c "set GJC_SDK_BROKER_AUTOSTART=0&& ${command(program)}"`;
