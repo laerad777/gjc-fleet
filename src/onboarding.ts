@@ -7,7 +7,7 @@ import type { NodeConfig } from "./contracts";
 import type { ReadinessCheck } from "./placement-preflight";
 import { canonicalJson, digest, validateNode } from "./core";
 import { killProcessGroup, nodeRpc, type StdioRpc } from "./rpc";
-import { forceKillTree, type KillableChild, spawnGit, spawnTrusted } from "./spawn";
+import { forceKillTree, type KillableChild, ownProcessGroup, spawnGit, spawnTrusted } from "./spawn";
 
 /**
  * Public onboarding stderr: allowlisted fixed codes only (never Error.message
@@ -97,6 +97,7 @@ async function bounded(reader: { read(): Promise<{ done: boolean; value?: Uint8A
  * closes our end of the pipe, so a descendant holding the other end cannot extend it.
  */
 async function settle(child: KillableChild & { readonly pid: number; readonly stdout: ReadableStream<Uint8Array>; readonly exited: Promise<number> }, deadlineMs: number) {
+ using _group = ownProcessGroup(child);
  const reader = child.stdout.getReader();
  const end = () => { killProcessGroup(child.pid); forceKillTree(child); };
  let expired = false;

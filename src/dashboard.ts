@@ -8,7 +8,7 @@ import { progressShown } from "./progress";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 import type { NodeHealthHistory } from "./node-health";
 import { type DeliverableView, withDeliverables } from "./work-unit";
-import { forceKillTree, spawnTrusted } from "./spawn";
+import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
 import { killProcessGroup } from "./rpc";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
@@ -499,6 +499,7 @@ async function spawnOnce(
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
 	// Own process group on POSIX so the deadline also ends descendants that hold our pipes.
 	const proc = spawnTrusted(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: env ?? process.env, detached: process.platform !== "win32" });
+	using _group = ownProcessGroup(proc);
 	const readers = [proc.stdout.getReader(), proc.stderr.getReader()];
 	// The deadline does not wait for EOF: a descendant that left the group can keep a pipe open.
 	let expired = false;

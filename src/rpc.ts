@@ -1,6 +1,6 @@
 import type { NodeConfig } from "./contracts";
 import { nodeObservationTimeoutMs, nodeRpcTimeoutMs } from "./core";
-import { forceKillTree, spawnTrusted } from "./spawn";
+import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
 import { sha256 } from "./workspace";
 
 export class TransportError extends Error {
@@ -90,6 +90,7 @@ export class StdioRpc {
 		}
 	>();
 	private stopped = false;
+	private group?: Disposable;
 	private stderrBytes = 0;
 	private stderrHash = "";
 	constructor(
@@ -110,6 +111,7 @@ export class StdioRpc {
 			// Own process group on POSIX so tear-down also ends the server's descendants.
 			detached: process.platform !== "win32",
 		});
+		this.group = ownProcessGroup(this.child);
 		this.readOutput();
 		this.drainStderr();
 		this.child.exited.then(() =>
@@ -128,6 +130,7 @@ export class StdioRpc {
 		// outlive close()/timeout the way a grace-only kill would. Matches dashboard stream stop.
 		// The group first: it also covers descendants of a root that has already exited.
 		killProcessGroup(this.child.pid);
+		this.group?.[Symbol.dispose]();
 		if (closing) {
 			// An ordinary close: a stdio server behind a launcher root (a `.cmd` shim) sees its
 			// stdin end with the root and exits, so no taskkill (a process start per close, ~0.5 s).
