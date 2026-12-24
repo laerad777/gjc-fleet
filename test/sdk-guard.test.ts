@@ -47,6 +47,10 @@ test("a refusal under one code does not silence the same line under the other", 
 test.each([
 	["C:\\도구 폴더\\gjc.exe", 'cmd.exe /c "C:\\도구 폴더\\gjc.exe"'],
 	["C:\\tools\\gjc.exe --profile x", "cmd.exe /c C:\\tools\\gjc.exe --profile x"],
+	["C:\\tools\\wrapper --exec C:\\tools\\gjc.exe", "cmd.exe /c C:\\tools\\wrapper --exec C:\\tools\\gjc.exe"],
+	["C:\\tools\\wrapper /exec C:\\tools\\gjc.exe", "cmd.exe /c C:\\tools\\wrapper /exec C:\\tools\\gjc.exe"],
+	["C:\\tools\\wrapper C:\\tools\\gjc.exe", "cmd.exe /c C:\\tools\\wrapper C:\\tools\\gjc.exe"],
+	["C:\\OneDrive - Contoso\\gjc.exe", 'cmd.exe /c "C:\\OneDrive - Contoso\\gjc.exe"'],
 ])("the line to change runs %s", (remote, line) => {
 	const printed = spyOn(console, "error").mockImplementation(() => {});
 	try {

@@ -51,8 +51,9 @@ export function demandGuarded(
 	remote: string,
 ): asserts guarded is string {
 	if (guarded !== undefined) return;
-	// cmd runs a program path with spaces only in quotes. A path followed by arguments stays as it is.
-	const spacedPath = /^[a-z]:[\\/][^"&|<>^]* [^"&|<>^]*\.(?:exe|cmd|bat)$/i.test(remote) && !/\.(?:exe|cmd|bat) /i.test(remote);
+	// cmd runs a program path with spaces only in quotes. A path followed by arguments stays as it is:
+	// an argument starts at a flag, a `/` or a drive letter. A lone `-` is part of a folder name.
+	const spacedPath = /^[a-z]:[\\/][^"&|<>^]* [^"&|<>^]*\.(?:exe|cmd|bat)$/i.test(remote) && !/\.(?:exe|cmd|bat) | (?:-[^ ]|\/|[a-z]:)/i.test(remote);
 	const program = spacedPath ? `"${remote}"` : remote;
 	const message = `Cannot disable remote broker autostart. In the node file of ${nodeId}, change the last sdkTransport.args entry from ${JSON.stringify(remote)} to ${JSON.stringify(`cmd.exe /c ${program}`)}, then run: node add NODE_FILE`;
 	// Only the code crosses the CLI boundary, and a poll keeps the error to itself: print the line here.
