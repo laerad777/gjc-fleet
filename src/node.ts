@@ -8,6 +8,7 @@ import { applyInput, importRepository, validateInputPackage } from "./inputs";
 import { validateNode, canonicalJson, demand, object, REVIEW_BRANCH } from "./core";
 import type { NodeConfig } from "./contracts";
 import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
+import type { WindowsRefusal } from "./windows-reader";
 import {
 	checkPreparation,
 	materializeWorkspace,
@@ -61,6 +62,9 @@ type Refusal =
 			detail: string;
 			certainty: "before_send" | "unknown";
 			correlationId?: string;
+			/** `unsafe_path` of a Windows refusal only: the file, relative to the workspace, and `GetLastError`. */
+			path?: string;
+			win32Error?: number;
 	  }
 	| typeof legacyReply;
 /** Per-operation fact: set once any step that may have an effect has begun. Never cleared. */
@@ -77,6 +81,8 @@ export async function nodeFailure(
 	);
 	return logged(reply);
 }
+/** Longest relative path a refusal carries. */
+const REFUSED_PATH_LIMIT = 1024;
 /**
  * Local correlation log next to the helper.
  * Soft 1 MiB cap: in-process writers are serialized; cross-process writers may briefly
@@ -198,6 +204,12 @@ export class NodeReplyError extends TransportError {
 		);
 	}
 }
+function refusedFile({ relativePath, win32Error }: Partial<WindowsRefusal>): { path?: string; win32Error?: number } {
+	return {
+		...(relativePath !== undefined ? { path: relativePath.slice(0, REFUSED_PATH_LIMIT) } : {}),
+		...(win32Error !== undefined ? { win32Error } : {}),
+	};
+}
 function classify(
 	error: any,
 	certainty: "before_send" | "unknown",
@@ -269,7 +281,7 @@ function classify(
 	)
 		category = "invalid_request";
 	else if (
-		/^(unsafe_relative_path|unsafe_artifact|unsafe_artifact_path|unsafe_artifact_root|unsafe_artifact_parent|artifact_unavailable_or_unsafe|unsafe_windows_root|unsafe_windows_artifact|root_symlink|repository_symlink_forbidden|workspace_root_symlink_forbidden|reserved_identity_path|role_base_has_review_dir|case_collision)$/.test(
+		/^(unsafe_relative_path|unsafe_artifact|unsafe_artifact_path|unsafe_artifact_root|unsafe_artifact_parent|artifact_unavailable_or_unsafe|unsafe_windows_root|unsafe_windows_artifact|root_symlink|repository_symlink_forbidden|workspace_root_symlink_forbidden|reserved_identity_path|role_base_has_review_dir|case_collision|windows_open_refused|windows_file_info_refused|windows_final_path_refused|windows_read_refused|windows_artifact_changed)$/.test(
 			message,
 		) ||
 		message === "workspace_scan_unreadable" ||
@@ -282,6 +294,7 @@ function classify(
 		detail: details[category],
 		certainty,
 		...(category === "internal" ? { correlationId: randomUUID() } : {}),
+		...(category === "unsafe_path" ? refusedFile(error) : {}),
 	};
 }
 /**
@@ -533,8 +546,11 @@ function typedReply(result: any): boolean {
 		// A reply-encoding failure happens after execution by definition.
 		(result.error !== "executed_reply_failed" || result.certainty === "unknown") &&
 		Object.keys(result).every((k) =>
-			["ok", "error", "detail", "certainty", "correlationId"].includes(k),
+			["ok", "error", "detail", "certainty", "correlationId"].includes(k) ||
+			(result.error === "unsafe_path" && ["path", "win32Error"].includes(k)),
 		) &&
+		(result.path === undefined || (typeof result.path === "string" && result.path.length <= REFUSED_PATH_LIMIT)) &&
+		(result.win32Error === undefined || Number.isSafeInteger(result.win32Error)) &&
 		(correlated.has(result.error)
 			? typeof result.correlationId === "string" &&
 				/^[a-f0-9-]{36}$/.test(result.correlationId)

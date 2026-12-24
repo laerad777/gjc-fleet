@@ -17,6 +17,11 @@ export interface WindowsFileApi {
 	read(handle: bigint, limit: number): Buffer;
 	close(handle: bigint): void;
 }
+/** A `windows_*` refusal: the file it was about (relative to the root) and, for a failed call, `GetLastError`. */
+export interface WindowsRefusal extends Error {
+	relativePath?: string;
+	win32Error?: number;
+}
 function canonicalPath(path: string): string {
 	const value = path.startsWith("\\\\?\\") ? path.slice(4) : path;
 	if (!/^[A-Za-z]:\\/.test(value) || value.includes("\0"))
@@ -81,6 +86,10 @@ export function readWindowsAnchoredFile(
 		)
 			throw new Error("windows_artifact_changed");
 		return { bytes, mode: before.mode };
+	} catch (error) {
+		if (error instanceof Error && error.message.startsWith("windows_"))
+			(error as WindowsRefusal).relativePath = parts.join("/");
+		throw error;
 	} finally {
 		for (const handle of handles.reverse()) api.close(handle);
 	}
@@ -120,7 +129,10 @@ export function kernelApi(): WindowsFileApi {
 			returns: FFIType.i32,
 		},
 		CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
+		GetLastError: { args: [], returns: FFIType.u32 },
 	});
+	/** Call right after the failed kernel call, before anything else can replace the error code. */
+	const failed = (reason: string) => Object.assign(new Error(reason), { win32Error: symbols.GetLastError() });
 	// Scratch buffers are safe to reuse across synchronous FFI calls because
 	// every method copies out its result before returning.
 	const infoBuffer = Buffer.alloc(52);
@@ -148,15 +160,13 @@ export function kernelApi(): WindowsFileApi {
 				),
 			);
 			if (handle === -1n || handle === 0n)
-				throw new Error("windows_open_refused");
+				throw failed("windows_open_refused");
 			return handle;
 		},
 		info(handle) {
-			if (
-				symbols.GetFileType(handle) !== 1 ||
-				!symbols.GetFileInformationByHandle(handle, infoBuffer)
-			)
-				throw new Error("windows_file_info_refused");
+			if (symbols.GetFileType(handle) !== 1) throw new Error("windows_file_info_refused");
+			if (!symbols.GetFileInformationByHandle(handle, infoBuffer))
+				throw failed("windows_file_info_refused");
 			return {
 				attributes: infoBuffer.readUInt32LE(0),
 				volume: infoBuffer.readUInt32LE(28),
@@ -174,8 +184,8 @@ export function kernelApi(): WindowsFileApi {
 				32768,
 				0,
 			) as number;
-			if (!count || count >= 32768)
-				throw new Error("windows_final_path_refused");
+			if (!count) throw failed("windows_final_path_refused");
+			if (count >= 32768) throw new Error("windows_final_path_refused");
 			return pathBuffer.subarray(0, count * 2).toString("utf16le");
 		},
 		read(handle, limit) {
@@ -191,7 +201,7 @@ export function kernelApi(): WindowsFileApi {
 						null,
 					)
 				)
-					throw new Error("windows_read_refused");
+					throw failed("windows_read_refused");
 				const n = countBuffer.readUInt32LE(0);
 				if (!n) break;
 				total += n;
