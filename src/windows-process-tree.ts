@@ -19,11 +19,15 @@ const kernelSymbols = {
 	AssignProcessToJobObject: { args: [FFIType.i64, FFIType.i64], returns: FFIType.i32 },
 	TerminateJobObject: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
 	QueryInformationJobObject: { args: [FFIType.i64, FFIType.i32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
+	SetInformationJobObject: { args: [FFIType.i64, FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
 } as const;
 let kernel: Library<typeof kernelSymbols>["symbols"] | undefined;
 
 // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1): 48 bytes, ActiveProcesses @40.
 const JOB_ACCOUNTING_SIZE = 48;
+// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): 144 bytes on x64/arm64, LimitFlags @16.
+const JOB_EXTENDED_LIMIT_SIZE = 144;
+const JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x800;
 
 export interface WindowsJob {
 	/** Whether no process is left in the job; false when that cannot be read. */
@@ -46,6 +50,11 @@ export function createWindowsJob(pid: number): WindowsJob | undefined {
 	try {
 		const job = BigInt(k.CreateJobObjectW(null, null));
 		if (job === 0n) return undefined;
+		// Without this, CreateProcess with CREATE_BREAKAWAY_FROM_JOB (how a daemon leaves its starter,
+		// as setsid does on POSIX) fails with ERROR_ACCESS_DENIED. Only a process that asks leaves.
+		const limits = new Uint8Array(JOB_EXTENDED_LIMIT_SIZE);
+		new DataView(limits.buffer).setUint32(16, JOB_OBJECT_LIMIT_BREAKAWAY_OK, true);
+		k.SetInformationJobObject(job, 9, limits, JOB_EXTENDED_LIMIT_SIZE);
 		if (!k.AssignProcessToJobObject(job, target)) {
 			k.CloseHandle(job);
 			return undefined;
