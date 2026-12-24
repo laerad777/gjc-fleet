@@ -591,6 +591,44 @@ function parseWireJson(bytes: Buffer): unknown {
 	if (!isUtf8(bytes)) throw new SyntaxError("invalid_utf8");
 	return JSON.parse(bytes.toString());
 }
+/**
+ * A helper whose local correlation log is unwritable prints `logged`'s fallback line to stderr:
+ * `{"correlationId":"<uuid>","error":"internal"|"executed_reply_failed"}`. Retain only that exact
+ * shape (line and count bounded) in the hub's log; any other stderr is left untouched.
+ */
+const STDERR_CORRELATION_LINE_LIMIT = 256;
+const STDERR_CORRELATION_LINES_LIMIT = 8;
+function stderrCorrelationLines(stderr: Buffer): string[] {
+	if (stderr.length === 0 || stderr.indexOf('"correlationId"') === -1) return [];
+	const retained: string[] = [];
+	for (const raw of stderr.toString("utf8").split(/\r?\n/)) {
+		if (raw.length < 2 || raw.length > STDERR_CORRELATION_LINE_LIMIT) continue;
+		let value: unknown;
+		try {
+			value = JSON.parse(raw);
+		} catch {
+			continue;
+		}
+		if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
+		const fields = value as Record<string, unknown>;
+		if (Object.keys(fields).length !== 2 || !Object.hasOwn(fields, "correlationId") || !Object.hasOwn(fields, "error")) continue;
+		const { correlationId, error } = fields;
+		if (typeof correlationId !== "string" || !/^[a-f0-9-]{36}$/.test(correlationId)) continue;
+		if (typeof error !== "string" || !correlated.has(error) || !Object.hasOwn(details, error)) continue;
+		retained.push(JSON.stringify({ correlationId, error }) + "\n");
+		if (retained.length >= STDERR_CORRELATION_LINES_LIMIT) break;
+	}
+	return retained;
+}
+async function retainStderrCorrelation(stderr: Buffer): Promise<void> {
+	for (const line of stderrCorrelationLines(stderr)) {
+		try {
+			await appendNodeErrorLog(line);
+		} catch {
+			console.error(line.trimEnd());
+		}
+	}
+}
 export async function oneShot(
 	command: string,
 	args: string[],
@@ -651,7 +689,7 @@ export async function oneShot(
 		}
 	}
 	try {
-		const [, stdout, , exit] = await Promise.race([
+		const [, stdout, stderr, exit] = await Promise.race([
 			Promise.all([
 				send(),
 				bounded(readers[0]! as unknown as ReadableStreamDefaultReader<Uint8Array>, 32 * 1024 * 1024),
@@ -660,6 +698,7 @@ export async function oneShot(
 			]),
 			deadline,
 		]);
+		await retainStderrCorrelation(stderr);
 		let result: any;
 		try {
 			result = parseWireJson(stdout);
