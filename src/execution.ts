@@ -437,7 +437,7 @@ const label = (value: unknown): value is string =>
 	typeof value === "string" && value.trim().length > 0;
 const SECRET =
 	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
-const SECRET_KEY = "(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)";
+const SECRET_KEY = "(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|(?:set-)?cookie|session[_-]?key)";
 /**
  * `key=`, `key:` or a quote-wrapped key. The `loose` forms (`'key':`, or two different quote
  * characters) also occur in prose: "failed to parse 'token': token = x". `"key":` is left
@@ -503,7 +503,8 @@ function redactSecretAssignments(text: string): string {
 		const valueAt = match.index + match[0].length;
 		const nested = match.index < certain;
 		if (nested && valueAt <= certain) continue;
-		const valueEnd = scanAssignmentValueEnd(text, valueAt, seen, ends);
+		// Header objects list cookies in an array, which the value scan would cut at its first space.
+		const valueEnd = text[valueAt] === "[" && /cookie/i.test(match[0]) ? scanJsonContainer(text, valueAt) : scanAssignmentValueEnd(text, valueAt, seen, ends);
 		if (valueEnd === valueAt) continue;
 		if (match.index >= end) out += text.slice(end, valueAt) + "[redacted]";
 		end = Math.max(end, valueEnd);
@@ -513,7 +514,7 @@ function redactSecretAssignments(text: string): string {
 }
 /** Decoded JSON object keys that redact their following value (case-insensitive). */
 const SECRET_JSON_KEY_NAME =
-	/^(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)$/i;
+	/^(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|(?:set-)?cookie|session[_-]?key)$/i;
 /** Max chars inside a JSON []/{} value (excluding the opening bracket). Overflow fail-closes. */
 const JSON_CONTAINER_CHARS = 256;
 /** Max nesting depth for JSON []/{} under a secret key. Overflow fail-closes. */
@@ -526,15 +527,26 @@ const SECRET_JSON_KEY_SPAN = /"((?:\\.|[^"\\]){1,256})"([ \t]*:[ \t]*)/g;
 const SECRET_FLAG =
 	/(--(?:password|passwd|token|api-?key|secret)|-(?:p|t))([ \t]{1,64})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)/gi;
 // Userinfo is everything between :// and @ before the first /, under any scheme (includes empty user `https://:pw@`).
-const URL_USERINFO = /(:\/\/)[^/\s]+@/g;
+// A URL cannot contain `"`, `<` or `>`: those end it, so a later e-mail address is not read as its host.
+const URL_USERINFO = /(:\/\/)[^/\s"<>]+@/g;
 const BEARER = /\bbearer[ \t]+[A-Za-z0-9._~+/-]+=*/gi;
 // Basic credentials are base64("user:password"); the decoded colon tells them from the word in prose.
 const BASIC = /\bbasic[ \t]+([A-Za-z0-9+/_-]+={0,2})/gi;
+/** A quoted cookie value; unterminated, it fails closed to the end of the text. */
+const COOKIE_QUOTED = String.raw`(?:"(?:\\.|[^"\\]){0,4096}(?:"|$)|'(?:\\.|[^'\\]){0,4096}(?:'|$))`;
+const COOKIE_NAME = String.raw`[^;,="'\s]{1,256}=`;
+const COOKIE_VALUE = String.raw`${COOKIE_QUOTED}?[^;\s]*`;
 /**
- * A `Cookie:` / `Set-Cookie:` list of two or more `;`-separated parts, which the assignment scan would
- * cut at the first `;`. A quoted value is left to that scan. Parts are bounded so repeated keys stay linear.
+ * A `Cookie:` / `Set-Cookie:` list, which the assignment scan would cut at the first separator: it
+ * starts with `name=value` or a quoted value (so `cookie: EACCES; path=/x` is not one) and goes on
+ * after `;`, or after the `, ` that joins two headers. The second group, the rest of the list, may be
+ * empty so that a match never backtracks into its first value and repeated keys stay linear.
  */
-const COOKIE_LIST = /\b(cookie[ \t]*[:=][ \t]*)(?![ \t"'])(?:[^;\s]{0,4096};[ \t]*)+[^;\s]{0,4096}/gi;
+const COOKIE_LIST = new RegExp(
+	String.raw`\b(cookie[ \t]*[:=][ \t]*)(?:${COOKIE_NAME}${COOKIE_VALUE}|${COOKIE_QUOTED})` +
+		String.raw`((?:(?:[ \t]*;[ \t]*|(?<=,)[ \t]+(?=${COOKIE_NAME}))(?:expires=[a-z]{3,9},[ \t][\w :+-]{0,40}GMT,?|(?:${COOKIE_NAME})?${COOKIE_VALUE}))*)`,
+	"gi",
+);
 const JSON_SCALAR = /^(true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/;
 
 /**
@@ -698,7 +710,7 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(SECRET_FLAG, (_m, flag: string, sep: string) => flag + sep + "[redacted]")
 		.replace(BEARER, "Bearer [redacted]")
 		.replace(BASIC, (match, credentials: string) => (Buffer.from(credentials, "base64").includes(":") ? "Basic [redacted]" : match))
-		.replace(COOKIE_LIST, "$1[redacted]");
+		.replace(COOKIE_LIST, (match, key: string, rest: string) => (rest ? key + "[redacted]" : match));
 	text = redactJsonSecrets(text);
 	text = redactSecretAssignments(text).replace(SECRET, "[redacted]");
 	if (text.length > limit) {

@@ -35,6 +35,34 @@ test("boundedText redacts every Cookie and Set-Cookie pair", () => {
 	expect(boundedText('cookie: "a=1; b=mmm 333; c=nnn444" end')).toBe("cookie: [redacted] end");
 });
 
+test.each([
+	"Cookie: a=1 ; b=S3CRET",
+	`{"set-cookie":"sid=S3CRET"}`,
+	`{"set-cookie":"a=1; Path=/; b=S3CRET"}`,
+	`{"set-cookie":["a=1; Path=/","b=S3CRET; Path=/"]}`,
+	"{ 'set-cookie': [ 'a=1; Path=/', 'b=S3CRET; Path=/' ] }",
+	"headers: { cookie: [ 'a=1', 'b=S3CRET' ] }",
+	"set-cookie: a=1; Path=/, b=S3CRET; Path=/",
+	"set-cookie: a=1, b=S3CRET",
+	"set-cookie: a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT, b=S3CRET",
+	`Cookie: a="x y"; b=S3CRET`,
+	`Cookie: "a"; b=S3CRET`,
+	"cookie='a'; b=S3CRET",
+	`Cookie: a=1; b="x S3CRET`,
+	"'cookie': 'a=1; b=S3CRET'",
+])("boundedText masks every cookie form: %s", (text) => {
+	expect(boundedText(text)).not.toContain("S3CRET");
+});
+
+test.each([
+	["cookie=missing; node=alpha; exit=7", "cookie=[redacted]; node=alpha; exit=7"],
+	["Failed to set cookie: EACCES; path=/var/lib/x", "Failed to set cookie: [redacted]; path=/var/lib/x"],
+	[`{"repo":"ssh://host","email":"x@example.com"}`, `{"repo":"ssh://host","email":"x@example.com"}`],
+	["remote ssh://host<admin@example.com> refused", "remote ssh://host<admin@example.com> refused"],
+])("boundedText keeps the diagnostics around a secret: %s", (text, expected) => {
+	expect(boundedText(text)).toBe(expected);
+});
+
 test("boundedText keeps masking a later assignment after a cookie list", () => {
 	const out = boundedText("Cookie: a=hhh888; b=iii999 password=jjj000");
 	for (const secret of ["hhh888", "iii999", "jjj000"]) expect(out).not.toContain(secret);
