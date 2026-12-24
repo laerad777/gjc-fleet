@@ -7,7 +7,7 @@ import { TransportError } from "./rpc";
 import { applyInput, importRepository, validateInputPackage } from "./inputs";
 import { validateNode, canonicalJson, demand, object, REVIEW_BRANCH } from "./core";
 import type { NodeConfig } from "./contracts";
-import { forceKillTree, type Owned, spawnTrusted } from "./spawn";
+import { endsItsOwn, forceKillTree, type Owned, spawnTrusted } from "./spawn";
 import { appendWindowsFile, type WindowsRefusal } from "./windows-reader";
 import {
 	checkPreparation,
@@ -609,6 +609,8 @@ export async function oneShot(
 	} catch {
 		throw new TransportError("node_transport_failed", "before_send");
 	}
+	// A local helper runs Git and verification commands in groups of their own.
+	endsItsOwn(child);
 	const readers = [
 		(child.stdout as ReadableStream<Uint8Array>).getReader(),
 		(child.stderr as ReadableStream<Uint8Array>).getReader(),
@@ -690,8 +692,8 @@ export async function oneShot(
 			// on-time deadline past its slack on a loaded runner. Deferring to a zero-delay timer keeps
 			// the kill guaranteed (it fires before natural process exit); the job stays owned until then,
 			// so a root that exits in between does not hide its descendants. POSIX needs no deferral:
-			// two kill() syscalls cost microseconds, so the tree dies before the caller regains control —
-			// no survival window even across a synchronous event-loop block.
+			// signalling costs microseconds, so the helper has its SIGTERM before the caller regains
+			// control; SIGKILL follows when it exits, after its grace, or when this process ends.
 			setTimeout(end, 0);
 		} else {
 			end();

@@ -397,11 +397,50 @@ export function endWindowsTree(child: KillableChild): Promise<void> | undefined 
 	return promise;
 }
 
+/** How long a child with process groups of its own gets to end them before SIGKILL. */
+const NESTED_GRACE_MS = 200;
+/** POSIX: the children that get SIGTERM before SIGKILL, each with how long it then has. */
+const graces = new WeakMap<KillableChild, number>();
+/** POSIX: sent SIGTERM with SIGKILL still to come, which this process sends if it ends first. */
+const ending = new Set<KillableChild>();
+/** Each owned child's end (`own`). */
+const exits = new WeakMap<KillableChild, Promise<unknown>>();
+
+/** `child` starts process groups of its own, which a SIGKILL of its group does not reach. */
+export function endsItsOwn(child: KillableChild): void {
+	if (!WIN) graces.set(child, NESTED_GRACE_MS);
+}
+
+function signalWithGroup(child: KillableChild, signal: NodeJS.Signals): void {
+	signalProcessGroup(child, signal);
+	try {
+		child.kill(signal);
+	} catch {
+		/* already gone */
+	}
+}
+
+/** POSIX: SIGTERM now; SIGKILL when the child has exited, for what it left, or after `grace`. */
+function endAfterGrace(child: KillableChild, grace: number): void {
+	if (ending.has(child)) return;
+	ending.add(child);
+	signalWithGroup(child, "SIGTERM");
+	const kill = () => {
+		clearTimeout(hard);
+		if (ending.delete(child)) signalWithGroup(child, "SIGKILL");
+	};
+	const hard = setTimeout(kill, grace);
+	void exits.get(child)!.then(kill);
+}
+
 /**
  * SIGKILL the child and what it started: its POSIX process group, on Windows its job or tree, which
- * is ended first (`endWindowsTree`). Never awaited.
+ * is ended first (`endWindowsTree`). Never awaited. On POSIX a running child with a grace
+ * (`endsItsOwn`) gets SIGTERM first and SIGKILL only if it stays.
  */
 export function forceKillTree(child: KillableChild): void {
+	const grace = graces.get(child);
+	if (grace !== undefined && child.exitCode === null && !child.signalCode) return endAfterGrace(child, grace);
 	signalProcessGroup(child, "SIGKILL");
 	const kill = () => {
 		try {
@@ -467,11 +506,20 @@ function signalIgnored(signal: NodeJS.Signals): boolean {
 	return current[0] === 1n;
 }
 function endOwnedGroups(): void {
+	// A child already sent SIGTERM is given its moment too.
+	let wait = ending.size ? NESTED_GRACE_MS : 0;
 	for (const [child, leadsGroup] of ownedGroups) {
-		if (leadsGroup) signalProcessGroup(child, "SIGKILL");
 		// SIGTERM, not SIGKILL: ssh turns terminal echo back on if it was asking for a passphrase.
-		else child.kill("SIGTERM");
+		if (!leadsGroup) child.kill("SIGTERM");
+		else if (graces.has(child) && child.exitCode === null && !child.signalCode) {
+			signalProcessGroup(child, "SIGTERM");
+			wait = NESTED_GRACE_MS;
+		}
 	}
+	// Synchronous: this process ends right after, by signal or by `exit`.
+	if (wait) Bun.sleepSync(wait);
+	for (const [child, leadsGroup] of ownedGroups) if (leadsGroup) signalProcessGroup(child, "SIGKILL");
+	for (const child of ending) signalWithGroup(child, "SIGKILL");
 }
 function onOwnedGroupSignal(signal: NodeJS.Signals): void {
 	// Another listener decides whether this process ends; if it does, `exit` ends the groups.
@@ -538,6 +586,7 @@ function leftBehind(child: KillableChild, leadsGroup: boolean): boolean {
 }
 
 function own<T extends KillableChild>(child: T, leadsGroup: boolean, exited: Promise<unknown>): Owned<T> {
+	exits.set(child, exited);
 	const release = ownProcessGroup(child, leadsGroup);
 	// Nothing left to end: release now, so a call that never disposes holds nothing.
 	void exited.then(() => {

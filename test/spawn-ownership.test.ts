@@ -199,6 +199,52 @@ setInterval(() => {}, 1000);
 	}
 }, 60_000);
 
+// Fleet's own helpers start Git and verification commands in groups of their own: a SIGKILL of the
+// helper's group alone left them running.
+const helpers = (["SIGINT", "SIGTERM", "SIGHUP", "deadline"] as const).map((end) => ["node", end] as const);
+test.skipIf(!posix).each(helpers)("%s helper: %s of the hub ends what the helper runs", async (kind, end) => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		const helper = join(dir, "helper.ts");
+		writeFileSync(
+			helper,
+			`import { run } from ${JSON.stringify(resolve(root, "src", "workspace.ts"))};
+await run(${JSON.stringify(tree(pidFile, "hang"))}, ".", 4096);
+`,
+		);
+		const owner = join(dir, "owner.ts");
+		const from = (file: string) => JSON.stringify(resolve(root, "src", file));
+		const args = `process.execPath, [${JSON.stringify(helper)}]`;
+		const deadlineMs = end === "deadline" ? 2000 : 30_000;
+		const call = {
+			node: `import { oneShot } from ${from("node.ts")};\nawait oneShot(${args}, {}, ${deadlineMs}).catch(() => {});`,
+		}[kind];
+		writeFileSync(owner, call);
+		const child = Bun.spawn([process.execPath, owner], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			expect(await until(() => recorded(pidFile) > 0)).toBe(true);
+			if (end !== "deadline") child.kill(end);
+		} finally {
+			await child.exited;
+		}
+		if (end !== "deadline") expect(child.signalCode).toBe(end);
+	});
+}, 30_000);
+
+// SIGKILL is still to come when the deadline has sent SIGTERM: ending the process must not lose it.
+test.skipIf(!posix)("node helper: a hub that exits right after the deadline still ends it", async () => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		const owner = join(dir, "owner.ts");
+		writeFileSync(
+			owner,
+			`import { oneShot } from ${JSON.stringify(resolve(root, "src", "node.ts"))};
+await oneShot("/bin/sh", ["-c", 'trap "" TERM; echo $$ >"$0"; exec sleep 60', ${JSON.stringify(pidFile)}], {}, 2000).catch(() => {});
+process.exit(0);
+`,
+		);
+		await Bun.spawn([process.execPath, owner], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited;
+	});
+}, 30_000);
+
 // The owner is a real second process. TERM on POSIX: nothing can run when a process is SIGKILLed.
 test.each(["rpc", "ordinary", "probe", "stream", "run"])("%s: a killed parent leaves nothing behind", async (site) => {
 	await expectDescendantEnded(async (pidFile, dir) => {
