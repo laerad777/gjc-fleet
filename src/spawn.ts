@@ -401,6 +401,11 @@ export function endWindowsTree(child: KillableChild): Promise<void> | undefined 
 const TERMINAL_RESTORE_MS = 500;
 /** How long a child with process groups of its own gets to end them before SIGKILL. */
 const NESTED_GRACE_MS = 2000;
+/**
+ * How long it has at least, also once the child itself has exited: behind a wrapper shell that did
+ * not `exec`, the wrapper goes on SIGTERM while the helper is still ending what it started.
+ */
+const NESTED_FLOOR_MS = 200;
 /** How long ssh is given to leave the terminal before this process does. */
 const SSH_EXIT_MS = 50;
 /** POSIX: the children that get SIGTERM before SIGKILL, each with how long it then has. */
@@ -424,7 +429,10 @@ function signalWithGroup(child: KillableChild, signal: NodeJS.Signals): void {
 	}
 }
 
-/** POSIX: SIGTERM now; SIGKILL when the child has exited, for what it left, or after `grace`. */
+/**
+ * POSIX: SIGTERM now; SIGKILL when the child has exited, for what it left, or after `grace`. A child
+ * with groups of its own gets NESTED_FLOOR_MS even if it exits sooner.
+ */
 function endAfterGrace(child: KillableChild, grace: number): void {
 	if (ending.has(child)) return;
 	ending.add(child);
@@ -434,7 +442,8 @@ function endAfterGrace(child: KillableChild, grace: number): void {
 		if (ending.delete(child)) signalWithGroup(child, "SIGKILL");
 	};
 	const hard = setTimeout(kill, grace);
-	void exits.get(child)!.then(kill);
+	const floor = grace === NESTED_GRACE_MS ? Bun.sleep(NESTED_FLOOR_MS) : undefined;
+	void Promise.all([exits.get(child), floor]).then(kill);
 }
 
 /**
@@ -443,6 +452,8 @@ function endAfterGrace(child: KillableChild, grace: number): void {
  * what `endsItsOwn`) gets SIGTERM first and SIGKILL only if it stays.
  */
 export function forceKillTree(child: KillableChild): void {
+	// SIGTERM is out and `endAfterGrace` sends SIGKILL: a second call must not bring it forward.
+	if (ending.has(child)) return;
 	const grace = graces.get(child);
 	if (grace !== undefined && child.exitCode === null && !child.signalCode) return endAfterGrace(child, grace);
 	signalProcessGroup(child, "SIGKILL");
@@ -541,9 +552,12 @@ function endOwnedGroups(): void {
 			wait = NESTED_GRACE_MS;
 		}
 	}
-	// Synchronous: this process ends right after, by signal or by `exit`. It waits only while a child
-	// it signalled runs.
-	for (const until = performance.now() + wait; signalled.some(stillRuns) && performance.now() < until; ) Bun.sleepSync(5);
+	// Synchronous: this process ends right after, by signal or by `exit`. It waits while a child it
+	// signalled runs, and NESTED_FLOOR_MS at least when a helper is among them.
+	const start = performance.now();
+	const floor = start + (signalled.some((child) => graces.get(child) === NESTED_GRACE_MS) ? NESTED_FLOOR_MS : 0);
+	const until = start + wait;
+	for (let now = start; now < until && (now < floor || signalled.some(stillRuns)); now = performance.now()) Bun.sleepSync(5);
 	for (const [child, leadsGroup] of ownedGroups) if (leadsGroup) signalProcessGroup(child, "SIGKILL");
 	for (const child of ending) signalWithGroup(child, "SIGKILL");
 }

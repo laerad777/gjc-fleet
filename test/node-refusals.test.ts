@@ -252,7 +252,8 @@ test.skipIf(process.platform === "win32")("transport: oneShot deadline SIGKILLs 
 		expect(Date.now() - t0).toBeLessThan(2_000);
 		const pid = (await readFile(pidFile, "utf8")).trim();
 		expect(pid).toMatch(/^\d+$/);
-		const goneUntil = Date.now() + 500;
+		// SIGKILL comes when the helper's 2 s to end what it runs are over, after the outcome.
+		const goneUntil = Date.now() + 3_000;
 		let gone = false;
 		while (Date.now() < goneUntil) {
 			try {

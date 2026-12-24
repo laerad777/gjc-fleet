@@ -10,6 +10,7 @@ import { startResourceStreams, probeNode } from "../src/dashboard";
 import { discover } from "../src/onboarding";
 import { discoverOrdinary } from "../src/ordinary";
 import { StdioRpc } from "../src/rpc";
+import { endsItsOwn, forceKillTree, spawnTrusted } from "../src/spawn";
 import { run } from "../src/workspace";
 
 const root = resolve(import.meta.dir, "..");
@@ -290,6 +291,61 @@ await oneShot(process.execPath, [${JSON.stringify(helper)}], {}, ${end === "dead
 			}
 		} finally {
 			await child.exited;
+		}
+	});
+}, 30_000);
+
+/**
+ * A helper behind a wrapper shell that does not `exec`: the wrapper goes on SIGTERM at once, while
+ * the helper takes 60 ms (a listener of its own) before it ends what it runs. Real time on purpose:
+ * it is another process, and how long it has after SIGTERM is what is tested.
+ */
+function wrappedSlowHelper(dir: string, pidFile: string): [string, string[]] {
+	const helper = join(dir, "helper.ts");
+	writeFileSync(
+		helper,
+		`import { run } from ${JSON.stringify(resolve(root, "src", "workspace.ts"))};
+process.on("SIGTERM", () => setTimeout(() => process.exit(), 60));
+await run(${JSON.stringify(tree(pidFile, "hang"))}, ".", 4096);
+`,
+	);
+	// The second command keeps every sh from replacing itself with the helper.
+	return ["/bin/sh", ["-c", '"$0" "$1"; :', process.execPath, helper]];
+}
+
+test.skipIf(!posix).each(["SIGTERM", "deadline"] as const)("wrapped node helper: %s of the hub leaves it time to end what it runs", async (end) => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		const [command, args] = wrappedSlowHelper(dir, pidFile);
+		const owner = join(dir, "owner.ts");
+		writeFileSync(
+			owner,
+			`import { oneShot } from ${JSON.stringify(resolve(root, "src", "node.ts"))};
+await oneShot(${JSON.stringify(command)}, ${JSON.stringify(args)}, {}, ${end === "deadline" ? 2000 : 30_000}).catch(() => {});
+`,
+		);
+		const child = Bun.spawn([process.execPath, owner], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			expect(await until(() => recorded(pidFile) > 0)).toBe(true);
+			if (end === "SIGTERM") child.kill(end);
+		} finally {
+			await child.exited;
+		}
+		if (end === "SIGTERM") expect(child.signalCode).toBe(end);
+	});
+}, 30_000);
+
+// Discovery ends its child at the deadline and again once that child has exited.
+test.skipIf(!posix)("a second forceKillTree does not take a helper's time to end what it runs", async () => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		const [command, args] = wrappedSlowHelper(dir, pidFile);
+		using child = spawnTrusted([command, ...args], { stdout: "ignore", stderr: "ignore" });
+		endsItsOwn(child);
+		try {
+			expect(await until(() => recorded(pidFile) > 0)).toBe(true);
+		} finally {
+			forceKillTree(child);
+			await child.exited;
+			forceKillTree(child);
 		}
 	});
 }, 30_000);

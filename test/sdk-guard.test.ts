@@ -44,6 +44,18 @@ test("a refusal under one code does not silence the same line under the other", 
 	}
 });
 
+test.each([
+	["C:\\도구 폴더\\gjc.exe", 'cmd.exe /c "C:\\도구 폴더\\gjc.exe"'],
+	["C:\\tools\\gjc.exe --profile x", "cmd.exe /c C:\\tools\\gjc.exe --profile x"],
+])("the line to change runs %s", (remote, line) => {
+	const printed = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		expect(() => demandGuarded(undefined, "SDK_TRANSPORT_UNGUARDED", "spaces", remote)).toThrow(`to ${JSON.stringify(line)}, then`);
+	} finally {
+		printed.mockRestore();
+	}
+});
+
 test("the refusal code crosses the CLI boundary", () => {
 	expect(publicCliError(new FleetError("SDK_TRANSPORT_UNGUARDED", "text"))).toBe("SDK_TRANSPORT_UNGUARDED");
 });
