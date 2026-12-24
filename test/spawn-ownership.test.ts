@@ -1,0 +1,183 @@
+// Every child Fleet starts is owned where it is started, so a deadline, a cancel and the end of this
+// process also reach what the child started. Real processes and real timers on purpose: process exit
+// is OS state with no event to await.
+import { expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
+import type { NodeConfig } from "../src/contracts";
+import { startResourceStreams, probeNode } from "../src/dashboard";
+import { discoverOrdinary } from "../src/ordinary";
+import { StdioRpc } from "../src/rpc";
+import { run } from "../src/workspace";
+
+const root = resolve(import.meta.dir, "..");
+const fixture = join(import.meta.dir, "fixtures", "orphaning-root.ts");
+const posix = process.platform !== "win32";
+/** Outlives every deadline below, so a leaked one is still there to be seen. */
+const LIFETIME_MS = 90_000;
+/** argv of a root that records the descendant it starts on its pipes, then exits or hangs. */
+const tree = (pidFile: string, shape: "exit" | "hang") => [process.execPath, fixture, pidFile, shape, String(LIFETIME_MS)];
+const shapes = ["exit", "hang"] as const;
+
+function alive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+	} catch {
+		return false;
+	}
+	// A killed descendant that nothing has reaped yet is gone for this purpose.
+	if (process.platform === "linux") {
+		try {
+			return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+		} catch {
+			return false;
+		}
+	}
+	return true;
+}
+
+async function until(done: () => boolean, ms = 10_000): Promise<boolean> {
+	for (const end = Date.now() + ms; !done() && Date.now() < end; ) await Bun.sleep(20);
+	return done();
+}
+
+const recorded = (pidFile: string) => {
+	try {
+		return Number(readFileSync(pidFile, "utf8"));
+	} catch {
+		return 0;
+	}
+};
+
+/** Runs `body`, then requires the descendant it recorded in `pidFile` to be gone. */
+async function expectDescendantEnded(body: (pidFile: string, dir: string) => Promise<unknown>) {
+	const dir = mkdtempSync(join(tmpdir(), "fleet-owned-"));
+	const pidFile = join(dir, "descendant.pid");
+	try {
+		await body(pidFile, dir);
+		const pid = recorded(pidFile);
+		expect(pid).toBeGreaterThan(0);
+		expect(await until(() => !alive(pid), 3000)).toBe(true);
+	} finally {
+		const pid = recorded(pidFile);
+		if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Where a child may be started. `src/spawn.ts` is the one place; the scripts below are developer and
+ * verification tools that start their own, with the number of sites each has, so a new one fails too.
+ */
+const OUTSIDE_THE_ONE_PLACE: Record<string, number> = {
+	"scripts/bench-scheduler.ts": 1,
+	"scripts/candidate-package.ts": 3,
+	"scripts/release-probe-readonly.ts": 1,
+	"scripts/windows-test-shards.ts": 1,
+};
+const START = /\bBun\s*\.\s*(?:spawn|spawnSync)\s*(?:<[^()]*>)?\(|\bBun\s*\.\s*\$|["'](?:node:)?child_process["']|import\s*\{[^}]*(?<![\w$.])(?:spawn|spawnSync|\$)(?![\w$])[^}]*\}\s*from\s*["']bun["']/g;
+
+function sources(dir: string): string[] {
+	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+		entry.isDirectory() ? sources(join(dir, entry.name)) : /\.[cm]?[jt]sx?$/.test(entry.name) ? [join(dir, entry.name)] : [],
+	);
+}
+
+test("no source file starts a child outside src/spawn.ts", () => {
+	const found: Record<string, number> = {};
+	for (const file of [...sources(join(root, "src")), ...sources(join(root, "scripts"))]) {
+		const name = relative(root, file).replaceAll("\\", "/");
+		const code = readFileSync(file, "utf8").replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, "");
+		const count = code.match(START)?.length ?? 0;
+		if (count && name !== "src/spawn.ts") found[name] = count;
+	}
+	expect(found).toEqual(OUTSIDE_THE_ONE_PLACE);
+});
+
+test("src/spawn.ts owns every child it starts, except taskkill and the synchronous Git", () => {
+	const code = readFileSync(join(root, "src", "spawn.ts"), "utf8").replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, "");
+	const started = code.match(/\b(?:Bun\.spawn|Bun\.spawnSync|nodeSpawn)\(/g)!.length;
+	expect(code.match(/return own\(/g)!.length).toBe(started - 2);
+});
+
+test.each(shapes)("StdioRpc close ends what a server that will %s started", async (shape) => {
+	await expectDescendantEnded(async (pidFile) => {
+		const [command, ...args] = tree(pidFile, shape);
+		const rpc = new StdioRpc(command!, args);
+		expect(await until(() => recorded(pidFile) > 0)).toBe(true);
+		if (shape === "exit") await Bun.sleep(500);
+		rpc.close();
+	});
+}, 20_000);
+
+test.each(shapes)("ordinary-session query: the deadline ends what a transport that will %s started", async (shape) => {
+	await expectDescendantEnded(async (pidFile) => {
+		const [command, ...args] = tree(pidFile, shape);
+		await discoverOrdinary({ command: command!, args }, { sessionId: "s1", coordinatorTurnId: "c1", runtimeTurnId: "r1" });
+	});
+}, 30_000);
+
+test.each(shapes)("dashboard probe: the deadline ends what a transport that will %s started", async (shape) => {
+	await expectDescendantEnded(async (pidFile) => {
+		const [command, ...args] = tree(pidFile, shape);
+		await probeNode({ id: "n", os: process.platform, sdkTransport: { command, args } } as unknown as NodeConfig);
+	});
+}, 30_000);
+
+// Not on Windows for a source that exits by itself: what it leaves is deliberately left alone there,
+// because a job cannot tell it from an ssh ControlPersist master (dashboard-sampling-exit.test.ts).
+test.each(posix ? shapes : (["hang"] as const))("resource stream: stop ends what a source that will %s started", async (shape) => {
+	await expectDescendantEnded(async (pidFile) => {
+		const node = { id: "n" } as NodeConfig;
+		const streams = startResourceStreams(() => [node], () => {}, { command: () => ({ argv: tree(pidFile, shape) }) });
+		try {
+			expect(await until(() => recorded(pidFile) > 0)).toBe(true);
+			if (shape === "exit") await Bun.sleep(500);
+		} finally {
+			streams.stop();
+		}
+	});
+}, 20_000);
+
+test("run() without a time limit does not wait for ever on what an exited root left", async () => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		expect(await run(tree(pidFile, "exit"), dir, 4096)).toMatchObject({ exit: 124, stdout: "out\n" });
+	});
+}, 30_000);
+
+test("run() without a time limit: the output limit ends everything", async () => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		await expect(run(tree(pidFile, "hang"), dir, 1)).rejects.toThrow("command_output_limit");
+	});
+}, 20_000);
+
+// The owner is a real second process. TERM on POSIX: nothing can run when a process is SIGKILLed.
+test.each(["rpc", "ordinary", "probe", "stream", "run"])("%s: a killed parent leaves nothing behind", async (site) => {
+	await expectDescendantEnded(async (pidFile, dir) => {
+		const owner = join(dir, "owner.ts");
+		const from = (file: string) => JSON.stringify(resolve(root, "src", file));
+		writeFileSync(
+			owner,
+			`import { StdioRpc } from ${from("rpc.ts")};
+import { discoverOrdinary } from ${from("ordinary.ts")};
+import { probeNode, startResourceStreams } from ${from("dashboard.ts")};
+import { run } from ${from("workspace.ts")};
+const [site, command, ...args] = process.argv.slice(2);
+if (site === "rpc") void new StdioRpc(command, args).request("ping", {}, 60000).catch(() => {});
+if (site === "ordinary") void discoverOrdinary({ command, args }, { sessionId: "s1", coordinatorTurnId: "c1", runtimeTurnId: "r1" });
+if (site === "probe") void probeNode({ id: "n", os: process.platform, sdkTransport: { command, args } });
+if (site === "stream") startResourceStreams(() => [{ id: "n" }], () => {}, { command: () => ({ argv: [command, ...args] }) });
+if (site === "run") void run([command, ...args], ".", 4096);
+setInterval(() => {}, 1000);
+`,
+		);
+		const child = Bun.spawn([process.execPath, owner, site, ...tree(pidFile, "hang")], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			expect(await until(() => recorded(pidFile) > 0)).toBe(true);
+		} finally {
+			child.kill(posix ? "SIGTERM" : "SIGKILL");
+			await child.exited;
+		}
+	});
+}, 30_000);

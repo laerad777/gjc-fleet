@@ -8,8 +8,6 @@ import { canonicalJson, REVIEW_BRANCH } from "./core";
 import {
 	FLEET_GIT_NAME,
 	forceKillTree,
-	ownProcessGroup,
-	signalProcessGroup,
 	isolatedGitEnvironment,
 	resolveProgram,
 	spawnGit,
@@ -242,47 +240,44 @@ export function windowsCommandLineLength(argv: readonly string[]): number {
 export function requireCommandLine(argv: readonly string[], platform: string = process.platform): void {
 	if (platform === "win32" && windowsCommandLineLength(argv) > WINDOWS_COMMAND_LINE_LIMIT) throw new Error("command_line_limit");
 }
-/**
- * Spawn options for a deadline. Bun's own `timeout` kills only the root; on Windows a
- * launcher root (Git's `cmd\git.exe` starts `mingw64\bin\git.exe`) then leaves the real
- * program holding the pipes and the collection never ends, so there `armWindowsDeadline`
- * ends the whole job instead.
- */
-function deadlineOptions(timeoutMs: number | undefined) {
-	return timeoutMs && process.platform !== "win32" ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {};
-}
-/** How long pending output and exits may arrive, before a Windows deadline fires and again after its kill. */
+/** How long pending output and exits may arrive, before a deadline and again after its kill. */
 const DEADLINE_DRAIN_MS = 50;
+/** How long what an exited root left behind may hold the pipes of a call that has no time limit. */
+const EXITED_ROOT_GRACE_MS = 10_000;
 /**
- * Windows deadline of one call, undefined elsewhere. It stays armed until the call disposes it,
- * not until the root exits: descendants of an exited root still hold the pipes.
+ * The end of one collected call, armed until disposed rather than until the root exits: what an
+ * exited root left behind still holds the pipes. With `timeoutMs` the child and everything it started
+ * are ended at that deadline; without one, only EXITED_ROOT_GRACE_MS after the root has exited.
+ * A process outside the group or job can still hold the pipes: `abandon` then cancels the readers.
  */
-function armWindowsDeadline(child: KillableChild & { readonly exited: Promise<number> }, timeoutMs: number | undefined) {
-	if (!timeoutMs || process.platform !== "win32") return undefined;
-	const owned = ownProcessGroup(child);
-	// A process outside the job can still hold the pipes: the call must then abandon them.
-	const abandoned = Promise.withResolvers<void>();
+function armDeadline(child: KillableChild & { readonly exited: Promise<number> }, timeoutMs: number | undefined, abandon: () => void) {
 	let fired = false;
 	let disposed = false;
-	// After a blocked event loop this timer runs before the output and the exit that arrived
-	// meanwhile. Let them in first, or a command that finished in time would be reported cut off.
-	let timer = setTimeout(() => {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const enforce = () => {
+		fired = true;
+		forceKillTree(child);
+		void child.exited.then(() => {
+			if (!disposed) timer = setTimeout(abandon, DEADLINE_DRAIN_MS);
+		});
+	};
+	if (timeoutMs) {
+		// After a blocked event loop this timer runs before the output and the exit that arrived
+		// meanwhile. Let them in first, or a command that finished in time would report 124.
 		timer = setTimeout(() => {
-			fired = true;
-			forceKillTree(child);
-			void child.exited.then(() => {
-				if (!disposed) timer = setTimeout(abandoned.resolve, DEADLINE_DRAIN_MS);
-			});
-		}, DEADLINE_DRAIN_MS);
-	}, timeoutMs);
+			timer = setTimeout(enforce, DEADLINE_DRAIN_MS);
+		}, timeoutMs);
+	} else {
+		void child.exited.then(() => {
+			if (!disposed) timer = setTimeout(enforce, EXITED_ROOT_GRACE_MS);
+		});
+	}
 	return {
-		abandoned: abandoned.promise,
-		/** The exit code to report: output cut off at the deadline is never a success. */
+		/** The exit code to report: output cut off by the deadline is never a success. */
 		exit: (code: number) => (fired && code === 0 ? 124 : code),
 		[Symbol.dispose]() {
 			disposed = true;
 			clearTimeout(timer);
-			owned[Symbol.dispose]();
 		},
 	};
 }
@@ -307,38 +302,17 @@ export async function run(
 	)
 		throw new Error("invalid_argv");
 	requireCommandLine(argv);
-	const detached = timeoutMs !== undefined && process.platform !== "win32";
-	const child = spawnTrusted(argv, {
+	// No spawn timeout: collect() owns the deadline.
+	using child = spawnTrusted(argv, {
 		cwd,
 		untrusted,
 		...(env ? { env: { ...process.env, ...env } } : {}),
-		// No spawn timeout: collect() owns the deadline. Own process group on POSIX so it also ends
-		// the descendants.
-		detached,
 		stdin: stdin === undefined ? "ignore" : Buffer.from(stdin, "utf8"),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	using _group = timeoutMs !== undefined ? ownProcessGroup(child) : undefined;
 	children?.add(child.exited);
-	return {
-		argv,
-		...(await collect(
-			{
-				stdout: child.stdout!,
-				stderr: child.stderr!,
-				exited: child.exited,
-				kill: (signal) => {
-					if (timeoutMs === undefined) return child.kill(signal);
-					// Windows: the job (the root may be gone already); POSIX: the root, then its group.
-					forceKillTree(child);
-					signalProcessGroup(child, "SIGKILL");
-				},
-			},
-			maxBytes,
-			timeoutMs,
-		)),
-	};
+	return { argv, ...(await collect(child, [child.stdout!, child.stderr!], maxBytes, timeoutMs)) };
 }
 /** Git against repo through the hardened choke point; same bounded collection as run(). */
 export async function runGit(
@@ -348,53 +322,25 @@ export async function runGit(
 	untrusted: readonly string[] = [],
 	stdin?: string,
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
-	const child = spawnGit(repo, args, {
+	using child = spawnGit(repo, args, {
 		untrusted,
 		stdin: stdin === undefined ? "ignore" : Buffer.from(stdin, "utf8"),
 		stderr: "pipe",
 	});
-	return collect(
-		{
-			stdout: child.stdout!,
-			stderr: child.stderr!,
-			exited: child.exited,
-			kill: (signal) => child.kill(signal),
-		},
-		maxBytes,
-	);
+	return await collect(child, [child.stdout!, child.stderr!], maxBytes);
 }
 async function collect(
-	child: {
-		stdout: ReadableStream<Uint8Array>;
-		stderr: ReadableStream<Uint8Array>;
-		exited: Promise<number>;
-		kill(signal?: "SIGKILL" | NodeJS.Signals | number): void;
-	},
+	child: KillableChild & { readonly exited: Promise<number> },
+	streams: [ReadableStream<Uint8Array>, ReadableStream<Uint8Array>],
 	maxBytes: number,
-	deadlineMs?: number,
+	timeoutMs?: number,
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
-	const readers = [child.stdout.getReader(), child.stderr.getReader()];
-	// The deadline is final for the call: `kill` ends the child and its process group (Windows: its
-	// job). A descendant that left the group can still hold the pipes, so once the child is gone the
-	// readers drain briefly and are then cancelled (cancel yields EOF).
-	let deadline: ReturnType<typeof setTimeout> | undefined;
-	let deadlineFired = false;
-	if (deadlineMs) {
-		const enforce = () => {
-			deadlineFired = true;
-			child.kill("SIGKILL");
-			void child.exited.then(() => {
-				setTimeout(() => {
-					for (const reader of readers) reader.cancel().catch(() => {});
-				}, DEADLINE_DRAIN_MS);
-			});
-		};
-		// After a blocked event loop this timer runs before the output and the exit that arrived
-		// meanwhile. Let them in first, or a command that finished in time would report 124.
-		deadline = setTimeout(() => {
-			deadline = setTimeout(enforce, DEADLINE_DRAIN_MS);
-		}, deadlineMs);
-	}
+	const readers = streams.map((stream) => stream.getReader());
+	// Cancel yields EOF.
+	const cancel = () => {
+		for (const reader of readers) reader.cancel().catch(() => {});
+	};
+	using deadline = armDeadline(child, timeoutMs, cancel);
 	const read = async (
 		reader: ReadableStreamDefaultReader<Uint8Array> | { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> },
 	) => {
@@ -417,15 +363,13 @@ async function collect(
 		]);
 		// A deadline that cancelled the readers means truncated output: never report a
 		// successful exit for it, even when the root itself had already exited zero.
-		return { exit: deadlineFired && exit === 0 ? 124 : exit, stdout, stderr };
+		return { exit: deadline.exit(exit), stdout, stderr };
 	} catch (error) {
-		child.kill("SIGKILL");
+		forceKillTree(child);
 		// A locked reader over a pipe that still holds unread bytes keeps Bun's event loop alive on
 		// POSIX, so the calling process would never exit. Release both pipe ends explicitly.
-		for (const reader of readers) reader.cancel().catch(() => {});
+		cancel();
 		throw error;
-	} finally {
-		if (deadline) clearTimeout(deadline);
 	}
 }
 /**
@@ -535,23 +479,22 @@ async function gitRecords(
 ): Promise<{ records: string[]; digest: string }> {
 	const spec = gitSpawn(target, args, untrusted);
 	requireCommandLine(spec.argv);
-	const child = spawnTrusted(spec.argv, {
+	using child = spawnTrusted(spec.argv, {
 		cwd: spec.cwd,
 		untrusted: gitUntrusted(target, untrusted),
 		env: { ...process.env, ...spec.env },
-		...deadlineOptions(spec.timeoutMs),
 		stdin: input ? Buffer.from(input.map((record) => record + "\0").join("")) : "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	using deadline = armWindowsDeadline(child, spec.timeoutMs);
 	spec.children?.add(child.exited);
 	// Taken up front so that an abandoned deadline can cancel them.
 	const stderrReader = child.stderr.getReader();
 	const stdoutReader = child.stdout.getReader();
-	void deadline?.abandoned.then(() => {
+	const cancel = () => {
 		for (const reader of [stderrReader, stdoutReader]) reader.cancel().catch(() => {});
-	});
+	};
+	using deadline = armDeadline(child, spec.timeoutMs, cancel);
 	const drainStderr = async () => {
 		const reader = stderrReader;
 		const chunks: Uint8Array[] = [];
@@ -561,8 +504,6 @@ async function gitRecords(
 			if (done) return Buffer.concat(chunks).toString("utf8");
 			size += value.length;
 			if (size > 64 * 1024) {
-				// Match collect(): overflow teardown is final; SIGTERM alone can be trapped.
-				child.kill("SIGKILL");
 				throw new Error("command_output_limit");
 			}
 			chunks.push(value);
@@ -579,7 +520,6 @@ async function gitRecords(
 			if (done) break;
 			size += value.length;
 			if (size > GIT_LISTING_LIMIT) {
-				child.kill("SIGKILL");
 				throw new Error("command_output_limit");
 			}
 			hash.update(value);
@@ -594,10 +534,17 @@ async function gitRecords(
 		if (pending.length) throw new Error("git_failed");
 		return { records, digest: hash.digest("hex") };
 	};
-	const [result, stderr, rootExit] = await Promise.all([readRecords(), drainStderr(), child.exited]);
-	const exit = deadline ? deadline.exit(rootExit) : rootExit;
-	if (!okExits.includes(exit)) throw new Error(gitFailedMessage(exit));
-	return result;
+	try {
+		const [result, , rootExit] = await Promise.all([readRecords(), drainStderr(), child.exited]);
+		const exit = deadline.exit(rootExit);
+		if (!okExits.includes(exit)) throw new Error(gitFailedMessage(exit));
+		return result;
+	} catch (error) {
+		// Overflow and a broken listing are final: end everything and release the pipes.
+		forceKillTree(child);
+		cancel();
+		throw error;
+	}
 }
 /** Bounds for the filesystem walk that discovers nested repositories (no depth bound: Git has none, review fx-397df5a5 F6). */
 export const WORKSPACE_SCAN_LIMITS = Object.freeze({ maxEntries: 2_000_000 });

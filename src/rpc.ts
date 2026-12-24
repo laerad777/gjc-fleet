@@ -1,6 +1,6 @@
 import type { NodeConfig } from "./contracts";
 import { nodeObservationTimeoutMs, nodeRpcTimeoutMs } from "./core";
-import { forceKillTree, leadsProcessGroup, ownProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, type Owned, spawnTrusted } from "./spawn";
 import { sha256 } from "./workspace";
 
 export class TransportError extends Error {
@@ -64,21 +64,9 @@ export function classifyCreateRefusal(error: unknown): { class: "failed_before_e
 	const known = Object.hasOwn(CREATE_REFUSAL_CLASSES, reason) ? CREATE_REFUSAL_CLASSES[reason]! : "unknown";
 	return { class: exact ? known : "unknown", reason };
 }
-/**
- * SIGKILL the process group a `detached` POSIX child leads, the descendants it left behind included.
- * No-op on Windows, where `forceKillTree` walks the live tree instead.
- */
-export function killProcessGroup(pid: number): void {
-	if (process.platform === "win32") return;
-	try {
-		process.kill(-pid, "SIGKILL");
-	} catch {
-		/* no process left in the group */
-	}
-}
 /** Authenticated local process or an explicitly configured SSH stdio command; no shell or PTY. */
 export class StdioRpc {
-	private child: ReturnType<typeof Bun.spawn>;
+	private child: Owned<Bun.Subprocess>;
 	private nextId = 0;
 	private pending = new Map<
 		number,
@@ -90,7 +78,6 @@ export class StdioRpc {
 		}
 	>();
 	private stopped = false;
-	private group?: Disposable;
 	private stderrBytes = 0;
 	private stderrHash = "";
 	constructor(
@@ -103,23 +90,19 @@ export class StdioRpc {
 		for (const [key, value] of Object.entries(process.env)) {
 			if (typeof value === "string") env[key] = value;
 		}
-		// Own process group on POSIX so tear-down also ends the server's descendants.
-		const detached = leadsProcessGroup(command);
 		this.child = spawnTrusted([command, ...args], {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 			env,
-			detached,
 		});
-		this.group = ownProcessGroup(this.child, detached);
 		this.readOutput();
 		this.drainStderr();
 		this.child.exited.then(() =>
 			this.fail(new TransportError("transport_exited", "unknown")),
 		);
 	}
-	private fail(error: Error, closing = false) {
+	private fail(error: Error) {
 		if (this.stopped) return;
 		this.stopped = true;
 		for (const p of this.pending.values()) {
@@ -127,23 +110,10 @@ export class StdioRpc {
 			p.reject(error);
 		}
 		this.pending.clear();
-		// Tear-down is final: SIGKILL immediately so a SIGTERM trap (or a stuck SSH child) cannot
-		// outlive close()/timeout the way a grace-only kill would. Matches dashboard stream stop.
-		// The group first: it also covers descendants of a root that has already exited.
-		killProcessGroup(this.child.pid);
-		this.group?.[Symbol.dispose]();
-		if (closing) {
-			// An ordinary close: a stdio server behind a launcher root (a `.cmd` shim) sees its
-			// stdin end with the root and exits, so no taskkill (a process start per close, ~0.5 s).
-			try {
-				this.child.kill("SIGKILL");
-			} catch {
-				/* already gone */
-			}
-			return;
-		}
-		// A failed or hung server may ignore EOF: on Windows its descendants are ended first.
+		// Tear-down is final, an ordinary close included: SIGKILL immediately, so neither a SIGTERM
+		// trap (or a stuck SSH child) nor anything the server started outlives it.
 		forceKillTree(this.child);
+		this.child[Symbol.dispose]();
 	}
 	private async drainStderr() {
 		try {
@@ -302,6 +272,6 @@ export class StdioRpc {
 		return value;
 	}
 	close() {
-		this.fail(new TransportError("transport_closed", "unknown"), true);
+		this.fail(new TransportError("transport_closed", "unknown"));
 	}
 }

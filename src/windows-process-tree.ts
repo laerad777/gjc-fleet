@@ -18,10 +18,16 @@ const kernelSymbols = {
 	CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i64 },
 	AssignProcessToJobObject: { args: [FFIType.i64, FFIType.i64], returns: FFIType.i32 },
 	TerminateJobObject: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
+	QueryInformationJobObject: { args: [FFIType.i64, FFIType.i32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
 } as const;
 let kernel: Library<typeof kernelSymbols>["symbols"] | undefined;
 
+// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1): 48 bytes, ActiveProcesses @40.
+const JOB_ACCOUNTING_SIZE = 48;
+
 export interface WindowsJob {
+	/** Whether no process is left in the job; false when that cannot be read. */
+	empty(): boolean;
 	/** Force-end every process still in the job. */
 	terminate(): void;
 	/** Release the job; processes in it keep running. */
@@ -45,6 +51,10 @@ export function createWindowsJob(pid: number): WindowsJob | undefined {
 			return undefined;
 		}
 		return {
+			empty: () => {
+				const info = new Uint8Array(JOB_ACCOUNTING_SIZE);
+				return k.QueryInformationJobObject(job, 1, info, JOB_ACCOUNTING_SIZE, null) !== 0 && new DataView(info.buffer).getUint32(40, true) === 0;
+			},
 			terminate: () => void k.TerminateJobObject(job, 1),
 			close: () => void k.CloseHandle(job),
 		};

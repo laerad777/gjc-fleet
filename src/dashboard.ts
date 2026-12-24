@@ -8,8 +8,7 @@ import { agentDirOf, progressShown, win32AgentDir } from "./progress";
 import type { FleetStore, ResourceReturnStatus } from "./store";
 import type { NodeHealthHistory } from "./node-health";
 import { type DeliverableView, withDeliverables } from "./work-unit";
-import { forceKillTree, isSshTransportCommand, leadsProcessGroup, ownProcessGroup, spawnTrusted } from "./spawn";
-import { killProcessGroup } from "./rpc";
+import { forceKillTree, isSshTransportCommand, type Owned, signalProcessGroup, spawnTrusted } from "./spawn";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import { dashboardTaskAttention, type DashboardTaskAttention, type DashboardSshEvidence, dashboardSshEvidence, dashboardSshLinks, dashboardSshRoute } from "./dashboard-map-view";
@@ -497,16 +496,12 @@ async function spawnOnce(
 	timeoutMs: number,
 	env?: Record<string, string | undefined>,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
-	// Own process group on POSIX so the deadline also ends descendants that hold our pipes.
-	const detached = leadsProcessGroup(cmd[0]!);
-	const proc = spawnTrusted(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: env ?? process.env, detached });
-	using _group = ownProcessGroup(proc, detached);
+	using proc = spawnTrusted(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: env ?? process.env });
 	const readers = [proc.stdout.getReader(), proc.stderr.getReader()];
 	// The deadline does not wait for EOF: a descendant that left the group can keep a pipe open.
 	let expired = false;
 	const timer = setTimeout(() => {
 		expired = true;
-		killProcessGroup(proc.pid);
 		forceKillTree(proc);
 		for (const reader of readers) reader.cancel().catch(() => {});
 	}, timeoutMs);
@@ -1482,7 +1477,7 @@ export function startResourceStreams(
 			publish(nodeId, entry, { ok: false, error: "resource_stream_refused" });
 			return;
 		}
-		let proc: any;
+		let proc: Owned<Bun.Subprocess<"pipe", "pipe", "pipe">>;
 		try {
 			proc = spawnTrusted(command.argv, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		} catch {
@@ -1520,6 +1515,9 @@ export function startResourceStreams(
 				// A frozen transport must not block reconnect on stdout EOF or ignore SIGTERM.
 				stalled = true;
 				closeIO();
+				// POSIX: the transport and its group. Windows: the transport only, because a job would also
+				// end a helper meant to outlive the client, as an ssh ControlPersist master does.
+				signalProcessGroup(proc, "SIGKILL");
 				try {
 					proc.kill("SIGKILL");
 				} catch {}
@@ -1551,25 +1549,25 @@ export function startResourceStreams(
 				while (!(await stderrReader.read()).done) {}
 			} catch {}
 		})();
+		const end = () => {
+			forceKillTree(proc);
+			proc[Symbol.dispose]();
+		};
 		entry.release = () => {
 			closeIO();
 			// Hub stop / process exit: SIGKILL immediately. setTimeout grace cannot run on `exit`, and a
-			// child that traps SIGTERM would otherwise outlive the hub. Per-node reconcile drops keep the grace.
-			if (stopped) {
-				try {
-					proc.kill("SIGKILL");
-				} catch {}
-			} else {
-				try {
-					proc.kill();
-				} catch {}
-				const escalate = setTimeout(() => {
-					try {
-						proc.kill("SIGKILL");
-					} catch {}
-				}, STOP_KILL_GRACE_MS);
-				proc.exited.then(() => clearTimeout(escalate));
-			}
+			// child that traps SIGTERM would otherwise outlive the hub. Per-node reconcile drops keep the
+			// grace on POSIX; on Windows there is no SIGTERM, so the whole job ends at once.
+			if (stopped || process.platform === "win32") return end();
+			signalProcessGroup(proc, "SIGTERM");
+			try {
+				proc.kill();
+			} catch {}
+			const escalate = setTimeout(end, STOP_KILL_GRACE_MS);
+			void proc.exited.then(() => {
+				clearTimeout(escalate);
+				end();
+			});
 		};
 		void (async () => {
 			let counters: { idle: number; total: number } | undefined;
@@ -1601,6 +1599,12 @@ export function startResourceStreams(
 			await proc.exited;
 			closeIO();
 			if (stopped || entries.get(nodeId) !== entry || entry.proc !== proc) return;
+			// This launch is over. POSIX: end what stayed in its group. A helper that left it, as an ssh
+			// ControlPersist master does, is left alone; so is, on Windows, whatever an exited root left,
+			// because a job cannot tell the two apart.
+			entry.release = undefined;
+			signalProcessGroup(proc, "SIGKILL");
+			proc[Symbol.dispose]();
 			if (!stalled && proc.exitCode === 0 && sampled) {
 				// Planned end (lifetime cap): reconnect at once; the stale check covers the gap.
 				// A stream that lived less than one sample period is a loop, not a lifetime: space it out.

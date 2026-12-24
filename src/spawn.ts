@@ -284,7 +284,18 @@ export type TrustedSpawnOptions<
 	untrusted?: readonly string[];
 };
 
-/** Bun.spawn with argv[0] resolved by `resolveProgram`; cwd and env are passed through unchanged. */
+/**
+ * A started child, owned until disposed: `forceKillTree`, a deadline and (POSIX) a signal that ends
+ * this process also reach what it started. Disposing ends nothing. A child that leaves nothing
+ * behind when it exits is released without it.
+ */
+export type Owned<T> = T & Disposable;
+
+/**
+ * Bun.spawn with argv[0] resolved by `resolveProgram`; cwd and env are passed through unchanged.
+ * The child is owned (`Owned`); without an explicit `detached` it leads a process group where
+ * `leadsProcessGroup` says so. Together with the functions below, the one place a child is started.
+ */
 export function spawnTrusted<
 	const In extends Bun.SpawnOptions.Writable = "ignore",
 	const Out extends Bun.SpawnOptions.Readable = "pipe",
@@ -292,29 +303,32 @@ export function spawnTrusted<
 >(
 	argv: string[],
 	options: TrustedSpawnOptions<In, Out, Err>,
-): Bun.Subprocess<In, Out, Err> {
+): Owned<Bun.Subprocess<In, Out, Err>> {
 	if (!Array.isArray(argv) || !argv.length) throw new Error("invalid_argv");
-	const { untrusted, ...rest } = options;
+	const { untrusted, detached = leadsProcessGroup(argv[0]!), ...rest } = options;
 	const program = resolveProgram(argv[0]!, {
 		cwd: typeof rest.cwd === "string" ? rest.cwd : undefined,
 		untrusted,
 	});
-	return Bun.spawn([program, ...argv.slice(1)], rest);
+	const child = Bun.spawn([program, ...argv.slice(1)], { ...rest, detached });
+	return own(child, !WIN && detached, child.exited);
 }
 
-/** node:child_process spawn with the command resolved by `resolveProgram` (process-group callers). */
+/** node:child_process spawn with the command resolved by `resolveProgram` (process-group callers); owned. */
 export function spawnTrustedNode(
 	command: string,
 	args: string[],
 	options: SpawnOptions & { untrusted?: readonly string[] },
-): ChildProcessWithoutNullStreams {
-	const { untrusted, ...rest } = options;
+): Owned<ChildProcessWithoutNullStreams> {
+	const { untrusted, detached = leadsProcessGroup(command), ...rest } = options;
 	const cwd = typeof rest.cwd === "string" ? rest.cwd : rest.cwd?.toString();
-	return nodeSpawn(
+	const child = nodeSpawn(
 		resolveProgram(command, { cwd, untrusted }),
 		args,
-		rest,
+		{ ...rest, detached },
 	) as ChildProcessWithoutNullStreams;
+	// A child that could not start reports `error` only and has no pid: nothing was owned.
+	return own(child, !WIN && detached, new Promise((resolve) => child.once("exit", resolve)));
 }
 
 /** True when the transport program is OpenSSH (bare, absolute, or `.exe`). */
@@ -328,36 +342,43 @@ export function isSshTransportCommand(command: string): boolean {
 export interface KillableChild {
 	readonly pid?: number;
 	readonly exitCode?: number | null;
+	readonly signalCode?: NodeJS.Signals | number | null;
 	kill(signal?: NodeJS.Signals | number): void;
 }
 
 /** In-flight taskkill per child: repeated teardown of one child starts at most one. */
 const endingTrees = new WeakMap<KillableChild, Promise<void>>();
-/** Windows job of each child whose call is still in flight (`ownProcessGroup`). */
+/** Windows job of each owned child (`ownProcessGroup`). */
 const ownedJobs = new WeakMap<KillableChild, WindowsJob>();
 /**
  * Windows only: force-end a child and every descendant. Windows never ends children with their
  * parent, and a launcher root (Git's `cmd\git.exe`, a `.cmd` shim run by cmd.exe) killed alone
  * leaves the real program running and holding the inherited pipes.
  *
- * An owned child (`ownProcessGroup`) is ended at once through its job, which also reaches the
- * descendants of an exited root; undefined then. Any other live child is ended with
- * `taskkill /T /F`, which walks live parent links, so this must run before the root is killed.
- * Settles when taskkill ends or cannot start; undefined when there is no tree to end (other
- * platforms, an exited root, no pid).
+ * An owned child is ended at once through its job, which also reaches the descendants of an exited
+ * root; undefined then. Any other live child is ended with `taskkill /T /F`, which walks live parent
+ * links, so this must run before the root is killed. Settles when taskkill ends or cannot start;
+ * undefined when there is no tree to end (other platforms, an exited root, no pid).
  */
 export function endWindowsTree(child: KillableChild): Promise<void> | undefined {
 	if (!WIN || typeof child.pid !== "number") return undefined;
+	const running = child.exitCode === null && !child.signalCode;
 	const job = ownedJobs.get(child);
 	if (job) {
 		// A descendant started before the job was assigned is outside it; the live root still leads there.
-		if (child.exitCode === null) terminateWindowsTree(child.pid);
+		if (running) {
+			try {
+				terminateWindowsTree(child.pid);
+			} catch {
+				/* the job below is still ended */
+			}
+		}
 		job.terminate();
 		return undefined;
 	}
-	if (child.exitCode !== null) return undefined;
-	const running = endingTrees.get(child);
-	if (running) return running;
+	if (!running) return undefined;
+	const ending = endingTrees.get(child);
+	if (ending) return ending;
 	const { promise, resolve } = Promise.withResolvers<void>();
 	endingTrees.set(child, promise);
 	try {
@@ -374,8 +395,12 @@ export function endWindowsTree(child: KillableChild): Promise<void> | undefined 
 	return promise;
 }
 
-/** SIGKILL the child; on Windows its descendants are ended first (`endWindowsTree`). Never awaited. */
+/**
+ * SIGKILL the child and what it started: its POSIX process group, on Windows its job or tree, which
+ * is ended first (`endWindowsTree`). Never awaited.
+ */
 export function forceKillTree(child: KillableChild): void {
+	signalProcessGroup(child, "SIGKILL");
 	const kill = () => {
 		try {
 			child.kill("SIGKILL");
@@ -410,7 +435,7 @@ export function leadsProcessGroup(command: string): boolean {
 	return !WIN && !isSshTransportCommand(command);
 }
 
-/** Children whose call is still in flight (`ownProcessGroup`), each with whether it leads a group. */
+/** POSIX: the owned children (`ownProcessGroup`), each with whether it leads a group. */
 const ownedGroups = new Map<KillableChild, boolean>();
 /** What a terminal or a supervisor ends this process with. */
 const OWNED_GROUP_SIGNALS = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] as const;
@@ -450,24 +475,23 @@ function disownGroups(): void {
 	for (const signal of OWNED_GROUP_SIGNALS) process.off(signal, onOwnedGroupSignal);
 }
 /**
- * Own what a just-started child starts, until disposed. Never call it twice for one child.
+ * The one owner of what a just-started child starts; returns its release. Never call it twice for
+ * one child.
  *
  * Windows: put the child in a job object, so `endWindowsTree`/`forceKillTree` also reach the
  * descendants of an exited root.
  *
- * POSIX: tie a child to this process. A `detached` one leads a group outside the terminal's
+ * POSIX: tie the child to this process. A `detached` one leads a group outside the terminal's
  * session, so neither Ctrl-C nor a hangup reaches it, and nothing would enforce its deadline once
  * this process is gone. One without a group of its own (`leadsProcessGroup`) gets no signal sent
  * to this process alone.
  */
-export function ownProcessGroup(child: KillableChild, leadsGroup = true): Disposable {
+function ownProcessGroup(child: KillableChild, leadsGroup: boolean): () => void {
 	if (WIN) {
 		const job = typeof child.pid === "number" && child.exitCode === null ? createWindowsJob(child.pid) : undefined;
 		if (job) ownedJobs.set(child, job);
-		return {
-			[Symbol.dispose]() {
-				if (ownedJobs.delete(child)) job!.close();
-			},
+		return () => {
+			if (ownedJobs.delete(child)) job!.close();
 		};
 	}
 	if (!ownedGroups.size) {
@@ -477,11 +501,31 @@ export function ownProcessGroup(child: KillableChild, leadsGroup = true): Dispos
 			if (!signalIgnored(signal)) process.prependListener(signal, onOwnedGroupSignal);
 	}
 	ownedGroups.set(child, leadsGroup);
-	return {
-		[Symbol.dispose]() {
-			if (ownedGroups.delete(child) && !ownedGroups.size) disownGroups();
-		},
+	return () => {
+		if (ownedGroups.delete(child) && !ownedGroups.size) disownGroups();
 	};
+}
+
+/** Whether an exited child left something that ownership can still end. */
+function leftBehind(child: KillableChild, leadsGroup: boolean): boolean {
+	if (WIN) return ownedJobs.get(child)?.empty() === false;
+	if (!leadsGroup || typeof child.pid !== "number") return false;
+	try {
+		process.kill(-child.pid, 0);
+		return true;
+	} catch (error) {
+		// EPERM: the group exists, with a member this process may not signal.
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+function own<T extends KillableChild>(child: T, leadsGroup: boolean, exited: Promise<unknown>): Owned<T> {
+	const release = ownProcessGroup(child, leadsGroup);
+	// Nothing left to end: release now, so a call that never disposes holds nothing.
+	void exited.then(() => {
+		if (!leftBehind(child, leadsGroup)) release();
+	});
+	return Object.assign(child, { [Symbol.dispose]: release });
 }
 
 /**
@@ -576,14 +620,16 @@ function gitArgv(repo: string, args: string[], options: GitSpawnOptions = {}) {
  */
 export function spawnGit(repo: string, args: string[], options: GitSpawnOptions = {}) {
 	const prepared = gitArgv(repo, args, options);
-	return Bun.spawn(prepared.argv, {
+	const child = Bun.spawn(prepared.argv, {
 		// Never the repository: the trusted directory holding git (checked above).
 		cwd: prepared.cwd,
 		env: prepared.env,
 		stdin: options.stdin ?? "ignore",
 		stdout: "pipe",
 		stderr: options.stderr ?? "pipe",
+		detached: !WIN,
 	});
+	return own(child, !WIN, child.exited);
 }
 
 /**

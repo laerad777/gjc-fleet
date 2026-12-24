@@ -1,4 +1,4 @@
-import { forceKillTree, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, spawnTrusted } from "./spawn";
 /**
  * Discovery-only ordinary asks through the PUBLIC, Broker-bound CLI.
  * A retained action is evidence for display, not proof of a current owned ask.
@@ -154,7 +154,7 @@ async function observe(
 		)
 	)
 		throw new Error("invalid_transport");
-	const child = spawnTrusted(
+	using child = spawnTrusted(
 		[
 			transport.command,
 			...transport.args,
@@ -178,7 +178,6 @@ async function observe(
 			detached: process.platform !== "win32",
 		},
 	);
-	using _group = ownProcessGroup(child);
 	child.stdin.end();
 	const readers: { cancel(): Promise<void> }[] = [];
 	let settled = false;
@@ -236,7 +235,6 @@ async function observe(
 		// A settled observation means both pipes closed and the root exited: nothing is left to end.
 		if (!settled) {
 			forceKillTree(child);
-			signalProcessGroup(child, "SIGKILL");
 			for (const reader of readers) reader.cancel().catch(() => {});
 		}
 	}

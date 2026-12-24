@@ -6,20 +6,11 @@ import { FleetError, canonicalJson, demand, digest, exportReviewPending, receipt
 import { TransportError } from "../rpc";
 import { NodeReplyError } from "../node";
 import { OutputHeadProof, isRoleTask, recordCached, workUnitState } from "../work-unit";
-import { forceKillTree, isSshTransportCommand, ownProcessGroup, spawnTrusted } from "../spawn";
+import { forceKillTree, isSshTransportCommand, spawnTrusted } from "../spawn";
 import { EXPORT_COMPLETENESS, ResultManifest, WorkspaceIdentity, sha256, validateSelectedOutputs } from "../workspace";
 import { ARCHIVE_TIMEOUT, DisposeBatchItem, DisposeResult, REVIEW_SUBJECT_MAX_BYTES, VERIFIER_OWNER_BOUND_MS, archiveDigest, archiveObservations, artifactDigest, artifactSchema, disposeBatchRequests, effectiveOperation, exportCompleteness, exportReviewSubject, freshSchema, legacyWithheld, liveVerifierOwners, reproducedArtifact, validateOperator, validateResult, validateTestEvidence, verificationEvidence, withResultTest } from "./shared";
 import { FleetInspection } from "./inspection";
 
-
-/** Match node.ts killTree: win32 owned job, POSIX process-group SIGKILL. */
-function killArchiveQuery(child: ReturnType<typeof Bun.spawn>): void {
-	if (process.platform === "win32") return forceKillTree(child);
-	try {
-		process.kill(-child.pid, "SIGKILL");
-	} catch { /* The child may already have exited. */ }
-	try { child.kill("SIGKILL"); } catch { /* The child may already have exited. */ }
-}
 
 export abstract class FleetResults extends FleetInspection {
 	async archive(id: string, request: ArchiveEvidence = {}, actor = "operator"): Promise<TaskRecord> {
@@ -60,13 +51,12 @@ export abstract class FleetResults extends FleetInspection {
 				} else guarded = `env GJC_SDK_BROKER_AUTOSTART=0 ${remote} ${args.join(" ")}`;
 				command = [transport.command, ...transport.args.slice(0, -1), guarded];
 			}
-			const child = spawnTrusted(command, {
+			using child = spawnTrusted(command, {
 				env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" },
 				stdout: "pipe",
 				stderr: "pipe",
 				detached: process.platform !== "win32",
 			});
-			using _group = ownProcessGroup(child);
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const deadline = new Promise<never>((_, reject) => {
 				timer = setTimeout(
@@ -105,7 +95,7 @@ export abstract class FleetResults extends FleetInspection {
 				completed = true;
 			} finally {
 				clearTimeout(timer);
-				if (!completed) killArchiveQuery(child);
+				if (!completed) forceKillTree(child);
 				for (const reader of readers) {
 					reader.cancel().catch(() => {});
 					reader.releaseLock();

@@ -6,8 +6,8 @@ import { posix, win32 } from "node:path";
 import type { NodeConfig } from "./contracts";
 import type { ReadinessCheck } from "./placement-preflight";
 import { canonicalJson, digest, validateNode } from "./core";
-import { killProcessGroup, nodeRpc, type StdioRpc } from "./rpc";
-import { forceKillTree, type KillableChild, leadsProcessGroup, ownProcessGroup, spawnGit, spawnTrusted } from "./spawn";
+import { nodeRpc, type StdioRpc } from "./rpc";
+import { forceKillTree, type KillableChild, type Owned, spawnGit, spawnTrusted } from "./spawn";
 
 /**
  * Public onboarding stderr: allowlisted fixed codes only (never Error.message
@@ -71,8 +71,7 @@ export async function probeRegistration(value: Registration) {
  }
  try {
   if (await realpath(repo) !== repo) throw Error();
-  // spawnGit does not detach, so only Git itself is this process's to end.
-  const git = async (args: string[]) => (await settle(spawnGit(repo, args, { program: value.paths.git, untrusted: [value.node.workspaceRoot], stderr: "ignore" }), 5000, false)).trim();
+  const git = async (args: string[]) => (await settle(spawnGit(repo, args, { program: value.paths.git, untrusted: [value.node.workspaceRoot], stderr: "ignore" }), 5000)).trim();
   if (await git(["rev-parse", "--show-toplevel"]) !== repo || await git(["rev-parse", "--verify", value.source.baseCommit + "^{commit}"]) !== value.source.baseCommit) throw Error();
   checks.push(check(true, "source_verified", ""));
  } catch { checks.push(check(false, "source_unavailable", "Provision the canonical allowlisted repository and exact base commit on this target; no clone/fetch was attempted.")); }
@@ -94,13 +93,13 @@ async function bounded(reader: { read(): Promise<{ done: boolean; value?: Uint8A
  for (;;) { const { done, value } = await reader.read(); if (done) return Buffer.concat(chunks).toString(); size += value!.length; if (size > 1024 * 1024) { kill(); throw Error("discovery_output_limit"); } chunks.push(value!); }
 }
 /**
- * stdout of a child that exits 0 within the deadline. The deadline kills the child's process group and
- * closes our end of the pipe, so a descendant holding the other end cannot extend it.
+ * stdout of a child that exits 0 within the deadline. The deadline kills the child and what it started
+ * and closes our end of the pipe, so a descendant holding the other end cannot extend it.
  */
-async function settle(child: KillableChild & { readonly pid: number; readonly stdout: ReadableStream<Uint8Array>; readonly exited: Promise<number> }, deadlineMs: number, leadsGroup = true) {
- using _group = ownProcessGroup(child, leadsGroup);
+async function settle(child: Owned<KillableChild & { readonly stdout: ReadableStream<Uint8Array>; readonly exited: Promise<number> }>, deadlineMs: number) {
+ using _owned = child;
  const reader = child.stdout.getReader();
- const end = () => { killProcessGroup(child.pid); forceKillTree(child); };
+ const end = () => forceKillTree(child);
  let expired = false;
  const timer = setTimeout(() => { expired = true; end(); reader.cancel().catch(() => {}); }, deadlineMs);
  try {
@@ -115,16 +114,15 @@ export async function discover(value: Registration) {
  const checks = validateRegistration(value);
  if (checks.some(c => !c.ok)) return { checks, executionProven: false as const };
  const nonce = randomUUID();
- const detached = leadsProcessGroup(value.discovery.command);
- const child = spawnTrusted([value.discovery.command, ...value.discovery.args], { stdin: "pipe", stdout: "pipe", stderr: "ignore", detached });
+ const child = spawnTrusted([value.discovery.command, ...value.discovery.args], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
  try {
   child.stdin.write(canonicalJson({ nonce, digest: digest(value), registration: value })); child.stdin.end();
-  const result = JSON.parse(await settle(child, 15000, detached));
+  const result = JSON.parse(await settle(child, 15000));
   if (result.nonce !== nonce || result.digest !== digest(value) || !Array.isArray(result.checks) || !result.checks.length || !result.checks.every((c: any) => typeof c.ok === "boolean" && typeof c.code === "string" && typeof c.action === "string")) throw Error();
   return { checks: result.checks as ReadinessCheck[], executionProven: false as const };
  } catch { return { checks: [check(false, "discovery_failed", "Run the explicit authenticated discovery command with onboarding.ts probe; verify target paths and protocol. No username or host trust is inferred.")], executionProven: false as const }; }
  // settle ends the child; this covers a failed stdin write before it.
- finally { killProcessGroup(child.pid); child.kill(); }
+ finally { forceKillTree(child); child[Symbol.dispose](); }
 }
 
 /** Default dry-run; opens ONLY an explicitly supplied existing Fleet SQLite database. */

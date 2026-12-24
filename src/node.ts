@@ -7,7 +7,7 @@ import { TransportError } from "./rpc";
 import { applyInput, importRepository, validateInputPackage } from "./inputs";
 import { validateNode, canonicalJson, demand, object, REVIEW_BRANCH } from "./core";
 import type { NodeConfig } from "./contracts";
-import { forceKillTree, ownProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, type Owned, spawnTrusted } from "./spawn";
 import { appendWindowsFile, type WindowsRefusal } from "./windows-reader";
 import {
 	checkPreparation,
@@ -577,18 +577,6 @@ function legacyAnswer(result: any): boolean {
 			result.error === "placement_operation_refused")
 	);
 }
-/**
- * Best-effort termination of the helper and every descendant. POSIX helpers run in their own
- * process group, Windows helpers in an owned job (see oneShot).
- * Never awaited: a deadline must not depend on how long cleanup takes.
- */
-function killTree(child: ReturnType<typeof Bun.spawn>): void {
-	if (process.platform === "win32") return forceKillTree(child);
-	try {
-		process.kill(-child.pid, "SIGKILL");
-	} catch {}
-	child.kill("SIGKILL");
-}
 function parseWireJson(bytes: Buffer): unknown {
 	if (!isUtf8(bytes)) throw new SyntaxError("invalid_utf8");
 	return JSON.parse(bytes.toString());
@@ -599,7 +587,7 @@ export async function oneShot(
 	request: unknown,
 	timeoutMs = 120000,
 ): Promise<any> {
-	let child: ReturnType<typeof Bun.spawn>;
+	let child: Owned<Bun.Subprocess>;
 	try {
 		child = spawnTrusted([command, ...args], {
 			stdin: "pipe",
@@ -611,7 +599,6 @@ export async function oneShot(
 	} catch {
 		throw new TransportError("node_transport_failed", "before_send");
 	}
-	const group = ownProcessGroup(child);
 	const readers = [
 		(child.stdout as ReadableStream<Uint8Array>).getReader(),
 		(child.stderr as ReadableStream<Uint8Array>).getReader(),
@@ -681,22 +668,23 @@ export async function oneShot(
 		clearTimeout(timer);
 		// Destroy our pipe ends; never wait for a descendant to close them.
 		for (const reader of readers) reader.cancel().catch(() => {});
-		if (completed) group[Symbol.dispose]();
-		else if (process.platform === "win32") {
-			// Windows cleanup runs after the outcome reaches the caller. killTree is never
-			// awaited, but it walks the live tree synchronously (a process snapshot and a
-			// handle per descendant) and must not delay an on-time deadline past its slack on
-			// a loaded runner. Deferring to a zero-delay timer keeps the kill guaranteed (it
-			// fires before natural process exit); the job stays owned until then, so a root
-			// that exits in between does not hide its descendants. POSIX needs no deferral:
-			// two kill() syscalls cost microseconds, so the tree dies before the caller
-			// regains control — no survival window even across a synchronous event-loop block.
-			setTimeout(() => {
-				killTree(child);
-				group[Symbol.dispose]();
-			}, 0);
+		// The helper and every descendant; never awaited: a deadline must not depend on how long cleanup
+		// takes.
+		const end = () => {
+			if (!completed) forceKillTree(child);
+			child[Symbol.dispose]();
+		};
+		if (!completed && process.platform === "win32") {
+			// Windows cleanup runs after the outcome reaches the caller. It walks the live tree
+			// synchronously (a process snapshot and a handle per descendant) and must not delay an
+			// on-time deadline past its slack on a loaded runner. Deferring to a zero-delay timer keeps
+			// the kill guaranteed (it fires before natural process exit); the job stays owned until then,
+			// so a root that exits in between does not hide its descendants. POSIX needs no deferral:
+			// two kill() syscalls cost microseconds, so the tree dies before the caller regains control —
+			// no survival window even across a synchronous event-loop block.
+			setTimeout(end, 0);
 		} else {
-			killTree(child);
+			end();
 		}
 	}
 }

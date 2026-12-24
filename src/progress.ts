@@ -1,6 +1,6 @@
 import type { NodeConfig, Phase, TaskProgress, TaskProgressEntryKind, TaskProgressVerdict, TaskState } from "./contracts";
 import { TransportError } from "./rpc";
-import { forceKillTree, isSshTransportCommand, ownProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, isSshTransportCommand, type Owned, spawnTrusted } from "./spawn";
 
 /**
  * Lane progress, read on the node from the GJC session transcript `<agentDir>/sessions/<dir>/<ts>_<sessionId>.jsonl`.
@@ -306,17 +306,9 @@ export function progressSessionLimit(node: NodeConfig, config: ProgressConfig): 
 }
 
 // ---- bounded one-shot run ------------------------------------------------------------------------------
-function killTree(child: ReturnType<typeof Bun.spawn>): void {
-	// Match node.ts killTree: Windows ends the owned job; POSIX kills the process group.
-	if (process.platform === "win32") return forceKillTree(child);
-	try {
-		process.kill(-child.pid, "SIGKILL");
-	} catch {}
-	child.kill("SIGKILL");
-}
 /** Run one node read: bounded stdout/stderr, a deadline, never retried (it is a read; the next refresh reads again). */
 export async function runProgressCommand(argv: string[], timeoutMs: number): Promise<string> {
-	let child: ReturnType<typeof Bun.spawn>;
+	let child: Owned<Bun.Subprocess>;
 	try {
 		child = spawnTrusted(argv, {
 			stdin: "ignore",
@@ -328,7 +320,7 @@ export async function runProgressCommand(argv: string[], timeoutMs: number): Pro
 	} catch {
 		throw new TransportError("progress_spawn_failed", "before_send");
 	}
-	using _group = ownProcessGroup(child);
+	using _owned = child;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_, reject) => {
 		timer = setTimeout(() => reject(new TransportError("progress_timeout", "unknown")), timeoutMs);
@@ -366,7 +358,7 @@ export async function runProgressCommand(argv: string[], timeoutMs: number): Pro
 		throw new TransportError("progress_exit", "unknown");
 	} finally {
 		clearTimeout(timer);
-		if (!completed) killTree(child);
+		if (!completed) forceKillTree(child);
 		for (const reader of readers) reader.cancel().catch(() => {});
 	}
 }
