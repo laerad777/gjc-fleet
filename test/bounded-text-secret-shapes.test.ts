@@ -415,3 +415,40 @@ test.each([
 ])("boundedText leaves secret-free nested JSON byte-identical: %s", (text) => {
 	expect(boundedText(text)).toBe(text);
 });
+
+const dumps = (value: unknown): string =>
+	JSON.stringify(value).replace(/[^\x00-\x7f]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+
+test.each([
+	["array of JSON strings", dumps([dumps({ 비밀번호: SECRET })])],
+	["array under a key", dumps({ rows: ["x", dumps({ 비밀번호: SECRET })] })],
+	["a JSON string by itself", dumps(dumps({ 비밀번호: SECRET }))],
+	["prose with a colon", dumps({ text: `비밀번호: ${SECRET}` })],
+	["prose with an equals sign", dumps({ text: `say "hi" 비밀번호=${SECRET}` })],
+	["a Python dict in a string", dumps({ text: `{'비밀번호': '${SECRET}'}` })],
+	["NFD prose with a colon", dumps({ text: `${"비밀번호".normalize("NFD")}: ${SECRET}` })],
+	["NFD Python dict in a string", dumps({ text: `{'${"비밀번호".normalize("NFD")}': '${SECRET}'}` })],
+])("boundedText masks a \\u-escaped Korean label outside a JSON key: %s", (_name, text) => {
+	const out = boundedText(text);
+	expect(out).not.toContain(SECRET);
+	expect(out).toContain("[redacted]");
+});
+
+test("boundedText keeps escaped Korean without a secret byte-identical", () => {
+	const text = dumps({ rows: [dumps({ 이름: "홍길동", 상태: "완료" })], text: "배송 완료: 3건" });
+	expect(boundedText(text)).toBe(text);
+});
+
+test("boundedText keeps escaped NFD Korean without a secret byte-identical", () => {
+	const text = dumps({ text: "상태: 완료".normalize("NFD"), note: "홍길동".normalize("NFD") });
+	expect(boundedText(text)).toBe(text);
+});
+
+test("boundedText masks a readable-pass tail even when it absorbs an earlier marker", () => {
+	// First pass masks the token; the readable pass masks the whole quoted value, so the marker count
+	// is unchanged and only comparing the readable form keeps the tail hidden.
+	const text = dumps({ text: `비밀번호="ghp_${"AB".repeat(6)},${SECRET}"` });
+	const out = boundedText(text);
+	expect(out).not.toContain(SECRET);
+	expect(out).toContain("[redacted]");
+});

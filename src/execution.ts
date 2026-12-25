@@ -1111,7 +1111,30 @@ function redactJsonSecrets(text: string, depth = 0): string {
  * credential-shaped values and cap the length. Codes stay structured elsewhere.
  * Also covers URL userinfo, CLI secret flags, and JSON secret keys (review-found gap).
  */
+/** Hangul syllables (and NFD jamo) written as `\uXXXX`, behind any number of backslashes (JSON inside JSON). */
+const ESCAPED_HANGUL = /\\+u(a[c-f][0-9a-f]{2}|[bc][0-9a-f]{3}|d[0-6][0-9a-f]{2}|d7(?:[0-9][0-9a-f]|a[0-3])|11[0-9a-f]{2})/gi;
+
 export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
+	let text = redactText(value);
+	// `json.dumps` escapes Korean labels everywhere: array items, bare strings, prose. Look once more with
+	// them readable, and keep that form only if it masks something; other text stays byte-identical.
+	const readable = text.replace(ESCAPED_HANGUL, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+	if (readable !== text) {
+		const masked = redactText(readable);
+		// Not `[redacted]` counts: a later rule can absorb an earlier marker, e.g. a quoted Korean value
+		// holding `ghp_…` (masked first) and a tail only the readable pass sees.
+		if (masked !== readable) text = masked;
+	}
+	if (text.length > limit) {
+		let cut = limit;
+		// Do not split an astral character: drop a high surrogate whose low half is cut off.
+		if (cut > 0 && /[\ud800-\udbff]/.test(text[cut - 1]!) && /[\udc00-\udfff]/.test(text[cut]!)) cut--;
+		text = text.slice(0, cut) + "…[" + (text.length - cut) + " chars truncated]";
+	}
+	return text;
+}
+/** Every masking rule, without the length limit. */
+function redactText(value: unknown): string {
 	let text = redactXmlSecrets(
 		String(value)
 			.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
@@ -1152,14 +1175,7 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 	if (/\bcurl\b/.test(text)) text = text.replace(CURL_PAIR, "$1$2$1$3$4[redacted]$4");
 	text = redactJsonSecrets(text);
 	text = redactSecretAssignments(text.split(LINE_END_MARKER).join("\n")).replace(SECRET, "[redacted]");
-	text = text.replace(/\n/g, " ").replace(/ {2,}/g, " ");
-	if (text.length > limit) {
-		let cut = limit;
-		// Do not split an astral character: drop a high surrogate whose low half is cut off.
-		if (cut > 0 && /[\ud800-\udbff]/.test(text[cut - 1]!) && /[\udc00-\udfff]/.test(text[cut]!)) cut--;
-		text = text.slice(0, cut) + "…[" + (text.length - cut) + " chars truncated]";
-	}
-	return text;
+	return text.replace(/\n/g, " ").replace(/ {2,}/g, " ");
 }
 function boundedError(value: unknown): Json {
 	if (value === undefined || value === null) return null;
