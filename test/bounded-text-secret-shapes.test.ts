@@ -367,3 +367,51 @@ test.each(["ERROR", "WARN", "INFO", "DEBUG", "TRACE", "FATAL"])(
 test("boundedText leaves a multi-word line after a line-ending Korean key", () => {
 	expect(boundedText("비밀번호:\nERROR exit=2")).toBe("비밀번호: ERROR exit=2");
 });
+
+test.each([
+	[
+		"escaped Korean key nested in a JSON string value",
+		`{"body":"{\\"\\ube44\\ubc00\\ubc88\\ud638\\":\\"${SECRET}\\"}"}`,
+	],
+	[
+		"Python json.dumps default nested JSON",
+		`{"body": "{\\"\\\\ube44\\\\ubc00\\\\ubc88\\\\ud638\\": \\"${SECRET}\\"}"}`,
+	],
+	[
+		"doubly nested escaped JSON",
+		`{"body": "{\\"inner\\": \\"{\\\\\\"\\\\\\\\ube44\\\\\\\\ubc00\\\\\\\\ubc88\\\\\\\\ud638\\\\\\":\\\\\\"${SECRET}\\\\\\"\\"}"}`,
+	],
+	[
+		"truncated outer JSON string",
+		`{"body":"{\\"\\ube44\\ubc00\\ubc88\\ud638\\":\\"${SECRET}`,
+	],
+	[
+		"truncated embedded JSON object",
+		`{"body":"{\\"\\ube44\\ubc00\\ubc88\\ud638\\":\\"${SECRET}\\"}`,
+	],
+	[
+		"invalid embedded JSON with trailing items",
+		`{"body":"{\\"\\ube44\\ubc00\\ubc88\\ud638\\":\\"${SECRET}\\",,}"}`,
+	],
+	[
+		"invalid embedded JSON with an unquoted value",
+		`{"body":"{\\"\\ube44\\ubc00\\ubc88\\ud638\\":${SECRET}}"}`,
+	],
+	[
+		"invalid escape after the embedded value",
+		`{"body":"{\\"\\ube44\\ubc00\\ubc88\\ud638\\":\\"${SECRET}\\"\\q}"}`,
+	],
+])("boundedText masks an escaped nested Korean secret: %s", (_name, text) => {
+	const out = boundedText(text);
+	expect(out).not.toContain(SECRET);
+	expect(out).toContain("[redacted]");
+});
+
+test.each([
+	`{"body":"{\\"ok\\":\\"hello\\"}"}`,
+	`{"body":"{not json \\"\\ube44\\ubc00\\ubc88\\ud638\\" x}"}`,
+	`{"msg":"He said \\"hello\\" to me"}`,
+	`{"body":"{\\"ok\\":\\"hello\\"`,
+])("boundedText leaves secret-free nested JSON byte-identical: %s", (text) => {
+	expect(boundedText(text)).toBe(text);
+});

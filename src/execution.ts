@@ -640,6 +640,8 @@ const KOREAN_SECRET_KEY_END = new RegExp(`(?:${KOREAN_SECRET_KEY})$`, "i");
 const PROSE_WORD = /[^\s,}\]]*/y;
 /** Max chars inside a JSON []/{} value (excluding the opening bracket). Overflow fail-closes. */
 const JSON_CONTAINER_CHARS = 256;
+/** Max JSON strings holding escaped JSON decoded under a JSON key. Overflow stops recursion. */
+const JSON_STRING_DEPTH = 8;
 /** Max nesting depth for JSON []/{} under a secret key. Overflow fail-closes. */
 const JSON_CONTAINER_DEPTH = 32;
 /**
@@ -1008,14 +1010,46 @@ function scanJsonValueEnd(text: string, start: number): number {
 	while (i < text.length && text[i] !== "," && text[i] !== "}" && text[i] !== "]") i++;
 	return i;
 }
-
+/** Decode a JSON string value; a cut-off or invalid outer string decodes its valid prefix so nested keys still mask. */
+function decodeJsonStringLenient(raw: string): string | null {
+	if (raw.length < 2 || raw[0] !== '"') return null;
+	try {
+		const parsed = JSON.parse(raw);
+		return typeof parsed === "string" ? parsed : null;
+	} catch {}
+	let out = "";
+	for (let i = 1; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (ch === '"') return out;
+		if (ch !== "\\") {
+			out += ch;
+			continue;
+		}
+		const esc = raw[++i];
+		if (esc === undefined) break;
+		if (esc === '"' || esc === "\\" || esc === "/") out += esc;
+		else if (esc === "b") out += "\b";
+		else if (esc === "f") out += "\f";
+		else if (esc === "n") out += "\n";
+		else if (esc === "r") out += "\r";
+		else if (esc === "t") out += "\t";
+		else if (esc === "u") {
+			const hex = raw.slice(i + 1, i + 5);
+			if (hex.length < 4 || !/^[0-9a-fA-F]{4}$/.test(hex)) return out;
+			out += String.fromCharCode(parseInt(hex, 16));
+			i += 4;
+		} else return out;
+	}
+	return out;
+}
 /**
  * Redact JSON secret keys without global quote pairing.
  * Find local `"…":` spans (short, ≤256), JSON.parse-decode the key (incl. `\uXXXX`),
  * and if it is a secret name, mask its value. Ambiguous/overflow values fail-closed to EOS.
+ * A JSON string value that embeds escaped JSON recurses (bounded depth) through the same rules.
  * Stray quotes elsewhere cannot skip a later `"password":` span.
  */
-function redactJsonSecrets(text: string): string {
+function redactJsonSecrets(text: string, depth = 0): string {
 	let out = "";
 	let last = 0;
 	SECRET_JSON_KEY_SPAN.lastIndex = 0;
@@ -1036,7 +1070,28 @@ function redactJsonSecrets(text: string): string {
 			valueAt = quotedAt;
 		}
 		const quoted = text[valueAt] === '"' || text[valueAt] === "'";
-		if (!SECRET_JSON_KEY_NAME.test(decoded) && !(quoted && KOREAN_SECRET_KEY_END.test(decoded))) continue;
+		if (!SECRET_JSON_KEY_NAME.test(decoded) && !(quoted && KOREAN_SECRET_KEY_END.test(decoded))) {
+			// Escaped JSON inside a JSON string value: decode, redact with the same rules, re-encode only if changed.
+			if (text[valueAt] === '"' && depth < JSON_STRING_DEPTH) {
+				const valueEnd = scanQuotedJson(text, valueAt);
+				const raw = text.slice(valueAt, valueEnd);
+				if (raw.includes('\\"')) {
+					const parsed = decodeJsonStringLenient(raw);
+					if (parsed !== null) {
+						const resume = SECRET_JSON_KEY_SPAN.lastIndex;
+						const nested = redactJsonSecrets(parsed, depth + 1);
+						SECRET_JSON_KEY_SPAN.lastIndex = resume;
+						if (nested !== parsed) {
+							out += text.slice(last, valueAt) + JSON.stringify(nested);
+							last = valueEnd;
+							SECRET_JSON_KEY_SPAN.lastIndex = valueEnd;
+							if (valueEnd >= text.length) break;
+						}
+					}
+				}
+			}
+			continue;
+		}
 		// Quoted prose (`"암호": 누락`) has no JSON value after a Korean label: take one word, not the rest.
 		let valueEnd: number;
 		if (!quoted && text[valueAt] !== "[" && text[valueAt] !== "{" && KOREAN_SECRET_KEY_END.test(decoded)) {
