@@ -490,16 +490,36 @@ const SECRET =
 const PRIVATE_KEY = /(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)(?:[^"'[\]{}]*?(?=-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)|[\s\S]*)/g;
 /** A secret word, alone or ending a header or environment name (`x-api-key`, `DB_PASSWORD`). */
 const SECRET_KEY = "(?:[A-Za-z0-9]{1,32}[_-]){0,4}(?:token|access[_-]?token|(?:id|refresh|session)[_-]?token|_?auth[_-]?token|api[_-]?key|apikey|secret|secret[_-]?key|client[_-]?secret|(?:secret[_-]?)?access[_-]?key|password|passwd|pass[_-]?phrase|pgpassword|authorization|cookies?|session[_-]?key|x-auth)";
-/** Korean key words our texts use as labels (`비밀번호=`, `토큰:`); only a following `=`/`:` makes one a key. */
-const KOREAN_SECRET_KEY = "비밀번호|암호|패스워드|토큰|인증키";
+/**
+ * Korean key words our texts use as labels (`비밀번호=`, `토큰:`); only a following `=`/`:` makes one a key.
+ * `비밀번호` also occurs with bracket or bold marks (`비밀번호(임시):`, `**비밀번호**:`, `[비밀번호]:`).
+ */
+const KOREAN_PASSWORD_LABEL = `(?:[*_]{1,3}|[\\[(])?비밀 ?번호(?:(?:[*_]{1,3}|[\\])]|\\([^()\\r\\n]{1,32}\\)|\\[[^\\[\\]\\r\\n]{1,32}\\])(?:[*_]{1,3})?)?`;
+const KOREAN_WORDS = `(?:${KOREAN_PASSWORD_LABEL}|암호화 ?키|암호 ?키|비밀 ?키|액세스 ?키|API ?키|PIN ?번호|인증 ?번호|인증 ?키|접속 ?키|암호|패스워드|토큰|비번|시크릿)`;
+/** Composed, and decomposed (NFD) as some macOS sources write it. */
+const KOREAN_SECRET_KEY = `${KOREAN_WORDS}|${KOREAN_WORDS.normalize("NFD")}`;
+/** A Korean label whose separator ends a line: the next line is not its value (marker cannot occur in input). */
+const KOREAN_LINE_END = new RegExp(`((?:${KOREAN_SECRET_KEY})["']?[ \\t]*[=:：＝][ \\t]*)\\n`, "gi");
+const LINE_END_MARKER = "\u0001";
+/** Start of a quoted value on the line after a line-ending key; a quoted next-line label (`"비밀번호":`) is not one. */
+function nextLineQuotedValue(text: string, lineEnd: number): number {
+	let i = lineEnd + 1;
+	while (text[i] === " " || text[i] === "\t") i++;
+	if (text[i] !== '"' && text[i] !== "'") return -1;
+	const end = scanQuotedJson(text, i);
+	let j = end;
+	while (text[j] === " " || text[j] === "\t") j++;
+	if (text[j] === ":" || text[j] === "=" || text[j] === "：" || text[j] === "＝") return -1;
+	return i;
+}
 /**
  * `key=`, `key:` or a quote-wrapped key. The `loose` forms (`'key':`, or two different quote
  * characters) also occur in prose: "failed to parse 'token': token = x". `"key":` is left
  * out: redactJsonSecrets has already masked it.
  */
-const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|(?:${KOREAN_SECRET_KEY})[ \\t]*[=:]|(?:["'])(?:${KOREAN_SECRET_KEY})(?:["'])[ \\t]*=|'(?:${KOREAN_SECRET_KEY})'[ \\t]*:|(["'])${SECRET_KEY}\\1[ \\t]*=|(?<loose>'${SECRET_KEY}'[ \\t]*:|(?:'${SECRET_KEY}"|"${SECRET_KEY}')[ \\t]*[=:]))[ \\t]*`, "gi");
+const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|(?:${KOREAN_SECRET_KEY})[ \\t]*[=:：＝]|(?:["'])(?:${KOREAN_SECRET_KEY})(?:["'])[ \\t]*=|'(?:${KOREAN_SECRET_KEY})'[ \\t]*:|(["'])${SECRET_KEY}\\1[ \\t]*=|(?<loose>'${SECRET_KEY}'[ \\t]*:|(?:'${SECRET_KEY}"|"${SECRET_KEY}')[ \\t]*[=:]))[ \\t]*`, "gi");
 /** A comma that begins another assignment with a value ends an unquoted value. */
-const ASSIGNMENT_AFTER_COMMA = new RegExp(`,[ \\t]*(?:${SECRET_KEY}[ \\t]*[=:]|(?:${KOREAN_SECRET_KEY})[ \\t]*[=:]|["'](?:${SECRET_KEY}|${KOREAN_SECRET_KEY})["'][ \\t]*=)[ \\t]*(?=[^\\s,;&])`, "iy");
+const ASSIGNMENT_AFTER_COMMA = new RegExp(`,[ \\t]*(?:${SECRET_KEY}[ \\t]*[=:]|(?:${KOREAN_SECRET_KEY})[ \\t]*[=:：＝]|["'](?:${SECRET_KEY}|${KOREAN_SECRET_KEY})["'][ \\t]*=)[ \\t]*(?=[^\\s,;&])`, "iy");
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
@@ -554,9 +574,17 @@ function redactSecretAssignments(text: string): string {
 	SECRET_ASSIGNMENT.lastIndex = 0;
 	for (let match = SECRET_ASSIGNMENT.exec(text); match; match = SECRET_ASSIGNMENT.exec(text)) {
 		SECRET_ASSIGNMENT.lastIndex = match.index + 1;
-		const valueAt = match.index + match[0].length;
+		const rawValueAt = match.index + match[0].length;
 		const nested = match.index < certain;
-		if (nested && valueAt <= certain) continue;
+		if (nested && rawValueAt <= certain) continue;
+		// A Korean key at the end of a line has no value on that line; only a quoted value on the
+		// next line is still taken. Otherwise the next line's word or label belongs to its own rule.
+		let valueAt = rawValueAt;
+		if (text[valueAt] === "\n") {
+			const quotedAt = nextLineQuotedValue(text, valueAt);
+			if (quotedAt < 0) continue;
+			valueAt = quotedAt;
+		}
 		// Header objects list values in an array or object, which the value scan would cut at its first space.
 		const structured = (text[valueAt] === "[" || text[valueAt] === "{") && (/cookie/i.test(match[0]) || /^.[ \t]{0,8}["']/.test(text.slice(valueAt, valueAt + 10)));
 		const valueEnd = structured ? scanJsonContainer(text, valueAt) : scanAssignmentValueEnd(text, valueAt, seen, ends);
@@ -569,6 +597,9 @@ function redactSecretAssignments(text: string): string {
 }
 /** Decoded JSON object keys that redact their following value (case-insensitive). */
 const SECRET_JSON_KEY_NAME = new RegExp(`^(?:${SECRET_KEY}|${KOREAN_SECRET_KEY})$`, "i");
+/** A longer Korean label (`임시비밀번호`) also occurs in quoted prose: only a quoted value shows it is a key. */
+const KOREAN_SECRET_KEY_END = new RegExp(`(?:${KOREAN_SECRET_KEY})$`, "i");
+const PROSE_WORD = /[^\s,}\]]*/y;
 /** Max chars inside a JSON []/{} value (excluding the opening bracket). Overflow fail-closes. */
 const JSON_CONTAINER_CHARS = 256;
 /** Max nesting depth for JSON []/{} under a secret key. Overflow fail-closes. */
@@ -611,7 +642,8 @@ const AUTH_HEADER_OTHER_SCHEME = String.raw`(?!["'[{]|(?:bearer|basic|digest|aws
 const AUTH_HEADER_OTHER_QUOTED = new RegExp(String.raw`(["'])\b(?:proxy-)?authorization[ \t]{0,8}:[ \t]{0,8}${AUTH_HEADER_OTHER_SCHEME}(?:[^"'\\\r\n]|\\.)*`, "gi");
 const AUTH_HEADER_OTHER = new RegExp(String.raw`\b((?:proxy-)?authorization[ \t]{0,8}:[ \t]{0,8})${AUTH_HEADER_OTHER_SCHEME}[^\r\n]*`, "gi");
 /** Secret-named XML elements: markup inside a value is skipped when looking for the matching close. */
-const XML_SECRET_OPEN = /<(password|passwd|pass[-_]?phrase|token|access[-_]?token|(?:id|refresh|session)[-_]?token|api[-_]?key|apikey|secret|secret[-_]?key|client[-_]?secret|(?:secret[-_]?)?access[-_]?key|session[-_]?key|x-auth)(?=[\s>])[^>]{0,255}(?<!\/)>/gi;
+const XML_SECRET_NAMES = "password|passwd|pass[-_]?phrase|token|access[-_]?token|(?:id|refresh|session)[-_]?token|api[-_]?key|apikey|secret|secret[-_]?key|client[-_]?secret|(?:secret[-_]?)?access[-_]?key|session[-_]?key|x-auth";
+const XML_SECRET_OPEN = new RegExp(String.raw`<(${XML_SECRET_NAMES})(?=[\s>])[^>]{0,255}(?<!\/)>`, "gi");
 const xmlWhitespace = (c: string | undefined): boolean => c === " " || c === "\t" || c === "\r" || c === "\n";
 /** Case-insensitive comparison of `name` starting at `at` (ASCII case folding is enough for tag names). */
 function xmlTagNameEquals(text: string, at: number, name: string): boolean {
@@ -688,13 +720,31 @@ function redactXmlClosed(text: string): string {
 	}
 	return out + text.slice(last);
 }
+/** A line a later rule reads with the line after it: a secret tag, or a label such as `Cookie:` or `password=`. */
+const XML_WRAP_STOP = new RegExp(String.raw`<(?:${XML_SECRET_NAMES})(?![\w-])|:$|^--?[a-z][\w-]*$|(?:${SECRET_KEY}|${KOREAN_SECRET_KEY})["']?=$`, "i");
+/** Lines of one word after `end` continue a cut-off value: wrapped base64, a key body, child markup. */
+function xmlWrappedValueEnd(text: string, end: number): number {
+	while (text[end] === "\n") {
+		let i = end + 1;
+		while (text[i] === " " || text[i] === "\t") i++;
+		const word = i;
+		while (i < text.length && !xmlWhitespace(text[i])) i++;
+		if (i === word || XML_WRAP_STOP.test(text.slice(word, i))) break;
+		while (text[i] === " " || text[i] === "\t") i++;
+		if (i < text.length && text[i] !== "\n") break;
+		end = i;
+	}
+	return end;
+}
+/** Anything that prints as nothing: a line of these holds no value, so the value is further down. */
+const XML_BLANK = /[\s\u200b\u2060]/;
 /** End of the line an unclosed opening tag masks; with only blanks after the tag, the next non-empty line too. */
 function xmlUnclosedMaskEnd(text: string, openEnd: number): number {
 	const len = text.length;
 	let lineEnd = openEnd;
 	while (lineEnd < len && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd++;
 	let k = openEnd;
-	while (k < lineEnd && (text[k] === " " || text[k] === "\t")) k++;
+	while (k < lineEnd && XML_BLANK.test(text[k]!)) k++;
 	if (k < lineEnd) return lineEnd;
 	let i = lineEnd;
 	while (i < len) {
@@ -702,7 +752,7 @@ function xmlUnclosedMaskEnd(text: string, openEnd: number): number {
 		let e = i;
 		while (e < len && text[e] !== "\n" && text[e] !== "\r") e++;
 		let s = i;
-		while (s < e && (text[s] === " " || text[s] === "\t")) s++;
+		while (s < e && XML_BLANK.test(text[s]!)) s++;
 		if (s < e) return e;
 		i = e;
 	}
@@ -722,7 +772,7 @@ function redactXmlUnclosed(text: string): string {
 			if (findXmlClose(text, openEnd, name) >= 0) continue;
 			noClose.add(key);
 		}
-		const maskEnd = xmlUnclosedMaskEnd(text, openEnd);
+		const maskEnd = xmlWrappedValueEnd(text, xmlUnclosedMaskEnd(text, openEnd));
 		if (maskEnd <= openEnd) continue;
 		out += text.slice(last, openEnd) + "[redacted]";
 		last = maskEnd;
@@ -730,12 +780,21 @@ function redactXmlUnclosed(text: string): string {
 	}
 	return out + text.slice(last);
 }
+/**
+ * Known limits (left as is):
+ * - D1 remainder: a cut-off element whose remaining value has spaces (child markup such as
+ *   `<value type="a">S</value>`, a passphrase, a PuTTY key header) or begins after a blank line
+ *   inside it still prints; xmlWrappedValueEnd only continues through contiguous one-word lines.
+ * - D3: an unclosed secret tag followed by a comment or CDATA that itself holds a same-named
+ *   closed element: noClose is cached per tag name, so the inner closed element is skipped and
+ *   its value prints (a secret tag inside a comment).
+ */
 function redactXmlSecrets(text: string): string {
 	return text.includes("<") ? redactXmlUnclosed(redactXmlClosed(text)) : text;
 }
 const SIGNATURE = /([?&][\w-]{0,32}(?:sig|signature|credential)=|\bSignature=(?=[0-9a-f]{32}))[^&\s"'<>]+/gi;
 /** A secret key and its string value inside JSON that is itself a string: the quotes are escaped. */
-const ENCODED_JSON_SECRET = new RegExp(String.raw`((\\{1,8}")(?:${SECRET_KEY}|${KOREAN_SECRET_KEY})\2[ \t]{0,8}:[ \t]{0,8}\2)[\s\S]*?(?=(?<!\\)\2|$)`, "gi");
+const ENCODED_JSON_SECRET = new RegExp(String.raw`((\\{1,8}")(?:${SECRET_KEY}|[^"\\\r\n]{0,32}?(?:${KOREAN_SECRET_KEY}))\2[ \t]{0,8}:[ \t]{0,8}\2)[\s\S]*?(?=(?<!\\)\2|$)`, "gi");
 // Userinfo is everything between :// and @, under any scheme (includes empty user `https://:pw@`). A
 // password may hold `"`, `<` or `>`; without one those end the URL, so a later e-mail address is not
 // read as its host.
@@ -929,11 +988,23 @@ function redactJsonSecrets(text: string): string {
 		} catch {
 			continue;
 		}
-		if (typeof decoded !== "string" || !SECRET_JSON_KEY_NAME.test(decoded)) continue;
+		if (typeof decoded !== "string") continue;
 		const keyAt = match.index;
 		const sep = match[2]!;
-		const valueAt = keyAt + match[0].length;
-		const valueEnd = scanJsonValueEnd(text, valueAt);
+		let valueAt = keyAt + match[0].length;
+		if (text[valueAt] === LINE_END_MARKER) {
+			const quotedAt = nextLineQuotedValue(text, valueAt);
+			if (quotedAt < 0) continue;
+			valueAt = quotedAt;
+		}
+		const quoted = text[valueAt] === '"' || text[valueAt] === "'";
+		if (!SECRET_JSON_KEY_NAME.test(decoded) && !(quoted && KOREAN_SECRET_KEY_END.test(decoded))) continue;
+		// Quoted prose (`"암호": 누락`) has no JSON value after a Korean label: take one word, not the rest.
+		let valueEnd: number;
+		if (!quoted && text[valueAt] !== "[" && text[valueAt] !== "{" && KOREAN_SECRET_KEY_END.test(decoded)) {
+			PROSE_WORD.lastIndex = valueAt;
+			valueEnd = valueAt + PROSE_WORD.exec(text)![0].length;
+		} else valueEnd = scanJsonValueEnd(text, valueAt);
 		out += text.slice(last, keyAt) + JSON.stringify(decoded) + sep + '"[redacted]"';
 		last = valueEnd;
 		SECRET_JSON_KEY_SPAN.lastIndex = valueEnd;
@@ -966,6 +1037,7 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(OPENSSL_PASS, "$1[redacted]")
 		.replace(SSHPASS_ENV, "$1[redacted]")
 		.replace(SSHPASS_COMMAND, (command) => command.replace(SSHPASS_PASSWORD, "$1[redacted]"))
+		.replace(KOREAN_LINE_END, `$1${LINE_END_MARKER}`)
 		.replace(/[\t\n]+/g, " ")
 		// Collapse runs of spaces once (linear) so secret patterns never backtrack across them.
 		.replace(/ {2,}/g, " ")
@@ -985,7 +1057,8 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(VALUELESS_COOKIE_PAIRS, "$1[redacted]");
 	if (/\bcurl\b/.test(text)) text = text.replace(CURL_PAIR, "$1$2$1$3$4[redacted]$4");
 	text = redactJsonSecrets(text);
-	text = redactSecretAssignments(text).replace(SECRET, "[redacted]");
+	text = redactSecretAssignments(text.split(LINE_END_MARKER).join("\n")).replace(SECRET, "[redacted]");
+	text = text.replace(/\n/g, " ").replace(/ {2,}/g, " ");
 	if (text.length > limit) {
 		let cut = limit;
 		// Do not split an astral character: drop a high surrogate whose low half is cut off.

@@ -206,3 +206,144 @@ test.each([
 ])("boundedText leaves an ordinary Korean sentence alone: %s", (text) => {
 	expect(boundedText(text)).toBe(text);
 });
+
+test.each([
+	`<secret>AAAA1111\n${SECRET}`,
+	`<secret>\nAAAA1111\n${SECRET}\nZz9kLm4P==`,
+	`<password><!-- note -->\n${SECRET}`,
+	`<password>\n<![CDATA[\n${SECRET}\n]]>`,
+	`<password>\n  <value>\n    ${SECRET}\n  </value>`,
+	`<secret>\n<password>\n${SECRET}`,
+	`<password>\nAAAA\n${SECRET}\n</passwd>`,
+])("boundedText masks an unclosed XML secret wrapped over one-word lines: %s", (text) => {
+	const out = boundedText(`${text}\nERROR exit=2 path=/tmp/a.ts:10`);
+	expect(out).not.toContain(SECRET);
+	expect(out).toEndWith(" ERROR exit=2 path=/tmp/a.ts:10");
+});
+
+test.each([
+	`비밀번호：${SECRET}`,
+	`토큰＝${SECRET}`,
+	`${"비밀번호: ".normalize("NFD")}${SECRET}`,
+	`${'{"암호":"'.normalize("NFD")}${SECRET}"}`,
+	`비밀 번호: ${SECRET}`,
+	`접속키=${SECRET}`,
+	`비밀키=${SECRET}`,
+	`인증번호: ${SECRET}`,
+	`{"임시비밀번호":"${SECRET}"}`,
+	`{"관리자 비밀번호":"${SECRET}"}`,
+	String.raw`{"body":"{\"새비밀번호\":\"${SECRET}\"}"}`,
+])("boundedText masks further Korean key forms: %s", (text) => {
+	expect(boundedText(text)).not.toContain(SECRET);
+});
+
+test.each([
+	'"잘못된 암호": 다시 시도하세요',
+	'{"입력 토큰": 1234, "출력 토큰": 567}',
+])("boundedText leaves a longer Korean label without a quoted value alone: %s", (text) => {
+	expect(boundedText(text)).toBe(text);
+});
+
+test.each(["\u00a0", "\u3000", "\u200b"])("boundedText treats %j after an unclosed secret tag as blank", (blank) => {
+	expect(boundedText(`<password>${blank}\n${SECRET}`)).not.toContain(SECRET);
+});
+
+test.each([
+	`<password>x <!--\n<password>\nmy pass ${SECRET} end\n</password>\n-->`,
+	`<secret>AAAA\n<password\n  type="x">\nmy pass ${SECRET}`,
+	`<secret>AAAA\nCookie:\nsid=${SECRET}; a=b`,
+	`<secret>AAAA\npassword=\n"my ${SECRET}"`,
+	`<secret>AAAA\n--password\n"my ${SECRET}"`,
+])("boundedText does not let a wrapped value swallow the next secret's label: %s", (text) => {
+	expect(boundedText(text)).not.toContain(SECRET);
+});
+
+test("boundedText keeps the text after a quoted Korean label that has no quoted value", () => {
+	const out = boundedText(`필수 입력 "암호": ${SECRET}\nERROR exit=2 path=/tmp/a.ts:10`);
+	expect(out).not.toContain(SECRET);
+	expect(out).toEndWith(" ERROR exit=2 path=/tmp/a.ts:10");
+});
+
+test.each([
+	["비번", ": "],
+	["비번", "="],
+	["시크릿", ": "],
+	["시크릿", "="],
+	["액세스 키", ": "],
+	["액세스 키", "="],
+	["API 키", ": "],
+	["API 키", "="],
+	["암호키", ": "],
+	["암호키", "="],
+	["암호화 키", ": "],
+	["암호화 키", "="],
+	["PIN번호", ": "],
+	["PIN번호", "="],
+	["api 키", "="],
+	["pin번호", ": "],
+])("boundedText masks an added Korean secret label when a colon or equals follows: %s%s", (key, sep) => {
+	const out = boundedText(`${key}${sep}${SECRET}`);
+	expect(out).not.toContain(SECRET);
+	expect(out).toBe(`${key}${sep}[redacted]`);
+});
+
+test.each([
+	`비밀번호(임시): ${SECRET}`,
+	`비밀번호[임시]: ${SECRET}`,
+	`**비밀번호**: ${SECRET}`,
+	`__비밀번호__=${SECRET}`,
+	`[비밀번호]: ${SECRET}`,
+	`(비밀번호)=${SECRET}`,
+	`**비밀번호(임시)**: ${SECRET}`,
+	`{"**비밀번호**":"${SECRET}"}`,
+	`{"비밀번호(임시)":"${SECRET}"}`,
+	`{"API 키":"${SECRET}"}`,
+])("boundedText masks a bracket or bold marked 비밀번호 and quoted Korean labels: %s", (text) => {
+	expect(boundedText(text)).not.toContain(SECRET);
+});
+
+test.each([
+	"비번을 잊어버렸습니다",
+	"시크릿 모드로 열었습니다",
+	"액세스 키가 만료되었습니다",
+	"API 키를 발급했습니다",
+	"암호키가 없습니다",
+	"암호화 키를 교체하세요",
+	"PIN번호가 일치하지 않습니다",
+	"**비밀번호**를 잊어버렸습니다",
+	"비밀번호(임시) 문자를 받지 못했습니다",
+	`비번 ${SECRET}`,
+	`시크릿 ${SECRET}`,
+	`API 키 ${SECRET}`,
+	`비밀번호 ${SECRET}`,
+	`비번은 ${SECRET}`,
+	`시크릿은 ${SECRET}`,
+	`PIN번호는 ${SECRET}`,
+	`비밀번호는 ${SECRET}`,
+])("boundedText leaves an ordinary sentence or blank/particle form alone: %s", (text) => {
+	expect(boundedText(text)).toBe(text);
+});
+
+test.each(["암호", "비밀번호", "토큰"])("boundedText does not take the following line after a line-ending Korean key: %s", (key) => {
+	const next = "ERROR exit=2 path=/tmp/a.ts:10";
+	const out = boundedText(`${key}:\n${next}`);
+	expect(out).toBe(`${key}: ${next}`);
+	expect(boundedText(`${key}:  \n${next}`)).toBe(`${key}: ${next}`);
+});
+
+test.each([
+	[`암호:\n비밀번호: ${SECRET}`, `암호: 비밀번호: [redacted]`],
+	[`암호:\nToken: ${SECRET}`, `암호: Token: [redacted]`],
+	[`암호:\n"비밀번호": ${SECRET}`, `암호: "비밀번호": "[redacted]"`],
+	[`"암호":\nERROR exit=2`, `"암호": ERROR exit=2`],
+	[`"암호":\n"비밀번호": ${SECRET}`, `"암호": "비밀번호": "[redacted]"`],
+])("boundedText keeps the next line's label after a line-ending Korean key: %s", (text, expected) => {
+	const out = boundedText(text);
+	expect(out).toBe(expected);
+});
+
+test("boundedText still masks a quoted value on the next line of a line-ending Korean key", () => {
+	const out = boundedText(`암호:\n"my ${SECRET}"`);
+	expect(out).not.toContain(SECRET);
+	expect(out).toBe("암호: [redacted]");
+});
