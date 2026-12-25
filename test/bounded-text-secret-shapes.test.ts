@@ -444,6 +444,12 @@ test("boundedText keeps escaped NFD Korean without a secret byte-identical", () 
 	expect(boundedText(text)).toBe(text);
 });
 
+test("boundedText takes linear time on a long run of backslashes", () => {
+	const start = performance.now();
+	boundedText("\\".repeat(200_000));
+	expect(performance.now() - start).toBeLessThan(500);
+});
+
 test("boundedText masks a readable-pass tail even when it absorbs an earlier marker", () => {
 	// First pass masks the token; the readable pass masks the whole quoted value, so the marker count
 	// is unchanged and only comparing the readable form keeps the tail hidden.

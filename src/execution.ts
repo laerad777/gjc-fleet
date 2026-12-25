@@ -1112,7 +1112,8 @@ function redactJsonSecrets(text: string, depth = 0): string {
  * Also covers URL userinfo, CLI secret flags, and JSON secret keys (review-found gap).
  */
 /** Hangul syllables (and NFD jamo) written as `\uXXXX`, behind any number of backslashes (JSON inside JSON). */
-const ESCAPED_HANGUL = /\\+u(a[c-f][0-9a-f]{2}|[bc][0-9a-f]{3}|d[0-6][0-9a-f]{2}|d7(?:[0-9][0-9a-f]|a[0-3])|11[0-9a-f]{2})/gi;
+// Starts only at the first backslash of a run: otherwise a long run without `u` costs quadratic time.
+const ESCAPED_HANGUL = /(?<!\\)\\+u(a[c-f][0-9a-f]{2}|[bc][0-9a-f]{3}|d[0-6][0-9a-f]{2}|d7(?:[0-9][0-9a-f]|a[0-3])|11[0-9a-f]{2})/gi;
 
 export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 	let text = redactText(value);
