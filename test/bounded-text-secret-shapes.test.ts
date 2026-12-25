@@ -188,7 +188,7 @@ test("boundedText masks a Korean secret key inside a sentence and keeps the rest
 	const json = boundedText(`{"비밀번호":"${SECRET}"}`);
 	expect(json).not.toContain(SECRET);
 	expect(json).toBe('{"비밀번호":"[redacted]"}');
-	const escaped = boundedText(String.raw`{"body":"{\"비밀번호\":\"${SECRET}\"}"}`);
+	const escaped = boundedText(`{"body":"{\\"비밀번호\\":\\"${SECRET}\\"}"}`);
 	expect(escaped).not.toContain(SECRET);
 	const python = boundedText(`{'비밀번호': '${SECRET}', 'ok': 1}`);
 	expect(python).not.toContain(SECRET);
@@ -232,7 +232,7 @@ test.each([
 	`인증번호: ${SECRET}`,
 	`{"임시비밀번호":"${SECRET}"}`,
 	`{"관리자 비밀번호":"${SECRET}"}`,
-	String.raw`{"body":"{\"새비밀번호\":\"${SECRET}\"}"}`,
+	`{"body":"{\\"새비밀번호\\":\\"${SECRET}\\"}"}`,
 ])("boundedText masks further Korean key forms: %s", (text) => {
 	expect(boundedText(text)).not.toContain(SECRET);
 });
