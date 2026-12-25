@@ -498,9 +498,47 @@ const KOREAN_PASSWORD_LABEL = `(?:[*_]{1,3}|[\\[(])?비밀 ?번호(?:(?:[*_]{1,3
 const KOREAN_WORDS = `(?:${KOREAN_PASSWORD_LABEL}|암호화 ?키|암호 ?키|비밀 ?키|액세스 ?키|API ?키|PIN ?번호|인증 ?번호|인증 ?키|접속 ?키|암호|패스워드|토큰|비번|시크릿)`;
 /** Composed, and decomposed (NFD) as some macOS sources write it. */
 const KOREAN_SECRET_KEY = `${KOREAN_WORDS}|${KOREAN_WORDS.normalize("NFD")}`;
-/** A Korean label whose separator ends a line: the next line is not its value (marker cannot occur in input). */
+/** A Korean label whose separator ends a line: marked so assignment redaction does not take the next line. */
 const KOREAN_LINE_END = new RegExp(`((?:${KOREAN_SECRET_KEY})["']?[ \\t]*[=:：＝][ \\t]*)\\n`, "gi");
+/** Marker cannot occur in input; restored to a newline before assignment redaction and to a space afterward. */
 const LINE_END_MARKER = "\u0001";
+/** A bare log level on the next line is not the value of a line-ending key. */
+const BARE_LOG_LEVEL = /^(?:trace|debug|info|notice|warn|warning|error|err|fatal|critical|crit|alert|emerg|emergency|verbose)$/i;
+/**
+ * Mark a Korean key whose separator ends its line so assignment redaction does not take the
+ * next line, and mask the next line when it holds exactly one word (a value). This follows
+ * xmlWrappedValueEnd's one-word rule and stop words, except bare log levels, and leaves a
+ * line with several words (`ERROR exit=2`) or a quoted next line for the later rules.
+ */
+function redactKoreanLineEnds(text: string): string {
+	let out = "";
+	let last = 0;
+	KOREAN_LINE_END.lastIndex = 0;
+	for (let match = KOREAN_LINE_END.exec(text); match; match = KOREAN_LINE_END.exec(text)) {
+		const afterLine = match.index + match[0].length;
+		out += text.slice(last, match.index) + match[1]! + LINE_END_MARKER;
+		last = afterLine;
+		const quote = match.index > 0 && (text[match.index - 1] === '"' || text[match.index - 1] === "'") ? text[match.index - 1] : "";
+		let i = afterLine;
+		while (i < text.length && xmlWhitespace(text[i])) i++;
+		const wordStart = i;
+		if (wordStart >= text.length || text[wordStart] === '"' || text[wordStart] === "'") continue;
+		while (i < text.length && !xmlWhitespace(text[i]) && !(quote && (text[i] === "," || text[i] === "}" || text[i] === "]"))) i++;
+		const wordEnd = i;
+		if (wordEnd === wordStart) continue;
+		let j = wordEnd;
+		while (text[j] === " " || text[j] === "\t") j++;
+		const lineEnd = j >= text.length || text[j] === "\n" || text[j] === "\r" ||
+			(quote && (text[j] === "," || text[j] === "}" || text[j] === "]"));
+		if (!lineEnd) continue;
+		const word = text.slice(wordStart, wordEnd);
+		if (XML_WRAP_STOP.test(word) || BARE_LOG_LEVEL.test(word)) continue;
+		out += text.slice(afterLine, wordStart) + (quote === '"' ? '"[redacted]"' : "[redacted]");
+		last = wordEnd;
+		KOREAN_LINE_END.lastIndex = wordEnd;
+	}
+	return out + text.slice(last);
+}
 /** Start of a quoted value on the line after a line-ending key; a quoted next-line label (`"비밀번호":`) is not one. */
 function nextLineQuotedValue(text: string, lineEnd: number): number {
 	let i = lineEnd + 1;
@@ -1036,8 +1074,9 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(SPACED_SECRET_COMMAND, (command) => command.replace(SPACED_SECRET_ASSIGNMENT, "$1[redacted]"))
 		.replace(OPENSSL_PASS, "$1[redacted]")
 		.replace(SSHPASS_ENV, "$1[redacted]")
-		.replace(SSHPASS_COMMAND, (command) => command.replace(SSHPASS_PASSWORD, "$1[redacted]"))
-		.replace(KOREAN_LINE_END, `$1${LINE_END_MARKER}`)
+		.replace(SSHPASS_COMMAND, (command) => command.replace(SSHPASS_PASSWORD, "$1[redacted]"));
+
+	text = redactKoreanLineEnds(text)
 		.replace(/[\t\n]+/g, " ")
 		// Collapse runs of spaces once (linear) so secret patterns never backtrack across them.
 		.replace(/ {2,}/g, " ")

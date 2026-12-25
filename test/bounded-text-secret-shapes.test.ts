@@ -347,3 +347,23 @@ test("boundedText still masks a quoted value on the next line of a line-ending K
 	expect(out).not.toContain(SECRET);
 	expect(out).toBe("암호: [redacted]");
 });
+
+test.each([
+	["LF", `비밀번호:\n${SECRET}\nERROR exit=2`, "비밀번호: [redacted] ERROR exit=2"],
+	["CRLF", `비밀번호:\r\n${SECRET}\r\nERROR exit=2`, "비밀번호: [redacted] ERROR exit=2"],
+	["blank line between", `비밀번호:\n\n${SECRET}`, "비밀번호: [redacted]"],
+	["value at the end of the text", `비밀번호:\n${SECRET}`, "비밀번호: [redacted]"],
+])("boundedText masks a one-word value on the line after a line-ending Korean key (%s)", (_label, text, expected) => {
+	expect(boundedText(text)).toBe(expected);
+});
+
+test.each(["ERROR", "WARN", "INFO", "DEBUG", "TRACE", "FATAL"])(
+	"boundedText leaves a bare log level after a line-ending Korean key: %s",
+	(level) => {
+		expect(boundedText(`비밀번호:\n${level}`)).toBe(`비밀번호: ${level}`);
+	},
+);
+
+test("boundedText leaves a multi-word line after a line-ending Korean key", () => {
+	expect(boundedText("비밀번호:\nERROR exit=2")).toBe("비밀번호: ERROR exit=2");
+});
