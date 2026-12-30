@@ -333,8 +333,9 @@ export async function runGit(
 		maxBytes,
 	);
 }
-/** How long collect() lets pending output and exits arrive, before a deadline and again after its kill. */
+/** Maximum post-kill drain, and catch-up only for a substantially delayed deadline callback. */
 const DEADLINE_DRAIN_MS = 50;
+const DEADLINE_LATE_MS = 5;
 async function collect(
 	child: {
 		stdout: ReadableStream<Uint8Array>;
@@ -345,59 +346,59 @@ async function collect(
 	maxBytes: number,
 	deadlineMs?: number,
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
+	const stdout: Uint8Array[] = [];
+	const stderr: Uint8Array[] = [];
 	const readers = [child.stdout.getReader(), child.stderr.getReader()];
-	// The deadline is final for the call: `kill` ends the child and its process group (Windows: its
-	// job). A descendant that left the group can still hold the pipes, so once the child is gone the
-	// readers drain briefly and are then cancelled (cancel yields EOF).
-	let deadline: ReturnType<typeof setTimeout> | undefined;
-	let deadlineFired = false;
-	if (deadlineMs) {
+	// Open pipes can outlive the root; neither pipe EOF nor reaping is required after the
+	// post-kill cutoff. Don't await cancel hooks either: reader.cancel() settles pending reads.
+	const cancel = () => { for (const reader of readers) void reader.cancel().catch(() => {}); };
+	let timer: NodeJS.Timeout | undefined;
+	let killed = false;
+	const expired = deadlineMs ? Promise.withResolvers<number>() : undefined;
+	if (deadlineMs && expired) {
+		const due = performance.now() + deadlineMs;
 		const enforce = () => {
-			deadlineFired = true;
-			child.kill("SIGKILL");
-			void child.exited.then(() => {
-				setTimeout(() => {
-					for (const reader of readers) reader.cancel().catch(() => {});
-				}, DEADLINE_DRAIN_MS);
-			});
+			killed = true;
+			timer = setTimeout(() => {
+				cancel();
+				expired.resolve(124);
+			}, DEADLINE_DRAIN_MS).unref();
+			try { child.kill("SIGKILL"); } catch (error) { expired.reject(error); }
 		};
-		// After a blocked event loop this timer runs before the output and the exit that arrived
-		// meanwhile. Let them in first, or a command that finished in time would report 124.
-		deadline = setTimeout(() => {
-			deadline = setTimeout(enforce, DEADLINE_DRAIN_MS);
-		}, deadlineMs);
+		timer = setTimeout(() => {
+			// A blocked loop can deliver the timer before pipes/exit that arrived while blocked.
+			if (performance.now() - due >= DEADLINE_LATE_MS)
+				timer = setTimeout(enforce, DEADLINE_DRAIN_MS).unref();
+			else enforce();
+		}, deadlineMs).unref();
 	}
-	const read = async (
-		reader: ReadableStreamDefaultReader<Uint8Array> | { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> },
-	) => {
+	const read = async (reader: (typeof readers)[number], chunks: Uint8Array[]) => {
 		let size = 0;
-		const chunks: Uint8Array[] = [];
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			size += value!.length;
-			if (size > maxBytes) throw new Error("command_output_limit");
-			chunks.push(value!);
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				size += value.length;
+				if (size > maxBytes) throw new Error("command_output_limit");
+				chunks.push(value);
+			}
+		} finally {
+			reader.releaseLock();
 		}
-		return Buffer.concat(chunks).toString("utf8");
 	};
 	try {
-		const [stdout, stderr, exit] = await Promise.all([
-			read(readers[0]!),
-			read(readers[1]!),
-			child.exited,
-		]);
-		// A deadline that cancelled the readers means truncated output: never report a
-		// successful exit for it, even when the root itself had already exited zero.
-		return { exit: deadlineFired && exit === 0 ? 124 : exit, stdout, stderr };
+		const work = Promise.all([read(readers[0]!, stdout), read(readers[1]!, stderr), child.exited]).then(([, , exit]) => exit);
+		const exit = await (expired ? Promise.race([work, expired.promise]) : work);
+		return {
+			exit: killed && exit === 0 ? 124 : exit,
+			stdout: Buffer.concat(stdout).toString("utf8"),
+			stderr: Buffer.concat(stderr).toString("utf8"),
+		};
 	} catch (error) {
-		child.kill("SIGKILL");
-		// A locked reader over a pipe that still holds unread bytes keeps Bun's event loop alive on
-		// POSIX, so the calling process would never exit. Release both pipe ends explicitly.
-		for (const reader of readers) reader.cancel().catch(() => {});
+		try { if (!killed) child.kill("SIGKILL"); } finally { cancel(); }
 		throw error;
 	} finally {
-		if (deadline) clearTimeout(deadline);
+		clearTimeout(timer);
 	}
 }
 /**

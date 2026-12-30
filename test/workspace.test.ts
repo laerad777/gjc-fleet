@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import {
 	access,
@@ -1711,6 +1711,76 @@ test("m7-gj-01 run() deadline is final when a descendant holds the pipes", async
 	const quick = await run([process.execPath, "-e", "console.log('ok')"], cwd, 4096, undefined, 5000);
 	expect(quick).toMatchObject({ exit: 0, stdout: "ok\n", stderr: "" });
 });
+test.each([false, true])("run() bounds post-kill drain and cleans up timers (reaped: %s)", async (reaped) => {
+	const exited = Promise.withResolvers<number>();
+	const cancelled: string[] = [];
+	let finishStdout!: () => void;
+	let finishStderr!: () => void;
+	const stdout = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Buffer.from("partial output"));
+			finishStdout = () => controller.close();
+		},
+		cancel() {
+			cancelled.push("stdout");
+			return Promise.withResolvers<void>().promise;
+		},
+	});
+	const stderr = new ReadableStream<Uint8Array>({
+		start(controller) { finishStderr = () => controller.close(); },
+		cancel() { cancelled.push("stderr"); },
+	});
+	let kills = 0;
+	const child = {
+		stdout, stderr, exited: exited.promise,
+		kill() {
+			kills++;
+			if (reaped) {
+				finishStdout();
+				finishStderr();
+				exited.resolve(137);
+			}
+		},
+	};
+	// Drive the callbacks at their exact due times; a running loop gets no catch-up grace.
+	let now = 0;
+	const armed: { fire: () => void; unref: boolean; handle: NodeJS.Timeout }[] = [];
+	const cleared = new Set<unknown>();
+	const clock = spyOn(performance, "now").mockImplementation(() => now);
+	const schedule = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms: number) => {
+		const due = now + ms;
+		const timer = {
+			fire: () => { now = due; callback(); },
+			unref: false,
+			handle: { unref() { timer.unref = true; return this; } } as NodeJS.Timeout,
+		};
+		armed.push(timer);
+		return timer.handle;
+	}) as typeof setTimeout);
+	const cleanup = spyOn(globalThis, "clearTimeout").mockImplementation((timer) => { cleared.add(timer); });
+	const spawn = spyOn(Bun, "spawn").mockReturnValue(child as unknown as Bun.Subprocess);
+	try {
+		const result = run([process.execPath], tmpdir(), 1024, undefined, 20);
+		await Promise.resolve(); // collect the queued stdout chunk
+		armed[0]!.fire();
+		expect(kills).toBe(1);
+		expect(armed).toHaveLength(2);
+		if (!reaped) {
+			armed[1]!.fire();
+			expect(now).toBe(70);
+		}
+		expect(await result).toMatchObject({ exit: reaped ? 137 : 124, stdout: "partial output", stderr: "" });
+		expect(cancelled.sort()).toEqual(reaped ? [] : ["stderr", "stdout"]);
+		expect(armed.every((timer) => timer.unref)).toBe(true);
+		expect(cleared.has(armed[1]!.handle)).toBe(true);
+	} finally {
+		spawn.mockRestore();
+		schedule.mockRestore();
+		cleanup.mockRestore();
+		clock.mockRestore();
+	}
+});
+
 test("run() keeps the result of a command that finished while the event loop was blocked past the deadline", async () => {
 	const cwd = mkdtempSync(join(tmpdir(), "run-late-loop-"));
 	directories.push(cwd);
