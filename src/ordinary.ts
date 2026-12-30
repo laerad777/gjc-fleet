@@ -1,4 +1,4 @@
-import { forceKillTree, spawnTrusted } from "./spawn";
+import { forceKillTree, spawnOwned } from "./spawn";
 /**
  * Discovery-only ordinary asks through the PUBLIC, Broker-bound CLI.
  * A retained action is evidence for display, not proof of a current owned ask.
@@ -154,7 +154,7 @@ async function observe(
 		)
 	)
 		throw new Error("invalid_transport");
-	const child = spawnTrusted(
+	using group = spawnOwned(
 		[
 			transport.command,
 			...transport.args,
@@ -176,11 +176,12 @@ async function observe(
 			env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" },
 		},
 	);
-	child.stdin.end();
+	const { child } = group;
+	const readers: { cancel(): Promise<void> }[] = [];
+	let settled = false;
 	let timer: ReturnType<typeof setTimeout>;
 	const deadline = new Promise<never>((_, reject) => {
 		timer = setTimeout(() => {
-			forceKillTree(child);
 			reject(new Error("observation_timeout"));
 		}, 5000);
 	});
@@ -189,21 +190,20 @@ async function observe(
 		limit: number,
 	): Promise<string> {
 		const reader = stream.getReader();
+		readers.push(reader);
 		const chunks: Uint8Array[] = [];
 		let size = 0;
 		for (;;) {
 			const { value, done } = await reader.read();
 			if (done) break;
 			size += value.length;
-			if (size > limit) {
-				forceKillTree(child);
-				throw new Error("output_limit");
-			}
+			if (size > limit) throw new Error("output_limit");
 			chunks.push(value);
 		}
 		return Buffer.concat(chunks).toString("utf8");
 	}
 	try {
+		child.stdin.end();
 		const [stdout, , exit] = await Promise.race([
 			Promise.all([
 				bounded(child.stdout, 1024 * 1024),
@@ -212,6 +212,7 @@ async function observe(
 			]),
 			deadline,
 		]);
+		settled = true;
 		const envelope: unknown = JSON.parse(stdout);
 		if (exit !== 0) {
 			// Only one fixed public code is needed; do not leak subprocess output.
@@ -226,7 +227,11 @@ async function observe(
 		return envelope;
 	} finally {
 		clearTimeout(timer!);
-		forceKillTree(child);
+		// A settled observation means both pipes closed and the root exited: nothing is left to end.
+		if (!settled) {
+			forceKillTree(child);
+			for (const reader of readers) reader.cancel().catch(() => {});
+		}
 	}
 }
 

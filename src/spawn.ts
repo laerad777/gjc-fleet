@@ -1,10 +1,13 @@
+import { dlopen, FFIType, type Library } from "bun:ffi";
 import {
 	spawn as nodeSpawn,
 	type ChildProcessWithoutNullStreams,
 	type SpawnOptions,
 } from "node:child_process";
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
+import { createWindowsJob, terminateWindowsTree, windowsProcessExited, type WindowsJob } from "./windows-process-tree";
 
 /**
  * The single process-start choke point.
@@ -318,21 +321,35 @@ export function spawnTrustedNode(
 export interface KillableChild {
 	readonly pid?: number;
 	readonly exitCode?: number | null;
+	readonly signalCode?: NodeJS.Signals | number | null;
 	kill(signal?: NodeJS.Signals | number): void;
 }
 
 /** In-flight taskkill per child: repeated teardown of one child starts at most one. */
 const endingTrees = new WeakMap<KillableChild, Promise<void>>();
+/** Windows job of each child whose call is still in flight (`spawnOwned`). */
+const ownedJobs = new WeakMap<KillableChild, WindowsJob>();
 /**
- * Windows only: force-end a live child and every descendant with `taskkill /T /F`.
- * Windows never ends children with their parent, and a launcher root (Git's
- * `cmd\git.exe`, a `.cmd` shim run by cmd.exe) killed alone leaves the real program
- * running and holding the inherited pipes. taskkill walks live parent links, so this
- * must run before the root is killed. Settles when taskkill ends or cannot start;
- * undefined when there is no tree to end (other platforms, an exited root, no pid).
+ * Windows only: force-end a child and every descendant. Windows never ends children with their
+ * parent, and a launcher root (Git's `cmd\git.exe`, a `.cmd` shim run by cmd.exe) killed alone
+ * leaves the real program running and holding the inherited pipes.
+ *
+ * An owned child (`spawnOwned`) is ended at once through its job, which also reaches the
+ * descendants of an exited root; undefined then. Any other live child is ended with
+ * `taskkill /T /F`, which walks live parent links, so this must run before the root is killed.
+ * Settles when taskkill ends or cannot start; undefined when there is no tree to end (other
+ * platforms, an exited root, no pid).
  */
-export function endWindowsTree(child: KillableChild): Promise<void> | undefined {
-	if (!WIN || typeof child.pid !== "number" || child.exitCode !== null) return undefined;
+function endWindowsTree(child: KillableChild): Promise<void> | undefined {
+	if (!WIN || typeof child.pid !== "number") return undefined;
+	const job = ownedJobs.get(child);
+	if (job) {
+		// A descendant started before the job was assigned is outside it; the live root still leads there.
+		if (child.exitCode === null) terminateWindowsTree(child.pid);
+		job.terminate();
+		return undefined;
+	}
+	if (child.exitCode !== null) return undefined;
 	const running = endingTrees.get(child);
 	if (running) return running;
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -351,18 +368,129 @@ export function endWindowsTree(child: KillableChild): Promise<void> | undefined 
 	return promise;
 }
 
-/** SIGKILL the child; on Windows its descendants are ended first (`endWindowsTree`). Never awaited. */
+/** POSIX groups whose call is still in flight, with a latch for the single final kill. */
+const ownedGroups = new Map<KillableChild, boolean>();
+
+/** Force-end an owned POSIX group or Windows tree; otherwise end only the child. */
 export function forceKillTree(child: KillableChild): void {
-	const kill = () => {
-		try {
-			child.kill("SIGKILL");
-		} catch {
-			/* already gone */
+	const killed = ownedGroups.get(child);
+	if (killed !== undefined) {
+		if (killed) return;
+		ownedGroups.set(child, true);
+		// Signal once while the call owns the group, before killing or awaiting its leader.
+		// A reaped leader can still have descendants holding the call's pipes open.
+		if (typeof child.pid === "number") {
+			try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* group gone */ }
 		}
+	}
+	const kill = () => {
+		if (child.exitCode != null || child.signalCode != null) return;
+		try { child.kill("SIGKILL"); } catch { /* already gone */ }
 	};
 	const tree = endWindowsTree(child);
 	if (tree) void tree.then(kill);
 	else kill();
+}
+/** What a terminal or a supervisor ends this process with. */
+const OWNED_GROUP_SIGNALS = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] as const;
+const libcSymbols = {
+	sigaction: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+} as const;
+let libc: Library<typeof libcSymbols>["symbols"] | undefined;
+function loadSignalLibc(): Library<typeof libcSymbols>["symbols"] {
+	const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+	const libraries = process.platform === "darwin" ? ["/usr/lib/libSystem.B.dylib"] : ["libc.so.6", `/lib/ld-musl-${arch}.so.1`];
+	for (const library of libraries) {
+		try { return dlopen(library, libcSymbols).symbols; } catch { /* try the other Linux ABI */ }
+	}
+	throw new Error("process_group_signals_unavailable");
+}
+/**
+ * POSIX only: whether this process ignores the signal, as `nohup` or a script's `command &` start
+ * it. A listener would undo that, and Bun does not restore it when the listener is removed.
+ */
+function signalIgnored(signal: NodeJS.Signals): boolean {
+	libc ??= loadSignalLibc();
+	// struct sigaction, at most 152 bytes, begins with the handler; SIG_IGN is 1.
+	const current = new BigUint64Array(32);
+	if (libc.sigaction(osConstants.signals[signal], null, current) !== 0)
+		throw new Error("process_group_signals_unavailable");
+	return current[0] === 1n;
+}
+function endOwnedGroups(): void {
+	for (const child of ownedGroups.keys()) forceKillTree(child);
+}
+function onOwnedGroupSignal(signal: NodeJS.Signals): void {
+	// Another listener decides whether this process ends; if it does, `exit` ends the groups.
+	if (process.listenerCount(signal) > 1) return;
+	endOwnedGroups();
+	ownedGroups.clear();
+	stopWatchingGroups();
+	// Without a listener the signal has its default effect again: end this process, by signal.
+	process.kill(process.pid, signal);
+}
+
+function keepOwnedSignalFirst(event: string | symbol, listener: unknown): void {
+	if (listener === onOwnedGroupSignal || !OWNED_GROUP_SIGNALS.some((signal) => signal === event)) return;
+	const signal = event as NodeJS.Signals;
+	// `newListener` is emitted before prependOnceListener inserts its wrapper. Restore Fleet's
+	// position after that insertion, before the event loop can dispatch the next native signal.
+	queueMicrotask(() => {
+		const listeners = process.rawListeners(signal);
+		if (listeners[0] === onOwnedGroupSignal || !listeners.includes(onOwnedGroupSignal)) return;
+		process.off(signal, onOwnedGroupSignal);
+		process.prependListener(signal, onOwnedGroupSignal);
+	});
+}
+
+function stopWatchingGroups(): void {
+	process.off("newListener", keepOwnedSignalFirst);
+	process.off("exit", endOwnedGroups);
+	for (const signal of OWNED_GROUP_SIGNALS) process.off(signal, onOwnedGroupSignal);
+}
+
+/** Spawn and own a POSIX group or Windows job in the same synchronous operation. Dispose on collection. */
+export function spawnOwned<
+	const In extends Bun.SpawnOptions.Writable = "ignore",
+	const Out extends Bun.SpawnOptions.Readable = "pipe",
+	const Err extends Bun.SpawnOptions.Readable = "pipe",
+>(argv: string[], options: TrustedSpawnOptions<In, Out, Err>) {
+	const startWatching = !WIN && !ownedGroups.size;
+	if (startWatching) {
+		// Resolve/query native signal dispositions before either installing handlers or starting a child.
+		const signals = OWNED_GROUP_SIGNALS.filter((signal) => !signalIgnored(signal));
+		process.on("exit", endOwnedGroups);
+		for (const signal of signals) process.prependListener(signal, onOwnedGroupSignal);
+		process.on("newListener", keepOwnedSignalFirst);
+	}
+	let child: Bun.Subprocess<In, Out, Err>;
+	try {
+		child = spawnTrusted(argv, { ...options, detached: !WIN });
+	} catch (error) {
+		if (startWatching) stopWatchingGroups();
+		throw error;
+	}
+	if (!WIN) ownedGroups.set(child, false);
+	else if (child.exitCode === null) {
+		try {
+			const job = createWindowsJob(child.pid);
+			if (job) ownedJobs.set(child, job);
+			else if (child.exitCode === null && !windowsProcessExited(child.pid)) throw new Error("windows_job_unavailable");
+		} catch (error) {
+			forceKillTree(child);
+			throw error;
+		}
+	}
+	return {
+		child,
+		[Symbol.dispose]() {
+			if (WIN) {
+				const job = ownedJobs.get(child);
+				ownedJobs.delete(child);
+				job?.close();
+			} else if (ownedGroups.delete(child) && !ownedGroups.size) stopWatchingGroups();
+		},
+	};
 }
 
 /**

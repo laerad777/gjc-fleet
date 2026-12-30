@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import { validateInventory } from "../scripts/license-check";
+import { validateInventory as validate } from "../scripts/license-check";
 const inventory = await Bun.file(
 	new URL("../license-inventory.json", import.meta.url),
 ).json();
 const lockText = await Bun.file(new URL("../bun.lock", import.meta.url)).text();
 const pkg = await Bun.file(new URL("../package.json", import.meta.url)).json();
+const notice = await Bun.file(new URL("../NOTICE.md", import.meta.url)).text();
+const validateInventory = (inventory: unknown, pkg: unknown, lockText: string) => validate(inventory, pkg, lockText, notice);
 test("license gate rejects unreviewed incorporation, dependency, short pin, misleading use and install hooks", () => {
 	expect(() => validateInventory(inventory, pkg, lockText)).not.toThrow();
 	for (const mutation of [

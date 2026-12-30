@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmdirSync, writeSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { display, outputPath } from "./files.ts";
 import { physicalLines } from "./memory.ts";
@@ -125,39 +125,50 @@ function parseLog(raw: string): UsageEvent[] {
 export type Clock = () => Date;
 const systemClock: Clock = () => new Date();
 
-function sleepMs(ms: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
+const USAGE_OPEN_FLAGS = constants.O_RDWR | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
+const LOCK_WAIT_MS = 2000;
 
-// Cross-process mutual exclusion for read/validate/repair/append: without it,
-// two writers can read the same torn tail and one repair can truncate a record
-// the other writer has already completed. mkdir is atomic on every supported
-// platform; a lock abandoned by a crashed writer is reclaimed after staleMs.
-export function withLogLock<T>(path: string, fn: () => T, waitMs = 10_000, staleMs = 30_000): T {
-	const lock = `${path}.lock`;
-	const deadline = Date.now() + waitMs;
+/** Serialize both new and existing logs. Never steal a lock: a paused writer can resume. */
+function lockUsage(path: string): string {
+	const lock = path + ".lock";
+	const deadline = performance.now() + LOCK_WAIT_MS;
 	for (;;) {
 		try {
-			mkdirSync(lock, 0o700);
-			break;
+			mkdirSync(lock, { mode: 0o700 });
+			return lock;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			try {
-				if (Date.now() - lstatSync(lock).mtimeMs > staleMs) {
-					rmSync(lock, { recursive: true, force: true });
-					continue;
-				}
-			} catch {
-				continue; // the holder released the lock between our checks
-			}
-			if (Date.now() >= deadline) throw new Error("usage log is locked by another writer");
-			sleepMs(50);
+			if (performance.now() >= deadline) throw new Error("usage log is locked; retry or remove the .lock directory after stopping all recorders");
+			Bun.sleepSync(10);
 		}
 	}
+}
+
+function openUsage(path: string): number {
 	try {
-		return fn();
-	} finally {
-		rmSync(lock, { recursive: true, force: true });
+		return openSync(path, USAGE_OPEN_FLAGS | constants.O_CREAT | constants.O_EXCL, 0o600);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+	}
+	const entry = lstatSync(path, { bigint: true });
+	if (!entry.isFile() || entry.nlink !== 1n || extname(realpathSync(path)).toLowerCase() !== ".jsonl") {
+		throw new Error("usage log must be a regular, unaliased .jsonl file");
+	}
+	const fd = openSync(path, USAGE_OPEN_FLAGS);
+	try {
+		const opened = fstatSync(fd, { bigint: true });
+		if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
+			throw new Error("usage log changed while opening");
+		}
+		const existing = readFileSync(fd, "utf8");
+		if (existing && !existing.endsWith("\n")) {
+			throw new Error("usage log has an unterminated final record from an interrupted append; delete the last, incomplete line of the log (or the whole file when it holds no valid records) and retry");
+		}
+		parseLog(existing);
+		return fd;
+	} catch (error) {
+		closeSync(fd);
+		throw error;
 	}
 }
 
@@ -167,48 +178,18 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 	const row: UsageEvent = { skill, ts: clock().toISOString(), sessionId };
 	const path = outputPath(log);
 	if (extname(path).toLowerCase() !== ".jsonl") throw new Error("usage log must have a .jsonl extension");
-	withLogLock(path, () => {
-		let fd: number;
-		// Set when the existing file was opened r+ (Windows rejects ftruncate on
-		// an append-only handle); the row is then written at this explicit offset.
-		let end: number | undefined;
-		try {
-			fd = openSync(path, "ax+", 0o600);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			const entry = lstatSync(path, { bigint: true });
-			if (!entry.isFile() || entry.nlink !== 1n || extname(realpathSync(path)).toLowerCase() !== ".jsonl") {
-				throw new Error("usage log must be a regular, unaliased .jsonl file");
-			}
-			fd = openSync(path, "r+");
-			try {
-				const opened = fstatSync(fd, { bigint: true });
-				if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
-					throw new Error("usage log changed while opening");
-				}
-				let existing = readFileSync(fd, "utf8");
-				if (existing && !existing.endsWith("\n")) {
-					// Repair a torn tail from an interrupted earlier append: drop the
-					// unterminated final record so one partial write cannot block every
-					// later append, then validate the remaining complete records.
-					existing = existing.slice(0, existing.lastIndexOf("\n") + 1);
-					ftruncateSync(fd, Buffer.byteLength(existing, "utf8"));
-				}
-				end = Buffer.byteLength(existing, "utf8");
-				parseLog(existing);
-			} catch (validationError) {
-				closeSync(fd);
-				throw validationError;
-			}
-		}
+	const lock = lockUsage(path);
+	try {
+		const fd = openUsage(path);
 		try {
 			const line = `${JSON.stringify(row)}\n`;
-			if (end === undefined) appendFileSync(fd, line);
-			else writeSync(fd, line, end);
+			if (writeSync(fd, line) !== Buffer.byteLength(line, "utf8")) throw new Error("short write to usage log");
 		} finally {
 			closeSync(fd);
 		}
-	});
+	} finally {
+		rmdirSync(lock);
+	}
 }
 
 function tomlString(path: string): string {

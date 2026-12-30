@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import {
 	access,
 	chmod,
@@ -21,6 +21,7 @@ import { join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	checkPreparation,
+	COLLECTION_GIT_TIMEOUT_MS,
 	COLLECTION_SNAPSHOT_DIRECTORY,
 	collectResult,
 	gitFailedMessage,
@@ -1672,4 +1673,204 @@ describe("round-5 review regressions: robust ignore classification", () => {
 			expect([String(mutate), error === undefined]).toEqual([String(mutate), false]);
 		}
 	});
+});
+
+/** Exists and, on POSIX, is not a zombie waiting for its parent (containers may have no reaping init). */
+function processRunning(pid: number): boolean {
+	if (process.platform === "win32") {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	const state = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
+	return state !== "" && !state.startsWith("Z");
+}
+test.if(process.platform === "win32").each(["deadline", "overflow"] as const)(
+	"gitRecords kills a Windows descendant of an already-exited launcher on %s", async (mode) => {
+		const f = await fixture();
+		const identity = await prepareWorkspace(f.input);
+		const file = join(f.dir, "listing-pid");
+		const start = file + ".start";
+		const overflow = file + ".overflow";
+		const program = `
+			import { existsSync, writeFileSync } from "node:fs";
+			const [file, start, overflow, mode] = process.argv.slice(-4);
+			while (!existsSync(start)) await Bun.sleep(5);
+			const child = Bun.spawn([process.execPath, "-e", \`
+				import { existsSync } from "node:fs";
+				const [overflow, mode] = process.argv.slice(-2);
+				if (mode === "overflow") {
+					while (!existsSync(overflow)) await Bun.sleep(5);
+					process.stderr.write(Buffer.alloc(80 * 1024, 65));
+				}
+				// Stay alive until the real Job kills us; the timer is only a fixture failsafe.
+				await Bun.sleep(30000);
+			\`, overflow, mode], { detached: true, stdout: "inherit", stderr: "inherit" });
+			child.unref();
+			writeFileSync(file, String(child.pid));
+		`;
+		const started = Promise.withResolvers<Bun.Subprocess>();
+		const realSpawn = Bun.spawn;
+		const spawn = spyOn(Bun, "spawn").mockImplementation(((argv: string[], options: Bun.SpawnOptions.OptionsObject<"ignore", "pipe", "pipe">) => {
+			if (!argv.includes("--stage") || !argv.includes("ls-files")) return realSpawn(argv, options);
+			const child = realSpawn([process.execPath, "-e", program, file, start, overflow, mode], options);
+			started.resolve(child);
+			return child;
+		}) as typeof Bun.spawn);
+		// Fire only the collector's deadline, after the real launcher has exited. Clearing it
+		// on root exit must not leave a callable deadline behind.
+		const deadlineHandle = { unref() { return this; } } as NodeJS.Timeout;
+		let fireDeadline: (() => void) | undefined;
+		const realTimeout = setTimeout;
+		const realClear = clearTimeout;
+		const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+			if (ms !== COLLECTION_GIT_TIMEOUT_MS) return realTimeout(callback, ms, ...args);
+			fireDeadline = () => callback(...args);
+			return deadlineHandle;
+		}) as typeof setTimeout);
+		const clear = spyOn(globalThis, "clearTimeout").mockImplementation((handle) => {
+			if (handle === deadlineHandle) fireDeadline = undefined;
+			else realClear(handle as NodeJS.Timeout | undefined);
+		});
+		const result = collectResult(identity, []);
+		let pid = 0;
+		try {
+			const root = await Promise.race([started.promise, result.then(() => { throw new Error("missing listing launcher"); })]);
+			await writeFile(start, ""); // Let the real child start its descendant only after spawnOwned returned.
+			expect(await root.exited).toBe(0);
+			pid = Number(readFileSync(file, "utf8"));
+			expect(processRunning(pid)).toBe(true);
+			if (mode === "overflow") await writeFile(overflow, "");
+			else {
+				expect(fireDeadline).toBeDefined();
+				fireDeadline!();
+			}
+			await expect(result).rejects.toThrow(mode === "deadline" ? "git_failed:exit=124" : "command_output_limit");
+			const until = Date.now() + 1000;
+			while (processRunning(pid) && Date.now() < until) await Bun.sleep(10);
+			expect(processRunning(pid)).toBe(false);
+		} finally {
+			spawn.mockRestore();
+			timer.mockRestore();
+			clear.mockRestore();
+			if (pid > 0 && processRunning(pid)) process.kill(pid, "SIGKILL");
+			await result.catch(() => {});
+		}
+	}, 15_000,
+);
+
+test("m7-gj-01 run() deadline is final when a descendant holds the pipes", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "m7gj01-"));
+	directories.push(cwd);
+	const fixture = join(import.meta.dir, "fixtures", "orphaning-root.ts");
+	const started = performance.now();
+	const [hung, orphaned] = await Promise.all(
+		["hang", "exit"].map((root) => run([process.execPath, fixture, join(cwd, root), root, "20000"], cwd, 4096, undefined, 1500)),
+	);
+	expect(performance.now() - started).toBeLessThan(6000);
+	expect(hung!.exit).not.toBe(0);
+	// The root exited zero, but its output was cut at the deadline: never a success.
+	expect(orphaned!.exit).toBe(124);
+	expect([hung!.stdout, orphaned!.stdout]).toEqual(["out\n", "out\n"]);
+	for (const root of ["hang", "exit"]) {
+		const pid = Number(readFileSync(join(cwd, root), "utf8"));
+		// The kill was sent before run() settled; only the process teardown is asynchronous.
+		for (let wait = 0; wait < 100 && processRunning(pid); wait++) await Bun.sleep(10);
+		const leaked = processRunning(pid);
+		if (leaked) process.kill(pid, "SIGKILL");
+		expect([root, leaked]).toEqual([root, false]);
+	}
+	const quick = await run([process.execPath, "-e", "console.log('ok')"], cwd, 4096, undefined, 5000);
+	expect(quick).toMatchObject({ exit: 0, stdout: "ok\n", stderr: "" });
+});
+test.each([false, true])("run() bounds post-kill drain and cleans up timers (reaped: %s)", async (reaped) => {
+	const exited = Promise.withResolvers<number>();
+	const cancelled: string[] = [];
+	let finishStdout!: () => void;
+	let finishStderr!: () => void;
+	const stdout = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(Buffer.from("partial output"));
+			finishStdout = () => controller.close();
+		},
+		cancel() {
+			cancelled.push("stdout");
+			return Promise.withResolvers<void>().promise;
+		},
+	});
+	const stderr = new ReadableStream<Uint8Array>({
+		start(controller) { finishStderr = () => controller.close(); },
+		cancel() { cancelled.push("stderr"); },
+	});
+	let kills = 0;
+	const child = {
+		stdout, stderr, exited: exited.promise,
+		kill() {
+			kills++;
+			if (reaped) {
+				finishStdout();
+				finishStderr();
+				exited.resolve(137);
+			}
+		},
+	};
+	// Drive the callbacks at their exact due times; a running loop gets no catch-up grace.
+	let now = 0;
+	const armed: { fire: () => void; unref: boolean; handle: NodeJS.Timeout }[] = [];
+	const cleared = new Set<unknown>();
+	const clock = spyOn(performance, "now").mockImplementation(() => now);
+	const schedule = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms: number) => {
+		const due = now + ms;
+		const timer = {
+			fire: () => { now = due; callback(); },
+			unref: false,
+			handle: { unref() { timer.unref = true; return this; } } as NodeJS.Timeout,
+		};
+		armed.push(timer);
+		return timer.handle;
+	}) as typeof setTimeout);
+	const cleanup = spyOn(globalThis, "clearTimeout").mockImplementation((timer) => { cleared.add(timer); });
+	const spawn = spyOn(Bun, "spawn").mockReturnValue(child as unknown as Bun.Subprocess);
+	try {
+		const result = run([process.execPath], tmpdir(), 1024, undefined, 20);
+		await Promise.resolve(); // collect the queued stdout chunk
+		armed[0]!.fire();
+		expect(kills).toBe(1);
+		expect(armed).toHaveLength(2);
+		if (!reaped) {
+			armed[1]!.fire();
+			expect(now).toBe(70);
+		}
+		expect(await result).toMatchObject({ exit: reaped ? 137 : 124, stdout: "partial output", stderr: "" });
+		expect(cancelled.sort()).toEqual(reaped ? [] : ["stderr", "stdout"]);
+		expect(armed.every((timer) => timer.unref)).toBe(true);
+		expect(cleared.has(armed[1]!.handle)).toBe(true);
+	} finally {
+		spawn.mockRestore();
+		schedule.mockRestore();
+		cleanup.mockRestore();
+		clock.mockRestore();
+	}
+});
+
+test("run() keeps the result of a command that finished while the event loop was blocked past the deadline", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "run-late-loop-"));
+	directories.push(cwd);
+	// The first call of a process reads its pipes before the timers; only later ones show the bug.
+	await run(["sh", "-c", "exit 0"], cwd, 4096, undefined, 5000);
+	const started = performance.now();
+	const finished = run(["sh", "-c", 'echo out; echo err >&2; : >"$0"', "done"], cwd, 4096, undefined, 200);
+	// Block until the command is over and the deadline has passed; its pipes and exit stay unread.
+	while (!existsSync(join(cwd, "done")) && performance.now() - started < 5000) Bun.sleepSync(10);
+	Bun.sleepSync(300);
+	expect(await finished).toMatchObject({ exit: 0, stdout: "out\n", stderr: "err\n" });
+	// A command still running when the loop comes back is ended as usual.
+	const hung = run(["sh", "-c", "echo out; exec sleep 30"], cwd, 4096, undefined, 200);
+	Bun.sleepSync(400);
+	const result = await hung;
+	expect(result.exit).not.toBe(0);
+	expect(result.stdout).toBe("out\n");
 });

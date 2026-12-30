@@ -789,6 +789,11 @@ function decidingReasons(reasons: readonly string[]): string[] {
 	const structural = [...new Set(reasons.map(structuralPart).filter((reason): reason is string => reason !== undefined))].sort(byText);
 	return structural.length ? structural : [...reasons];
 }
+/** At most PLACEMENT_REASONS_LIMIT reasons: the structural ones first, then the rest, each group in the given order. */
+function boundedReasons(reasons: readonly string[]): string[] {
+	if (reasons.length <= PLACEMENT_REASONS_LIMIT) return [...reasons];
+	return [...reasons.filter((reason) => reasonClass(reason) === "structural"), ...reasons.filter((reason) => reasonClass(reason) !== "structural")].slice(0, PLACEMENT_REASONS_LIMIT);
+}
 /**
  * The verdict of a selection that found no node. A pinned task is unplaceable when its pinned node is
  * structurally excluded, whatever the other nodes say; otherwise the task is unplaceable only when at
@@ -818,7 +823,7 @@ export function placementVerdict(input: TaskInput, exclusions: readonly NodeExcl
 		nodes: rows.length,
 		blocking: rows.slice(0, PLACEMENT_BLOCKING_LIMIT).map((row) => ({
 			nodeId: row.nodeId.slice(0, PLACEMENT_TEXT_LIMIT),
-			reasons: row.reasons.slice(0, PLACEMENT_REASONS_LIMIT).map((reason) => reason.slice(0, PLACEMENT_TEXT_LIMIT)),
+			reasons: boundedReasons(row.reasons).map((reason) => reason.slice(0, PLACEMENT_TEXT_LIMIT)),
 		})),
 	};
 }

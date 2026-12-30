@@ -1,9 +1,11 @@
-import { demand } from "../src/core";
+import { demand, object } from "../src/core";
 
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
+const REPOSITORY = /^https:\/\/github\.com\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/;
+const COMMIT = /^[a-f0-9]{40}$/;
 
 /** Resolved packages of bun.lock: key -> { name, version, integrity, deps }. */
-function parseLock(lockText: string): { roots: Record<string, string>; packages: Map<string, { name: string; version: string; integrity: string; deps: string[] }> } {
+function parseLock(lockText: string): { roots: Map<string, string>; packages: Map<string, { name: string; version: string; integrity: string; deps: string[] }> } {
 	const packages = new Map<string, { name: string; version: string; integrity: string; deps: string[] }>();
 	const line = /^\s*"([^"]+)": \["(@?[^"@]+)@([^"]+)", "", (\{.*\}), "(sha512-[^"]+)"\],?\s*$/;
 	for (const raw of lockText.split(/\r?\n/)) {
@@ -11,16 +13,30 @@ function parseLock(lockText: string): { roots: Record<string, string>; packages:
 		if (!m) continue;
 		demand(!packages.has(m[1]!), "LOCKFILE_DUPLICATE", "bun.lock lists a package key twice");
 		const meta = JSON.parse(m[4]!);
-		packages.set(m[1]!, { name: m[2]!, version: m[3]!, integrity: m[5]!, deps: Object.keys({ ...meta.dependencies, ...meta.optionalDependencies }) });
+		packages.set(m[1]!, { name: m[2]!, version: m[3]!, integrity: m[5]!, deps: Object.keys({ ...meta.dependencies, ...meta.optionalDependencies, ...meta.peerDependencies }) });
 	}
 	const root = /"devDependencies": \{([^}]*)\}/.exec(lockText);
 	demand(root !== null, "LOCKFILE_FORMAT", "bun.lock workspace devDependencies not found");
-	const roots: Record<string, string> = {};
-	for (const m of root![1]!.matchAll(/"([^"]+)":\s*"([^"]+)"/g)) roots[m[1]!] = m[2]!;
+	const roots = new Map<string, string>();
+	for (const m of root[1]!.matchAll(/"([^"]+)":\s*"([^"]+)"/g)) {
+		demand(!roots.has(m[1]!), "LOCKFILE_DUPLICATE", "bun.lock lists a root dependency twice");
+		roots.set(m[1]!, m[2]!);
+	}
 	return { roots, packages };
 }
 
-export function validateInventory(inventory: any, pkg: any, lockText: string): void {
+function validateNoticePins(notice: string, references: ReadonlyMap<string, string>): void {
+	const table = notice.split(/^## /m).find((section) => /^Reference-only sources\r?\n/.test(section));
+	const seen = new Set<string>();
+	for (const row of (table ?? "").matchAll(/^\|[ \t]*(https:\/\/[^\s|]+)[ \t]*\|[ \t]*([a-f0-9]{40})[ \t]*\|/gm)) {
+		const repository = row[1]!.toLowerCase();
+		demand(!seen.has(repository) && references.get(repository) === row[2], "NOTICE_PIN", "NOTICE reference rows must match exact inventory repository and commit pairs");
+		seen.add(repository);
+	}
+	demand(seen.size === references.size, "NOTICE_PIN", "NOTICE must list every inventory reference pair");
+}
+
+export function validateInventory(inventory: any, pkg: any, lockText: string, notice: string): void {
 	demand(
 		inventory?.schemaVersion === 1 &&
 			inventory.originalCodeLicense === "MIT" &&
@@ -31,7 +47,9 @@ export function validateInventory(inventory: any, pkg: any, lockText: string): v
 	demand(
 		Array.isArray(inventory.npmDependencies) &&
 			inventory.npmDependencies.length === 0 &&
-			Object.keys(pkg.dependencies ?? {}).length === 0,
+			Object.keys(pkg.dependencies ?? {}).length === 0 &&
+			Object.keys(pkg.optionalDependencies ?? {}).length === 0 &&
+			Object.keys(pkg.peerDependencies ?? {}).length === 0,
 		"DEPENDENCY_REVIEW_REQUIRED",
 		"New dependencies need explicit resolved license and supply-chain review",
 	);
@@ -39,7 +57,7 @@ export function validateInventory(inventory: any, pkg: any, lockText: string): v
 	const lock = parseLock(lockText);
 	const devs = pkg.devDependencies ?? {};
 	demand(
-		JSON.stringify(Object.entries(lock.roots).sort()) === JSON.stringify(Object.entries(devs).sort()),
+		JSON.stringify([...lock.roots].sort()) === JSON.stringify(Object.entries(devs).sort()),
 		"LOCKFILE_MISMATCH",
 		"bun.lock workspace devDependencies must equal package.json exactly",
 	);
@@ -63,6 +81,7 @@ export function validateInventory(inventory: any, pkg: any, lockText: string): v
 	demand(reviewed.length === closure.size, "DEPENDENCY_REVIEW_REQUIRED", "Inventory must list exactly the resolved dev dependency closure");
 	for (const d of reviewed) {
 		const entry = closure.get(d.name);
+		demand(d.direct === Object.prototype.hasOwnProperty.call(devs, d.name), "DEPENDENCY_REVIEW_REQUIRED", "Inventory direct flag must match package.json devDependencies");
 		demand(
 			entry !== undefined &&
 				entry.name === d.name &&
@@ -86,18 +105,25 @@ export function validateInventory(inventory: any, pkg: any, lockText: string): v
 		"REFERENCE_INVENTORY",
 		"Six fixed research references must be retained",
 	);
-	for (const ref of inventory.references)
+	const references = new Map<string, string>();
+	const commits = new Set<string>();
+	for (const ref of inventory.references as unknown[]) {
+		object(ref);
 		demand(
-			/^https:\/\/github\.com\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/.test(
-				ref.repository,
-			) &&
-				/^[a-f0-9]{40}$/.test(ref.commit) &&
+			typeof ref.repository === "string" && REPOSITORY.test(ref.repository) &&
+				typeof ref.commit === "string" && COMMIT.test(ref.commit) &&
 				ref.use === "reference-only" &&
 				ref.incorporated === false &&
 				typeof ref.terms === "string",
 			"REFERENCE_PROVENANCE",
 			"Reference full pins/use/terms must remain explicit; no Apache-to-MIT relabeling",
 		);
+		const repository = ref.repository.toLowerCase();
+		demand(!references.has(repository) && !commits.has(ref.commit), "REFERENCE_INVENTORY", "Six distinct research references must be retained");
+		references.set(repository, ref.commit);
+		commits.add(ref.commit);
+	}
+	validateNoticePins(notice, references);
 	demand(
 		!("preinstall" in (pkg.scripts ?? {})) &&
 			!("postinstall" in (pkg.scripts ?? {})) &&
@@ -109,21 +135,15 @@ export function validateInventory(inventory: any, pkg: any, lockText: string): v
 if (import.meta.main) {
 	const pkg = await Bun.file("package.json").json();
 	const inventory = await Bun.file("license-inventory.json").json();
-	validateInventory(inventory, pkg, await Bun.file("bun.lock").text());
-	const license = await Bun.file("LICENSE").text();
 	const notice = await Bun.file("NOTICE.md").text();
+	validateInventory(inventory, pkg, await Bun.file("bun.lock").text(), notice);
+	const license = await Bun.file("LICENSE").text();
 	demand(
 		license.includes("Permission is hereby granted") &&
 			license.includes('THE SOFTWARE IS PROVIDED "AS IS"'),
 		"LICENSE_COPY",
 		"Original MIT license text required",
 	);
-	for (const ref of inventory.references)
-		demand(
-			notice.includes(ref.commit),
-			"NOTICE_PIN",
-			"Readable NOTICE must preserve each exact source pin",
-		);
 	console.log(
 		JSON.stringify({
 			ok: true,

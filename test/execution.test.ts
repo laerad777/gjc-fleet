@@ -1,10 +1,14 @@
 import { test, expect, spyOn } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	abortOwnedSession,
 	buildSshPublicSdkRemote,
 	closeOwnedSession,
 	isSafeSdkArgvToken,
 	isSshTransportCommand,
+	listSession,
 	posixShellSingleQuote,
 	readExecution,
 	readSessionAuthority,
@@ -544,7 +548,7 @@ test("acceptance unknown and evicted receipts never imply execution settlement",
 		}),
 	).toBe(true);
 });
-function cleanupChild(mode: "timeout" | "overflow" | "read_error" | "decode_error", exitsOn?: "SIGTERM" | "SIGKILL") {
+function cleanupChild(mode: "timeout" | "overflow" | "read_error" | "decode_error", exitsOnKill = false) {
 	let finish!: (code: number) => void;
 	const signals: (number | NodeJS.Signals | undefined)[] = [];
 	const cancelled: string[] = [];
@@ -572,14 +576,14 @@ function cleanupChild(mode: "timeout" | "overflow" | "read_error" | "decode_erro
 		exited: new Promise<number>((resolve) => { finish = resolve; }),
 		kill(signal?: number | NodeJS.Signals) {
 			signals.push(signal);
-			if (signal === exitsOn) finish(1);
+			if (exitsOnKill && signal === "SIGKILL") finish(1);
 		},
 	} as unknown as ReturnType<typeof Bun.spawn>;
 	return { child, stdout, stderr, signals, cancelled };
 }
 for (const mode of ["overflow", "read_error", "decode_error"] as const) {
-	test(`public SDK ${mode} escalates termination and releases readers`, async () => {
-		const fake = cleanupChild(mode, "SIGKILL");
+	test(`public SDK ${mode} terminates once and releases readers`, async () => {
+		const fake = cleanupChild(mode, true);
 		const spawn = spyOn(Bun, "spawn").mockImplementation(() => fake.child);
 		try {
 			const error = await readSessionAuthority(node(null), authority.sessionId, authority.cwd)
@@ -588,7 +592,7 @@ for (const mode of ["overflow", "read_error", "decode_error"] as const) {
 			if (!(error instanceof TransportError)) throw error;
 			expect(error.code).toBe(mode === "overflow" ? "execution_query_output_limit" : "invalid_public_sdk_response");
 			expect(error.certainty).toBe("unknown");
-			expect(fake.signals).toEqual(["SIGTERM", "SIGKILL"]);
+			expect(fake.signals).toEqual(["SIGKILL"]);
 			if (mode === "overflow") expect(fake.cancelled.sort()).toEqual(["stderr", "stdout"]);
 			else expect(fake.cancelled).toContain("stderr");
 			expect(fake.stdout.locked).toBe(false);
@@ -596,8 +600,8 @@ for (const mode of ["overflow", "read_error", "decode_error"] as const) {
 		} finally { spawn.mockRestore(); }
 	});
 }
-test("public SDK deadline cancels both readers and waits for escalated exit", async () => {
-	const fake = cleanupChild("timeout", "SIGKILL");
+test("public SDK deadline cancels both readers and waits for exit", async () => {
+	const fake = cleanupChild("timeout", true);
 	const spawn = spyOn(Bun, "spawn").mockImplementation(() => fake.child);
 	try {
 		const error = await readSessionAuthority(node(null), authority.sessionId, authority.cwd)
@@ -606,7 +610,7 @@ test("public SDK deadline cancels both readers and waits for escalated exit", as
 		if (!(error instanceof TransportError)) throw error;
 		expect(error.code).toBe("execution_query_timeout");
 		expect(error.certainty).toBe("unknown");
-		expect(fake.signals).toEqual(["SIGTERM", "SIGKILL"]);
+		expect(fake.signals).toEqual(["SIGKILL"]);
 		expect(fake.cancelled.sort()).toEqual(["stderr", "stdout"]);
 		expect(fake.stdout.locked).toBe(false);
 		expect(fake.stderr.locked).toBe(false);
@@ -622,25 +626,11 @@ test("public SDK cleanup is bounded when exit never arrives", async () => {
 		if (!(error instanceof TransportError)) throw error;
 		expect(error.code).toBe("execution_query_cleanup_timeout");
 		expect(error.certainty).toBe("unknown");
-		expect(fake.signals).toEqual(["SIGTERM", "SIGKILL"]);
+		expect(fake.signals).toEqual(["SIGKILL"]);
 		expect(fake.stdout.locked).toBe(false);
 		expect(fake.stderr.locked).toBe(false);
 	} finally { spawn.mockRestore(); }
 }, 3_000);
-test("public SDK cleanup does not escalate after graceful exit", async () => {
-	const fake = cleanupChild("overflow", "SIGTERM");
-	const spawn = spyOn(Bun, "spawn").mockImplementation(() => fake.child);
-	try {
-		const error = await readSessionAuthority(node(null), authority.sessionId, authority.cwd)
-			.catch((caught: unknown) => caught);
-		expect(error).toBeInstanceOf(TransportError);
-		if (!(error instanceof TransportError)) throw error;
-		expect(error.code).toBe("execution_query_output_limit");
-		expect(fake.signals).toEqual(["SIGTERM"]);
-		expect(fake.stdout.locked).toBe(false);
-		expect(fake.stderr.locked).toBe(false);
-	} finally { spawn.mockRestore(); }
-});
 test("public SDK spawn failure (missing transport command) is a before-send TransportError, not a raw error", async () => {
 	const missing = { sdkTransport: { command: "/nonexistent/gjc-fleet-no-such-command", args: [] } } as unknown as NodeConfig;
 	const error = await readSessionAuthority(missing, authority.sessionId, authority.cwd).catch((caught: unknown) => caught);
@@ -649,3 +639,30 @@ test("public SDK spawn failure (missing transport command) is a before-send Tran
 	expect(error.code).toBe("execution_spawn_failed");
 	expect(error.certainty).toBe("before_send");
 });
+test("m7-gj-06 public SDK deadline ends transport descendants, not only the direct child", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "m7gj06-"));
+	const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+	const fixture = join(import.meta.dir, "fixtures", "orphaning-root.ts");
+	const probe = async (name: string, seconds: number, root: "exit" | "hang") => {
+		const file = join(dir, name);
+		const transport = { command: process.execPath, args: [fixture, file, root, String(seconds * 1000)] };
+		const error = await listSession({ os: process.platform, sdkTransport: transport } as unknown as NodeConfig, "s1")
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(TransportError);
+		expect((error as TransportError).code).toBe("execution_query_timeout");
+		// Real OS processes: the leak criterion is liveness 1.5 s after the call settled,
+		// so the delay is part of the measured contract and cannot be faked.
+		await Bun.sleep(1500);
+		const pid = Number(readFileSync(file, "utf8"));
+		const leaked = alive(pid);
+		if (leaked) process.kill(pid, "SIGKILL");
+		return leaked;
+	};
+	try {
+		expect(await Promise.all([
+			probe("edge", 30, "hang"),
+			probe("orphaned", 30, "exit"), // the root is already gone at the deadline
+			probe("control", 1, "hang"),
+		])).toEqual([false, false, false]);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+}, 20_000);

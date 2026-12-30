@@ -7,7 +7,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { endWindowsTree, spawnTrusted } from "./spawn";
+import { forceKillTree, spawnOwned } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -266,22 +266,18 @@ async function publicSdk(
 	} else {
 		argv = [transport.command, ...transport.args, ...args];
 	}
-	const child = (() => {
+	using group = (() => {
 		try {
-			return spawnTrusted(argv, {
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
-				env,
-			});
+			return spawnOwned(argv, { stdin: "pipe", stdout: "pipe", stderr: "pipe", env });
 		} catch {
 			// A missing or non-executable transport command: nothing was sent.
 			throw new TransportError("execution_spawn_failed", "before_send");
 		}
 	})();
+	const { child } = group;
 	// Own the transport only. Its exit does not prove a remote turn was aborted.
-	let didExit = false;
-	void child.exited.then(() => { didExit = true; }, () => {});
+	let settled = false;
+	let drained = 0;
 	const readers = new Set<{
 		cancel(reason?: unknown): Promise<void>;
 		releaseLock(): void;
@@ -321,6 +317,7 @@ async function publicSdk(
 				}
 				chunks.push(value);
 			}
+			drained++;
 			return new TextDecoder("utf-8", { fatal: true }).decode(
 				Buffer.concat(chunks),
 			);
@@ -347,6 +344,7 @@ async function publicSdk(
 			Promise.all([bounded(child.stdout), bounded(child.stderr), child.exited]),
 			deadline,
 		]);
+		settled = true;
 		const response: unknown = JSON.parse(stdout);
 		if (exit !== 0)
 			throw new TransportError(
@@ -366,17 +364,12 @@ async function publicSdk(
 		for (const reader of readers) {
 			try { void reader.cancel().catch(() => {}); } catch {}
 		}
-		if (!didExit) {
-			// Windows: a launcher root killed alone leaves its real program running, so
-			// the tree is ended first (taskkill /F also ends the root; SIGTERM is then a no-op).
-			const tree = endWindowsTree(child);
-			if (tree) await tree;
-			try { child.kill("SIGTERM"); } catch {}
-			if (!(await waitForExit(250))) {
-				try { child.kill("SIGKILL"); } catch {}
-				if (!(await waitForExit(750)))
-					throw new TransportError("execution_query_cleanup_timeout", "unknown");
-			}
+		// A decoding error may arrive after EOF on both pipes and the root was already reaped.
+		// In that case the transport is settled too; do not signal its former PGID.
+		if (!settled && !(drained === 2 && (child.exitCode != null || child.signalCode != null))) {
+			forceKillTree(child);
+			if (!(await waitForExit(1000)))
+				throw new TransportError("execution_query_cleanup_timeout", "unknown");
 		}
 	}
 }
@@ -428,12 +421,36 @@ const instant = (value: unknown): value is string =>
 const label = (value: unknown): value is string =>
 	typeof value === "string" && value.trim().length > 0;
 const SECRET =
-	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
-const SECRET_ASSIGNMENT_KEY =
-	/\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)([ \t]*[=:][ \t]*)|(["'])\b(token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)\3([ \t]*=[ \t]*)/gi;
-/** A comma that begins another recognized assignment (key may be quote-wrapped) ends an unquoted value. */
-const ASSIGNMENT_AFTER_COMMA =
-	/^,[ \t]*(?:(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)[ \t]*[=:]|["'](?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)["'][ \t]*=)/i;
+	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,})/g;
+const BASE64URL_RUN = /[A-Za-z0-9_-]+/g;
+const JWT_TAIL = /\.[A-Za-z0-9_.-]{8,}/y;
+
+function redactJwt(text: string): string {
+	let out = "";
+	let end = 0;
+	BASE64URL_RUN.lastIndex = 0;
+	for (let run = BASE64URL_RUN.exec(text); run; run = BASE64URL_RUN.exec(text)) {
+		const prefix = run[0].indexOf("eyJ");
+		if (prefix < 0 || run[0].length - prefix < 11) continue;
+		JWT_TAIL.lastIndex = BASE64URL_RUN.lastIndex;
+		if (!JWT_TAIL.test(text)) continue;
+		// Mask the entire token run, including any prefix that overlaps another secret shape.
+		out += text.slice(end, run.index) + "[redacted]";
+		end = BASE64URL_RUN.lastIndex = JWT_TAIL.lastIndex;
+	}
+	return out + text.slice(end);
+}
+const SECRET_KEY = "(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)";
+/**
+ * `key=`, `key:` or a quote-wrapped key. The `loose` forms (`'key':`, or two different quote
+ * characters) also occur in prose: "failed to parse 'token': token = x". `"key":` is left
+ * out: redactJsonSecrets has already masked it.
+ */
+const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|(["'])${SECRET_KEY}\\1[ \\t]*=|(?<loose>'${SECRET_KEY}'[ \\t]*:|(?:'${SECRET_KEY}"|"${SECRET_KEY}')[ \\t]*[=:]))[ \\t]*`, "gi");
+/** A comma that begins another assignment with a value ends an unquoted value. */
+const ASSIGNMENT_AFTER_COMMA = new RegExp(`,[ \\t]*(?:${SECRET_KEY}[ \\t]*[=:]|["']${SECRET_KEY}["'][ \\t]*=)[ \\t]*(?=[^\\s,;&])`, "iy");
+const AUTHORIZATION_KEY = /^["']?authorization["']?[ \t]*[=:]/i;
+const BASIC_SCHEME = /basic[ \t]+/iy;
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
@@ -443,54 +460,69 @@ const ASSIGNMENT_AFTER_COMMA =
  * quote (foo="bar"baz) stay covered; stopping early would redact only the prefix
  * and expose the rest. When a quoted value closes and a non-delimiter follows
  * (password="abc"def), the scan continues through the suffix so the tail stays
- * inside the redaction span. A comma that starts another recognized assignment
- * (password=a, token = b - keys may be quote-wrapped) still ends the value, so
- * the second key is masked independently instead of being swallowed half-parsed. The scan is a single
- * forward pass - revisiting the suffix per quoted fragment would be quadratic on
- * large diagnostics. Unterminated quotes fail closed to EOS, like the JSON paths,
- * so a redacted key never leaves value bytes behind.
+ * inside the redaction span. Only a comma that starts another assignment with a value
+ * (password=a, token = b) ends the value early. Unterminated quotes fail closed to EOS,
+ * like the JSON paths, so a redacted key never leaves value bytes behind.
+ *
+ * `seen` holds, per unquoted position, the number of the scan of this text that went through
+ * it (0: none) and `ends` the end each scan found. From the same position every scan finds
+ * the same end, so all scans together stay linear even when every value holds more keys.
  */
-function scanAssignmentValueEnd(text: string, start: number): number {
-	if (start >= text.length) return start;
+function scanAssignmentValueEnd(text: string, start: number, seen: Uint32Array, ends: number[]): number {
 	let i = start;
-	const ch = text[i]!;
-	if (ch === '"' || ch === "'") {
-		i = scanQuotedJson(text, start);
-		if (i >= text.length) return i;
-	}
+	if (text[i] === "[" || text[i] === "{") {
+		i = scanJsonContainer(text, i);
+		if (i === text.length || /[,}\]]/.test(text[i]!)) return i;
+	} else if (text[i] === '"' || text[i] === "'") i = scanQuotedJson(text, i);
 	while (i < text.length) {
+		if (seen[i]) {
+			i = ends[seen[i]!]!;
+			break;
+		}
+		seen[i] = ends.length;
 		const c = text[i]!;
-		if (/[\s;&]/.test(c)) return i;
-		if (c === "," && ASSIGNMENT_AFTER_COMMA.test(text.slice(i))) return i;
-		if ((c === "=" || c === ":") && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === "'")) {
-			const quoteEnd = scanQuotedJson(text, i + 1);
-			if (quoteEnd >= text.length) return quoteEnd;
-			i = quoteEnd;
-			continue;
+		if (/[\s;&]/.test(c)) break;
+		if (c === ",") {
+			ASSIGNMENT_AFTER_COMMA.lastIndex = i;
+			if (ASSIGNMENT_AFTER_COMMA.test(text)) break;
 		}
 		i++;
+		if ((c === "=" || c === ":") && (text[i] === '"' || text[i] === "'")) i = scanQuotedJson(text, i);
 	}
+	ends.push(i);
 	return i;
 }
-/** Redact every `secret-key=value` span; keys with no value are left untouched. */
+/**
+ * Redact every `secret-key=value` span; keys with no value are left untouched. A key inside
+ * another key's value is part of that value and is not printed. Its own value is masked too
+ * when it begins after the outer value ("token: token = x"), and always when the outer key is
+ * `loose`: such a key may be prose, so it never decides that a later key can be skipped.
+ */
 function redactSecretAssignments(text: string): string {
 	let out = "";
-	let last = 0;
-	SECRET_ASSIGNMENT_KEY.lastIndex = 0;
-	for (let match = SECRET_ASSIGNMENT_KEY.exec(text); match; match = SECRET_ASSIGNMENT_KEY.exec(text)) {
-		const keyAt = match.index;
-		const valueAt = keyAt + match[0].length;
-		const valueEnd = scanAssignmentValueEnd(text, valueAt);
+	let end = 0;
+	/** End of the last value whose inner keys can be skipped. */
+	let certain = 0;
+	const seen = new Uint32Array(text.length);
+	const ends = [0];
+	SECRET_ASSIGNMENT.lastIndex = 0;
+	for (let match = SECRET_ASSIGNMENT.exec(text); match; match = SECRET_ASSIGNMENT.exec(text)) {
+		SECRET_ASSIGNMENT.lastIndex = match.index + 1;
+		const valueAt = match.index + match[0].length;
+		const nested = match.index < certain;
+		if (nested && valueAt <= certain) continue;
+		let start = valueAt;
+		if (AUTHORIZATION_KEY.test(match[0])) {
+			BASIC_SCHEME.lastIndex = start;
+			if (BASIC_SCHEME.test(text)) start = BASIC_SCHEME.lastIndex;
+		}
+		const valueEnd = scanAssignmentValueEnd(text, start, seen, ends);
 		if (valueEnd === valueAt) continue;
-		const quote = match[3] ?? "";
-		const key = match[1] ?? match[4]!;
-		const sep = match[2] ?? match[5]!;
-		out += text.slice(last, keyAt) + quote + key + quote + sep + "[redacted]";
-		last = valueEnd;
-		SECRET_ASSIGNMENT_KEY.lastIndex = valueEnd;
-		if (valueEnd >= text.length) break;
+		if (match.index >= end) out += text.slice(end, valueAt) + "[redacted]";
+		end = Math.max(end, valueEnd);
+		if (!nested && match.groups!.loose === undefined) certain = valueEnd;
 	}
-	return out + text.slice(last);
+	return out + text.slice(end);
 }
 /** Decoded JSON object keys that redact their following value (case-insensitive). */
 const SECRET_JSON_KEY_NAME =
@@ -554,57 +586,24 @@ function scanJsonContainer(text: string, start: number): number {
 	const close = open === "[" ? "]" : "}";
 	const stack: string[] = [close];
 	let i = start + 1;
-	let content = 0;
 	let inString: '"' | "'" | null = null;
 	let escaped = false;
-	while (i < text.length) {
-		if (stack.length > JSON_CONTAINER_DEPTH) return text.length;
+	for (; i < text.length; i++) {
 		const ch = text[i]!;
+		if (!inString && stack.length === 1 && ch === close) return i + 1;
+		if (i - start > JSON_CONTAINER_CHARS) return text.length;
 		if (inString) {
-			if (escaped) {
-				escaped = false;
-				i++;
-				content++;
-				continue;
-			}
-			if (ch === "\\") {
-				escaped = true;
-				i++;
-				content++;
-				continue;
-			}
-			if (ch === inString) inString = null;
-			i++;
-			content++;
-			if (content > JSON_CONTAINER_CHARS) return text.length;
-			continue;
-		}
-		if (ch === '"' || ch === "'") {
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === inString) inString = null;
+		} else if (ch === '"' || ch === "'") {
 			inString = ch;
-			i++;
-			content++;
-			if (content > JSON_CONTAINER_CHARS) return text.length;
-			continue;
-		}
-		if (ch === "[" || ch === "{") {
+		} else if (ch === "[" || ch === "{") {
+			if (stack.length === JSON_CONTAINER_DEPTH) return text.length;
 			stack.push(ch === "[" ? "]" : "}");
-			i++;
-			content++;
-			if (content > JSON_CONTAINER_CHARS) return text.length;
-			continue;
+		} else if (ch === "]" || ch === "}") {
+			if (stack.pop() !== ch) return text.length;
 		}
-		if (ch === "]" || ch === "}") {
-			if (stack[stack.length - 1] !== ch) return text.length;
-			stack.pop();
-			i++;
-			if (stack.length === 0) return i;
-			content++;
-			if (content > JSON_CONTAINER_CHARS) return text.length;
-			continue;
-		}
-		i++;
-		content++;
-		if (content > JSON_CONTAINER_CHARS) return text.length;
 	}
 	return text.length;
 }
@@ -672,7 +671,7 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(SECRET_FLAG, (_m, flag: string, sep: string) => flag + sep + "[redacted]")
 		.replace(BEARER, "Bearer [redacted]");
 	text = redactJsonSecrets(text);
-	text = redactSecretAssignments(text).replace(SECRET, "[redacted]");
+	text = redactJwt(redactSecretAssignments(text)).replace(SECRET, "[redacted]");
 	if (text.length > limit) {
 		let cut = limit;
 		// Do not split an astral character: drop a high surrogate whose low half is cut off.
