@@ -8,8 +8,7 @@ import { canonicalJson, REVIEW_BRANCH } from "./core";
 import {
 	FLEET_GIT_NAME,
 	forceKillTree,
-	ownProcessGroup,
-	signalProcessGroup,
+	spawnOwned,
 	isolatedGitEnvironment,
 	resolveProgram,
 	spawnGit,
@@ -277,19 +276,17 @@ export async function run(
 	)
 		throw new Error("invalid_argv");
 	requireCommandLine(argv);
-	const detached = timeoutMs !== undefined && process.platform !== "win32";
-	const child = spawnTrusted(argv, {
+	const options = {
 		cwd,
 		untrusted,
 		...(env ? { env: { ...process.env, ...env } } : {}),
-		// No spawn timeout: collect() owns the deadline. Own process group on POSIX so it also ends
-		// the descendants.
-		detached,
 		stdin: stdin === undefined ? "ignore" : Buffer.from(stdin, "utf8"),
 		stdout: "pipe",
 		stderr: "pipe",
-	});
-	using _group = timeoutMs !== undefined ? ownProcessGroup(child) : undefined;
+	} as const;
+	// collect() owns the deadline; the owned group/job reaches any descendants when it fires.
+	using group = timeoutMs !== undefined ? spawnOwned(argv, options) : undefined;
+	const child = group?.child ?? spawnTrusted(argv, options);
 	children?.add(child.exited);
 	return {
 		argv,
@@ -299,10 +296,8 @@ export async function run(
 				stderr: child.stderr!,
 				exited: child.exited,
 				kill: (signal) => {
-					if (timeoutMs === undefined) return child.kill(signal);
-					// Windows: the job (the root may be gone already); POSIX: the root, then its group.
-					forceKillTree(child);
-					signalProcessGroup(child, "SIGKILL");
+					if (group) forceKillTree(child);
+					else child.kill(signal);
 				},
 			},
 			maxBytes,

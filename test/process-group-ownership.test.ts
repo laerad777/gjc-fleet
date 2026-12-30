@@ -1,8 +1,10 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
+import * as ffi from "bun:ffi";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { run } from "../src/workspace";
+import { forceKillTree, spawnOwned } from "../src/spawn";
 
 const dir = mkdtempSync(join(tmpdir(), "group-owner-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -18,22 +20,30 @@ import { run } from ${JSON.stringify(resolve("src/workspace.ts"))};
 const [file, call, mode] = process.argv.slice(-3);
 // SIGQUIT also dumps core. Where core_pattern is a pipe, "ulimit -c 0" does not stop that, and this process
 // ends only after its gigabytes of address space went through the pipe. PR_SET_DUMPABLE (4) 0: no dump.
-if (process.platform === "linux")
-	dlopen("libc.so.6", { prctl: { args: ["i32", "u64", "u64", "u64", "u64"], returns: "i32" } }).symbols.prctl(4, 0, 0, 0, 0);
+if (process.platform === "linux") {
+	const symbols = { prctl: { args: ["i32", "u64", "u64", "u64", "u64"], returns: "i32" } };
+	let libc;
+	try { libc = dlopen("libc.so.6", symbols); }
+	catch { libc = dlopen("/lib/ld-musl-" + (process.arch === "arm64" ? "aarch64" : "x86_64") + ".so.1", symbols); }
+	libc.symbols.prctl(4, 0, 0, 0, 0);
+}
 const script = 'echo $$ >"' + file + '.tmp"; mv "' + file + '.tmp" "' + file + '"; ' +
 	(mode === "ignored" ? 'until [ -e "' + file + '.go" ]; do sleep 0.05; done' : 'exec sleep 30');
 const transport = { command: "/bin/sh", args: ["-c", script, "sh"] };
-if (mode === "graceful") process.once("SIGINT", () => {
+const graceful = () => {
 	setTimeout(() => {
 		let alive = true;
 		try { process.kill(Number(readFileSync(file, "utf8")), 0); } catch { alive = false; }
 		console.log(alive ? "child alive" : "child gone");
 		process.exit(7);
 	}, 200);
-});
-if (call === "run") await run(["/bin/sh", "-c", script], ${JSON.stringify(dir)}, 4096, undefined, 25000);
-if (call === "sdk") await listSession({ os: process.platform, sdkTransport: transport }, "s1");
-if (call === "ordinary") await discoverOrdinary(transport, { sessionId: "s1", coordinatorTurnId: "t1", runtimeTurnId: "r1" });
+};
+if (mode === "graceful") process.once("SIGINT", graceful);
+const pending = call === "run" ? run(["/bin/sh", "-c", script], ${JSON.stringify(dir)}, 4096, undefined, 25000)
+	: call === "sdk" ? listSession({ os: process.platform, sdkTransport: transport }, "s1")
+	: discoverOrdinary(transport, { sessionId: "s1", coordinatorTurnId: "t1", runtimeTurnId: "r1" });
+if (mode === "prepended") process.prependOnceListener("SIGINT", graceful);
+await pending;
 `;
 /** Exists and is not a zombie waiting for its parent (containers may have no reaping init). */
 function processRunning(pid: number): boolean {
@@ -74,13 +84,55 @@ test.skipIf(process.platform === "win32").each(["SIGHUP", "SIGINT", "SIGQUIT"] a
 	expect(await interrupt(`ignored-${signal}`, "run", signal, "ignored")).toEqual({ left: false, signal: null, exit: 0, out: "" });
 }, 20_000);
 
-test.skipIf(process.platform === "win32")("a process that handles the signal keeps its calls until it exits", async () => {
-	expect(await interrupt("graceful", "run", "SIGINT", "graceful")).toEqual({ left: false, signal: null, exit: 7, out: "child alive\n" });
+test.skipIf(process.platform === "win32").each(["graceful", "prepended"])("a process with a %s once-listener keeps its calls until it exits", async (mode) => {
+	expect(await interrupt(mode, "run", "SIGINT", mode)).toEqual({ left: false, signal: null, exit: 7, out: "child alive\n" });
 }, 20_000);
 
+test.skipIf(process.platform === "win32")("a detached group receives one final signal, and none after its scope settles", async () => {
+	const kill = spyOn(process, "kill");
+	try {
+		let pid: number;
+		{
+			using group = spawnOwned([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
+			pid = group.child.pid;
+			forceKillTree(group.child);
+			await group.child.exited;
+			forceKillTree(group.child);
+		}
+		{
+			using group = spawnOwned([process.execPath, "-e", ""], { stdout: "ignore", stderr: "ignore" });
+			const child = group.child;
+			await child.exited;
+			group[Symbol.dispose]();
+			forceKillTree(child);
+			expect(kill.mock.calls.filter(([target]) => target === -child.pid)).toEqual([]);
+		}
+		expect(kill.mock.calls.filter(([target]) => target === -pid)).toEqual([[-pid, "SIGKILL"]]);
+	} finally {
+		kill.mockRestore();
+	}
+});
+
+test.skipIf(process.platform === "win32")("unavailable signal symbols refuse before spawning a detached child", async () => {
+	// A fresh module has not cached libc from earlier successful spawns.
+	const url = new URL("../src/spawn.ts?missing-signal-libc", import.meta.url);
+	const { spawnOwned: isolatedSpawn }: { spawnOwned: typeof spawnOwned } = await import(url.href);
+	const loader = spyOn(ffi, "dlopen").mockImplementation(() => { throw new Error("library not present"); });
+	const spawn = spyOn(Bun, "spawn");
+	try {
+		expect(() => isolatedSpawn([process.execPath, "-e", ""], {})).toThrow("process_group_signals_unavailable");
+		expect(spawn).not.toHaveBeenCalled();
+	} finally {
+		spawn.mockRestore();
+		loader.mockRestore();
+	}
+});
+
 test("a settled call leaves no process listener behind", async () => {
-	const count = () => (["SIGTERM", "exit", "SIGHUP", "SIGINT", "SIGQUIT"] as const).map((event) => process.listenerCount(event));
+	const count = () => (["SIGTERM", "exit", "SIGHUP", "SIGINT", "SIGQUIT", "newListener"] as const).map((event) => process.listenerCount(event));
 	const before = count();
+	await expect(run([join(dir, "missing-executable")], dir, 4096, undefined, 5000, undefined, undefined, [])).rejects.toThrow();
+	expect(count()).toEqual(before);
 	const calls = [run(["sh", "-c", "exit 0"], dir, 4096, undefined, 5000), run(["sh", "-c", "exec sleep 5"], dir, 4096, undefined, 200)];
 	// The others get no listener when this test run itself started with them ignored.
 	if (process.platform !== "win32") expect(count().slice(0, 2)).toEqual(before.slice(0, 2).map((n) => n + 1));

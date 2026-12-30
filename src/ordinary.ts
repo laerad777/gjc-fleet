@@ -1,4 +1,4 @@
-import { forceKillTree, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, spawnOwned } from "./spawn";
 /**
  * Discovery-only ordinary asks through the PUBLIC, Broker-bound CLI.
  * A retained action is evidence for display, not proof of a current owned ask.
@@ -154,7 +154,7 @@ async function observe(
 		)
 	)
 		throw new Error("invalid_transport");
-	const child = spawnTrusted(
+	using group = spawnOwned(
 		[
 			transport.command,
 			...transport.args,
@@ -174,18 +174,14 @@ async function observe(
 			stdout: "pipe",
 			stderr: "pipe",
 			env: { ...process.env, GJC_SDK_BROKER_AUTOSTART: "0" },
-			// Own process group on POSIX so a deadline or limit also ends the descendants.
-			detached: process.platform !== "win32",
 		},
 	);
-	using _group = ownProcessGroup(child);
-	child.stdin.end();
+	const { child } = group;
 	const readers: { cancel(): Promise<void> }[] = [];
 	let settled = false;
 	let timer: ReturnType<typeof setTimeout>;
 	const deadline = new Promise<never>((_, reject) => {
 		timer = setTimeout(() => {
-			forceKillTree(child);
 			reject(new Error("observation_timeout"));
 		}, 5000);
 	});
@@ -201,15 +197,13 @@ async function observe(
 			const { value, done } = await reader.read();
 			if (done) break;
 			size += value.length;
-			if (size > limit) {
-				forceKillTree(child);
-				throw new Error("output_limit");
-			}
+			if (size > limit) throw new Error("output_limit");
 			chunks.push(value);
 		}
 		return Buffer.concat(chunks).toString("utf8");
 	}
 	try {
+		child.stdin.end();
 		const [stdout, , exit] = await Promise.race([
 			Promise.all([
 				bounded(child.stdout, 1024 * 1024),
@@ -236,7 +230,6 @@ async function observe(
 		// A settled observation means both pipes closed and the root exited: nothing is left to end.
 		if (!settled) {
 			forceKillTree(child);
-			signalProcessGroup(child, "SIGKILL");
 			for (const reader of readers) reader.cancel().catch(() => {});
 		}
 	}

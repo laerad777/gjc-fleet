@@ -7,7 +7,7 @@ import type {
 } from "./contracts";
 import { demand, digest } from "./core";
 import { TransportError } from "./rpc";
-import { endWindowsTree, ownProcessGroup, signalProcessGroup, spawnTrusted } from "./spawn";
+import { forceKillTree, spawnOwned } from "./spawn";
 
 /**
  * Tokens that may appear in public-SDK argv. Over `ssh`, OpenSSH joins remote
@@ -266,24 +266,18 @@ async function publicSdk(
 	} else {
 		argv = [transport.command, ...transport.args, ...args];
 	}
-	const child = (() => {
+	using group = (() => {
 		try {
-			return spawnTrusted(argv, {
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
-				env,
-				// Own process group on POSIX so cleanup also ends transport descendants.
-				detached: process.platform !== "win32",
-			});
+			return spawnOwned(argv, { stdin: "pipe", stdout: "pipe", stderr: "pipe", env });
 		} catch {
 			// A missing or non-executable transport command: nothing was sent.
 			throw new TransportError("execution_spawn_failed", "before_send");
 		}
 	})();
-	using _group = ownProcessGroup(child);
+	const { child } = group;
 	// Own the transport only. Its exit does not prove a remote turn was aborted.
 	let settled = false;
+	let drained = 0;
 	const readers = new Set<{
 		cancel(reason?: unknown): Promise<void>;
 		releaseLock(): void;
@@ -323,6 +317,7 @@ async function publicSdk(
 				}
 				chunks.push(value);
 			}
+			drained++;
 			return new TextDecoder("utf-8", { fatal: true }).decode(
 				Buffer.concat(chunks),
 			);
@@ -369,22 +364,12 @@ async function publicSdk(
 		for (const reader of readers) {
 			try { void reader.cancel().catch(() => {}); } catch {}
 		}
-		// A settled reply means both pipes closed and the root exited: nothing is left to end.
-		if (!settled) {
-			// Windows: a launcher root killed alone leaves its real program running, so
-			// the tree is ended first (taskkill /F also ends the root; SIGTERM is then a no-op).
-			const tree = endWindowsTree(child);
-			if (tree) await tree;
-			signalProcessGroup(child, "SIGTERM");
-			try { child.kill("SIGTERM"); } catch {}
-			const exited = await waitForExit(250);
-			// Descendants are force-ended even when the root obeyed SIGTERM or was already gone.
-			signalProcessGroup(child, "SIGKILL");
-			if (!exited) {
-				try { child.kill("SIGKILL"); } catch {}
-				if (!(await waitForExit(750)))
-					throw new TransportError("execution_query_cleanup_timeout", "unknown");
-			}
+		// A decoding error may arrive after EOF on both pipes and the root was already reaped.
+		// In that case the transport is settled too; do not signal its former PGID.
+		if (!settled && !(drained === 2 && (child.exitCode != null || child.signalCode != null))) {
+			forceKillTree(child);
+			if (!(await waitForExit(1000)))
+				throw new TransportError("execution_query_cleanup_timeout", "unknown");
 		}
 	}
 }
