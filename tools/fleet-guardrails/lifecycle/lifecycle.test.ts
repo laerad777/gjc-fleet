@@ -186,11 +186,12 @@ test("a torn final record drops out of reports and blocks appends until an opera
 
 test("opening an existing usage log that disappeared does not create a replacement", () => {
 	const log = join(fixture, "deleted.jsonl");
+	const resolved = join(fs.realpathSync(fixture), "deleted.jsonl");
 	recordUsage(log, "observed", "synthetic-601");
 	const open = fs.openSync;
 	spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
 		// Delete only when opening the already inspected file, not the initial exclusive create.
-		if (String(path) === log && flags !== "ax+" && !(Number(flags) & fs.constants.O_EXCL)) fs.unlinkSync(log);
+		if (String(path) === resolved && flags !== "ax+" && !(Number(flags) & fs.constants.O_EXCL)) fs.unlinkSync(resolved);
 		return open(path, flags, mode);
 	});
 	expect(() => recordUsage(log, "observed", "synthetic-602")).toThrow();
