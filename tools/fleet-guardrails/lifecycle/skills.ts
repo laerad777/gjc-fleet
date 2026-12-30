@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmdirSync, writeSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { display, outputPath } from "./files.ts";
 import { physicalLines } from "./memory.ts";
@@ -125,8 +125,52 @@ function parseLog(raw: string): UsageEvent[] {
 export type Clock = () => Date;
 const systemClock: Clock = () => new Date();
 
-const TAIL_SETTLE_TRIES = 25;
-const TAIL_SETTLE_MS = 10;
+const USAGE_OPEN_FLAGS = constants.O_RDWR | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
+const LOCK_WAIT_MS = 2000;
+
+/** Serialize both new and existing logs. Never steal a lock: a paused writer can resume. */
+function lockUsage(path: string): string {
+	const lock = path + ".lock";
+	const deadline = performance.now() + LOCK_WAIT_MS;
+	for (;;) {
+		try {
+			mkdirSync(lock, { mode: 0o700 });
+			return lock;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			if (performance.now() >= deadline) throw new Error("usage log is locked; retry or remove the .lock directory after stopping all recorders");
+			Bun.sleepSync(10);
+		}
+	}
+}
+
+function openUsage(path: string): number {
+	try {
+		return openSync(path, USAGE_OPEN_FLAGS | constants.O_CREAT | constants.O_EXCL, 0o600);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+	}
+	const entry = lstatSync(path, { bigint: true });
+	if (!entry.isFile() || entry.nlink !== 1n || extname(realpathSync(path)).toLowerCase() !== ".jsonl") {
+		throw new Error("usage log must be a regular, unaliased .jsonl file");
+	}
+	const fd = openSync(path, USAGE_OPEN_FLAGS);
+	try {
+		const opened = fstatSync(fd, { bigint: true });
+		if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
+			throw new Error("usage log changed while opening");
+		}
+		const existing = readFileSync(fd, "utf8");
+		if (existing && !existing.endsWith("\n")) {
+			throw new Error("usage log has an unterminated final record from an interrupted append; delete the last, incomplete line of the log (or the whole file when it holds no valid records) and retry");
+		}
+		parseLog(existing);
+		return fd;
+	} catch (error) {
+		closeSync(fd);
+		throw error;
+	}
+}
 
 export function recordUsage(log: string, skill: string, sessionId: string, clock: Clock = systemClock): void {
 	validateIdentifier(skill, "skill name");
@@ -134,47 +178,17 @@ export function recordUsage(log: string, skill: string, sessionId: string, clock
 	const row: UsageEvent = { skill, ts: clock().toISOString(), sessionId };
 	const path = outputPath(log);
 	if (extname(path).toLowerCase() !== ".jsonl") throw new Error("usage log must have a .jsonl extension");
-	let fd: number;
+	const lock = lockUsage(path);
 	try {
-		fd = openSync(path, "ax+", 0o600);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		const entry = lstatSync(path, { bigint: true });
-		if (!entry.isFile() || entry.nlink !== 1n || extname(realpathSync(path)).toLowerCase() !== ".jsonl") {
-			throw new Error("usage log must be a regular, unaliased .jsonl file");
-		}
-		fd = openSync(path, "a+");
+		const fd = openUsage(path);
 		try {
-			const opened = fstatSync(fd, { bigint: true });
-			if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== entry.dev || opened.ino !== entry.ino) {
-				throw new Error("usage log changed while opening");
-			}
-			let bytes = readFileSync(fd);
-			// Another writer's append can be visible half-copied. Read on from the same position
-			// for a moment before calling the tail torn; a real tear stays unterminated.
-			for (let wait = 0; wait < TAIL_SETTLE_TRIES && bytes.length > 0 && bytes.at(-1) !== 0x0a; wait++) {
-				Bun.sleepSync(TAIL_SETTLE_MS);
-				bytes = Buffer.concat([bytes, readFileSync(fd)]);
-			}
-			const existing = bytes.toString("utf8");
-			if (existing && !existing.endsWith("\n")) {
-				// No automatic repair: truncating a shared log races concurrent
-				// writers. The operator repair step is to delete the last,
-				// incomplete line (or the whole file when it holds no valid
-				// records) and retry; reports skip the torn tail read-only.
-				throw new Error("usage log has an unterminated final record from an interrupted append; delete the last, incomplete line of the log (or the whole file when it holds no valid records) and retry");
-			}
-			parseLog(existing);
-		} catch (validationError) {
+			const line = `${JSON.stringify(row)}\n`;
+			if (writeSync(fd, line) !== Buffer.byteLength(line, "utf8")) throw new Error("short write to usage log");
+		} finally {
 			closeSync(fd);
-			throw validationError;
 		}
-	}
-	try {
-		const line = `${JSON.stringify(row)}\n`;
-		if (writeSync(fd, line) !== Buffer.byteLength(line, "utf8")) throw new Error("short write to usage log");
 	} finally {
-		closeSync(fd);
+		rmdirSync(lock);
 	}
 }
 
