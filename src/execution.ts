@@ -436,7 +436,25 @@ const instant = (value: unknown): value is string =>
 const label = (value: unknown): value is string =>
 	typeof value === "string" && value.trim().length > 0;
 const SECRET =
-	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})/g;
+	/(gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|sk-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{12,})/g;
+const BASE64URL_RUN = /[A-Za-z0-9_-]+/g;
+const JWT_TAIL = /\.[A-Za-z0-9_.-]{8,}/y;
+
+function redactJwt(text: string): string {
+	let out = "";
+	let end = 0;
+	BASE64URL_RUN.lastIndex = 0;
+	for (let run = BASE64URL_RUN.exec(text); run; run = BASE64URL_RUN.exec(text)) {
+		const prefix = run[0].indexOf("eyJ");
+		if (prefix < 0 || run[0].length - prefix < 11) continue;
+		JWT_TAIL.lastIndex = BASE64URL_RUN.lastIndex;
+		if (!JWT_TAIL.test(text)) continue;
+		// Mask the entire token run, including any prefix that overlaps another secret shape.
+		out += text.slice(end, run.index) + "[redacted]";
+		end = BASE64URL_RUN.lastIndex = JWT_TAIL.lastIndex;
+	}
+	return out + text.slice(end);
+}
 const SECRET_KEY = "(?:token|access[_-]?token|api[_-]?key|apikey|secret|password|passwd|authorization|cookie|session[_-]?key)";
 /**
  * `key=`, `key:` or a quote-wrapped key. The `loose` forms (`'key':`, or two different quote
@@ -446,6 +464,8 @@ const SECRET_KEY = "(?:token|access[_-]?token|api[_-]?key|apikey|secret|password
 const SECRET_ASSIGNMENT = new RegExp(`(?:\\b${SECRET_KEY}[ \\t]*[=:]|(["'])${SECRET_KEY}\\1[ \\t]*=|(?<loose>'${SECRET_KEY}'[ \\t]*:|(?:'${SECRET_KEY}"|"${SECRET_KEY}')[ \\t]*[=:]))[ \\t]*`, "gi");
 /** A comma that begins another assignment with a value ends an unquoted value. */
 const ASSIGNMENT_AFTER_COMMA = new RegExp(`,[ \\t]*(?:${SECRET_KEY}[ \\t]*[=:]|["']${SECRET_KEY}["'][ \\t]*=)[ \\t]*(?=[^\\s,;&])`, "iy");
+const AUTHORIZATION_KEY = /^["']?authorization["']?[ \t]*[=:]/i;
+const BASIC_SCHEME = /basic[ \t]+/iy;
 /**
  * End index of a `key=` value at `start`. Quoted values are escape-aware. An unquoted
  * value runs to whitespace, `;` or `&` - commas stay inside the value, so
@@ -465,7 +485,10 @@ const ASSIGNMENT_AFTER_COMMA = new RegExp(`,[ \\t]*(?:${SECRET_KEY}[ \\t]*[=:]|[
  */
 function scanAssignmentValueEnd(text: string, start: number, seen: Uint32Array, ends: number[]): number {
 	let i = start;
-	if (text[i] === '"' || text[i] === "'") i = scanQuotedJson(text, i);
+	if (text[i] === "[" || text[i] === "{") {
+		i = scanJsonContainer(text, i);
+		if (i === text.length || /[,}\]]/.test(text[i]!)) return i;
+	} else if (text[i] === '"' || text[i] === "'") i = scanQuotedJson(text, i);
 	while (i < text.length) {
 		if (seen[i]) {
 			i = ends[seen[i]!]!;
@@ -503,7 +526,12 @@ function redactSecretAssignments(text: string): string {
 		const valueAt = match.index + match[0].length;
 		const nested = match.index < certain;
 		if (nested && valueAt <= certain) continue;
-		const valueEnd = scanAssignmentValueEnd(text, valueAt, seen, ends);
+		let start = valueAt;
+		if (AUTHORIZATION_KEY.test(match[0])) {
+			BASIC_SCHEME.lastIndex = start;
+			if (BASIC_SCHEME.test(text)) start = BASIC_SCHEME.lastIndex;
+		}
+		const valueEnd = scanAssignmentValueEnd(text, start, seen, ends);
 		if (valueEnd === valueAt) continue;
 		if (match.index >= end) out += text.slice(end, valueAt) + "[redacted]";
 		end = Math.max(end, valueEnd);
@@ -573,57 +601,24 @@ function scanJsonContainer(text: string, start: number): number {
 	const close = open === "[" ? "]" : "}";
 	const stack: string[] = [close];
 	let i = start + 1;
-	let content = 0;
 	let inString: '"' | "'" | null = null;
 	let escaped = false;
-	while (i < text.length) {
-		if (stack.length > JSON_CONTAINER_DEPTH) return text.length;
+	for (; i < text.length; i++) {
 		const ch = text[i]!;
+		if (!inString && stack.length === 1 && ch === close) return i + 1;
+		if (i - start > JSON_CONTAINER_CHARS) return text.length;
 		if (inString) {
-			if (escaped) {
-				escaped = false;
-				i++;
-				content++;
-				continue;
-			}
-			if (ch === "\\") {
-				escaped = true;
-				i++;
-				content++;
-				continue;
-			}
-			if (ch === inString) inString = null;
-			i++;
-			content++;
-			if (content > JSON_CONTAINER_CHARS) return text.length;
-			continue;
-		}
-		if (ch === '"' || ch === "'") {
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === inString) inString = null;
+		} else if (ch === '"' || ch === "'") {
 			inString = ch;
-			i++;
-			content++;
-			if (content > JSON_CONTAINER_CHARS) return text.length;
-			continue;
-		}
-		if (ch === "[" || ch === "{") {
+		} else if (ch === "[" || ch === "{") {
+			if (stack.length === JSON_CONTAINER_DEPTH) return text.length;
 			stack.push(ch === "[" ? "]" : "}");
-			i++;
-			content++;
-			if (content > JSON_CONTAINER_CHARS) return text.length;
-			continue;
+		} else if (ch === "]" || ch === "}") {
+			if (stack.pop() !== ch) return text.length;
 		}
-		if (ch === "]" || ch === "}") {
-			if (stack[stack.length - 1] !== ch) return text.length;
-			stack.pop();
-			i++;
-			if (stack.length === 0) return i;
-			content++;
-			if (content > JSON_CONTAINER_CHARS) return text.length;
-			continue;
-		}
-		i++;
-		content++;
-		if (content > JSON_CONTAINER_CHARS) return text.length;
 	}
 	return text.length;
 }
@@ -691,7 +686,7 @@ export function boundedText(value: unknown, limit = CAUSE_TEXT_LIMIT): string {
 		.replace(SECRET_FLAG, (_m, flag: string, sep: string) => flag + sep + "[redacted]")
 		.replace(BEARER, "Bearer [redacted]");
 	text = redactJsonSecrets(text);
-	text = redactSecretAssignments(text).replace(SECRET, "[redacted]");
+	text = redactJwt(redactSecretAssignments(text)).replace(SECRET, "[redacted]");
 	if (text.length > limit) {
 		let cut = limit;
 		// Do not split an astral character: drop a high surrogate whose low half is cut off.
