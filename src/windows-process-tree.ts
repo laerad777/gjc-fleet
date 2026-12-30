@@ -6,16 +6,27 @@ const TH32CS_SNAPPROCESS = 2;
 const PROCESS_TERMINATE = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const PROCESS_SET_QUOTA = 0x0100;
+const SYNCHRONIZE = 0x00100000;
+const ERROR_INVALID_PARAMETER = 87;
+const WAIT_OBJECT_0 = 0;
+const STILL_ACTIVE = 259;
+// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64/arm64): 144 bytes, LimitFlags at offset 16.
+const JOB_EXTENDED_LIMITS = 9;
+const JOB_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
 const kernelSymbols = {
 	CreateToolhelp32Snapshot: { args: [FFIType.u32, FFIType.u32], returns: FFIType.i64 },
 	Process32FirstW: { args: [FFIType.i64, FFIType.ptr], returns: FFIType.i32 },
 	Process32NextW: { args: [FFIType.i64, FFIType.ptr], returns: FFIType.i32 },
 	OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.i64 },
+	GetLastError: { args: [], returns: FFIType.u32 },
+	WaitForSingleObject: { args: [FFIType.i64, FFIType.u32], returns: FFIType.u32 },
+	GetExitCodeProcess: { args: [FFIType.i64, FFIType.ptr], returns: FFIType.i32 },
 	GetProcessTimes: { args: [FFIType.i64, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
 	GetSystemTimeAsFileTime: { args: [FFIType.ptr], returns: FFIType.void },
 	TerminateProcess: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
 	CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
 	CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i64 },
+	SetInformationJobObject: { args: [FFIType.i64, FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
 	AssignProcessToJobObject: { args: [FFIType.i64, FFIType.i64], returns: FFIType.i32 },
 	TerminateJobObject: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
 } as const;
@@ -24,14 +35,14 @@ let kernel: Library<typeof kernelSymbols>["symbols"] | undefined;
 export interface WindowsJob {
 	/** Force-end every process still in the job. */
 	terminate(): void;
-	/** Release the job; processes in it keep running. */
+	/** Release the job and end every remaining member (also happens if the owner dies). */
 	close(): void;
 }
 
 /**
  * Put a process into a new job object. Everything it starts from then on stays in the job, even
  * after it or an intermediate parent has exited and no parent link leads there any more.
- * Undefined when the process cannot be assigned (it is already gone).
+ * Undefined when the job cannot be configured or the process cannot be assigned.
  */
 export function createWindowsJob(pid: number): WindowsJob | undefined {
 	const k = (kernel ??= dlopen("kernel32.dll", kernelSymbols).symbols);
@@ -40,7 +51,10 @@ export function createWindowsJob(pid: number): WindowsJob | undefined {
 	try {
 		const job = BigInt(k.CreateJobObjectW(null, null));
 		if (job === 0n) return undefined;
-		if (!k.AssignProcessToJobObject(job, target)) {
+		const limits = Buffer.alloc(144);
+		limits.writeUInt32LE(JOB_LIMIT_KILL_ON_JOB_CLOSE, 16);
+		if (!k.SetInformationJobObject(job, JOB_EXTENDED_LIMITS, ptr(limits), limits.length) ||
+			!k.AssignProcessToJobObject(job, target)) {
 			k.CloseHandle(job);
 			return undefined;
 		}
@@ -50,6 +64,21 @@ export function createWindowsJob(pid: number): WindowsJob | undefined {
 		};
 	} finally {
 		k.CloseHandle(target);
+	}
+}
+
+/** Bun may not have delivered the exit event yet. Only a confirmed exit waives job ownership. */
+export function windowsProcessExited(pid: number): boolean {
+	const k = (kernel ??= dlopen("kernel32.dll", kernelSymbols).symbols);
+	const handle = BigInt(k.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+	if (handle === 0n) return k.GetLastError() === ERROR_INVALID_PARAMETER;
+	try {
+		// The exit code can already be set while the kernel is still tearing down the process.
+		const code = new Uint32Array(1);
+		return (k.GetExitCodeProcess(handle, ptr(code)) !== 0 && code[0] !== STILL_ACTIVE) ||
+			k.WaitForSingleObject(handle, 0) === WAIT_OBJECT_0;
+	} finally {
+		k.CloseHandle(handle);
 	}
 }
 

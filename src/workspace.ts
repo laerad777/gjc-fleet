@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync
 import { lstat, mkdir, mkdtemp, readdir, stat, readFile, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { ReadableStreamDefaultReader } from "node:stream/web";
 import { readAnchored, readAnchoredFile } from "./safe-reader";
 import { canonicalJson, REVIEW_BRANCH } from "./core";
 import {
@@ -14,7 +15,6 @@ import {
 	spawnGit,
 	spawnTrusted,
 	UntrustedProgramError,
-	type KillableChild,
 } from "./spawn";
 export { isolatedGitEnvironment } from "./spawn";
 
@@ -242,20 +242,6 @@ export function requireCommandLine(argv: readonly string[], platform: string = p
 	if (platform === "win32" && windowsCommandLineLength(argv) > WINDOWS_COMMAND_LINE_LIMIT) throw new Error("command_line_limit");
 }
 /**
- * Spawn options for a deadline. Bun's own `timeout` kills only the root; on Windows a
- * launcher root (Git's `cmd\git.exe` starts `mingw64\bin\git.exe`) then leaves the real
- * program holding the pipes and the collection never ends, so there `armWindowsDeadline`
- * ends the whole tree instead.
- */
-function deadlineOptions(timeoutMs: number | undefined) {
-	return timeoutMs && process.platform !== "win32" ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {};
-}
-function armWindowsDeadline(child: KillableChild & { readonly exited: Promise<number> }, timeoutMs: number | undefined): void {
-	if (!timeoutMs || process.platform !== "win32") return;
-	const timer = setTimeout(() => forceKillTree(child), timeoutMs);
-	void child.exited.then(() => clearTimeout(timer));
-}
-/**
  * Run argv in cwd. argv[0] comes from the trusted PATH only (`spawnTrusted`);
  * `untrusted` lists worker-controlled trees and defaults to cwd itself.
  * Collector timeouts/child tracking stay positional ahead of stdin/untrusted.
@@ -331,34 +317,46 @@ export async function runGit(
 /** Maximum post-kill drain, and catch-up only for a substantially delayed deadline callback. */
 const DEADLINE_DRAIN_MS = 50;
 const DEADLINE_LATE_MS = 5;
-async function collect(
-	child: {
-		stdout: ReadableStream<Uint8Array>;
-		stderr: ReadableStream<Uint8Array>;
-		exited: Promise<number>;
-		kill(signal?: "SIGKILL" | NodeJS.Signals | number): void;
-	},
-	maxBytes: number,
-	deadlineMs?: number,
-): Promise<{ exit: number; stdout: string; stderr: string }> {
-	const stdout: Uint8Array[] = [];
-	const stderr: Uint8Array[] = [];
+interface OutputPipes {
+	stdout: ReadableStream<Uint8Array>;
+	stderr: ReadableStream<Uint8Array>;
+	exited: Promise<number>;
+}
+type PipeReader = ReadableStreamDefaultReader<Uint8Array>;
+async function readBounded(reader: PipeReader, limit: number, onChunk?: (value: Uint8Array) => void): Promise<void> {
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return;
+		size += value.length;
+		if (size > limit) throw new Error("command_output_limit");
+		onChunk?.(value);
+	}
+}
+/** Own the deadline until both pipes and the root settle, not merely until the root exits. */
+async function collectPipes<T>(
+	child: OutputPipes,
+	kill: () => void,
+	deadlineMs: number | undefined,
+	readStdout: (reader: PipeReader) => Promise<T>,
+	readStderr: (reader: PipeReader) => Promise<void>,
+): Promise<{ timedOut: true; exit: number } | { timedOut: false; exit: number; output: T }> {
 	const readers = [child.stdout.getReader(), child.stderr.getReader()];
 	// Open pipes can outlive the root; neither pipe EOF nor reaping is required after the
 	// post-kill cutoff. Don't await cancel hooks either: reader.cancel() settles pending reads.
 	const cancel = () => { for (const reader of readers) void reader.cancel().catch(() => {}); };
 	let timer: NodeJS.Timeout | undefined;
 	let killed = false;
-	const expired = deadlineMs ? Promise.withResolvers<number>() : undefined;
+	const expired = deadlineMs ? Promise.withResolvers<{ exit: number }>() : undefined;
 	if (deadlineMs && expired) {
 		const due = performance.now() + deadlineMs;
 		const enforce = () => {
 			killed = true;
 			timer = setTimeout(() => {
 				cancel();
-				expired.resolve(124);
+				expired.resolve({ exit: 124 });
 			}, DEADLINE_DRAIN_MS).unref();
-			try { child.kill("SIGKILL"); } catch (error) { expired.reject(error); }
+			try { kill(); } catch (error) { expired.reject(error); }
 		};
 		timer = setTimeout(() => {
 			// A blocked loop can deliver the timer before pipes/exit that arrived while blocked.
@@ -367,34 +365,32 @@ async function collect(
 			else enforce();
 		}, deadlineMs).unref();
 	}
-	const read = async (reader: (typeof readers)[number], chunks: Uint8Array[]) => {
-		let size = 0;
-		try {
-			for (;;) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				size += value.length;
-				if (size > maxBytes) throw new Error("command_output_limit");
-				chunks.push(value);
-			}
-		} finally {
-			reader.releaseLock();
-		}
-	};
 	try {
-		const work = Promise.all([read(readers[0]!, stdout), read(readers[1]!, stderr), child.exited]).then(([, , exit]) => exit);
-		const exit = await (expired ? Promise.race([work, expired.promise]) : work);
-		return {
-			exit: killed && exit === 0 ? 124 : exit,
-			stdout: Buffer.concat(stdout).toString("utf8"),
-			stderr: Buffer.concat(stderr).toString("utf8"),
-		};
+		const work = Promise.all([readStdout(readers[0]!), readStderr(readers[1]!), child.exited]).then(([output, , exit]) => ({ output, exit }));
+		const result = await (expired ? Promise.race([work, expired.promise]) : work);
+		return killed || !("output" in result)
+			? { timedOut: true, exit: result.exit || 124 }
+			: { timedOut: false, ...result };
 	} catch (error) {
-		try { if (!killed) child.kill("SIGKILL"); } finally { cancel(); }
+		try { if (!killed) kill(); } finally { cancel(); }
 		throw error;
 	} finally {
 		clearTimeout(timer);
+		for (const reader of readers) reader.releaseLock();
 	}
+}
+async function collect(
+	child: OutputPipes & { kill(signal: "SIGKILL"): void },
+	maxBytes: number,
+	deadlineMs?: number,
+): Promise<{ exit: number; stdout: string; stderr: string }> {
+	const stdout: Uint8Array[] = [];
+	const stderr: Uint8Array[] = [];
+	const { exit } = await collectPipes(child, () => child.kill("SIGKILL"), deadlineMs,
+		(reader) => readBounded(reader, maxBytes, (value) => stdout.push(value)),
+		(reader) => readBounded(reader, maxBytes, (value) => stderr.push(value)),
+	);
+	return { exit, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
 }
 /**
  * The one Git program every Fleet Git command runs, resolved on every call through
@@ -503,47 +499,21 @@ async function gitRecords(
 ): Promise<{ records: string[]; digest: string }> {
 	const spec = gitSpawn(target, args, untrusted);
 	requireCommandLine(spec.argv);
-	const child = spawnTrusted(spec.argv, {
+	using group = spawnOwned(spec.argv, {
 		cwd: spec.cwd,
 		untrusted: gitUntrusted(target, untrusted),
 		env: { ...process.env, ...spec.env },
-		...deadlineOptions(spec.timeoutMs),
 		stdin: input ? Buffer.from(input.map((record) => record + "\0").join("")) : "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	armWindowsDeadline(child, spec.timeoutMs);
+	const child = group.child;
 	spec.children?.add(child.exited);
-	const drainStderr = async () => {
-		const reader = child.stderr.getReader();
-		const chunks: Uint8Array[] = [];
-		let size = 0;
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) return Buffer.concat(chunks).toString("utf8");
-			size += value.length;
-			if (size > 64 * 1024) {
-				// Match collect(): overflow teardown is final; SIGTERM alone can be trapped.
-				child.kill("SIGKILL");
-				throw new Error("command_output_limit");
-			}
-			chunks.push(value);
-		}
-	};
-	const readRecords = async () => {
+	const result = await collectPipes(child, () => forceKillTree(child), spec.timeoutMs, async (reader) => {
 		const hash = createHash("sha256");
 		const records: string[] = [];
-		const reader = child.stdout.getReader();
-		let size = 0;
 		let pending = Buffer.alloc(0);
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			size += value.length;
-			if (size > GIT_LISTING_LIMIT) {
-				child.kill("SIGKILL");
-				throw new Error("command_output_limit");
-			}
+		await readBounded(reader, GIT_LISTING_LIMIT, (value) => {
 			hash.update(value);
 			const chunk = pending.length ? Buffer.concat([pending, value]) : Buffer.from(value);
 			let start = 0;
@@ -552,13 +522,14 @@ async function gitRecords(
 				start = end + 1;
 			}
 			pending = Buffer.from(chunk.subarray(start));
-		}
-		if (pending.length) throw new Error("git_failed");
-		return { records, digest: hash.digest("hex") };
-	};
-	const [result, stderr, exit] = await Promise.all([readRecords(), drainStderr(), child.exited]);
-	if (!okExits.includes(exit)) throw new Error(gitFailedMessage(exit));
-	return result;
+		});
+		return { records, digest: hash.digest("hex"), partial: pending.length !== 0 };
+	}, (reader) => readBounded(reader, 64 * 1024));
+	if (result.timedOut) throw new Error(gitFailedMessage(124));
+	const { records, digest, partial } = result.output;
+	if (partial) throw new Error("git_failed");
+	if (!okExits.includes(result.exit)) throw new Error(gitFailedMessage(result.exit));
+	return { records, digest };
 }
 /** Bounds for the filesystem walk that discovers nested repositories (no depth bound: Git has none, review fx-397df5a5 F6). */
 export const WORKSPACE_SCAN_LIMITS = Object.freeze({ maxEntries: 2_000_000 });

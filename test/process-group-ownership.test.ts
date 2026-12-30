@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { run } from "../src/workspace";
 import { forceKillTree, spawnOwned } from "../src/spawn";
+import * as windowsTree from "../src/windows-process-tree";
 
 const dir = mkdtempSync(join(tmpdir(), "group-owner-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -47,6 +48,9 @@ await pending;
 `;
 /** Exists and is not a zombie waiting for its parent (containers may have no reaping init). */
 function processRunning(pid: number): boolean {
+	if (process.platform === "win32") {
+		try { process.kill(pid, 0); return true; } catch { return false; }
+	}
 	const state = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
 	return state !== "" && !state.startsWith("Z");
 }
@@ -127,6 +131,94 @@ test.skipIf(process.platform === "win32")("unavailable signal symbols refuse bef
 		loader.mockRestore();
 	}
 });
+
+const orphaningRoot = join(import.meta.dir, "fixtures", "orphaning-root.ts");
+async function expectWindowsExit(pid: number): Promise<void> {
+	const until = Date.now() + 8000;
+	while (processRunning(pid) && Date.now() < until) await Bun.sleep(10);
+	expect(processRunning(pid)).toBe(false);
+}
+
+test.if(process.platform === "win32")("an abruptly terminated owner closes its Job and kills both child and descendant", async () => {
+	const file = join(dir, "abrupt-windows");
+	const owner = Bun.spawn([process.execPath, "-e", `
+		import { writeFileSync } from "node:fs";
+		import { spawnOwned } from ${JSON.stringify(resolve("src/spawn.ts"))};
+		const [root, file] = process.argv.slice(-2);
+		using group = spawnOwned([process.execPath, root, file, "hang", "30000"], { stdout: "ignore", stderr: "ignore" });
+		writeFileSync(file + ".root", String(group.child.pid));
+		await group.child.exited;
+	`, orphaningRoot, file], { stdout: "ignore", stderr: "inherit" });
+	try {
+		const until = Date.now() + 5000;
+		while ((!existsSync(file) || !existsSync(file + ".root")) && Date.now() < until) await Bun.sleep(10);
+		const pids = [file + ".root", file].map((path) => Number(readFileSync(path, "utf8")));
+		expect(pids.map(processRunning)).toEqual([true, true]);
+		owner.kill("SIGKILL");
+		expect(await owner.exited).not.toBe(0);
+		await Promise.all(pids.map(expectWindowsExit));
+	} finally {
+		if (owner.exitCode === null) owner.kill("SIGKILL");
+		for (const path of [file + ".root", file]) {
+			if (!existsSync(path)) continue;
+			const pid = Number(readFileSync(path, "utf8"));
+			if (pid > 0 && processRunning(pid)) process.kill(pid, "SIGKILL");
+		}
+	}
+}, 15_000);
+
+test.if(process.platform === "win32")("normal Job disposal kills a detached descendant after the root exits zero", async () => {
+	const file = join(dir, "settled-windows");
+	let pid = 0;
+	try {
+		{
+			using group = spawnOwned([process.execPath, orphaningRoot, file, "exit", "30000"], { stdout: "ignore", stderr: "ignore" });
+			expect(await group.child.exited).toBe(0);
+			pid = Number(readFileSync(file, "utf8"));
+			expect(processRunning(pid)).toBe(true);
+		}
+		await expectWindowsExit(pid);
+	} finally {
+		if (pid > 0 && processRunning(pid)) process.kill(pid, "SIGKILL");
+	}
+}, 10_000);
+
+test.if(process.platform === "win32")("Windows ownership refuses and kills a live child if Job assignment fails", async () => {
+	let pid = 0;
+	const job = spyOn(windowsTree, "createWindowsJob").mockImplementation((target) => {
+		pid = target;
+		return undefined;
+	});
+	try {
+		expect(() => spawnOwned([process.execPath, "-e", "setTimeout(() => {}, 30000)"], {})).toThrow("windows_job_unavailable");
+		expect(pid).toBeGreaterThan(0);
+		await expectWindowsExit(pid);
+	} finally {
+		job.mockRestore();
+		if (pid > 0 && processRunning(pid)) process.kill(pid, "SIGKILL");
+	}
+}, 10_000);
+
+test.if(process.platform === "win32")("Windows ownership tolerates a real exit before Job assignment and before Bun reaps", async () => {
+	const job = spyOn(windowsTree, "createWindowsJob").mockImplementation((pid) => {
+		// Keep Bun's event loop out of the race: the OS has ended this child, but Bun hasn't reaped it.
+		const until = Date.now() + 3000;
+		while (processRunning(pid) && Date.now() < until) Bun.sleepSync(5);
+		expect(processRunning(pid)).toBe(false);
+		return undefined;
+	});
+	try {
+		using group = spawnOwned([process.execPath, "-e", "process.exit(7)"], { stdout: "ignore", stderr: "ignore" });
+		expect(job).toHaveBeenCalledTimes(1);
+		expect(await group.child.exited).toBe(7);
+	} finally {
+		job.mockRestore();
+	}
+	for (let i = 0; i < 20; i++) {
+		using group = spawnOwned([process.execPath, "-e", "process.exit(0)"], { stdout: "ignore", stderr: "ignore" });
+		expect(await group.child.exited).toBe(0);
+	}
+}, 10_000);
 
 test("a settled call leaves no process listener behind", async () => {
 	const count = () => (["SIGTERM", "exit", "SIGHUP", "SIGINT", "SIGQUIT", "newListener"] as const).map((event) => process.listenerCount(event));

@@ -21,6 +21,7 @@ import { join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	checkPreparation,
+	COLLECTION_GIT_TIMEOUT_MS,
 	COLLECTION_SNAPSHOT_DIRECTORY,
 	collectResult,
 	gitFailedMessage,
@@ -1687,6 +1688,80 @@ function processRunning(pid: number): boolean {
 	const state = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
 	return state !== "" && !state.startsWith("Z");
 }
+test.if(process.platform === "win32").each(["deadline", "overflow"] as const)(
+	"gitRecords kills a Windows descendant of an already-exited launcher on %s", async (mode) => {
+		const f = await fixture();
+		const identity = await prepareWorkspace(f.input);
+		const file = join(f.dir, "listing-pid");
+		const start = file + ".start";
+		const overflow = file + ".overflow";
+		const program = `
+			import { existsSync, writeFileSync } from "node:fs";
+			const [file, start, overflow, mode] = process.argv.slice(-4);
+			while (!existsSync(start)) await Bun.sleep(5);
+			const child = Bun.spawn([process.execPath, "-e", \`
+				import { existsSync } from "node:fs";
+				const [overflow, mode] = process.argv.slice(-2);
+				if (mode === "overflow") {
+					while (!existsSync(overflow)) await Bun.sleep(5);
+					process.stderr.write(Buffer.alloc(80 * 1024, 65));
+				}
+				// Stay alive until the real Job kills us; the timer is only a fixture failsafe.
+				await Bun.sleep(30000);
+			\`, overflow, mode], { detached: true, stdout: "inherit", stderr: "inherit" });
+			child.unref();
+			writeFileSync(file, String(child.pid));
+		`;
+		const started = Promise.withResolvers<Bun.Subprocess>();
+		const realSpawn = Bun.spawn;
+		const spawn = spyOn(Bun, "spawn").mockImplementation(((argv: string[], options: Bun.SpawnOptions.OptionsObject<"ignore", "pipe", "pipe">) => {
+			if (!argv.includes("--stage") || !argv.includes("ls-files")) return realSpawn(argv, options);
+			const child = realSpawn([process.execPath, "-e", program, file, start, overflow, mode], options);
+			started.resolve(child);
+			return child;
+		}) as typeof Bun.spawn);
+		// Fire only the collector's deadline, after the real launcher has exited. Clearing it
+		// on root exit must not leave a callable deadline behind.
+		const deadlineHandle = { unref() { return this; } } as NodeJS.Timeout;
+		let fireDeadline: (() => void) | undefined;
+		const realTimeout = setTimeout;
+		const realClear = clearTimeout;
+		const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+			if (ms !== COLLECTION_GIT_TIMEOUT_MS) return realTimeout(callback, ms, ...args);
+			fireDeadline = () => callback(...args);
+			return deadlineHandle;
+		}) as typeof setTimeout);
+		const clear = spyOn(globalThis, "clearTimeout").mockImplementation((handle) => {
+			if (handle === deadlineHandle) fireDeadline = undefined;
+			else realClear(handle as NodeJS.Timeout | undefined);
+		});
+		const result = collectResult(identity, []);
+		let pid = 0;
+		try {
+			const root = await Promise.race([started.promise, result.then(() => { throw new Error("missing listing launcher"); })]);
+			await writeFile(start, ""); // Let the real child start its descendant only after spawnOwned returned.
+			expect(await root.exited).toBe(0);
+			pid = Number(readFileSync(file, "utf8"));
+			expect(processRunning(pid)).toBe(true);
+			if (mode === "overflow") await writeFile(overflow, "");
+			else {
+				expect(fireDeadline).toBeDefined();
+				fireDeadline!();
+			}
+			await expect(result).rejects.toThrow(mode === "deadline" ? "git_failed:exit=124" : "command_output_limit");
+			const until = Date.now() + 1000;
+			while (processRunning(pid) && Date.now() < until) await Bun.sleep(10);
+			expect(processRunning(pid)).toBe(false);
+		} finally {
+			spawn.mockRestore();
+			timer.mockRestore();
+			clear.mockRestore();
+			if (pid > 0 && processRunning(pid)) process.kill(pid, "SIGKILL");
+			await result.catch(() => {});
+		}
+	}, 15_000,
+);
+
 test("m7-gj-01 run() deadline is final when a descendant holds the pipes", async () => {
 	const cwd = mkdtempSync(join(tmpdir(), "m7gj01-"));
 	directories.push(cwd);

@@ -7,7 +7,7 @@ import {
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
-import { createWindowsJob, terminateWindowsTree, type WindowsJob } from "./windows-process-tree";
+import { createWindowsJob, terminateWindowsTree, windowsProcessExited, type WindowsJob } from "./windows-process-tree";
 
 /**
  * The single process-start choke point.
@@ -475,6 +475,7 @@ export function spawnOwned<
 		try {
 			const job = createWindowsJob(child.pid);
 			if (job) ownedJobs.set(child, job);
+			else if (child.exitCode === null && !windowsProcessExited(child.pid)) throw new Error("windows_job_unavailable");
 		} catch (error) {
 			forceKillTree(child);
 			throw error;
