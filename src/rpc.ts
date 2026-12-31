@@ -80,6 +80,8 @@ export class StdioRpc {
 	private stopped = false;
 	private stderrBytes = 0;
 	private stderrHash = "";
+	private stdoutReader?: ReadableStreamDefaultReader<Uint8Array>;
+	private stderrReader?: ReadableStreamDefaultReader<Uint8Array>;
 	constructor(
 		command: string,
 		args: string[] = [],
@@ -98,8 +100,9 @@ export class StdioRpc {
 		});
 		this.readOutput();
 		this.drainStderr();
-		this.child.exited.then(() =>
-			this.fail(new TransportError("transport_exited", "unknown")),
+		this.child.exited.then(
+			() => this.fail(new TransportError("transport_exited", "unknown")),
+			() => this.fail(new TransportError("transport_exited", "unknown")),
 		);
 	}
 	private fail(error: Error, closing = false) {
@@ -110,6 +113,8 @@ export class StdioRpc {
 			p.reject(error);
 		}
 		this.pending.clear();
+		this.stdoutReader?.cancel().catch(() => {});
+		this.stderrReader?.cancel().catch(() => {});
 		// Tear-down is final: SIGKILL immediately so a SIGTERM trap (or a stuck SSH child) cannot
 		// outlive close()/timeout the way a grace-only kill would. Matches dashboard stream stop.
 		if (closing) {
@@ -126,10 +131,12 @@ export class StdioRpc {
 		forceKillTree(this.child);
 	}
 	private async drainStderr() {
+		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 		try {
-			const reader = (
+			reader = (
 				this.child.stderr as ReadableStream<Uint8Array>
 			).getReader();
+			this.stderrReader = reader;
 			for (;;) {
 				const { done, value } = await reader.read();
 				if (done) break;
@@ -142,6 +149,8 @@ export class StdioRpc {
 			}
 		} catch {
 			this.fail(new TransportError("stderr_failure", "unknown"));
+		} finally {
+			if (this.stderrReader === reader) this.stderrReader = undefined;
 		}
 	}
 	/** False once the transport failed or was closed: a request now would be refused before send. */
@@ -158,10 +167,12 @@ export class StdioRpc {
 		const decoder = new TextDecoder("utf-8", { fatal: true });
 		let buffer = "";
 		let frameBytes = 0;
+		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 		try {
-			const reader = (
+			reader = (
 				this.child.stdout as ReadableStream<Uint8Array>
 			).getReader();
+			this.stdoutReader = reader;
 			for (;;) {
 				const { done, value } = await reader.read();
 				if (done) {
@@ -185,7 +196,7 @@ export class StdioRpc {
 					frameBytes = 0;
 					if (!line.trim()) continue;
 					const message = JSON.parse(line);
-					if (message.jsonrpc !== "2.0") throw new Error("invalid_rpc");
+					if (typeof message !== "object" || message === null || Array.isArray(message) || message.jsonrpc !== "2.0") throw new Error("invalid_rpc");
 					if (message.id === undefined) continue;
 					if (typeof message.id !== "number") throw new Error("invalid_rpc_id");
 					const request = this.pending.get(message.id);
@@ -208,6 +219,8 @@ export class StdioRpc {
 			}
 		} catch {
 			this.fail(new TransportError("invalid_transport_output", "unknown"));
+		} finally {
+			if (this.stdoutReader === reader) this.stdoutReader = undefined;
 		}
 	}
 	async request(method: string, params: unknown, limitMs = this.timeoutMs): Promise<any> {
@@ -228,9 +241,14 @@ export class StdioRpc {
 			}, limitMs);
 			this.pending.set(id, { resolve, reject, timer, limitMs });
 			try {
-				(this.child.stdin as any).write(
+				const written = (this.child.stdin as any).write(
 					JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
 				);
+				if (written && typeof written.then === "function") {
+					void written.then(undefined, () => {
+						this.fail(new TransportError("transport_write_failed", "unknown"));
+					});
+				}
 			} catch {
 				this.fail(new TransportError("transport_write_failed", "unknown"));
 			}
@@ -242,10 +260,19 @@ export class StdioRpc {
 			capabilities: {},
 			clientInfo: { name: "gjc-fleet", version: "0.1.0" },
 		});
-		(this.child.stdin as any).write(
-			JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) +
-				"\n",
-		);
+		try {
+			const written = (this.child.stdin as any).write(
+				JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) +
+					"\n",
+			);
+			if (written && typeof written.then === "function") {
+				await written;
+			}
+		} catch {
+			const error = new TransportError("transport_write_failed", "unknown");
+			this.fail(error);
+			throw error;
+		}
 		return result;
 	}
 	async tools(): Promise<any[]> {
@@ -260,9 +287,17 @@ export class StdioRpc {
 			throw new TransportError("invalid_rpc_result", "unknown");
 		let value = r.structuredContent;
 		if (value === undefined) {
-			const chunks = r.content
-				?.filter((c: any) => c.type === "text")
-				.map((c: any) => c.text);
+			const chunks = Array.isArray(r.content)
+				? r.content
+						.filter(
+							(c: unknown): c is { type: "text"; text: string } =>
+								typeof c === "object" &&
+								c !== null &&
+								(c as Record<string, unknown>).type === "text" &&
+								typeof (c as Record<string, unknown>).text === "string",
+						)
+						.map((c) => c.text)
+				: undefined;
 			if (!chunks?.length)
 				throw new TransportError("missing_tool_content", "unknown");
 			try {

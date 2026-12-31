@@ -571,13 +571,21 @@ function killTree(child: ReturnType<typeof Bun.spawn>, rootAliveAtDeadline?: boo
 		} catch {}
 		// The tree walk already ended the root; still SIGKILL the Bun handle so a
 		// root the walk could not open cannot outlive the deadline (matches POSIX killTree).
-		child.kill("SIGKILL");
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			/* already gone */
+		}
 		return;
 	}
 	try {
 		process.kill(-child.pid, "SIGKILL");
 	} catch {}
-	child.kill("SIGKILL");
+	try {
+		child.kill("SIGKILL");
+	} catch {
+		/* already gone */
+	}
 }
 function parseWireJson(bytes: Buffer): unknown {
 	if (!isUtf8(bytes)) throw new SyntaxError("invalid_utf8");
@@ -589,6 +597,14 @@ export async function oneShot(
 	request: unknown,
 	timeoutMs = 120000,
 ): Promise<any> {
+	let payload: string;
+	try {
+		const serialized = JSON.stringify(request);
+		if (typeof serialized !== "string") throw new Error("unserializable_request");
+		payload = serialized;
+	} catch {
+		throw new TransportError("node_transport_failed", "before_send");
+	}
 	let child: ReturnType<typeof Bun.spawn>;
 	try {
 		child = spawnTrusted([command, ...args], {
@@ -633,7 +649,7 @@ export async function oneShot(
 	try {
 		const [stdout, , exit] = await Promise.race([
 			(async () => {
-				(child.stdin as any).write(JSON.stringify(request));
+				(child.stdin as any).write(payload);
 				(child.stdin as any).end();
 				return Promise.all([
 					bounded(readers[0]! as unknown as ReadableStreamDefaultReader<Uint8Array>, 32 * 1024 * 1024),

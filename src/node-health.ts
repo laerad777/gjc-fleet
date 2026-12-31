@@ -528,7 +528,10 @@ export class NodeHealthHistory {
 	/** Count of failure tombstones evicted by TOMBSTONE_CAPACITY. */
 	evictedTombstones() { return Number((this.db.query("SELECT value FROM node_health_meta WHERE key='failure_tombstones_evicted'").get() as { value: string } | null)?.value ?? 0); }
 	close() {
-		this.pending?.close();
+		if (this.pending) {
+			this.pending.close();
+			this.pending = undefined;
+		}
 		this.conn.close();
 	}
 }

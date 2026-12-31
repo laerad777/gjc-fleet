@@ -564,8 +564,9 @@ export function disposeBatchRequests(items: unknown): { taskId: string; request:
 	});
 }
 
-export function classifyReading(line: SessionReading): { reading: ProgressReading; diagnostic?: FailureDiagnostic } {
+export function classifyReading(line: SessionReading | undefined): { reading: ProgressReading; diagnostic?: FailureDiagnostic } {
 	const step: DiagnosticStep = { source: "Fleet.progress.read", phase: "validate" };
+	if (!line || typeof line !== "object") return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "progress_reply_invalid") };
 	if (line.status === "missing") return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "transcript_missing") };
 	if (line.status === "ambiguous") return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "transcript_ambiguous") };
 	if (line.status === "unreadable") return { reading: { ok: false }, diagnostic: conditionDiagnostic(step, "transcript_unreadable") };
