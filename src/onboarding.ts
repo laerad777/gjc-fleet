@@ -7,7 +7,7 @@ import type { NodeConfig } from "./contracts";
 import type { ReadinessCheck } from "./placement-preflight";
 import { canonicalJson, digest, validateNode } from "./core";
 import { nodeRpc, type StdioRpc } from "./rpc";
-import { spawnGit, spawnTrusted } from "./spawn";
+import { NULL_DEVICE, spawnGit, spawnTrusted } from "./spawn";
 
 /**
  * Public onboarding stderr: allowlisted fixed codes only (never Error.message
@@ -65,10 +65,10 @@ export async function probeRegistration(value: Registration) {
  checks.push(check(value.node.os === process.platform && value.node.arch === process.arch, "target_platform", "Run discovery on the configured target OS and architecture."));
  const repo = value.node.roots[value.source.repoId]!;
  const settle = async (child: { stdout: ReadableStream<Uint8Array>; exited: Promise<number>; kill(): void }) => {
-  const timer = setTimeout(() => child.kill(), 5000);
-  try { const output = await bounded(child.stdout, () => child.kill()); if (await child.exited !== 0) throw Error(); return output.trim(); } finally { clearTimeout(timer); child.kill(); }
+  const timer = setTimeout(() => { try { child.kill(); } catch {} }, 5000);
+  try { const output = await bounded(child.stdout, () => { try { child.kill(); } catch {} }); if (await child.exited !== 0) throw Error(); return output.trim(); } finally { clearTimeout(timer); try { child.kill(); } catch {} }
  };
- const run = (argv: string[]) => settle(spawnTrusted(argv, { untrusted: [repo, value.node.workspaceRoot], stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" } }));
+ const run = (argv: string[]) => settle(spawnTrusted(argv, { untrusted: [repo, value.node.workspaceRoot], stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: NULL_DEVICE, GIT_TERMINAL_PROMPT: "0" } }));
  for (const key of ["bun", "git"] as const) {
   try { await run([value.paths[key], "--version"]); checks.push(check(true, `${key}_runs`, "")); }
   catch { checks.push(check(false, `${key}_failed`, `Repair paths.${key}; accessibility alone does not prove it runs.`)); }
@@ -76,7 +76,7 @@ export async function probeRegistration(value: Registration) {
  try {
   if (await realpath(repo) !== repo) throw Error();
   const git = (args: string[]) => settle(spawnGit(repo, args, { program: value.paths.git, untrusted: [value.node.workspaceRoot], stderr: "ignore" }));
-  if (await git(["rev-parse", "--show-toplevel"]) !== repo || await git(["rev-parse", "--verify", value.source.baseCommit + "^{commit}"]) !== value.source.baseCommit) throw Error();
+  if (await realpath(await git(["rev-parse", "--show-toplevel"])) !== repo || await git(["rev-parse", "--verify", value.source.baseCommit + "^{commit}"]) !== value.source.baseCommit) throw Error();
   checks.push(check(true, "source_verified", ""));
  } catch { checks.push(check(false, "source_unavailable", "Provision the canonical allowlisted repository and exact base commit on this target; no clone/fetch was attempted.")); }
  try { if (await realpath(value.node.workspaceRoot) !== value.node.workspaceRoot) throw Error(); await access(value.node.workspaceRoot, constants.W_OK | constants.X_OK); checks.push(check(true, "workspace_accessible", "")); }
@@ -94,7 +94,14 @@ export async function probeRegistration(value: Registration) {
 }
 async function bounded(stream: ReadableStream<Uint8Array>, kill: () => void) {
  const reader = stream.getReader(); const chunks: Uint8Array[] = []; let size = 0;
- for (;;) { const { done, value } = await reader.read(); if (done) return Buffer.concat(chunks).toString(); size += value.length; if (size > 1024 * 1024) { kill(); throw Error("discovery_output_limit"); } chunks.push(value); }
+ try {
+  for (;;) { const { done, value } = await reader.read(); if (done) return Buffer.concat(chunks).toString(); size += value.length; if (size > 1024 * 1024) { kill(); throw Error("discovery_output_limit"); } chunks.push(value); }
+ } finally { reader.releaseLock(); }
+}
+function isReadinessCheck(value: unknown): value is ReadinessCheck {
+ if (typeof value !== "object" || value === null) return false;
+ const rec = value as Record<string, unknown>;
+ return typeof rec.ok === "boolean" && typeof rec.code === "string" && typeof rec.action === "string";
 }
 export async function discover(value: Registration) {
  value = structuredClone(value);
@@ -102,16 +109,18 @@ export async function discover(value: Registration) {
  if (checks.some(c => !c.ok)) return { checks, executionProven: false as const };
  const nonce = randomUUID();
  const child = spawnTrusted([value.discovery.command, ...value.discovery.args], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
- const timer = setTimeout(() => child.kill(), 15000);
+ const timer = setTimeout(() => { try { child.kill(); } catch {} }, 15000);
  try {
   child.stdin.write(canonicalJson({ nonce, digest: digest(value), registration: value })); child.stdin.end();
-  const output = await bounded(child.stdout, () => child.kill());
+  const output = await bounded(child.stdout, () => { try { child.kill(); } catch {} });
   if (await child.exited !== 0) throw Error();
-  const result = JSON.parse(output);
-  if (result.nonce !== nonce || result.digest !== digest(value) || !Array.isArray(result.checks) || !result.checks.length || !result.checks.every((c: any) => typeof c.ok === "boolean" && typeof c.code === "string" && typeof c.action === "string")) throw Error();
-  return { checks: result.checks as ReadinessCheck[], executionProven: false as const };
+  const parsed: unknown = JSON.parse(output);
+  if (typeof parsed !== "object" || parsed === null) throw Error();
+  const result = parsed as Record<string, unknown>;
+  if (result.nonce !== nonce || result.digest !== digest(value) || !Array.isArray(result.checks) || !result.checks.length || !result.checks.every(isReadinessCheck)) throw Error();
+  return { checks: result.checks, executionProven: false as const };
  } catch { return { checks: [check(false, "discovery_failed", "Run the explicit authenticated discovery command with onboarding.ts probe; verify target paths and protocol. No username or host trust is inferred.")], executionProven: false as const }; }
- finally { clearTimeout(timer); child.kill(); }
+ finally { clearTimeout(timer); try { child.kill(); } catch {} }
 }
 
 /** Default dry-run; opens ONLY an explicitly supplied existing Fleet SQLite database. */

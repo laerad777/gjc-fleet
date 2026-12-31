@@ -649,3 +649,13 @@ test("public SDK spawn failure (missing transport command) is a before-send Tran
 	expect(error.code).toBe("execution_spawn_failed");
 	expect(error.certainty).toBe("before_send");
 });
+test("readExecution rejects null/primitive responses with EXECUTION_BINDING and settledExecution rejects non-object outcomes", async () => {
+	for (const payload of [null, "ok", 42, []]) {
+		await expect(
+			readExecution(node(payload), "owned-session", "original-command", "original-turn"),
+		).rejects.toThrow("Exact original runtime result required");
+	}
+	expect(settledExecution({ ...receipt, outcome: [] })).toBe(false);
+	expect(settledExecution({ ...receipt, outcome: "stopped" })).toBe(false);
+	expect(settledExecution(null)).toBe(false);
+});

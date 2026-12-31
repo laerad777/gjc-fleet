@@ -63,6 +63,13 @@ export interface InputPackage {
 function fail(message: string): never {
 	throw new Error(message);
 }
+function isEnoent(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		(error as { code?: unknown }).code === "ENOENT"
+	);
+}
 function exact(value: unknown, keys: string[]): void {
 	if (
 		!value ||
@@ -427,18 +434,22 @@ async function git(
 		const reader = stream.getReader(),
 			chunks: Uint8Array[] = [];
 		let size = 0;
-		for (;;) {
-			const r = await reader.read();
-			if (r.done) break;
-			size += r.value.length;
-			if (size > limit) {
-				// Match workspace collect()/gitRecords: overflow teardown is final.
-				child.kill("SIGKILL");
-				fail("git_output_limit");
+		try {
+			for (;;) {
+				const r = await reader.read();
+				if (r.done) break;
+				size += r.value.length;
+				if (size > limit) {
+					// Match workspace collect()/gitRecords: overflow teardown is final.
+					child.kill("SIGKILL");
+					fail("git_output_limit");
+				}
+				chunks.push(r.value);
 			}
-			chunks.push(r.value);
+			return Buffer.concat(chunks);
+		} finally {
+			reader.releaseLock();
 		}
-		return Buffer.concat(chunks);
 	};
 	const [out, , exit] = await Promise.all([
 		drain(child.stdout!),
@@ -628,8 +639,8 @@ export async function previewInput(input: {
 				contentBase64: bytes.toString("base64"),
 				mode,
 			};
-		} catch (e: any) {
-			if (e.code !== "ENOENT") throw e;
+		} catch (e: unknown) {
+			if (!isEnoent(e)) throw e;
 		}
 		if (!before && !after) fail("selected_path_missing");
 		if (
@@ -843,8 +854,8 @@ async function safeParents(root: string, path: string): Promise<void> {
 				)
 					fail("case_normalization_collision");
 			}
-		} catch (e: any) {
-			if (e.code === "ENOENT") return;
+		} catch (e: unknown) {
+			if (isEnoent(e)) return;
 			throw e;
 		}
 		if (index === parts.length - 1) return;
@@ -852,8 +863,8 @@ async function safeParents(root: string, path: string): Promise<void> {
 		try {
 			const stat = await lstat(current);
 			if (!stat.isDirectory() || stat.isSymbolicLink()) fail("unsafe_parent");
-		} catch (e: any) {
-			if (e.code === "ENOENT") return;
+		} catch (e: unknown) {
+			if (isEnoent(e)) return;
 			throw e;
 		}
 	}
@@ -876,8 +887,8 @@ async function verifyCurrent(
 					stat.isSymbolicLink()
 				)
 					fail("current_file_conflict");
-			} catch (e: any) {
-				if (e.code === "ENOENT") return;
+			} catch (e: unknown) {
+				if (isEnoent(e)) return;
 				throw e;
 			}
 		}

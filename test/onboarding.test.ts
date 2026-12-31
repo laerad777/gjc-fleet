@@ -53,6 +53,8 @@ test("controlled subprocess binds nonce and digest; reachable never proves execu
   expect(await discover(value)).toEqual({ checks: [{ ok: true, code: "transport_reachable", action: "none" }], executionProven: false });
   await writeFile(script, `console.log(JSON.stringify({nonce:'wrong',checks:[]}));`);
   expect((await discover(value)).checks[0]?.code).toBe("discovery_failed");
+  await writeFile(script, `const r=await Bun.stdin.json(); console.log(JSON.stringify({nonce:r.nonce,digest:r.digest,checks:[null]}));`);
+  expect((await discover(value)).checks[0]?.code).toBe("discovery_failed");
  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 test("onboarding preview and enrollment never create a missing inventory database", async () => {
