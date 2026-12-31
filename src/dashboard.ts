@@ -13,7 +13,20 @@ import { dashboardTaskAttention, type DashboardTaskAttention, type DashboardSshE
 import { dashboardHealthFreshness, dashboardHubLease, dashboardNodeCondition, dashboardOverall, type DashboardHealthFreshness, type DashboardHubLease, type DashboardNodeStatus, type DashboardOverall, type DashboardTasksAtRisk } from "./dashboard-status";
 import { publicCommandError, publicExitError, publicLateReceipt, publicSettlement } from "./dashboard-poll-view";
 
-declare const Bun: any;
+/** Security headers applied to all dashboard HTML responses. */
+const DASHBOARD_HTML_HEADERS = {
+	"Content-Type": "text/html; charset=utf-8",
+	"Cache-Control": "no-store",
+	"X-Content-Type-Options": "nosniff",
+	"Referrer-Policy": "no-referrer",
+	"Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+} as const;
+/** Security headers applied to all dashboard JSON responses. */
+const DASHBOARD_JSON_HEADERS = {
+	"Content-Type": "application/json",
+	"Cache-Control": "no-store",
+	"X-Content-Type-Options": "nosniff",
+} as const;
 
 /** Ordered pipeline stages. A task reaches a stage when one of its audit kinds is recorded. */
 export const PIPELINE_STAGES = [
@@ -645,11 +658,13 @@ async function sessionRequests(node: NodeConfig, ids: string[]): Promise<Map<str
 	} catch {
 		batchError = "query_threw";
 	}
-	const count = (text: string | undefined, pick: (json: any) => unknown): { count?: number; code?: string } => {
+	const count = (text: string | undefined, pick: (json: Record<string, unknown>) => unknown): { count?: number; code?: string } => {
 		try {
-			const json = JSON.parse(text ?? "");
+			const parsed: unknown = JSON.parse(text ?? "");
+			const json = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
 			if (json?.ok !== true) {
-				return { code: batchError ?? publicCommandError(json?.error?.code) };
+				const err = json?.error !== null && typeof json?.error === "object" ? (json.error as Record<string, unknown>) : undefined;
+				return { code: batchError ?? publicCommandError(err?.code) };
 			}
 			if (batchError) return { code: batchError };
 			const items = pick(json);
@@ -659,7 +674,8 @@ async function sessionRequests(node: NodeConfig, ids: string[]): Promise<Map<str
 		}
 	};
 	targets.forEach((id, index) => {
-		const values = [count(parts[index * 3], (json) => json.page?.items), count(parts[index * 3 + 1], (json) => json.result?.requests), count(parts[index * 3 + 2], (json) => json.page?.items)];
+		const rec = (value: unknown) => (value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
+		const values = [count(parts[index * 3], (json) => rec(json.page)?.items), count(parts[index * 3 + 1], (json) => rec(json.result)?.requests), count(parts[index * 3 + 2], (json) => rec(json.page)?.items)];
 		const sources = ["ask.requests.list", "permission.requests.list", "workflow.gates.list"];
 		const errors = values.flatMap((value, i) => value.code ? [{ source: sources[i]!, code: value.code }] : []);
 		const [asks, permissions, gates] = values.map((value) => value.count);
@@ -733,6 +749,30 @@ function promptFromTranscriptLine(line: string): string | undefined {
 		raw = raw.replace(/\\n/g, "\n").replace(/\\"/g, '"');
 	}
 	return headline(raw) || undefined;
+}
+
+/**
+ * Redact a node session working directory before it crosses `/api/state` or `/ws`: strip control/bidi
+ * characters, drop OS user home prefixes (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`) and drive
+ * letters, keep at most the last two path segments, and shorten embedded UUIDs.
+ */
+export function publicSessionCwd(raw: string | undefined): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const cleaned = raw.replace(TITLE_CONTROLS, "").trim();
+	if (!cleaned) return undefined;
+	const homeMatch = /^(?:[A-Za-z]:)?[\\/]*(?:Users|home)[\\/][^\\/]+(?:[\\/](.*))?$/i.exec(cleaned);
+	let relative = cleaned;
+	if (homeMatch) {
+		const rest = (homeMatch[1] ?? "").split(/[\\/]+/).filter(Boolean);
+		if (!rest.length) return "~";
+		relative = rest.slice(-2).join("/");
+	} else {
+		const withoutDrive = cleaned.replace(/^[A-Za-z]:/, "");
+		const segments = withoutDrive.split(/[\\/]+/).filter(Boolean);
+		if (!segments.length) return undefined;
+		relative = segments.slice(-2).join("/");
+	}
+	return relative.replace(/([0-9a-f]{8})-[0-9a-f-]{27,}/gi, "$1…");
 }
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -848,7 +888,7 @@ export async function probeNode(node: NodeConfig, cache: ProbeCache = { titles: 
 			.map((s) => ({
 				sessionId: s.sessionId,
 				live: s.live === true,
-				cwd: s.locator?.cwd,
+				cwd: publicSessionCwd(s.locator?.cwd),
 				activity: s.activity?.state,
 				lastHeartbeatAt: s.lastHeartbeatAt,
 			}));
@@ -882,28 +922,31 @@ export async function probeNode(node: NodeConfig, cache: ProbeCache = { titles: 
 }
 
 function eventDetail(event: AuditEvent): string | undefined {
-	const data = (event.data ?? {}) as Record<string, any>;
+	const data = (event.data ?? {}) as Record<string, unknown>;
+	const rec = (value: unknown) => (value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
 	switch (event.kind) {
 		case "selection": {
 			const skipped = Array.isArray(data.exclusions) ? data.exclusions.length : 0;
-			return `${data.outcome ?? "?"}${data.nodeId ? ` → ${data.nodeId}` : ""}${skipped ? ` · excluded ${skipped}` : ""}${data.globalFull ? " · global limit reached" : ""}`;
+			return `${data.outcome ?? "?"}${data.nodeId ? ` → ${String(data.nodeId)}` : ""}${skipped ? ` · excluded ${skipped}` : ""}${data.globalFull ? " · global limit reached" : ""}`;
 		}
 		case "reserved":
-			return data.nodeId;
+			return typeof data.nodeId === "string" ? data.nodeId : undefined;
 		case "operation_intent":
-			return data.kind;
+			return typeof data.kind === "string" ? data.kind : undefined;
 		case "session_recorded":
 			return typeof data.sessionId === "string" ? data.sessionId.slice(0, 8) : undefined;
 		case "turn_recorded":
 			return typeof data.turnId === "string" ? data.turnId.slice(0, 13) : undefined;
-		case "unknown":
-			return [data.failure?.errorType, data.failure?.source].filter(Boolean).join(" · ") || undefined;
+		case "unknown": {
+			const failure = rec(data.failure);
+			return [failure?.errorType, failure?.source].filter((part): part is string => typeof part === "string" && part.length > 0).join(" · ") || undefined;
+		}
 		case "progress_stalled":
 		case "progress_recovered":
-			return [data.verdict, typeof data.idleSeconds === "number" ? `${data.idleSeconds}s` : undefined].filter(Boolean).join(" · ") || undefined;
+			return [typeof data.verdict === "string" ? data.verdict : undefined, typeof data.idleSeconds === "number" ? `${data.idleSeconds}s` : undefined].filter(Boolean).join(" · ") || undefined;
 		case "abandoned_poll":
 		case "stale_poll_failure": {
-			const failure = (data.failure ?? {}) as Record<string, unknown>;
+			const failure = rec(data.failure) ?? {};
 			const source = typeof failure.source === "string" ? failure.source : undefined;
 			const code = typeof failure.errorType === "string" ? failure.errorType : typeof failure.code === "string" ? failure.code : undefined;
 			return [source, code].filter(Boolean).join(" · ") || undefined;
@@ -911,7 +954,7 @@ function eventDetail(event: AuditEvent): string | undefined {
 		case "daemon_note":
 			return typeof data.note === "string" ? data.note : undefined;
 		case "unknown_reconciled":
-			return `${data.before} → ${data.after}`;
+			return `${String(data.before ?? "")} → ${String(data.after ?? "")}`;
 		case "blocked":
 			return typeof data.reason === "string" ? data.reason : undefined;
 		case "late_receipt_contradiction":
@@ -954,15 +997,19 @@ function projectTask(
 			stageIndex = Math.max(stageIndex, index);
 		}
 		if (event.kind === "selection") {
-			const data = (event.data ?? {}) as Record<string, any>;
+			const data = (event.data ?? {}) as Record<string, unknown>;
 			const reason = options?.includeSelectionReason ? publicSelectionReason(data, task.nodeId) : undefined;
 			selection = {
-				outcome: data.outcome,
-				nodeId: data.nodeId,
+				outcome: typeof data.outcome === "string" ? data.outcome : undefined,
+				nodeId: typeof data.nodeId === "string" ? data.nodeId : undefined,
 				globalFull: data.globalFull === true,
 				...(reason !== undefined ? { reason } : {}),
 				exclusions: Array.isArray(data.exclusions)
-					? data.exclusions.map((x: any) => ({ nodeId: String(x.nodeId), reasons: Array.isArray(x.reasons) ? x.reasons.map(String) : [] }))
+					? data.exclusions.flatMap((entry) => {
+							if (entry === null || typeof entry !== "object") return [];
+							const row = entry as Record<string, unknown>;
+							return [{ nodeId: String(row.nodeId ?? ""), reasons: Array.isArray(row.reasons) ? row.reasons.map(String) : [] }];
+						})
 					: [],
 			};
 		}
@@ -1352,40 +1399,59 @@ export function parseResourceLine(
 			const match = /^(\d+) (\d+) (.+)$/.exec(part.trim());
 			if (!match) return [];
 			const total = Number(match[1]) * unit;
-			return total > 0 ? [{ path: match[3]!, total, used: total - Number(match[2]) * unit }] : [];
+			const free = Number(match[2]) * unit;
+			if (!Number.isFinite(total) || !Number.isFinite(free) || total <= 0) return [];
+			return [{ path: match[3]!, total, used: Math.max(0, total - free) }];
 		});
 	if (parts[0] === "L" && parts.length >= 7) {
 		const cores = num(1);
 		const load1 = num(2);
-		const counters = { idle: num(3), total: num(4) };
+		const idle = num(3);
+		const total = num(4);
+		const memTotalKiB = num(5);
+		const memAvailKiB = num(6);
+		if (![cores, load1, idle, total, memTotalKiB, memAvailKiB].every(Number.isFinite) || cores <= 0 || idle < 0 || total < 0 || memTotalKiB <= 0 || memAvailKiB < 0) return undefined;
+		const counters = { idle, total };
 		const span = previous ? counters.total - previous.total : 0;
 		// Only a real /proc/stat delta counts; the first sample has none, so CPU stays unmeasured.
-		const cpuPct = span > 0 ? (1 - (counters.idle - previous!.idle) / span) * 100 : undefined;
+		const cpuPct = span > 0 ? Math.max(0, Math.min(100, (1 - (counters.idle - previous!.idle) / span) * 100)) : undefined;
+		const phys = num(7);
 		return {
 			counters,
-			resources: { ok: true, cores, threads: cores, physicalCores: num(7) > 0 ? num(7) : undefined, load1, cpuPct, ...linuxMemory(num(5), num(6), parts.length >= 9 ? num(8) : Number.NaN), disks: disks(1024) },
+			resources: { ok: true, cores, threads: cores, physicalCores: Number.isFinite(phys) && phys > 0 ? phys : undefined, load1, cpuPct, ...linuxMemory(memTotalKiB, memAvailKiB, parts.length >= 9 ? num(8) : Number.NaN), disks: disks(1024) },
 		};
 	}
 	if (parts[0] === "D" && parts.length >= 5) {
 		const cores = num(1);
 		const load1 = num(2);
+		const memTotal = num(3);
+		const memAvail = num(4);
+		if (![cores, load1, memTotal, memAvail].every(Number.isFinite) || cores <= 0 || memTotal <= 0 || memAvail < 0) return undefined;
+		const phys = num(5);
+		const idlePct = parts.length >= 7 ? num(6) : Number.NaN;
 		return {
 			resources: {
 				ok: true,
 				cores,
 				threads: cores,
-				physicalCores: num(5) > 0 ? num(5) : undefined,
+				physicalCores: Number.isFinite(phys) && phys > 0 ? phys : undefined,
 				load1,
-				cpuPct: parts.length >= 7 && Number.isFinite(num(6)) && num(6) >= 0 && num(6) <= 100 ? 100 - num(6) : undefined,
-				memTotal: num(3),
-				memUsed: num(3) - num(4),
+				cpuPct: Number.isFinite(idlePct) && idlePct >= 0 && idlePct <= 100 ? 100 - idlePct : undefined,
+				memTotal,
+				memUsed: Math.max(0, memTotal - memAvail),
 				disks: disks(1024),
 			},
 		};
 	}
 	if (parts[0] === "W" && parts.length >= 5) {
+		const cores = num(1);
+		const cpuPct = num(2);
+		const memTotalKiB = num(3);
+		const memFreeKiB = num(4);
+		if (![cores, cpuPct, memTotalKiB, memFreeKiB].every(Number.isFinite) || cores <= 0 || cpuPct < 0 || cpuPct > 100 || memTotalKiB <= 0 || memFreeKiB < 0) return undefined;
+		const phys = num(5);
 		return {
-			resources: { ok: true, cores: num(1), threads: num(1), physicalCores: num(5) > 0 ? num(5) : undefined, cpuPct: num(2), memTotal: num(3) * 1024, memUsed: (num(3) - num(4)) * 1024, disks: disks(1) },
+			resources: { ok: true, cores, threads: cores, physicalCores: Number.isFinite(phys) && phys > 0 ? phys : undefined, cpuPct, memTotal: memTotalKiB * 1024, memUsed: Math.max(0, memTotalKiB - memFreeKiB) * 1024, disks: disks(1) },
 		};
 	}
 	return undefined;
@@ -1423,8 +1489,9 @@ export function startResourceStreams(
 ): ResourceStreams {
 	const stallMs = options.stallMs ?? STREAM_STALL_MS;
 	const commandFor = options.command ?? streamCommand;
+	type StreamProc = ReturnType<typeof spawnTrusted<"pipe", "pipe", "pipe">>;
 	interface Entry {
-		proc?: any;
+		proc?: StreamProc;
 		resources?: NodeResources;
 		at: number;
 		ssh?: { checkedAt: string; receivedAt: number; route: string };
@@ -1452,7 +1519,7 @@ export function startResourceStreams(
 			publish(nodeId, entry, { ok: false, error: "resource_stream_refused" });
 			return;
 		}
-		let proc: any;
+		let proc: StreamProc;
 		try {
 			proc = spawnTrusted(command.argv, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		} catch {
@@ -1713,7 +1780,14 @@ export function dashboardWsOriginAllowed(req: Request, bindHostname: string): bo
 	}
 	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
 	const host = req.headers.get("host");
-	if (!host || parsed.host !== host) return false;
+	if (!host || /[\s/@?#\\]/.test(host)) return false;
+	let normalizedHost: string;
+	try {
+		normalizedHost = new URL(`${parsed.protocol}//${host}`).host;
+	} catch {
+		return false;
+	}
+	if (parsed.host !== normalizedHost) return false;
 	// Scheme must match the request URL (http vs https); host-only match is not same-origin.
 	return parsed.protocol === new URL(req.url).protocol;
 }
@@ -1760,7 +1834,7 @@ export function startDashboardServer(
 	};
 	const live = options.probeNodes !== false;
 	const TOPIC = "fleet";
-	let server: any;
+	let server: Bun.Server<undefined> | undefined;
 	const health = options.healthHistory;
 	// Stream samples stamped on receipt with the history's monotonic clock: the producer's only
 	// resource success evidence (their age is judged by that clock, never by wall time).
@@ -1819,10 +1893,10 @@ export function startDashboardServer(
 		streams?.stop();
 	};
 	try {
-		server = Bun.serve({
+		server = Bun.serve<undefined>({
 			port,
 			hostname,
-			fetch(req: Request, srv: any) {
+			fetch(req, srv) {
 				const url = new URL(req.url);
 				if (url.pathname === "/ws") {
 					if (!dashboardWsOriginAllowed(req, hostname)) return new Response("Forbidden", { status: 403 });
@@ -1831,12 +1905,12 @@ export function startDashboardServer(
 				}
 				if (url.pathname === "/" || url.pathname === "/index.html") {
 					return new Response(renderDashboardHtml(), {
-						headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+						headers: DASHBOARD_HTML_HEADERS,
 					});
 				}
 				if (url.pathname === "/api/state") {
 					return new Response(JSON.stringify(snapshot()), {
-						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+						headers: DASHBOARD_JSON_HEADERS,
 					});
 				}
 				const taskMatch = url.pathname.match(/^\/api\/task\/([^/]+)$/);
@@ -1847,28 +1921,28 @@ export function startDashboardServer(
 					} catch {
 						return new Response(JSON.stringify({ error: "invalid_task_id" }), {
 							status: 400,
-							headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+							headers: DASHBOARD_JSON_HEADERS,
 						});
 					}
 					if (!taskId || taskId.includes("/") || taskId.includes("\0")) {
 						return new Response(JSON.stringify({ error: "invalid_task_id" }), {
 							status: 400,
-							headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+							headers: DASHBOARD_JSON_HEADERS,
 						});
 					}
 					const task = getDashboardTask(store, taskId);
 					if (!task) return new Response("Not Found", { status: 404 });
 					return new Response(JSON.stringify(task), {
-						headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+						headers: DASHBOARD_JSON_HEADERS,
 					});
 				}
 				return new Response("Not Found", { status: 404 });
 			},
 			websocket: {
-				open(ws: any) {
+				open(ws) {
 					// Only the first subscriber seeds the broadcast dedupe key. A later joiner gets its own
 					// initial state, but that must not mark the state as already broadcast to existing clients.
-					const firstSubscriber = server.subscriberCount(TOPIC) === 0;
+					const firstSubscriber = server!.subscriberCount(TOPIC) === 0;
 					ws.subscribe(TOPIC);
 					const state = snapshot();
 					if (firstSubscriber) lastPushKey = dashboardPushKey(state);
@@ -1876,7 +1950,7 @@ export function startDashboardServer(
 				},
 				// View-only channel: inbound messages are ignored.
 				message() {},
-				close(ws: any) {
+				close(ws) {
 					ws.unsubscribe(TOPIC);
 				},
 			},
@@ -1885,12 +1959,13 @@ export function startDashboardServer(
 		stopBackground();
 		throw error;
 	}
-	const stopServer = server.stop.bind(server);
-	server.stop = (...args: unknown[]) => {
+	const started = server;
+	const stopServer = started.stop.bind(started);
+	started.stop = (closeActiveConnections?: boolean) => {
 		stopBackground();
-		return stopServer(...args);
+		return stopServer(closeActiveConnections);
 	};
-	return server;
+	return started;
 }
 
 /**
