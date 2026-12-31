@@ -77,3 +77,36 @@ test("license gate rejects unreviewed incorporation, dependency, short pin, misl
 		),
 	).toThrow();
 });
+
+test("license gate handles UTF-8 BOM/CR lockfiles, rejects unreferenced packages and malformed inputs cleanly, and CLI runs from subdirs", () => {
+	const bomCrLock = "\uFEFF" + lockText.replace(/\r?\n/g, "\r");
+	expect(() => validateInventory(inventory, pkg, bomCrLock)).not.toThrow();
+
+	// Unreferenced package injected into bun.lock must fail validation.
+	const extraPkg = lockText.replace(
+		'"packages": {',
+		`"packages": {\n    "rogue-pkg": ["rogue-pkg@1.0.0", "", {}, "sha512-${"A".repeat(86)}=="],`,
+	);
+	expect(() => validateInventory(inventory, pkg, extraPkg)).toThrow("unreferenced package entries");
+
+	// Malformed null/primitive inputs fail with FleetError, not raw TypeError.
+	for (const [badInv, badPkg] of [
+		[null, pkg],
+		[inventory, null],
+		[{ ...inventory, npmDevDependencies: [null] }, pkg],
+		[{ ...inventory, references: [null, ...inventory.references.slice(1)] }, pkg],
+	]) {
+		expect(() => validateInventory(badInv, badPkg, lockText)).toThrow();
+	}
+
+	// CLI resolves repo root relative to script path so it works from subdirectories on Windows/POSIX.
+	const scriptPath = new URL("../scripts/license-check.ts", import.meta.url);
+	const testDir = new URL(".", import.meta.url);
+	const r = Bun.spawnSync([process.execPath, Bun.fileURLToPath(scriptPath)], {
+		cwd: Bun.fileURLToPath(testDir),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	expect(r.exitCode).toBe(0);
+	expect(JSON.parse(r.stdout.toString())).toMatchObject({ ok: true, npmDependencies: 0 });
+});

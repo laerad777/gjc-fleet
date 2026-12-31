@@ -19,6 +19,7 @@ import { hostname, userInfo } from "node:os";
 import { canonicalJson, demand, digest, FleetError, REVIEW_VERDICT_PREFIX, ROLE_REPORT_PATH, type WorkUnitSwitchState } from "./core";
 import type { Json, Phase, TaskInput, TaskRecord, TaskState } from "./contracts";
 import type { FailureDiagnostic } from "./diagnostic";
+import type { ResultManifest, WorkspaceIdentity } from "./workspace";
 
 export { ROLE_REPORT_PATH };
 export type { WorkUnitSwitchState };
@@ -99,7 +100,7 @@ export interface WorkUnitStore {
 	workUnitAccess(): WorkUnitAccess;
 	task(id: string): TaskRecord | undefined;
 }
-type Validate = (identity: any, manifest: any) => void;
+type Validate = (identity: WorkspaceIdentity, manifest: ResultManifest) => void;
 
 function objects(db: Database): SchemaObject[] {
 	return db.query<SchemaObject, []>(OBJECTS_SQL).all();
@@ -261,7 +262,7 @@ function fileFact(file: ManifestFile, path: string, review = false): ReportFact 
 export function classifyReport(manifest: Manifest, role: "review" | "report" = "report"): ReportFact {
 	if (manifest.patch !== "") return { kind: "report_rejected", reason: "report_changed_code" };
 	const report = manifest.files.filter((f) => f.path === ROLE_REPORT_PATH);
-	if (manifest.files.length !== report.length) return { kind: "report_rejected", reason: "report_outside_contract" };
+	if (manifest.files.length !== report.length || report.length > 1) return { kind: "report_rejected", reason: "report_outside_contract" };
 	// Absent from the COLLECTED manifest: never written, or excluded by ignore rules / unreadable on the node.
 	// The record states only that manifest fact, never "the agent wrote nothing".
 	if (!report.length) return { kind: "report_rejected", reason: "report_not_in_manifest" };
@@ -573,7 +574,7 @@ export function recordDeliverable(store: WorkUnitStore, taskId: string, options:
 		const blocked = stateBlock(task, basis) ?? manifestBlock(task, task.resultManifest);
 		if (blocked) return { outcome: "not_ready", reason: blocked };
 		try {
-			options.validate(task.workspace, task.resultManifest);
+			options.validate(task.workspace as unknown as WorkspaceIdentity, task.resultManifest as unknown as ResultManifest);
 		} catch {
 			return { outcome: "not_ready", reason: "manifest_invalid" };
 		}

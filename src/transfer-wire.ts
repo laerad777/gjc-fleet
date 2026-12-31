@@ -8,11 +8,12 @@ export function wireText(wire: Wire): string {
  if (size > WIRE_LIMIT) throw new Error("delivery_limit");
  if (typeof wire === "string") return wire;
  try {
-  return new TextDecoder("utf-8", {fatal:true}).decode(wire);
+  return new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(wire);
  } catch {
   throw new Error("invalid_wire_data");
  }
 }
+const PRIMITIVE = /(?:null|true|false|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/y;
 /** Incremental JSON construction: duplicate keys, excessive depth and node count
  * are refused before constructing the corresponding container/member. */
 export function parseWire(wire: Wire): any {
@@ -61,7 +62,8 @@ export function parseWire(wire: Wire): any {
     if (text[i++] !== ",") fail();
    }
   }
-  const match = /^(?:null|true|false|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(text.slice(i));
+  PRIMITIVE.lastIndex = i;
+  const match = PRIMITIVE.exec(text);
   if (!match) return fail();
   i += match[0].length; const result = JSON.parse(match[0]);
   if (typeof result === "number" && !Number.isFinite(result)) fail();
@@ -70,5 +72,8 @@ export function parseWire(wire: Wire): any {
  const result = value(0); ws(); if (i !== text.length) fail(); return result;
 }
 export function serializeWire(value: unknown): string {
- const text = JSON.stringify(value); wireText(text); return text;
+ const text = JSON.stringify(value);
+ if (typeof text !== "string") throw new Error("invalid_wire_data");
+ wireText(text);
+ return text;
 }

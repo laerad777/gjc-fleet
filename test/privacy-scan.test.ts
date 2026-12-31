@@ -789,3 +789,65 @@ describe.skipIf(process.platform === "win32")("a path swapped between the check 
 		expect(r.scanned).toBe(0);
 	});
 });
+
+describe("Windows path, BOM encoding, and redactText hardening", () => {
+	test("parentsInsideRoot rejects backslash traversal, NUL bytes, and Windows colon/ADS segments", () => {
+		const root = tree({ "sub/a.md": "ok\n" });
+		expect(parentsInsideRoot(root, "sub/a.md")).toBe(true);
+		for (const bad of ["..\\a.md", "sub\\..\\a.md", "sub\\a.md", "sub/a\0.md"]) {
+			expect(parentsInsideRoot(root, bad)).toBe(false);
+		}
+		if (process.platform === "win32") {
+			expect(parentsInsideRoot(root, "sub/a.md:stream")).toBe(false);
+			expect(parentsInsideRoot(root, "C:a.md")).toBe(false);
+		}
+	});
+
+	test("scanFiles reports a directory entry as unscanned-not-regular instead of crashing with EISDIR", () => {
+		const root = tree({ "sub/a.md": "ok\n" });
+		const report = scanFiles(root, ["sub"]);
+		expect(report.scanned).toBe(0);
+		expect(report.findings.map((f) => [f.file, f.rule])).toEqual([["sub", "unscanned-not-regular"]]);
+	});
+
+	test("UTF-8 BOM in allow-list JSON and deny-list files is accepted cleanly", () => {
+		const mail = at("jane", "corp.test");
+		const root = tree({ "a.md": `${mail}\nzorblax\n` });
+		const allowJson = `\uFEFF${JSON.stringify({ allow: [{ file: "a.md", rule: "email", sha256: sha256(mail) }] })}`;
+		const denyText = "\uFEFF# comment\r\nzorblax\r\n";
+		const cfg = tree({ "allow.json": allowJson, "deny.txt": denyText });
+		expect(parseAllowList(allowJson)).toHaveLength(1);
+		const r = cli(["--dir", root, "--allow-list", join(cfg, "allow.json"), "--deny-list", join(cfg, "deny.txt")]);
+		expect(r.code).toBe(1);
+		expect(r.stdout.trim()).toBe("a.md:2:deny-list [redacted deny-list len=7]");
+	});
+
+	test("odd-length UTF-16BE file is reported as unscanned-binary-file", () => {
+		const oddBe = Buffer.from([0xfe, 0xff, 0x00, 0x61, 0x00]);
+		const r = cli(["--dir", tree({ "odd-be.txt": oddBe })]);
+		expect(r.code).toBe(1);
+		expect(r.stdout).toContain("odd-be.txt:0:unscanned-binary-file");
+	});
+
+	test("redactText masks Basic auth, synthetic API keys, env vars, multiline PEM blocks, and @ in URL passwords", () => {
+		const basicCred = Buffer.from("deploy:dummy-pass-0000").toString("base64");
+		const input = [
+			`remote: Authorization: Basic ${basicCred}`,
+			"fatal: OPENAI_API_KEY=sk-test-DUMMY0000 AWS_SECRET_ACCESS_KEY=DUMMYSECRET000000000",
+			"fatal: https://user:p@ss-dummy-0000@git.example.invalid/repo.git",
+			"-----BEGIN PRIVATE KEY-----",
+			"MIIEDUMMY0000000000000000",
+			"-----END PRIVATE KEY-----",
+		].join("\n");
+		const out = redactText(input);
+		for (const leak of [basicCred, "sk-test-DUMMY0000", "DUMMYSECRET000000000", "p@ss-dummy-0000", "MIIEDUMMY"]) {
+			expect(out).not.toContain(leak);
+		}
+		expect(out.split("\n")).toEqual([
+			"remote: Authorization: Basic [redacted]",
+			"fatal: OPENAI_API_KEY=[redacted] AWS_SECRET_ACCESS_KEY=[redacted]",
+			"fatal: https://[redacted]@git.example.invalid/repo.git",
+			"[redacted]",
+		]);
+	});
+});

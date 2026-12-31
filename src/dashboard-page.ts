@@ -680,6 +680,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 (function(){
 	var $=function(id){return document.getElementById(id)};
 	var esc=function(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
+	var num=function(v){var n=Number(v);return isFinite(n)?n:0};
 	var sig={},open={},folds={},tab=null,lastCheck=0,fails=0,last=null,isLive=false,lastMsg=0,wsOk=false,detailCache={},detailLoad={},detailError={};
 	var OS={darwin:'MAC',win32:'WIN',linux:'LNX'};
 	var PHASE={queued:['warn','Queued'],preparing:['info','Preparing'],dispatching:['info','Dispatching'],active:['info','Running'],
@@ -735,13 +736,14 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 	function put(id,key,html){var s=JSON.stringify(key);if(sig[id]===s)return false;var el=$(id);if(sig[id]!==undefined)el.classList.add('settled');sig[id]=s;el.innerHTML=typeof html==='function'?html():html;return true}
 	function flowHtml(p){
 		return p.stages.map(function(s){
-			var cls=s.inFlight>0?'st on':s.reached>0?'st seen':'st';
-			return '<div class="'+cls+'"><div class="n">'+s.inFlight+'</div><div class="l">'+esc(s.label)+'</div><div class="r">Total '+s.reached+'</div></div>';
+			var inf=num(s.inFlight),rch=num(s.reached);
+			var cls=inf>0?'st on':rch>0?'st seen':'st';
+			return '<div class="'+cls+'"><div class="n">'+inf+'</div><div class="l">'+esc(s.label)+'</div><div class="r">Total '+rch+'</div></div>';
 		}).join('');
 	}
 	function outcomeHtml(d){
 		var o=d.pipeline.outcome,s=d.summary;
-		function c(cls,label,n){return '<span class="chip '+(n?cls:'mute')+'"><b></b><span>'+label+' '+n+'</span></span>'}
+		function c(cls,label,n){var v=num(n);return '<span class="chip '+(v?cls:'mute')+'"><b></b><span>'+esc(label)+' '+v+'</span></span>'}
 		return c('warn','Queued',s.queuedTasks-(s.unplaceableTasks||0))+(s.unplaceableTasks>0?c('bad','Unplaceable · operator action',s.unplaceableTasks):'')+c('info','Active',s.activeTasks)+c('warn','Awaiting approval',o.approval)+c('ok',PHASE.succeeded[1],o.succeeded)+
 			c('warn',PHASE.completed_unverified[1],o.unverified)+c('warn','Execution ended · result not collected',o.resultMissing||0)+(o.unsettled>0?c('warn','Awaiting settlement',o.unsettled):'')+(o.reportsCollected!=null?c('warn','Report collected · not verification',o.reportsCollected)+c('warn','Operator-classified · report · not verification',o.reportsClassified):'')+(o.exportIncomplete>0?c('warn',EXPORT_REVIEW[1],o.exportIncomplete):'')+c('warn','Failed / state unknown',o.troubled)+c('','Cancelled',o.cancelled);
 	}
@@ -765,11 +767,11 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 			'<div class="steps">'+stepsHtml(t)+'</div>';
 		// Collapsed chrome only until expand: keeps live DOM small and defers fat selection/stages markup.
 		if(!expanded){
-			var deferredClosed=!t.timeline.length&&t.timelineOmitted>0,loadingClosed=!!detailLoad[t.id],errClosed=detailError[t.id];
-			var closedHint=errClosed?'Failed to load history · '+esc(errClosed)+' · expand again to retry':loadingClosed?'Loading history…':deferredClosed?'Expand to load all '+t.timelineOmitted+' records':'';
-			var attentionRows=(t.timelineOmitted&&t.timeline.length?'<li class=""><time></time><span>Earlier history: '+t.timelineOmitted+' omitted</span></li>':'')+t.timeline.map(function(e){
+			var deferredClosed=!t.timeline.length&&num(t.timelineOmitted)>0,loadingClosed=!!detailLoad[t.id],errClosed=detailError[t.id];
+			var closedHint=errClosed?'Failed to load history · '+esc(errClosed)+' · expand again to retry':loadingClosed?'Loading history…':deferredClosed?'Expand to load all '+num(t.timelineOmitted)+' records':'';
+			var attentionRows=(num(t.timelineOmitted)&&t.timeline.length?'<li class=""><time></time><span>Earlier history: '+num(t.timelineOmitted)+' omitted</span></li>':'')+t.timeline.map(function(e){
 				var cls=KEYKIND[e.kind]?'key':e.kind==='blocked'||e.kind==='late_receipt_contradiction'||e.kind==='late_receipt_conflict'||e.kind==='abandoned_poll'||e.kind==='stale_poll_failure'?'bad':'';
-				return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(e.count>1?' ×'+e.count:'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
+				return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(num(e.count)>1?' ×'+num(e.count):'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
 			}).join('');
 			var closedTl=(closedHint||attentionRows)?'<ul class="tl" style="margin:8px 0 0;padding:0 2px">'+(closedHint?'<li class="'+(errClosed?'bad':'')+'"><time></time><span>'+closedHint+'</span></li>':'')+attentionRows+'</ul>':'';
 			return '<div class="glass tk rise" data-id="'+esc(t.id)+'" style="--i:'+Math.min(i,8)+'">'+head+closedTl+'</div>';
@@ -782,7 +784,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		}
 		if(t.placement){var pl=t.placement,near=pl.blocking[0];
 			alloc+='<dt>Placement verdict</dt><dd>'+(pl.verdict==='unplaceable'?'Unplaceable · will not be placed until an operator changes settings':'Waiting for capacity · may clear on its own')+(near?' · '+esc(near.nodeId)+' ('+(pl.verdict==='unplaceable'?near.structural:near.reasons).map(function(r){return esc(reasonLabel(r))}).join(', ')+')':'')+'</dd>';
-			alloc+='<dt>Verdict log</dt><dd>Rejected '+pl.rejections+' times · '+esc(pl.since)+' since · latest '+esc(pl.checkedAt)+'</dd><dt>Operator text</dt><dd>'+esc(pl.summary)+'</dd>';}
+			alloc+='<dt>Verdict log</dt><dd>Rejected '+num(pl.rejections)+' times · '+esc(pl.since)+' since · latest '+esc(pl.checkedAt)+'</dd><dt>Operator text</dt><dd>'+esc(pl.summary)+'</dd>';}
 		var req=[];for(var k in t.required){var v=t.required[k];if(v!=null&&String(v)!=='')req.push(k+'='+(Array.isArray(v)?v.join(','):v))}
 		alloc+='<dt>Requirements</dt><dd>'+(req.length?esc(req.join(' · ')):'none')+'</dd>';
 		if(t.preferences.length)alloc+='<dt>Preferences</dt><dd>'+esc(t.preferences.join(' · '))+'</dd>';
@@ -792,18 +794,18 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		if(t.withdrawal)ids+='<dt>Withdrawal</dt><dd>'+esc(t.withdrawal.actor)+' · '+esc(t.withdrawal.reason)+' · '+esc(t.withdrawal.at)+' · nothing sent to the node</dd>';
 		if(t.archivedFrom)ids+='<dt>State before archive</dt><dd>'+esc(t.archivedFrom.phase)+'</dd><dt>Original reason</dt><dd>'+esc(t.archivedFrom.reason||'none')+'</dd>';
 		if(t.disposition){var d=t.disposition;ids+='<dt>Disposition</dt><dd>'+esc(DISPO[d.kind]||d.kind)+'</dd>'+(d.commit?'<dt>Commit (operator statement, unverified)</dt><dd class="mono">'+esc(d.commit)+'</dd>':'')+(d.supersededBy?'<dt>Superseding task</dt><dd class="mono">'+esc(d.supersededBy)+'</dd>':'')+(d.subject?'<dt>Review subject</dt><dd>'+esc(d.subject)+'</dd><dt>Verdict (operator record)</dt><dd>'+(d.verdict==='clean'?'no issues':'issues found')+'</dd>':'')+'<dt>Disposition reason</dt><dd>'+esc(d.reason)+'</dd><dt>Disposed by</dt><dd>'+esc(d.actor)+'</dd><dt>Disposed at</dt><dd>'+esc(d.at)+'</dd><dt>Meaning</dt><dd>operator record · not verified by Fleet (full record via show)</dd>';}
-		var deferred=!t.timeline.length&&t.timelineOmitted>0,loading=!!detailLoad[t.id],err=detailError[t.id];
-		var tlHint=err?'Failed to load history · '+esc(err)+' · expand again to retry':loading?'Loading history…':deferred?'Expand to load all '+t.timelineOmitted+' records':'';
+		var deferred=!t.timeline.length&&num(t.timelineOmitted)>0,loading=!!detailLoad[t.id],err=detailError[t.id];
+		var tlHint=err?'Failed to load history · '+esc(err)+' · expand again to retry':loading?'Loading history…':deferred?'Expand to load all '+num(t.timelineOmitted)+' records':'';
 		var tl=(tlHint?'<li class="'+(err?'bad':'')+'"><time></time><span>'+tlHint+'</span></li>':'')+
-			(t.timelineOmitted&&t.timeline.length?'<li class=""><time></time><span>Earlier history: '+t.timelineOmitted+' omitted</span></li>':'')+t.timeline.map(function(e){
+			(num(t.timelineOmitted)&&t.timeline.length?'<li class=""><time></time><span>Earlier history: '+num(t.timelineOmitted)+' omitted</span></li>':'')+t.timeline.map(function(e){
 			var cls=KEYKIND[e.kind]?'key':e.kind==='blocked'||e.kind==='late_receipt_contradiction'||e.kind==='late_receipt_conflict'||e.kind==='abandoned_poll'||e.kind==='stale_poll_failure'?'bad':'';
-			return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(e.count>1?' ×'+e.count:'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
+			return '<li class="'+cls+'"><time>'+hms(e.at)+'</time><span>'+esc(KIND[e.kind]||e.kind)+(num(e.count)>1?' ×'+num(e.count):'')+'</span>'+(e.detail?'<em>'+esc(e.detail)+'</em>':'')+'</li>';
 		}).join('');
 		return '<div class="glass tk rise open" data-id="'+esc(t.id)+'" style="--i:'+Math.min(i,8)+'">'+head+
 			'<div class="more"><div><div class="steplabels">'+labels+'</div>'+
 			'<div class="blk"><h3>Allocation</h3><dl class="kv">'+alloc+'</dl></div>'+
 			'<div class="blk"><h3>Identity</h3><dl class="kv">'+ids+'</dl></div>'+
-			'<div class="blk"><h3>History '+(deferred?t.timelineOmitted:t.timeline.length)+'</h3><ul class="tl">'+tl+'</ul></div></div></div></div>';
+			'<div class="blk"><h3>History '+(deferred?num(t.timelineOmitted):t.timeline.length)+'</h3><ul class="tl">'+tl+'</ul></div></div></div></div>';
 	}
 	function fold(name,label,inner){
 		var opened=!!folds[name];
@@ -864,15 +866,15 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 	function probeChip(n){
 		var p=n.probe;
 		if(!p)return chip('','Checking','<span class="spin"></span>');
-		if(!p.probed)return p.resources&&p.resources.ok?chip('info','Host responding'):chip('','Not sampled');
+		if(!p.probed)return n.resources&&n.resources.ok?chip('info','Host responding'):chip('','Not sampled');
 		if(!p.ok)return chip('bad','No response');
 		// Latency is patched in place (data-ms) so jitter never rebuilds the card.
-		return '<span class="chip ok"><b></b><span>Response <span data-ms="'+esc(n.id)+'">'+(p.elapsedMs!=null?(p.elapsedMs/1000).toFixed(1)+'s':'')+'</span></span></span>';
+		return '<span class="chip ok"><b></b><span>Response <span data-ms="'+esc(n.id)+'">'+(p.elapsedMs!=null?(num(p.elapsedMs)/1000).toFixed(1)+'s':'')+'</span></span></span>';
 	}
-	function gb(n){return n>=1099511627776?(n/1099511627776).toFixed(1)+'TB':(n/1073741824).toFixed(n>=10737418240?0:1)+'GB'}
+	function gb(n){var v=Math.max(0,num(n));return v>=1099511627776?(v/1099511627776).toFixed(1)+'TB':(v/1073741824).toFixed(v>=10737418240?0:1)+'GB'}
 	function meter(label,pct,text,m){
-		var w=Math.max(0,Math.min(100,pct||0)),cls=w>=90?' hot':w>=75?' warn':'';
-		return '<div class="res-row'+cls+'" data-m="'+m+'"><label>'+label+'</label><div class="bar"><u style="width:'+w.toFixed(1)+'%"></u></div><span>'+text+'</span></div>';
+		var w=Math.max(0,Math.min(100,num(pct))),cls=w>=90?' hot':w>=75?' warn':'';
+		return '<div class="res-row'+cls+'" data-m="'+esc(m)+'"><label>'+label+'</label><div class="bar"><u style="width:'+w.toFixed(1)+'%"></u></div><span>'+text+'</span></div>';
 	}
 	function resHtml(n){
 		var r=n.resources;
@@ -886,11 +888,11 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 			var why=LVL[r.error]||r.error||'Measurement failed';
 			return '<div class="meta" style="margin-bottom:10px"><b>Resources</b> '+esc(why)+'</div>';
 		}
-		var cores=' <small>/ '+(r.physicalCores!=null?r.physicalCores+' cores':'cores unknown')+((r.threads||r.cores)!=null?' · '+(r.threads||r.cores)+' threads':'')+'</small>';
-		var cpu=(r.cpuPct==null?'Measuring':Math.round(r.cpuPct)+'%')+(r.load1!=null?' <small>· load '+r.load1.toFixed(2)+'</small>':'')+cores;
+		var cores=' <small>/ '+(r.physicalCores!=null?num(r.physicalCores)+' cores':'cores unknown')+((r.threads||r.cores)!=null?' · '+num(r.threads||r.cores)+' threads':'')+'</small>';
+		var cpu=(r.cpuPct==null?'Measuring':Math.round(num(r.cpuPct))+'%')+(r.load1!=null?' <small>· load '+num(r.load1).toFixed(2)+'</small>':'')+cores;
 		var h=meter('CPU',r.cpuPct,cpu,'cpu');
-		if(r.memTotal)h+=meter('Memory',r.memUsed/r.memTotal*100,gb(r.memUsed)+' <small>/ '+gb(r.memTotal)+(r.memReclaimed?' · host reclaimed '+gb(r.memReclaimed):'')+'</small>','mem');
-		(r.disks||[]).forEach(function(d,i){h+=meter('Disk <small>'+esc(d.path)+'</small>',d.used/d.total*100,gb(d.total-d.used)+' free <small>/ '+gb(d.total)+'</small>','disk'+i)});
+		if(num(r.memTotal)>0)h+=meter('Memory',num(r.memUsed)/num(r.memTotal)*100,gb(r.memUsed)+' <small>/ '+gb(r.memTotal)+(num(r.memReclaimed)?' · host reclaimed '+gb(r.memReclaimed):'')+'</small>','mem');
+		(r.disks||[]).forEach(function(d,i){var dt=num(d.total),du=num(d.used);if(dt<=0)return;h+=meter('Disk <small>'+esc(d.path)+'</small>',du/dt*100,gb(Math.max(0,dt-du))+' free <small>/ '+gb(dt)+'</small>','disk'+i)});
 		return '<div class="res">'+h+'</div>';
 	}
 	/* Update a node's meters in place so bars slide to the new value instead of being rebuilt. */
@@ -926,26 +928,27 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 	}
 	function nodeHtml(n,i){
 		var a=n.admission,adm;
-		var idle=n.heldNotRunning>0?' · unreturned <b>'+n.heldNotRunning+'</b>':'';
-		if(!a)adm='<div class="adm"><i></i><span>Resource sampling off · held <b>'+n.currentLoad+'</b>'+idle+'</span></div>';
-		else adm='<div class="adm '+(a.open?'open':'hold')+'"><i></i><span>'+(a.open?'<b>New assignments open</b>':'<b>New assignments held</b> · '+esc(a.reasons.map(function(r){return reasonLabel(r)}).join(', ')))+' · held <b>'+n.currentLoad+'</b>'+idle+'</span></div>';
+		var cl=num(n.currentLoad),hnr=num(n.heldNotRunning);
+		var idle=hnr>0?' · unreturned <b>'+hnr+'</b>':'';
+		if(!a)adm='<div class="adm"><i></i><span>Resource sampling off · held <b>'+cl+'</b>'+idle+'</span></div>';
+		else adm='<div class="adm '+(a.open?'open':'hold')+'"><i></i><span>'+(a.open?'<b>New assignments open</b>':'<b>New assignments held</b> · '+esc(a.reasons.map(function(r){return reasonLabel(r)}).join(', ')))+' · held <b>'+cl+'</b>'+idle+'</span></div>';
 		var state=!n.enabled?'Disabled':n.draining?'Draining':'';
 		var hold=n.holding.length?'<div class="hold">'+n.holding.map(function(t){var p=phaseLabel(t);return chip(p[0],t.key+' · '+p[1],RUN[t.phase]?'<span class="spin"></span>':'')}).join('')+'</div>':'';
 		var unconfirmed=(n.possiblyRunning||[]).length?'<div class="hold">'+n.possiblyRunning.map(function(t){return chip('warn',t.key+' · '+RELEASED_UNCONFIRMED)}).join('')+'</div>':'';
-		var ex=[];for(var r in n.exclusions)ex.push(esc(reasonLabel(r))+' ×'+n.exclusions[r]);
+		var ex=[];for(var r in n.exclusions)ex.push(esc(reasonLabel(r))+' ×'+num(n.exclusions[r]));
 		var h=n.health,nh='';
-		if(h)nh='<div class="adm nh '+(h.stable?'open':'hold')+'"><i></i><span>'+(h.stable?'<b>Node stable</b>':'<b>Node unstable</b> · '+esc(h.failingDimensions.map(reasonLabel).join(', ')))+' · stable observations <b>'+h.consecutiveGood+'/'+h.required+'</b>'+
+		if(h)nh='<div class="adm nh '+(h.stable?'open':'hold')+'"><i></i><span>'+(h.stable?'<b>Node stable</b>':'<b>Node unstable</b> · '+esc(h.failingDimensions.map(reasonLabel).join(', ')))+' · stable observations <b>'+num(h.consecutiveGood)+'/'+num(h.required)+'</b>'+
 			(h.lastFailure?' · last failure '+esc(ago(h.lastFailure.at)):'')+' · '+(h.gating==='enforce'?'applied to auto-assignment':'monitoring only · not applied to auto-assignment')+
 			((h.neverObservable||[]).length?' · <b>'+esc(h.neverObservable.map(function(d){return HEALTH_DIM[d]||d}).join(', '))+' unobservable</b> · permanently excluded from auto-assignment once applied':'')+'</span></div>';
 		var p=n.probe,meta='';
-		if(p&&p.ok)meta+='<b>Measured</b> '+esc(p.version||'')+(p.sessionsOk?' · sessions '+p.liveSessions+' active / '+p.totalSessions:p.sessionsError?' · session query failed: '+esc(p.sessionsError):'')+'<br>';
+		if(p&&p.ok)meta+='<b>Measured</b> '+esc(p.version||'')+(p.sessionsOk?' · sessions '+num(p.liveSessions)+' active / '+num(p.totalSessions):p.sessionsError?' · session query failed: '+esc(p.sessionsError):'')+'<br>';
 		else if(p&&p.error)meta+='<b>GJC</b> '+esc(p.error)+'<br>';
 		meta+='<b>Registered</b> SDK '+(n.sdkReady?'ready':'not ready')+' · model '+(n.modelReady?'ready':'not ready')+(state?' · '+state:'')+
 			(n.modelProfiles.length?'<br><b>Profiles</b> '+esc(n.modelProfiles.join(', ')):'')+(ex.length?'<br><b>Excluded</b> '+ex.join(' · '):'');
 		return '<div class="glass ndc rise" style="--i:'+i+'">'+
 			'<div class="nd-top"><div class="os">'+esc(OS[n.os]||n.os)+'</div><div style="min-width:0"><div class="node-id">'+esc(n.id)+'</div><div class="node-sub">'+esc(n.os)+' · '+esc(n.arch)+'</div></div>'+probeChip(n)+'</div>'+
 			adm+nh+hold+unconfirmed+'<div data-res="'+esc(n.id)+'">'+resHtml(n)+'</div>'+
-			'<div class="stats"><div><b>'+n.assignedTotal+'</b><small>Total assigned</small></div><div><b>'+n.succeeded+'</b><small>'+PHASE.succeeded[1]+'</small></div><div><b>'+n.troubled+'</b><small>Failed / state unknown</small></div></div>'+
+			'<div class="stats"><div><b>'+num(n.assignedTotal)+'</b><small>Total assigned</small></div><div><b>'+num(n.succeeded)+'</b><small>'+PHASE.succeeded[1]+'</small></div><div><b>'+num(n.troubled)+'</b><small>Failed / state unknown</small></div></div>'+
 			'<div class="meta">'+meta+'</div></div>';
 	}
 	function sessHtml(n){
@@ -1181,7 +1184,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 			' stroke-dasharray="18 12"/>';
 		return o+'</svg>';
 	}
-	function orbHtml(v){return '<div class="orb"><svg class="ic" viewBox="0 0 44 44">'+(ICON[v.os]||ICON.linux)+'</svg></div>'+ringSvg(v.vis,v.obs>0)+'<div class="bl run'+(v.raw.currentLoad?'':' zero')+'" data-testid="balloon" aria-label="'+v.raw.currentLoad+' assignments marked active">'+v.raw.currentLoad+'</div>'+(v.risk.count?'<div class="bl bad">'+v.risk.count+'</div>':'')+(v.raw.heldNotRunning&&v.status.level!=='down'?'<div class="bl wait">'+v.raw.heldNotRunning+'</div>':'')}
+	function orbHtml(v){var cl=num(v.raw.currentLoad),rk=num(v.risk.count),hnr=num(v.raw.heldNotRunning);return '<div class="orb"><svg class="ic" viewBox="0 0 44 44">'+(ICON[v.os]||ICON.linux)+'</svg></div>'+ringSvg(v.vis,v.obs>0)+'<div class="bl run'+(cl?'':' zero')+'" data-testid="balloon" aria-label="'+cl+' assignments marked active">'+cl+'</div>'+(rk?'<div class="bl bad">'+rk+'</div>':'')+(hnr&&v.status.level!=='down'?'<div class="bl wait">'+hnr+'</div>':'')}
 	var WARN_ICON='<svg width="10" height="10" viewBox="0 0 10 10"><path d="M5 1L9.3 8.6H.7z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5 4v2M5 7.2v.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>';
 	var EYE_ICON='<svg width="10" height="10" viewBox="0 0 12 10">'+
 		'<path d="M1 5c1.7-2.6 3.3-3.8 5-3.8S9.3 2.4 11 5C9.3 7.6 7.7 8.8 6 8.8S2.7 7.6 1 5z" '+
@@ -1474,7 +1477,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 	}
 	function findChoose(i){
 		var it=findMatches[i];findClose(true);
-		if(it&&!NEL[it.id]){EXP[gkey(cur(it.id))]=1;viewTouched=true;layout();syncClip()}
+		if(it&&!NEL[it.id]){var cn=cur(it.id);if(cn){EXP[gkey(cn)]=1;viewTouched=true;layout();syncClip()}}
 		if(it&&NEL[it.id]){starEnter(it.id);starCenter();openNode(it.id,NEL[it.id],$('find-btn'))}
 	}
 	/* star mode: isolate one node on the map (others dim through lit()), keep a pill with an explicit exit,
@@ -1484,7 +1487,8 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		starId=id;
 		$('zc').classList.add('star');
 		$('star-name').textContent=id;
-		$('star-dot').style.background=findLevelColor((cur(id).status||{}).level||'unknown');
+		var cn=cur(id);
+		$('star-dot').style.background=findLevelColor((cn&&cn.status||{}).level||'unknown');
 		$('star-pill').hidden=false;
 		applyFilters();
 	}
@@ -2043,11 +2047,12 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		if(v.raw.enabled===false)st='Paused'+(v.status.level==='healthy'?'':' · '+st);
 		else if(v.raw.draining===true)st='Draining'+(v.status.level==='healthy'?'':' · '+st);
 		var col=v.vis==='down'||v.vis==='fail'?'#c4303f':v.status.level==='degraded'?'#8a5206':'#3d3dc8';
+		var cpuBar=r&&r.ok&&r.cpuPct!=null?Math.max(0,Math.min(100,num(r.cpuPct))):null;
 		return '<h3>'+esc(v.id)+'<em style="color:'+col+'">'+esc(st)+'</em></h3>'+
 			'<div class="kv"><span>OS</span><b>'+esc(OSN[v.os]||v.os)+' '+esc(v.arch)+'</b>'+
-			'<span>Marked active</span><b>'+v.raw.currentLoad+'</b>'+(v.risk.count?'<span>Tasks at risk</span><b>'+v.risk.count+'</b>':'')+
-			(r&&r.ok&&r.cpuPct!=null?'<span>CPU</span><b>'+Math.round(r.cpuPct)+'%</b>':'')+'</div>'+
-			(r&&r.ok&&r.cpuPct!=null?'<div class="ld"><i style="width:'+Math.min(100,r.cpuPct)+'%"></i></div>':'')+
+			'<span>Marked active</span><b>'+num(v.raw.currentLoad)+'</b>'+(num(v.risk.count)?'<span>Tasks at risk</span><b>'+num(v.risk.count)+'</b>':'')+
+			(cpuBar!=null?'<span>CPU</span><b>'+Math.round(cpuBar)+'%</b>':'')+'</div>'+
+			(cpuBar!=null?'<div class="ld"><i style="width:'+cpuBar+'%"></i></div>':'')+
 			'<div class="tt">'+(ts.length?ts.slice(0,3).map(function(t){var p=phaseLabel(t);return '<div><b>'+esc(t.title||t.key)+'</b><span>'+esc(p[1])+'</span></div>'}).join('')+(ts.length>3?'<div class="none">+'+(ts.length-3)+' more</div>':''):'<div class="none">Nothing assigned</div>')+'</div>'+sshRows(v);
 	}
 	function tipQ(t){var p=phaseLabel(t);return '<h3>Queued '+esc(t.key)+'<em style="color:#3d3dc8">Waiting</em></h3><div class="tt" style="border:0"><div><b>'+esc(t.title||t.key)+'</b><span>'+esc(t.placement&&t.placement.summary?t.placement.summary:p[1])+'</span></div></div>'}
@@ -2196,7 +2201,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		var s=v.status,ts=v.risk.taskIds.map(function(id){return findTask(id)}).filter(Boolean);
 		if(s.level!=='down'&&!ts.length)return '';
 		var h='<div class="co">';
-		if(s.level==='down')h+='<div class="cot"><i class="nchip dn"><u></u>Down</i><span>'+esc(lvlReason(s.reasons[0]))+(v.raw.probe&&v.raw.probe.checkedAt?'. Last probe '+esc(ago2(Date.parse(v.raw.probe.checkedAt))):'')+'.</span></div><p>This node did not answer a recent check. That does not prove the device is off.</p>';
+		if(s.level==='down')h+='<div class="cot"><i class="nchip dn"><u></u>Down</i><span>'+esc(s.reasons&&s.reasons.length?lvlReason(s.reasons[0]):'Node unreachable')+(v.raw.probe&&v.raw.probe.checkedAt?'. Last probe '+esc(ago2(Date.parse(v.raw.probe.checkedAt))):'')+'.</span></div><p>This node did not answer a recent check. That does not prove the device is off.</p>';
 		else h+='<div class="cot"><i class="nchip rk">'+WARN_ICON+'At risk</i><span>Some tasks on this node need a look.</span></div>';
 		if(ts.length)h+='<div class="cor"><svg width="14" height="14" viewBox="0 0 10 10"><path d="M5 1L9.3 8.6H.7z" fill="none" stroke="#a8680a" stroke-width="1.1" stroke-linejoin="round"/><path d="M5 4v2M5 7.2v.1" stroke="#a8680a" stroke-width="1.1" stroke-linecap="round"/></svg><span>'+ts.map(function(t){return '<b>'+esc(t.key)+'</b>'}).join(', ')+' need verification'+'. '+(ts.some(function(t){return UNKNOWN[t.phase]})?'The outcome is unknown, so ':'Progress cannot be confirmed, so ')+'the task stays held for you. Nothing is re-sent or re-placed.</span></div>';
 		return h+'</div>';
@@ -2208,7 +2213,7 @@ ${'<div class="grab" id="grab" role="button" tabindex="0" aria-label="Resize det
 		if(n.enabled===false)sub='Paused'+(s.level==='healthy'?'':' · '+sub);
 		else if(n.draining===true)sub='Draining'+(s.level==='healthy'?'':' · '+sub);
 		return '<div class="dl"><div class="big"><div class="node '+v.vis+'">'+orbHtml(v)+'</div></div><h2>'+esc(v.id)+'</h2><p class="s">'+esc(sub)+' · '+esc(OSN[v.os]||v.os)+' '+esc(v.arch)+'</p>'+
-			'<div class="kv"><span>Marked active</span><b>'+n.currentLoad+'</b><span>Held, not running</span><b>'+n.heldNotRunning+'</b><span>SDK / Model</span><b>'+(n.sdkReady&&n.modelReady?'Ready':'Not ready')+'</b><span>New work</span><b>'+(adm?(adm.open?'Open':'Held · '+esc(adm.reasons.map(reasonLabel).join(', '))):'Sampling off')+'</b>'+health+(v.risk.count?'<span>Tasks at risk</span><b>'+v.risk.count+'</b>':'')+'<span>Lifetime tasks</span><b>'+n.assignedTotal+'</b><span>Succeeded</span><b>'+n.succeeded+'</b><span>Failed / state unknown</span><b>'+n.troubled+'</b></div></div>'+
+			'<div class="kv"><span>Marked active</span><b>'+num(n.currentLoad)+'</b><span>Held, not running</span><b>'+num(n.heldNotRunning)+'</b><span>SDK / Model</span><b>'+(n.sdkReady&&n.modelReady?'Ready':'Not ready')+'</b><span>New work</span><b>'+(adm?(adm.open?'Open':'Held · '+esc(adm.reasons.map(reasonLabel).join(', '))):'Sampling off')+'</b>'+health+(num(v.risk.count)?'<span>Tasks at risk</span><b>'+num(v.risk.count)+'</b>':'')+'<span>Lifetime tasks</span><b>'+num(n.assignedTotal)+'</b><span>Succeeded</span><b>'+num(n.succeeded)+'</b><span>Failed / state unknown</span><b>'+num(n.troubled)+'</b></div></div>'+
 			'<div class="dr">'+callout(v)+'<div class="rsec"><h4>Resources</h4><div data-res="'+esc(v.id)+'">'+resHtml(n)+'</div></div><h4>Assigned work · '+ts.length+'</h4>'+
 			(ts.length?ts.map(function(t,i){
 				var p=phaseLabel(t),d=detailCache[t.id],why=d&&d.selection&&d.selection.reason?WHY[d.selection.reason]||d.selection.reason:null,bad=p[0]==='bad'||UNKNOWN[t.phase];

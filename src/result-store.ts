@@ -149,13 +149,20 @@ function plainDirectory(path: string, what: string): boolean {
 // O_NOFOLLOW/O_NONBLOCK do not exist on Windows (0 there); the lstat checks above apply everywhere.
 const OPEN_BLOB = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
-let kernel:
-	| {
-			CreateFileW: (...args: any[]) => bigint | number;
-			FlushFileBuffers: (handle: bigint) => number;
-			CloseHandle: (handle: bigint) => number;
-	  }
-	| undefined;
+interface Kernel32SyncSymbols {
+	CreateFileW: (
+		fileName: Buffer,
+		desiredAccess: number,
+		shareMode: number,
+		securityAttributes: null,
+		creationDisposition: number,
+		flagsAndAttributes: number,
+		templateFile: bigint,
+	) => bigint | number;
+	FlushFileBuffers: (handle: bigint) => number;
+	CloseHandle: (handle: bigint) => number;
+}
+let kernel: Kernel32SyncSymbols | undefined;
 /**
  * Make a directory's entries durable. POSIX fsyncs the directory; Windows
  * opens it with GENERIC_WRITE and FILE_FLAG_BACKUP_SEMANTICS and calls
@@ -179,7 +186,7 @@ export function syncDirectory(path: string): boolean {
 			},
 			FlushFileBuffers: { args: [FFIType.i64], returns: FFIType.i32 },
 			CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
-		}).symbols as any;
+		}).symbols as unknown as Kernel32SyncSymbols;
 		// GENERIC_WRITE, share read|write|delete, OPEN_EXISTING, BACKUP_SEMANTICS.
 		const handle = BigInt(
 			kernel!.CreateFileW(
@@ -324,6 +331,11 @@ export class ResultStore {
 		};
 		for (const [sha, { bytes, taskIds }] of referenced) {
 			report.referenced.bytes += bytes;
+			// Validate the digest shape before joining onto this.directory so a corrupt DB row can never probe outside.
+			if (!SHA.test(sha)) {
+				report.corrupt.push({ sha256: sha, taskIds });
+				continue;
+			}
 			// Missing means absent without following links; anything present but not
 			// plain (symlink, FIFO, directory) is reported as corrupt by read().
 			try {

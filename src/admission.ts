@@ -53,20 +53,32 @@ export function workspaceDisk(
 	workspaceRoot: string,
 	disks: NonNullable<ResourceSample["disks"]>,
 ): (typeof disks)[number] | undefined {
-	const windows = /^[a-zA-Z]:/.test(workspaceRoot);
+	if (typeof workspaceRoot !== "string" || workspaceRoot.trim() === "" || !Array.isArray(disks)) return undefined;
+	const windows = /^[a-zA-Z]:|^\\\\/.test(workspaceRoot);
+	const sep = windows ? "\\" : "/";
 	const norm = (path: string) => (windows ? path.replace(/\//g, "\\").toLowerCase() : path);
+	const canonicalLength = (mount: string): number => {
+		if (mount === sep || (windows && /^[a-z]:\\$/.test(mount))) return mount.length;
+		let end = mount.length;
+		while (end > 1 && mount[end - 1] === sep) end--;
+		return end;
+	};
 	const root = norm(workspaceRoot);
 	let best: (typeof disks)[number] | undefined;
+	let bestLen = -1;
 	for (const disk of disks) {
-		if (typeof disk.path !== "string" || disk.path.trim() === "") continue; // an empty mount path would prefix-match every root
+		if (!disk || typeof disk.path !== "string" || disk.path.trim() === "") continue; // an empty mount path would prefix-match every root
 		const mount = norm(disk.path);
-		const sep = windows ? "\\" : "/";
 		const under =
-			mount === "/" ||
+			(!windows && mount === "/") ||
 			root === mount ||
 			root.startsWith(mount.endsWith(sep) ? mount : mount + sep) ||
 			(windows && /^[a-z]:$/.test(mount) && root.startsWith(mount));
-		if (under && (!best || mount.length > norm(best.path).length)) best = disk;
+		const len = canonicalLength(mount);
+		if (under && len > bestLen) {
+			best = disk;
+			bestLen = len;
+		}
 	}
 	return best;
 }
@@ -107,7 +119,7 @@ export function resourceReasons(
 	if (!Number.isFinite(sample.at) || sample.at > now + 1_000) return ["resources_unknown"];
 	if (now - sample.at > policy.maxSampleAgeMs) return ["resources_stale"];
 	const reasons: string[] = [];
-	if (typeof sample.cpuPct !== "number" || !Number.isFinite(sample.cpuPct)) reasons.push("resources_unknown");
+	if (!nonNegFinite(sample.cpuPct)) reasons.push("resources_unknown");
 	else if (sample.cpuPct >= policy.maxCpuPct) reasons.push("cpu_busy");
 	if (!nonNegFinite(sample.memTotal) || !nonNegFinite(sample.memUsed) || sample.memUsed > sample.memTotal) reasons.push("resources_unknown");
 	else if (sample.memReclaimed !== undefined && !nonNegFinite(sample.memReclaimed)) reasons.push("resources_unknown");
@@ -120,7 +132,7 @@ export function resourceReasons(
 		if (!Number.isFinite(freeMem)) reasons.push("resources_unknown");
 		else if (freeMem < policy.minFreeMemBytes) reasons.push("memory_low");
 	}
-	const disk = workspaceDisk(workspaceRoot, sample.disks ?? []);
+	const disk = Array.isArray(sample.disks) ? workspaceDisk(workspaceRoot, sample.disks) : undefined;
 	if (!disk || !nonNegFinite(disk.total) || !nonNegFinite(disk.used) || disk.used > disk.total) reasons.push("workspace_disk_unknown");
 	else if (disk.total - disk.used < policy.minFreeDiskBytes) reasons.push("disk_low");
 	return [...new Set(reasons)];
@@ -144,5 +156,8 @@ export interface HeldCharge {
  * the sample was taken. Started tasks reserved before the sample are already in its numbers.
  */
 export function unmeasuredTasks(held: ReadonlyArray<HeldCharge> | undefined, sampleAt: number | undefined): number {
-	return (held ?? []).filter((task) => !task.started || sampleAt === undefined || task.reservedAt > sampleAt).length;
+	const validSampleAt = typeof sampleAt === "number" && Number.isFinite(sampleAt);
+	return (held ?? []).filter(
+		(task) => !task.started || !validSampleAt || !Number.isFinite(task.reservedAt) || task.reservedAt > sampleAt,
+	).length;
 }

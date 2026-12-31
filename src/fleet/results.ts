@@ -114,8 +114,9 @@ export abstract class FleetResults extends FleetInspection {
 				clearTimeout(timer);
 				if (!completed) killArchiveQuery(child);
 				for (const reader of readers) {
-					reader.cancel().catch(() => {});
-					reader.releaseLock();
+					reader.cancel().catch(() => {}).finally(() => {
+						try { reader.releaseLock(); } catch { /* already released or locked */ }
+					});
 				}
 			}
 		}

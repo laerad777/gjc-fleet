@@ -4,7 +4,7 @@ import { lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { FleetStore, nodeFailureCode, refusalCode, type ResultListing } from "./store";
 import { digest, executionOutcome, exportReviewPending, FleetError, nodeRpcTimeoutMs, placementView } from "./core";
-import type { TaskRecord } from "./contracts";
+import type { DispositionRequest, TaskRecord } from "./contracts";
 import type { ResourceSample } from "./admission";
 import { submitPlacement, reconsiderQueue } from "./index";
 import { NodeHealthHistory } from "./node-health";
@@ -297,9 +297,12 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				throw new Error("db_path_required");
 			db = resolve(argv[++i]!);
 		} else if (argv[i] === "--cap") {
-			if (!argv[i + 1] || argv[i + 1]!.startsWith("--"))
+			const raw = argv[i + 1];
+			const parsed = Number(raw);
+			if (!raw || raw.startsWith("--") || !/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1)
 				throw new Error("cap_value_required");
-			cap = Number(argv[++i]);
+			cap = parsed;
+			i++;
 		} else if (argv[i] === "--resources") {
 			if (!argv[i + 1] || argv[i + 1]!.startsWith("--"))
 				throw new Error("resources_file_required");
@@ -374,21 +377,30 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			...(stored && "digest" in stored
 				? { resultManifest: { digest: stored.digest, status: stored.status, files: stored.files, tests: stored.tests, ...custodySummary } }
 				: state.resultManifest
-				? {
-						resultManifest: {
-							...custodySummary,
-							digest: digest(state.resultManifest),
-							status: (state.resultManifest as any).status,
-							files: (state.resultManifest as any).files?.length,
-							tests: (state.resultManifest as any).tests?.length,
-						},
-					}
+				? (() => {
+						const manifest =
+							typeof state.resultManifest === "object" && state.resultManifest !== null && !Array.isArray(state.resultManifest)
+								? (state.resultManifest as Record<string, unknown>)
+								: undefined;
+						return {
+							resultManifest: {
+								...custodySummary,
+								digest: digest(state.resultManifest),
+								status: manifest?.status,
+								files: Array.isArray(manifest?.files) ? manifest.files.length : undefined,
+								tests: Array.isArray(manifest?.tests) ? manifest.tests.length : undefined,
+							},
+						};
+					})()
 				: {}),
 			...(state.testReceipt
 				? {
 						testReceipt: {
 							digest: digest(state.testReceipt),
-							exit: (state.testReceipt as any).exit,
+							exit:
+								typeof state.testReceipt === "object" && state.testReceipt !== null && !Array.isArray(state.testReceipt)
+									? (state.testReceipt as Record<string, unknown>).exit
+									: undefined,
 						},
 					}
 				: {}),
@@ -505,7 +517,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			return daemon?.alive ? 0 : 10;
 		}
 		if (command === "return-override" || command === "return-unblock") {
-			if (args.length !== 3 || !first) throw new Error(`usage_${command.replace("-", "_")}`);
+			if (args.length !== 3 || !first || first.startsWith("--") || !second) throw new Error(`usage_${command.replace("-", "_")}`);
 			const approval = await json(second);
 			if (command === "return-override") {
 				const { operatorReleaseResource } = await import("./resource-return");
@@ -627,10 +639,14 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			const view = (task: TaskRecord, stored?: ResultListing) => {
 				const resourceReturn = store.resourceReturnStatus(task.id);
 				const refused = store.retainedPreparationRefusal(task.id);
-				const refusal = (refused?.receipt as any)?.nodeRefusal;
+				const receipt =
+					refused?.receipt !== null && typeof refused?.receipt === "object" && !Array.isArray(refused?.receipt)
+						? (refused.receipt as Record<string, unknown>)
+						: undefined;
+				const refusal = receipt?.nodeRefusal as Parameters<typeof refusalCode>[0] & { certainty?: unknown } | undefined;
 				return {
 					...summary(task, stored),
-					...(refused ? { preparationRefusal: { operationId: refused.id, attemptId: refused.attemptId, code: refusalCode(refusal), certainty: refusal.certainty } } : {}),
+					...(refused && refusal ? { preparationRefusal: { operationId: refused.id, attemptId: refused.attemptId, code: refusalCode(refusal), certainty: refusal.certainty } } : {}),
 					...(resourceReturn ? { resourceReturn } : {}),
 					...deliverableField(deliverables, task.id),
 				};
@@ -720,8 +736,9 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			const options: Record<string, number> = {};
 			for (let i = 2; i < args.length; i += 2) {
 				const key = flags[args[i]!];
-				const value = Number(args[i + 1]);
-				if (!key || options[key] !== undefined || args[i + 1] === undefined || !Number.isSafeInteger(value)) throw new Error("usage_daemon_run");
+				const raw = args[i + 1];
+				const value = Number(raw);
+				if (!key || options[key] !== undefined || raw === undefined || !/^\d+$/.test(raw) || !Number.isSafeInteger(value)) throw new Error("usage_daemon_run");
 				options[key] = value;
 			}
 			const { FleetDaemon } = await import("./daemon");
@@ -759,11 +776,23 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 			let interval = 2000;
 			let maxPolls = 1800;
 			let flag = false;
+			let seenInterval = false;
+			let seenMaxPolls = false;
 			for (let i = 1; i < args.length; i++) {
 				if (args[i] === "--all-active" && !flag) flag = true;
-				else if (args[i] === "--interval" && args[i + 1]) interval = Number(args[++i]);
-				else if (args[i] === "--max-polls" && args[i + 1]) maxPolls = Number(args[++i]);
-				else throw new Error("usage_watch_all_active");
+				else if (args[i] === "--interval" && !seenInterval && args[i + 1] !== undefined) {
+					const raw = args[++i]!;
+					const parsed = Number(raw);
+					if (!/^\d{1,5}$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 10 || parsed > 60000) throw new Error("invalid_watch_bounds");
+					interval = parsed;
+					seenInterval = true;
+				} else if (args[i] === "--max-polls" && !seenMaxPolls && args[i + 1] !== undefined) {
+					const raw = args[++i]!;
+					const parsed = Number(raw);
+					if (!/^\d{1,6}$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > 100000) throw new Error("invalid_watch_bounds");
+					maxPolls = parsed;
+					seenMaxPolls = true;
+				} else throw new Error("usage_watch_all_active");
 			}
 			return await watchTasks(fleet, { allActive: true, interval, maxPolls, emit: value => console.log(JSON.stringify(value)) });
 		}
@@ -825,7 +854,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					if (flags["--batch"] !== undefined || typeof flags["--as"] !== "string") throw new Error("usage_task_dispose_ID_--as_KIND");
 					const request: Record<string, string> = {};
 					for (const [flag, field] of Object.entries(valued)) if (field && typeof flags[flag] === "string") request[field] = flags[flag] as string;
-					value = { ok: true, ...(await fleet.dispose(second, request as any, actor, { dryRun })) };
+					value = { ok: true, ...(await fleet.dispose(second, request as unknown as DispositionRequest, actor, { dryRun })) };
 					break;
 				}
 				if (first !== "archive" || !second) throw new Error("usage_task_archive_ID");
@@ -838,10 +867,11 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					}
 					if (!!options["--operator-override"] !== !!options["--reason"]) throw new Error("archive_override_requires_reason");
 					if (!!options["--no-session-confirmation"] !== !!options["--no-session-reason"]) throw new Error("archive_confirmation_requires_reason");
+					type ArchiveOpts = NonNullable<Parameters<typeof fleet.archive>[1]>;
 					value = summary(await fleet.archive(second, {
 						...(options["--notes"] ? {notes: await json(options["--notes"])} : {}),
-						...(options["--no-session-confirmation"] ? {noSessionConfirmation: {kind: options["--no-session-confirmation"] as any, reason: options["--no-session-reason"]!}} : {}),
-						...(options["--operator-override"] ? {operatorOverride: {kind: options["--operator-override"] as any, reason: options["--reason"]!}} : {}),
+						...(options["--no-session-confirmation"] ? {noSessionConfirmation: {kind: options["--no-session-confirmation"] as NonNullable<ArchiveOpts["noSessionConfirmation"]>["kind"], reason: options["--no-session-reason"]!}} : {}),
+						...(options["--operator-override"] ? {operatorOverride: {kind: options["--operator-override"] as NonNullable<ArchiveOpts["operatorOverride"]>["kind"], reason: options["--reason"]!}} : {}),
 					}));
 				}
 				break;
@@ -966,24 +996,25 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				// read-only or --no-probe: a read-only view that only displays (no table, row or probe).
 				health = new NodeHealthHistory(db, {}, { readOnly: readOnly || !probeNodes || !store.nodeHealthGating().enabled });
 				const server = startDashboardServer(store, port, host, { probeNodes, healthHistory: health });
-				console.log(JSON.stringify({ ok: true, url: `http://${host}:${server.port}` }));
+				const displayHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+				console.log(JSON.stringify({ ok: true, url: `http://${displayHost}:${server.port}` }));
 				// Run until a signal, then stop the server so its node resource streams are closed.
 				await new Promise<void>((resolve) => {
 					for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(signal, () => resolve());
 				});
 				server.stop(true);
-				process.exit(0);
-				break;
+				return 0;
 			}
 			case "watch": {
-				if (!first) throw new Error("task_id_required");
+				if (!first || first.startsWith("--")) throw new Error("task_id_required");
 				let interval = 2000;
-				for (let i = 0; i < args.length; i++) {
+				for (let i = 2; i < args.length; i++) {
 					// Each --interval is validated as consumed: a missing, empty, malformed or
 					// out-of-bounds value is refused even when a later --interval would override it.
 					if (args[i] === "--interval") {
-						const value = Number(args[i + 1]);
-						if (i + 1 >= args.length || !Number.isSafeInteger(value) || value < 10 || value > 60000) throw new Error("invalid_watch_bounds");
+						const raw = args[i + 1];
+						const value = Number(raw);
+						if (raw === undefined || !/^\d{1,5}$/.test(raw) || !Number.isSafeInteger(value) || value < 10 || value > 60000) throw new Error("invalid_watch_bounds");
 						interval = value;
 						i++;
 					}
@@ -994,13 +1025,15 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 					// Metadata only (M2): never reads the result body.
 					const task = store.taskState(first);
 					if (!task) throw new Error("task_not_found");
-					let publicTurn: any;
+					let turnStatus: unknown = null;
 					let questionCount = 0;
 					if (task.attemptId && task.nodeSnapshot && task.phase === "active") {
 						try {
 							const result = await fleet.inspect(first);
-							publicTurn = result.publicTurn;
-							questionCount = (result.questions as any)?.questions?.length ?? 0;
+							const publicTurn = result.publicTurn as { turn?: { status?: unknown } } | undefined;
+							turnStatus = publicTurn?.turn?.status ?? null;
+							const questions = result.questions as { questions?: unknown[] } | undefined;
+							questionCount = Array.isArray(questions?.questions) ? questions.questions.length : 0;
 						} catch {
 							// read-only or offline inspect fallback
 						}
@@ -1020,7 +1053,7 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 						phase: task.phase,
 						held: task.held,
 						nodeId: task.nodeId ?? null,
-						turnStatus: publicTurn?.turn?.status ?? null,
+						turnStatus,
 						questions: questionCount,
 						resultStatus: executionOutcome(task),
 						// Only on a task whose passing commands met an incomplete export.
@@ -1047,15 +1080,23 @@ async function runCli(argv: string[], scope: { operator: boolean }): Promise<num
 				throw new Error("unknown_command_use_help");
 		}
 		console.log(JSON.stringify(value, null, 2));
-		const outcome = value as any;
+		const outcome =
+			value !== null && typeof value === "object" && !Array.isArray(value)
+				? (value as Record<string, unknown>)
+				: undefined;
+		const outcomeTask =
+			outcome?.task !== null && typeof outcome?.task === "object" && !Array.isArray(outcome?.task)
+				? (outcome.task as Record<string, unknown>)
+				: undefined;
 		if (
 			outcome?.ok === false ||
 			(command === "submit" && !outcome?.attemptId) ||
 			(command === "result" && outcome?.status === "tests_failed") ||
 			(command === "start" && outcome?.phase === "blocked_unknown") ||
-			(command === "poll" && outcome?.task?.phase === "blocked_unknown") ||
+			(command === "poll" && outcomeTask?.phase === "blocked_unknown") ||
 			(command === "ordinary" &&
-				["refused", "unknown"].includes(outcome?.status))
+				typeof outcome?.status === "string" &&
+				["refused", "unknown"].includes(outcome.status))
 		)
 			return 1;
 		return 0;

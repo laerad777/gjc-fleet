@@ -18,9 +18,21 @@ test("the versioned SDK approval contract is opt-in and accepts only its exact i
 	expect(() => validateTaskInput(omitted)).not.toThrow();
 	expect(Object.hasOwn(omitted, "approvalContract")).toBe(false);
 	expect(() => validateTaskInput({ ...input, approvalContract: SDK_UI_APPROVAL_CONTRACT })).not.toThrow();
-	for (const approvalContract of ["sdk-ui-waiter-v2", null]) {
+	for (const approvalContract of [
+		"sdk-ui-waiter-v2",
+		null,
+		"",
+		" sdk-ui-waiter-v1 ",
+		"SDK-UI-WAITER-V1",
+		1,
+		true,
+		{ value: SDK_UI_APPROVAL_CONTRACT },
+	]) {
 		expect(() => validateTaskInput({ ...input, approvalContract })).toThrow(
 			expect.objectContaining({ code: "INVALID_INPUT", message: "Unknown approval contract" }),
 		);
 	}
+	expect(() =>
+		validateTaskInput({ ...input, approvalContract: { toString: () => SDK_UI_APPROVAL_CONTRACT } }),
+	).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
 });

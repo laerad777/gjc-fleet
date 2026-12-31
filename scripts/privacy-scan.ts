@@ -339,9 +339,11 @@ export function scanLine(line: string, denyWords: readonly string[] = []): Match
 // ---------------------------------------------------------------------------------------------
 // Configuration files.
 
+const stripBom = (text: string): string => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+
 export function parseDenyList(text: string): string[] {
 	const words = new Set<string>();
-	for (const raw of text.split(/\r?\n/)) {
+	for (const raw of stripBom(text).split(/\r?\n/)) {
 		const word = raw.trim();
 		if (word !== "" && !word.startsWith("#")) words.add(word);
 	}
@@ -351,7 +353,7 @@ export function parseDenyList(text: string): string[] {
 export function parseAllowList(text: string): AllowEntry[] {
 	let data: unknown;
 	try {
-		data = JSON.parse(text);
+		data = JSON.parse(stripBom(text));
 	} catch {
 		throw new ConfigError("allow-list is not valid JSON");
 	}
@@ -452,6 +454,7 @@ export function decodeText(bytes: Uint8Array): { text: string } | { rule: string
 	const be = bytes[0] === 0xfe && bytes[1] === 0xff;
 	if (le || be) {
 		const body = Uint8Array.from(bytes.subarray(2));
+		if (body.length % 2 !== 0) return { rule: BINARY_FILE_RULE };
 		if (be) for (let i = 0; i + 1 < body.length; i += 2) [body[i], body[i + 1]] = [body[i + 1]!, body[i]!];
 		try {
 			const text = new TextDecoder("utf-16le", { fatal: true, ignoreBOM: true }).decode(body);
@@ -475,7 +478,18 @@ export function decodeText(bytes: Uint8Array): { text: string } | { rule: string
  */
 export function parentsInsideRoot(root: string, file: string): boolean {
 	const segments = file.split("/");
-	if (segments.some((s) => s === "" || s === "." || s === "..")) return false;
+	if (
+		segments.some(
+			(s) =>
+				s === "" ||
+				s === "." ||
+				s === ".." ||
+				s.includes("\\") ||
+				s.includes("\0") ||
+				(process.platform === "win32" && s.includes(":")),
+		)
+	)
+		return false;
 	let cur = root;
 	for (const segment of segments.slice(0, -1)) {
 		cur = join(cur, segment);
@@ -499,14 +513,22 @@ function scanFile(root: string, file: string, options: ScanOptions, allowed: Set
 	const path = join(root, ...file.split("/"));
 	// Cheap pre-check; the decisive checks run on the opened descriptor below.
 	if (!parentsInsideRoot(root, file)) return notRegular();
+	// Reject symlinks/directories/devices before openSync (critical on win32 where O_NOFOLLOW is 0).
+	try {
+		const pre = lstatSync(path);
+		if (pre.isSymbolicLink() || !pre.isFile()) return notRegular();
+	} catch (error) {
+		if (["ELOOP", "EMLINK", "ENOENT", "ENOTDIR", "ENXIO", "EISDIR"].includes(fsErrorCode(error) ?? "")) return notRegular();
+		throw error;
+	}
 	hooks.beforeOpen?.(path);
 	let fd: number;
 	try {
 		fd = openSync(path, OPEN_FLAGS);
 	} catch (error) {
-		// A symlinked leaf (ELOOP, EMLINK on BSD), or a path that vanished or stopped being a directory
-		// chain: not a regular file. Anything else (EACCES, ...) is a read error, exit 2 as before.
-		if (["ELOOP", "EMLINK", "ENOENT", "ENOTDIR", "ENXIO"].includes(fsErrorCode(error) ?? "")) return notRegular();
+		// A symlinked leaf (ELOOP, EMLINK on BSD), directory (EISDIR on win32), or a path that vanished
+		// or stopped being a directory chain: not a regular file. Anything else (EACCES, ...) is a read error, exit 2 as before.
+		if (["ELOOP", "EMLINK", "ENOENT", "ENOTDIR", "ENXIO", "EISDIR"].includes(fsErrorCode(error) ?? "")) return notRegular();
 		throw error;
 	}
 	let bytes: Buffer;
@@ -574,7 +596,7 @@ export function redactPath(file: string, options: ScanOptions): string {
 export function walkDirectory(dir: string, skipGit = true): string[] {
 	const out: string[] = [];
 	const visit = (abs: string, rel: string) => {
-		for (const entry of readdirSync(abs, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+		for (const entry of readdirSync(abs, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
 			const childRel = rel === "" ? entry.name : `${rel}/${entry.name}`;
 			if (entry.isDirectory()) {
 				if (!skipGit || entry.name !== ".git") visit(join(abs, entry.name), childRel);
@@ -585,11 +607,14 @@ export function walkDirectory(dir: string, skipGit = true): string[] {
 	return out;
 }
 
-// Credentials a git message can carry: URL userinfo, well-known token prefixes, auth headers.
+// Credentials a git message can carry: URL userinfo, well-known token prefixes, auth headers, PEM blocks.
+const PEM_BLOCK = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----[\s\S]*?(?:-----END [A-Z0-9 -]{0,40}PRIVATE KEY[A-Z0-9 -]{0,40}-----|$)/g;
 const SECRET_TOKENS: readonly RegExp[] = [
-	/(?<=[A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+(?=@)/g,
-	/\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,})/g,
-	/(?<=\b(?:authorization|bearer|token|password|passwd)\s*[:=]?\s*)[^\s'"]{8,}/gi,
+	/(?<=[A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/?#"'<>]+(?=@)/g,
+	/(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|glpat-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{6,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|xox[abprs]-[A-Za-z0-9-]{6,}|A(?:KIA|SIA)[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{10,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+)/g,
+	/(?<=\b(?:proxy[_-])?authorization[ \t]*[:=][ \t]*(?:bearer|basic|token|api[_-]?key)[ \t]+)[^\s'"]+/gi,
+	/(?<=\b(?:bearer)[ \t]+)[^\s'"]+/gi,
+	/(?<=\b(?:[A-Za-z0-9]+[_-])*(?:authorization|token|api[_-]?key|apikey|secret(?:[_-]?key|[_-]?access[_-]?key)?|password|passwd|passphrase)[ \t]*[:=][ \t]*)(?!(?:bearer|basic|token|api[_-]?key)[ \t])[^\s'"]+/gi,
 ];
 // An absolute path (posix, drive letter or UNC) that starts a word or follows a quote: in a git
 // message it is an operator path (repository, gitdir, cwd) and is never printed.
@@ -601,6 +626,7 @@ const ABSOLUTE_PATH = /(?<=^|[\s'"`(=<])(?:\/|[A-Za-z]:[\\/]|\\\\)[^\s'"`)>]*/g;
  */
 export function redactText(text: string, denyWords: readonly string[] = []): string {
 	return text
+		.replace(PEM_BLOCK, "[redacted]")
 		.split(/\r\n|\n|\r/)
 		.map((line) => {
 			let out = line;

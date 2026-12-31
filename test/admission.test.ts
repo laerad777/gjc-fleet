@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { resourceReasons, workspaceDisk, type ResourceSample } from "../src/admission";
+import { resourceReasons, unmeasuredTasks, workspaceDisk, type ResourceSample } from "../src/admission";
 
 const GiB = 1024 ** 3;
 const now = 50_000;
@@ -46,4 +46,35 @@ test("m6-gj-22: a POSIX mount ending in a literal backslash is a sibling, not an
 	expect(workspaceDisk("C:\\vol\\child", [{ path: "C:\\vol/", total: 10 * GiB, used: 0 }])?.path).toBe("C:\\vol/");
 	expect(workspaceDisk("C:\\vol\\child", [{ path: "C:\\vol\\", total: 10 * GiB, used: 0 }])?.path).toBe("C:\\vol\\");
 	expect(workspaceDisk("C:\\vol2\\child", [{ path: "C:\\vol\\", total: 10 * GiB, used: 0 }])).toBeUndefined();
+});
+
+test("negative CPU, malformed disks, empty workspaceRoot, UNC mounts, trailing slashes, and NaN unmeasuredTasks fail closed", () => {
+	// Negative CPU must fail closed as resources_unknown rather than admitting.
+	expect(resourceReasons("/srv/workspaces", { ...valid, cpuPct: -5 }, 0, now)).toEqual(["resources_unknown"]);
+	// Non-array disks and null entries fail closed without throwing.
+	expect(resourceReasons("/srv/workspaces", { ...valid, disks: "bad" as unknown as ResourceSample["disks"] }, 0, now)).toEqual(["workspace_disk_unknown"]);
+	expect(
+		workspaceDisk("/srv/workspaces", [
+			null as unknown as NonNullable<ResourceSample["disks"]>[number],
+			{ path: "/srv", total: 10 * GiB, used: 0 },
+		])?.path,
+	).toBe("/srv");
+	// Empty workspace root never matches "/".
+	expect(workspaceDisk("", [{ path: "/", total: 10 * GiB, used: 0 }])).toBeUndefined();
+	expect(workspaceDisk("   ", [{ path: "/", total: 10 * GiB, used: 0 }])).toBeUndefined();
+	// Windows UNC paths compare case-insensitively with backslash separator.
+	expect(
+		workspaceDisk("\\\\FileSrv\\Share\\Workspaces", [{ path: "\\\\filesrv\\share", total: 10 * GiB, used: 0 }])?.path,
+	).toBe("\\\\filesrv\\share");
+	// Redundant trailing slashes on a parent mount never outrank a deeper child mount.
+	expect(
+		workspaceDisk("/srv/a/work", [
+			{ path: "/srv/////", total: 100 * GiB, used: 0 },
+			{ path: "/srv/a", total: 100 * GiB, used: 99 * GiB },
+		])?.path,
+	).toBe("/srv/a");
+	// Non-finite timestamps in unmeasuredTasks count as unmeasured (fail-closed).
+	expect(unmeasuredTasks([{ reservedAt: 1000, started: true }], Number.NaN)).toBe(1);
+	expect(unmeasuredTasks([{ reservedAt: Number.NaN, started: true }], 2000)).toBe(1);
+	expect(unmeasuredTasks([{ reservedAt: 1000, started: true }], 2000)).toBe(0);
 });

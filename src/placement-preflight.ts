@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
 import { access, lstat, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -127,10 +128,11 @@ export async function probePlacementSource(node: NodeConfig, input: ReadinessInp
 		source = pass("authorized_source_objects_available_import_unverified");
 	} else if (repo && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.baseCommit)) {
 		try {
-			if (await realpath(repo) !== resolve(repo)) throw new Error("repository_symlink");
+			const resolvedRepo = resolve(repo);
+			if (await realpath(repo) !== resolvedRepo) throw new Error("repository_symlink");
 			const git = (args: string[]) => runGit(repo, args, 1024 * 1024, [node.workspaceRoot]);
 			const top = await git(["rev-parse", "--show-toplevel"]);
-			if (top.exit !== 0 || await realpath(top.stdout.trimEnd()) !== repo) throw new Error("repository_root");
+			if (top.exit !== 0 || await realpath(top.stdout.trimEnd()) !== resolvedRepo) throw new Error("repository_root");
 			const base = await git(["rev-parse", "--verify", input.baseCommit + "^{commit}"]);
 			if (base.exit !== 0 || base.stdout.trim() !== input.baseCommit) throw new Error("base_missing");
 			source = pass("repo_and_exact_base_present");
@@ -167,7 +169,10 @@ async function workspaceProbe(node: NodeConfig, input: ReadinessInput, timeoutMs
 		const check = value[key];
 		if (!check || typeof check.ok !== "boolean" || typeof check.code !== "string" || !/^[a-z_]{1,128}$/.test(check.code) || typeof check.action !== "string" || check.action.length > 1024) throw new Error("invalid_workspace_probe");
 	}
-	return { source: value.source as ReadinessCheck, workspace: value.workspace as ReadinessCheck };
+	return {
+		source: { ok: value.source.ok, code: value.source.code, action: value.source.action },
+		workspace: { ok: value.workspace.ok, code: value.workspace.code, action: value.workspace.action },
+	};
 }
 
 /** Live tools/list verifies Coordinator reachability/capabilities ONLY. No create, prompt or model call. */
@@ -333,15 +338,18 @@ if (import.meta.main) {
 			if (size > 32 * 1024 * 1024) throw new Error("node_request_limit");
 			chunks.push(part);
 		}
-		const request = JSON.parse(Buffer.concat(chunks).toString());
+		const raw = Buffer.concat(chunks);
+		if (!isUtf8(raw)) throw new SyntaxError("invalid_utf8");
+		const request = JSON.parse(raw.toString());
+		if (!request || typeof request !== "object" || Array.isArray(request)) throw new SyntaxError("invalid_request");
 		let value: unknown;
 		if (request.action === "placement-preflight") {
-			if (request.nodeDigest !== digest(node) || typeof request.nonce !== "string" || request.nonce.length > 128 || typeof request.input?.repoId !== "string" || typeof request.input?.baseCommit !== "string") throw new Error("probe_identity_required");
+			if (request.nodeDigest !== digest(node) || typeof request.nonce !== "string" || request.nonce.length === 0 || request.nonce.length > 128 || !request.input || typeof request.input !== "object" || Array.isArray(request.input) || typeof request.input.repoId !== "string" || typeof request.input.baseCommit !== "string") throw new Error("probe_identity_required");
 			const metadata = request.input;
 			if (Object.keys(metadata).some(key => !["repoId", "baseCommit", "packageDigest", "packageSummary"].includes(key))) throw new Error("probe_metadata_required");
 			if (metadata.packageDigest !== undefined || metadata.packageSummary !== undefined) {
 				const summary = metadata.packageSummary;
-				if (typeof metadata.packageDigest !== "string" || !/^[a-f0-9]{64}$/.test(metadata.packageDigest) || !summary || Object.keys(summary).some(key => !["changedFiles", "objectCount", "authorizedObjectsAvailable"].includes(key)) || !Number.isSafeInteger(summary.changedFiles) || summary.changedFiles < 0 || summary.changedFiles > 1024 || !Number.isSafeInteger(summary.objectCount) || summary.objectCount < 0 || typeof summary.authorizedObjectsAvailable !== "boolean" || (summary.authorizedObjectsAvailable ? summary.objectCount < 1 : summary.objectCount !== 0)) throw new Error("probe_metadata_required");
+				if (typeof metadata.packageDigest !== "string" || !/^[a-f0-9]{64}$/.test(metadata.packageDigest) || !summary || typeof summary !== "object" || Array.isArray(summary) || Object.keys(summary).some(key => !["changedFiles", "objectCount", "authorizedObjectsAvailable"].includes(key)) || !Number.isSafeInteger(summary.changedFiles) || summary.changedFiles < 0 || summary.changedFiles > 1024 || !Number.isSafeInteger(summary.objectCount) || summary.objectCount < 0 || typeof summary.authorizedObjectsAvailable !== "boolean" || (summary.authorizedObjectsAvailable ? summary.objectCount < 1 : summary.objectCount !== 0)) throw new Error("probe_metadata_required");
 			}
 			value = { ...await probePlacementSource(node, request.input), nonce: request.nonce, nodeDigest: digest(node), inputDigest: digest(request.input), repoId: request.input.repoId, baseCommit: request.input.baseCommit };
 		} else value = await nodeOperation(node, request, progress);

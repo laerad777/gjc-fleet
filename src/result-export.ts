@@ -145,6 +145,7 @@ function absent(path: string): boolean {
  * and write everything into a private sibling directory that is renamed to DEST only when complete and re-read.
  */
 export async function exportResult(fleet: Fleet, taskId: string, destination: string, options: ExportOptions = {}): Promise<ExportSummary> {
+	demand(typeof destination === "string" && destination.trim().length > 0 && !destination.includes("\0"), "INVALID_INPUT", "DEST must be a non-empty path without NUL characters");
 	const include = patterns(options.include, "--include");
 	const required = patterns(options.require, "--require");
 	const dest = resolve(destination);
@@ -262,20 +263,26 @@ function jsonKeyIs(raw: string, name: string): boolean {
 }
 function aliasPwdKeys(text: string): string {
 	return text
+		.replace(/(?<![A-Za-z0-9_-])--pwd(?=[ \t\r\n]+[^-\s])/gi, "--password")
 		.replace(/(?<![A-Za-z0-9_])pwd(?=[ \t\r\n]*=)/gi, "password")
 		.replace(/(["'])pwd\1(?=[ \t\r\n]*=)/gi, (_m, quote: string) => `${quote}password${quote}`)
 		.replace(/"((?:\\.|[^"\\]){1,256})"(?=[ \t\r\n]*:)/g, (key, raw: string) => (jsonKeyIs(raw, "pwd") ? '"password"' : key));
 }
 
+/** Redact OS user home directory prefixes (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`) from public error text. */
+function redactHomePaths(text: string): string {
+	return text.replace(/(?:[A-Za-z]:[\\/]|(?<![A-Za-z0-9_.:/-])\/)(?:Users|home)[\\/][^\\/\s"'`,;)}\]]+/gi, "[redacted-home]");
+}
+
 /** Public export refusal line: structured code plus redacted, length-capped free text (boundedText redacts first, then caps). */
 export function publicExportFailure(taskId: string, error: FleetError): string {
-	return JSON.stringify({ ok: false, taskId, code: error.code, error: boundedText(aliasPwdKeys(error.message)) });
+	return JSON.stringify({ ok: false, taskId, code: error.code, error: boundedText(redactHomePaths(aliasPwdKeys(error.message))) });
 }
 
 /** CLI: a Fleet refusal is one JSON line on stdout with its code and exit 1; transport and other errors propagate. */
 export async function exportCommand(fleet: Fleet, args: string[]): Promise<number> {
 	const [, taskId, dest, ...rest] = args;
-	if (!taskId || taskId.startsWith("--") || !dest || dest.startsWith("--")) throw new Error(USAGE);
+	if (!taskId || !taskId.trim() || taskId.startsWith("--") || !dest || !dest.trim() || dest.startsWith("--")) throw new Error(USAGE);
 	const include: string[] = [];
 	const require: string[] = [];
 	for (let i = 0; i < rest.length; i += 2) {

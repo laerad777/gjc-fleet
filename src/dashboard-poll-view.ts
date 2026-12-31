@@ -35,6 +35,8 @@ type InspectSnapshot = { publicTurn?: unknown; questions?: unknown; lateReceipt?
 /** Allowlisted CLI poll body: task summary, bounded poll fields, optional lateReceipt only. */
 export function publicPollCliBody(inspect: InspectSnapshot, taskSummary: unknown): Record<string, unknown> {
 	const body: Record<string, unknown> = { task: taskSummary, ...publicPollDetails(inspect) };
-	if (inspect.lateReceipt) body.lateReceipt = publicLateReceipt(inspect.lateReceipt as LateReceipt);
+	if (inspect.lateReceipt !== null && typeof inspect.lateReceipt === "object" && !Array.isArray(inspect.lateReceipt)) {
+		body.lateReceipt = publicLateReceipt(inspect.lateReceipt as LateReceipt);
+	}
 	return body;
 }

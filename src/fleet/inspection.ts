@@ -370,7 +370,7 @@ export abstract class FleetInspection extends FleetExecution {
 				const observedAt = this.clock();
 				for (const task of batch) {
 					const { reading, diagnostic } = reply
-						? classifyReading(reply.get(task.sessionId!)!)
+						? classifyReading(reply.get(task.sessionId!))
 						: { reading: { ok: false } as ProgressReading, diagnostic: failure };
 					try {
 						const result = this.store.recordProgress(

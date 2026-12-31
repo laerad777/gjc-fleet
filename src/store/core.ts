@@ -164,7 +164,7 @@ export abstract class StoreCore {
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			}
 		};
-		for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`])
+		for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`])
 			checkFile(path, this.readOnly && path === dbPath);
 		if (!this.readOnly && !existsSync(dbPath)) {
 			try {
@@ -1112,5 +1112,5 @@ export abstract class StoreCore {
 	protected abstract taskState(id?: string): TaskState | undefined;
 	protected abstract task(id?: string): TaskRecord | undefined;
 	protected abstract hasResultFormTriggers(): boolean;
-	protected abstract daemonStatus(now?: any): { alive: boolean; leaseExpiresAt: string; owner: string; pid: number; host: string; startedAt: string; status: Json } | undefined;
+	protected abstract daemonStatus(now?: number): { alive: boolean; leaseExpiresAt: string; owner: string; pid: number; host: string; startedAt: string; status: Json } | undefined;
 }

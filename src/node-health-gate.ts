@@ -228,7 +228,16 @@ async function probeForDecision(store: Pick<PlacementStore, "nodes" | "taskState
 		reach = await Promise.all(nodes.map(node => probeReach(node, timeoutMs)));
 	} catch (caught) { error = failure("node_health_unavailable", stage, caught); }
 	const evidence = new Map<string, ResourceEvidence>();
-	const samples = access.sample ? await access.sample((nodeId, sample) => { if (history && !error) evidence.set(nodeId, history.stampSample(sample)); }) : await fallback();
+	const samples = access.sample
+		? await access.sample((nodeId, sample) => {
+				if (!history || error) return;
+				try {
+					evidence.set(nodeId, history.stampSample(sample));
+				} catch (caught) {
+					error = failure("node_health_unavailable", "record", caught);
+				}
+			})
+		: await fallback();
 	if (history && !error) {
 		try {
 			nodes.forEach((node, i) => records.set(node.id, record(history!, node.id, reach[i]!, resourceObservation(history!, evidence.get(node.id), samples.get(node.id), policy)).record));

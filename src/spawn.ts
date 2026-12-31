@@ -212,7 +212,7 @@ export function resolveProgram(program: string, context: TrustContext = {}): str
 	if (typeof program !== "string" || !program || program.includes("\0"))
 		throw new Error("invalid_argv");
 	const untrusted = roots(context.untrusted ?? []);
-	if (hasSeparator(program) || strictlyAbsolute(program)) {
+	if (hasSeparator(program) || strictlyAbsolute(program) || (WIN && /^[A-Za-z]:/.test(program))) {
 		if (!strictlyAbsolute(program)) throw new UntrustedProgramError(program);
 		let real: string;
 		try {
@@ -332,7 +332,14 @@ const endingTrees = new WeakMap<KillableChild, Promise<void>>();
  * undefined when there is no tree to end (other platforms, an exited root, no pid).
  */
 export function endWindowsTree(child: KillableChild): Promise<void> | undefined {
-	if (!WIN || typeof child.pid !== "number" || child.exitCode !== null) return undefined;
+	if (
+		!WIN ||
+		typeof child.pid !== "number" ||
+		!Number.isSafeInteger(child.pid) ||
+		child.pid <= 0 ||
+		(child.exitCode !== null && child.exitCode !== undefined)
+	)
+		return undefined;
 	const running = endingTrees.get(child);
 	if (running) return running;
 	const { promise, resolve } = Promise.withResolvers<void>();

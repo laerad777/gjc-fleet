@@ -3,11 +3,11 @@ import { readdirSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
-const shardCount = 10;
+export const WINDOWS_SHARD_COUNT = 10;
 // Balance whole files by observed Windows Bun 1.4.4 file-group wall time
 // from run 46161732814, longest first into the least-loaded group.
 // New test files are assigned by a stable hash of their portable relative path.
-const shards = `
+export const WINDOWS_SHARD_MANIFEST = `
 // Shard 1
 autocustody.test.ts
 dashboard.test.ts
@@ -171,56 +171,110 @@ refusal-release.test.ts
 rpc-path.test.ts
 selected-custody.test.ts
 windows-writer.test.ts
-`.trim().split(/\n\n/).map((group) =>
-	group.split("\n").filter((name) => !name.startsWith("//")).map((name) => `test/${name}`),
-);
+`;
 
-const expected = readdirSync(resolve(root, "test"), { recursive: true, withFileTypes: true })
-	.filter((entry) => entry.isFile() && /(?:[._](?:test|spec))\.[cm]?[jt]sx?$/.test(entry.name))
-	.map((entry) => relative(root, resolve(entry.parentPath, entry.name)).split(sep).join("/"))
-	.sort();
-const expectedFiles = new Set(expected);
-const historic = shards.flat();
-const historicalSet = new Set(historic);
-const duplicates = [...new Set(historic.filter((file, idx) => historic.indexOf(file) !== idx))];
-if (shards.length !== shardCount || duplicates.length)
-	throw new Error(`Invalid Windows shard manifest: ${JSON.stringify({ duplicates })}`);
+export function parseShardManifest(manifest: string): string[][] {
+	return manifest
+		.replace(/\r\n/g, "\n")
+		.trim()
+		.split(/\n{2,}/)
+		.map((group) =>
+			group
+				.split("\n")
+				.map((name) => name.trim())
+				.filter((name) => name && !name.startsWith("//"))
+				.map((name) => (name.startsWith("test/") ? name : `test/${name}`)),
+		);
+}
 
-const stale = historic.filter((file) => !expectedFiles.has(file));
-const current = shards.map((shard) => shard.filter((file) => expectedFiles.has(file)));
-const newcomers = expected.filter((file) => !historicalSet.has(file)).map((file) => {
-	const index = createHash("sha256").update(file).digest().readUInt32BE(0) % current.length;
-	current[index]!.push(file);
-	return { file, shard: index + 1 };
-});
-current.forEach((shard) => shard.sort());
-const listed = current.flat();
-const assigned = new Set(listed);
-if (assigned.size !== listed.length || assigned.size !== expectedFiles.size || expected.some((file) => !assigned.has(file)))
-	throw new Error("Windows shard assignment does not cover each discovered test exactly once");
+export interface WindowsShardAssignment {
+	shards: string[][];
+	stale: string[];
+	newcomers: { file: string; shard: number }[];
+}
 
-const [arg, mode, ...extra] = process.argv.slice(2);
-if (!arg || !/^[1-9]\d*$/.test(arg) || Number(arg) > shardCount || (mode !== undefined && mode !== "--list") || extra.length)
-	throw new Error(`Usage: bun run scripts/windows-test-shards.ts SHARD (1–${shardCount}) [--list]`);
-if (stale.length) console.error(`Windows shard retired paths: ${JSON.stringify(stale)}`);
-if (newcomers.length) console.error(`Windows shard new assignments: ${JSON.stringify(newcomers)}`);
-const shard = current[Number(arg) - 1]!;
-// Never invoke Bun with no paths: an empty argument list would run the full suite.
-if (!shard.length) throw new Error(`Windows shard ${arg} is empty`);
-if (mode === "--list") {
-	console.log(shard.join("\n"));
-} else {
-	// Windows runners are much slower, so only there raise the per-test default
-	// timeout from Bun's 5000ms to 15000ms. Explicit per-test timeouts still win.
-	const timeoutArgs = process.platform === "win32" ? ["--timeout", "15000"] : [];
-	const tests = Bun.spawnSync([process.execPath, "test", ...timeoutArgs, ...shard.map((path) => `./${path}`)], {
-		cwd: root,
-		// The daemon performance test runs only in the standalone, gate-required
-		// "Windows focus (Daemon performance)" job; parallel shards distort its timing.
-		env: { ...process.env, FLEET_WINDOWS_SHARD: "1" },
-		stdin: "inherit",
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	process.exit(tests.exitCode ?? 1);
+export function assignWindowsShards(
+	discoveredTests: readonly string[],
+	manifest: string = WINDOWS_SHARD_MANIFEST,
+	shardCount: number = WINDOWS_SHARD_COUNT,
+): WindowsShardAssignment {
+	const baseShards = parseShardManifest(manifest);
+	const expected = [...discoveredTests].sort();
+	const expectedFiles = new Set(expected);
+	const historic = baseShards.flat();
+	const historicalSet = new Set(historic);
+	const duplicates = [...new Set(historic.filter((file, idx) => historic.indexOf(file) !== idx))];
+	if (baseShards.length !== shardCount || duplicates.length)
+		throw new Error(`Invalid Windows shard manifest: ${JSON.stringify({ duplicates })}`);
+
+	const stale = historic.filter((file) => !expectedFiles.has(file));
+	const current = baseShards.map((shard) => shard.filter((file) => expectedFiles.has(file)));
+	const newcomers = expected
+		.filter((file) => !historicalSet.has(file))
+		.map((file) => {
+			const index = createHash("sha256").update(file).digest().readUInt32BE(0) % current.length;
+			current[index]!.push(file);
+			return { file, shard: index + 1 };
+		});
+	current.forEach((shard) => shard.sort());
+	const listed = current.flat();
+	const assigned = new Set(listed);
+	if (
+		assigned.size !== listed.length ||
+		assigned.size !== expectedFiles.size ||
+		expected.some((file) => !assigned.has(file))
+	)
+		throw new Error("Windows shard assignment does not cover each discovered test exactly once");
+
+	return { shards: current, stale, newcomers };
+}
+
+export function parseShardArgs(
+	argv: readonly string[],
+	shardCount: number = WINDOWS_SHARD_COUNT,
+): { shardNumber: number; listOnly: boolean } {
+	const [arg, mode, ...extra] = argv;
+	if (
+		!arg ||
+		!/^[1-9]\d*$/.test(arg) ||
+		Number(arg) > shardCount ||
+		(mode !== undefined && mode !== "--list") ||
+		extra.length
+	)
+		throw new Error(`Usage: bun run scripts/windows-test-shards.ts SHARD (1–${shardCount}) [--list]`);
+	return { shardNumber: Number(arg), listOnly: mode === "--list" };
+}
+
+export function discoverTestFiles(repoRoot: string = root): string[] {
+	return readdirSync(resolve(repoRoot, "test"), { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile() && /(?:[._](?:test|spec))\.[cm]?[jt]sx?$/.test(entry.name))
+		.map((entry) => relative(repoRoot, resolve(entry.parentPath, entry.name)).split(sep).join("/"))
+		.sort();
+}
+
+if (import.meta.main) {
+	const { shards, stale, newcomers } = assignWindowsShards(discoverTestFiles(root));
+	const { shardNumber, listOnly } = parseShardArgs(process.argv.slice(2));
+	if (stale.length) console.error(`Windows shard retired paths: ${JSON.stringify(stale)}`);
+	if (newcomers.length) console.error(`Windows shard new assignments: ${JSON.stringify(newcomers)}`);
+	const shard = shards[shardNumber - 1]!;
+	// Never invoke Bun with no paths: an empty argument list would run the full suite.
+	if (!shard.length) throw new Error(`Windows shard ${shardNumber} is empty`);
+	if (listOnly) {
+		console.log(shard.join("\n"));
+	} else {
+		// Windows runners are much slower, so only there raise the per-test default
+		// timeout from Bun's 5000ms to 15000ms. Explicit per-test timeouts still win.
+		const timeoutArgs = process.platform === "win32" ? ["--timeout", "15000"] : [];
+		const tests = Bun.spawnSync([process.execPath, "test", ...timeoutArgs, ...shard.map((path) => `./${path}`)], {
+			cwd: root,
+			// The daemon performance test runs only in the standalone, gate-required
+			// "Windows focus (Daemon performance)" job; parallel shards distort its timing.
+			env: { ...process.env, FLEET_WINDOWS_SHARD: "1" },
+			stdin: "inherit",
+			stdout: "inherit",
+			stderr: "inherit",
+		});
+		process.exit(tests.exitCode ?? 1);
+	}
 }

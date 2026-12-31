@@ -53,7 +53,7 @@ function check(value: SourceDelivery) {
 /** Decode the single response frame emitted by the local source helper. */
 export function decodeSourceReply(response: Buffer): unknown {
  const reply = parseWire(response);
- if (!reply || reply.ok !== true || !Object.hasOwn(reply, "value")) throw new Error("source_child_refused");
+ if (!reply || typeof reply !== "object" || Array.isArray(reply) || reply.ok !== true || !Object.hasOwn(reply, "value") || Object.keys(reply).length !== 2) throw new Error("source_child_refused");
  return reply.value;
 }
 
@@ -72,13 +72,24 @@ export async function boundedLocal(command: string, args: string[], request: Wir
  let timer: ReturnType<typeof setTimeout> | undefined;
  const exited = new Promise<number | null>((res, rej) => { child.once("error", rej); child.once("exit", res); });
  const output = new Promise<Buffer>((res, rej) => {
-  let size = 0; const chunks: Buffer[] = [];
-  child.stdout.on("data", (b: Buffer) => { size += b.length; if (size > WIRE_LIMIT) rej(new Error("response_limit")); else chunks.push(b); });
-  child.stderr.on("data", (b: Buffer) => { size += b.length; if (size > WIRE_LIMIT) rej(new Error("response_limit")); });
+  let size = 0; let exceeded = false; const chunks: Buffer[] = [];
+  child.stdout.on("data", (b: Buffer) => {
+   if (exceeded) return;
+   size += b.length;
+   if (size > WIRE_LIMIT) { exceeded = true; rej(new Error("response_limit")); }
+   else chunks.push(b);
+  });
+  child.stderr.on("data", (b: Buffer) => {
+   if (exceeded) return;
+   size += b.length;
+   if (size > WIRE_LIMIT) { exceeded = true; rej(new Error("response_limit")); }
+  });
   child.stdout.once("end", () => res(Buffer.concat(chunks)));
   child.stdout.once("error", rej); child.stderr.once("error", rej); child.stdin.once("error", rej);
  });
+ output.catch(() => {});
  const done = Promise.all([exited, output]);
+ done.catch(() => {});
  const deadline = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error("source_deadline")), timeoutMs); });
  try {
   child.stdin.end(text);
@@ -126,7 +137,7 @@ export async function receiveSource(node: NodeConfig, wire: Wire, options: {time
 /** Remote cleanup cannot be established by killing SSH. Only the local helper is supported. */
 export async function returnResult(transport: {command:string; args:string[]}, identity: WorkspaceIdentity) {
  const helper = resolve(import.meta.dir, import.meta.path.endsWith(".js") ? "node.js" : "node.ts");
- if (transport.command !== process.execPath || transport.args.length !== 2 || resolve(transport.args[0]!) !== helper) throw new Error("remote_transport_unsupported");
+ if (!transport || transport.command !== process.execPath || !Array.isArray(transport.args) || transport.args.length !== 2 || typeof transport.args[0] !== "string" || typeof transport.args[1] !== "string" || resolve(transport.args[0]) !== helper) throw new Error("remote_transport_unsupported");
  return boundedLocal(transport.command, transport.args, serializeWire({action:"collect", identity}));
 }
 export async function deliverSource(_transport: {command:string; args:string[]}, wire: Wire): Promise<never> {
@@ -142,7 +153,7 @@ if (import.meta.main) {
    size += chunk.length; if (size > WIRE_LIMIT) throw new Error("delivery_limit"); chunks.push(chunk);
   }
   const request = parseWire(Buffer.concat(chunks));
-  if (!request || Object.keys(request).some(k => !["node", "delivery"].includes(k))) throw new Error("invalid_wire_data");
+  if (!request || typeof request !== "object" || Array.isArray(request) || Object.keys(request).some(k => !["node", "delivery"].includes(k))) throw new Error("invalid_wire_data");
   const {node, delivery} = request; check(delivery);
   const pkg = delivery.inputPackage;
   const value = await nodeOperation(node, {action:"prepare", input:{taskId:delivery.taskId, attemptId:delivery.attemptId, nodeId:node.id, inputDigest:delivery.inputDigest, repoId:pkg.repoId, baseCommit:pkg.baseCommit, inputPackage:pkg}});
