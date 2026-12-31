@@ -1,8 +1,9 @@
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, stat, readFile, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { readAnchored, readAnchoredFile } from "./safe-reader";
 import { canonicalJson, REVIEW_BRANCH } from "./core";
 import {
@@ -15,7 +16,27 @@ import {
 	UntrustedProgramError,
 	type KillableChild,
 } from "./spawn";
+import { terminateWindowsTree } from "./windows-process-tree";
 export { isolatedGitEnvironment } from "./spawn";
+
+const WINDOWS_RESERVED_NAME =
+	/^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\.|$)/i;
+
+function errorCode(error: unknown): string | undefined {
+	return error && typeof error === "object" && "code" in error && typeof error.code === "string"
+		? error.code
+		: undefined;
+}
+function errorMessage(error: unknown): string | undefined {
+	return error instanceof Error
+		? error.message
+		: error && typeof error === "object" && "message" in error && typeof error.message === "string"
+			? error.message
+			: undefined;
+}
+function errorCause(error: unknown): unknown {
+	return error && typeof error === "object" && "cause" in error ? error.cause : undefined;
+}
 
 export const sha256 = (data: string | Uint8Array) =>
 	createHash("sha256").update(data).digest("hex");
@@ -37,7 +58,7 @@ export function win32PrepareWorktreeBasename(
  * `isAbsolute(path) && path === resolve(path)`.
  */
 export function requireResolvedRoot(path: string, label: string): string {
-	if (!path || !isAbsolute(path) || path !== resolve(path))
+	if (!path || !path.isWellFormed() || path.includes("\0") || !isAbsolute(path) || path !== resolve(path))
 		throw new Error("unresolved_path_root:" + label);
 	return path;
 }
@@ -59,10 +80,14 @@ export function gitAdminWorktreePath(
 	const common = requireResolvedRoot(commonDir, "common_dir");
 	if (
 		!worktreeBasename ||
+		!worktreeBasename.isWellFormed() ||
 		worktreeBasename.includes("/") ||
 		worktreeBasename.includes("\\") ||
 		worktreeBasename === "." ||
-		worktreeBasename === ".."
+		worktreeBasename === ".." ||
+		/[<>:"|?*\x00-\x1f\x7f]/.test(worktreeBasename) ||
+		/[. ]$/.test(worktreeBasename) ||
+		WINDOWS_RESERVED_NAME.test(worktreeBasename)
 	)
 		throw new Error("invalid_worktree_basename");
 	return join(common, "worktrees", worktreeBasename);
@@ -142,7 +167,9 @@ export function projectPreparationPaths(input: {
 }
 export function safeRelative(path: string): string {
 	if (
+		typeof path !== "string" ||
 		!path ||
+		!path.isWellFormed() ||
 		isAbsolute(path) ||
 		path.includes("\\") ||
 		/[<>:"|?*]/.test(path) ||
@@ -155,7 +182,7 @@ export function safeRelative(path: string): string {
 					p === "." ||
 					!p ||
 					/[. ]$/.test(p) ||
-					/^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\.|$)/i.test(p),
+					WINDOWS_RESERVED_NAME.test(p),
 			)
 	)
 		throw new Error("unsafe_relative_path");
@@ -249,9 +276,30 @@ export function requireCommandLine(argv: readonly string[], platform: string = p
 function deadlineOptions(timeoutMs: number | undefined) {
 	return timeoutMs && process.platform !== "win32" ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {};
 }
+function killChildTree(child: KillableChild): void {
+	if (process.platform === "win32") {
+		let ended = false;
+		if (typeof child.pid === "number" && (child.exitCode === null || child.exitCode === undefined)) {
+			try {
+				ended = terminateWindowsTree(child.pid);
+			} catch {}
+		}
+		if (ended) {
+			try {
+				child.kill("SIGKILL");
+			} catch {}
+		} else {
+			forceKillTree(child);
+		}
+		return;
+	}
+	try {
+		child.kill("SIGKILL");
+	} catch {}
+}
 function armWindowsDeadline(child: KillableChild & { readonly exited: Promise<number> }, timeoutMs: number | undefined): void {
 	if (!timeoutMs || process.platform !== "win32") return;
-	const timer = setTimeout(() => forceKillTree(child), timeoutMs);
+	const timer = setTimeout(() => killChildTree(child), timeoutMs);
 	void child.exited.then(() => clearTimeout(timer));
 }
 /**
@@ -293,7 +341,7 @@ export async function run(
 				stdout: child.stdout!,
 				stderr: child.stderr!,
 				exited: child.exited,
-				kill: (signal) => child.kill(signal),
+				kill: () => killChildTree(child),
 			},
 			maxBytes,
 		)),
@@ -317,7 +365,7 @@ export async function runGit(
 			stdout: child.stdout!,
 			stderr: child.stderr!,
 			exited: child.exited,
-			kill: (signal) => child.kill(signal),
+			kill: () => killChildTree(child),
 		},
 		maxBytes,
 	);
@@ -327,14 +375,12 @@ async function collect(
 		stdout: ReadableStream<Uint8Array>;
 		stderr: ReadableStream<Uint8Array>;
 		exited: Promise<number>;
-		kill(signal?: "SIGKILL" | NodeJS.Signals | number): void;
+		kill(): void;
 	},
 	maxBytes: number,
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
 	const readers = [child.stdout.getReader(), child.stderr.getReader()];
-	const read = async (
-		reader: ReadableStreamDefaultReader<Uint8Array> | { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> },
-	) => {
+	const read = async (reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> }) => {
 		let size = 0;
 		const chunks: Uint8Array[] = [];
 		for (;;) {
@@ -354,7 +400,7 @@ async function collect(
 		]);
 		return { exit, stdout, stderr };
 	} catch (error) {
-		child.kill("SIGKILL");
+		child.kill();
 		// A locked reader over a pipe that still holds unread bytes keeps Bun's event loop alive on
 		// POSIX, so the calling process would never exit. Release both pipe ends explicitly.
 		for (const reader of readers) reader.cancel().catch(() => {});
@@ -479,34 +525,32 @@ async function gitRecords(
 	});
 	armWindowsDeadline(child, spec.timeoutMs);
 	spec.children?.add(child.exited);
+	const stdoutReader = child.stdout.getReader();
+	const stderrReader = child.stderr.getReader();
 	const drainStderr = async () => {
-		const reader = child.stderr.getReader();
-		const chunks: Uint8Array[] = [];
 		let size = 0;
 		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) return Buffer.concat(chunks).toString("utf8");
+			const { done, value } = await stderrReader.read();
+			if (done) return;
 			size += value.length;
 			if (size > 64 * 1024) {
 				// Match collect(): overflow teardown is final; SIGTERM alone can be trapped.
-				child.kill("SIGKILL");
+				killChildTree(child);
 				throw new Error("command_output_limit");
 			}
-			chunks.push(value);
 		}
 	};
 	const readRecords = async () => {
 		const hash = createHash("sha256");
 		const records: string[] = [];
-		const reader = child.stdout.getReader();
 		let size = 0;
 		let pending = Buffer.alloc(0);
 		for (;;) {
-			const { done, value } = await reader.read();
+			const { done, value } = await stdoutReader.read();
 			if (done) break;
 			size += value.length;
 			if (size > GIT_LISTING_LIMIT) {
-				child.kill("SIGKILL");
+				killChildTree(child);
 				throw new Error("command_output_limit");
 			}
 			hash.update(value);
@@ -521,7 +565,16 @@ async function gitRecords(
 		if (pending.length) throw new Error("git_failed");
 		return { records, digest: hash.digest("hex") };
 	};
-	const [result, stderr, exit] = await Promise.all([readRecords(), drainStderr(), child.exited]);
+	let result: { records: string[]; digest: string };
+	let exit: number;
+	try {
+		[result, , exit] = await Promise.all([readRecords(), drainStderr(), child.exited]);
+	} catch (error) {
+		killChildTree(child);
+		stdoutReader.cancel().catch(() => {});
+		stderrReader.cancel().catch(() => {});
+		throw error;
+	}
 	if (!okExits.includes(exit)) throw new Error(gitFailedMessage(exit));
 	return result;
 }
@@ -564,8 +617,8 @@ export function boundaryAncestor(root: string, path: string, identities: Readonl
 		let identity: string | undefined;
 		try {
 			identity = directoryIdentity(current);
-		} catch (error: any) {
-			if (error.code === "ENOTDIR") return 0;
+		} catch (error: unknown) {
+			if (errorCode(error) === "ENOTDIR") return 0;
 			throw scanError(error);
 		}
 		if (identity === undefined) return 0;
@@ -574,8 +627,9 @@ export function boundaryAncestor(root: string, path: string, identities: Readonl
 	return 0;
 }
 /** Filesystem errors never leave the walk raw: no host path, one bounded code. */
-function scanError(error: any): Error {
-	return typeof error?.code === "string" ? new Error("workspace_scan_unreadable") : error;
+function scanError(error: unknown): Error {
+	if (errorCode(error) !== undefined) return new Error("workspace_scan_unreadable");
+	return error instanceof Error ? error : new Error(String(error));
 }
 /** What the walk saw at one directory entry, by `lstat` type only (a link is never followed). */
 export type WalkKind = "dir" | "repo" | "file" | "link" | "other";
@@ -656,9 +710,10 @@ export async function verifyScan(scan: WorkspaceScan): Promise<void> {
 	};
 	try {
 		for (let start = 0; start < scan.stamps.length; start += SCAN_CONCURRENCY) await Promise.all(scan.stamps.slice(start, start + SCAN_CONCURRENCY).map(check));
-	} catch (error: any) {
-		if (error?.message === "result_changed_during_collection") throw error;
-		if (error?.code === "ENOENT" || error?.code === "ENOTDIR") throw new Error("result_changed_during_collection");
+	} catch (error: unknown) {
+		if (errorMessage(error) === "result_changed_during_collection") throw error;
+		const code = errorCode(error);
+		if (code === "ENOENT" || code === "ENOTDIR") throw new Error("result_changed_during_collection");
 		throw scanError(error);
 	}
 }
@@ -673,9 +728,10 @@ async function entryKind(path: Buffer | string): Promise<Exclude<WalkKind, "repo
 	try {
 		const stats = await lstat(path);
 		return stats.isDirectory() ? "dir" : stats.isFile() ? "file" : stats.isSymbolicLink() ? "link" : "other";
-	} catch (error: any) {
-		if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
-		throw Object.assign(scanError(error), { cause: error?.code });
+	} catch (error: unknown) {
+		const code = errorCode(error);
+		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+		throw Object.assign(scanError(error), { cause: code });
 	}
 }
 const direntKind = (entry: { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }): Exclude<WalkKind, "repo"> =>
@@ -779,9 +835,10 @@ export async function scanWorkspace(
 					raw,
 					kind: direntKind(lstatSync(childPath(absolute, raw))),
 				}));
-		} catch (error: any) {
-			if (error?.message === "result_changed_during_collection" || error.code === "ENOENT" || error.code === "ENOTDIR") throw new Error("result_changed_during_collection");
-			if (ignore && path && UNREADABLE_CODES.has(error?.code)) {
+		} catch (error: unknown) {
+			const code = errorCode(error);
+			if (errorMessage(error) === "result_changed_during_collection" || code === "ENOENT" || code === "ENOTDIR") throw new Error("result_changed_during_collection");
+			if (ignore && path && code !== undefined && UNREADABLE_CODES.has(code)) {
 				// Not listed: nothing of it is stamped, the collector decides (`deepBoundaries`).
 				if (stamped) stamps.splice(stamps.indexOf(stamped), 1);
 				unreadable.push(path);
@@ -823,8 +880,9 @@ export async function scanWorkspace(
 				let marker: boolean;
 				try {
 					marker = await hasGitMarkerAsync(childAbsolute);
-				} catch (error) {
-					if (ignore && UNREADABLE_CODES.has((error as any)?.cause)) {
+				} catch (error: unknown) {
+					const cause = errorCause(error);
+					if (ignore && typeof cause === "string" && UNREADABLE_CODES.has(cause)) {
 						unreadable.push(child);
 						return;
 					}
@@ -843,8 +901,9 @@ export async function scanWorkspace(
 					// Git still reads the rule files of a base-tree directory that became a repository.
 					for (const rule of [".gitignore", ".gitattributes"])
 						if ((await entryKind(childPath(childAbsolute, rule))) === "other") specialRuleFiles.push(child + "/" + rule);
-				} catch (error: any) {
-					if (error?.message === "result_changed_during_collection" || error?.code === "ENOENT" || error?.code === "ENOTDIR") throw new Error("result_changed_during_collection");
+				} catch (error: unknown) {
+					const code = errorCode(error);
+					if (errorMessage(error) === "result_changed_during_collection" || code === "ENOENT" || code === "ENOTDIR") throw new Error("result_changed_during_collection");
 					throw scanError(error);
 				}
 				repositories.push({ path: child, identity });
@@ -1030,6 +1089,25 @@ function defaultExcludesFile(): string {
 	const home = process.env.HOME || (process.platform === "win32" ? process.env.USERPROFILE : undefined);
 	return xdg ? join(xdg, "git", "ignore") : home ? join(home, ".config", "git", "ignore") : "";
 }
+/** Whether `candidate` equals or lies inside `root`, respecting Windows case-insensitivity and `\\?\` prefixes. */
+export function isPathInsideRoot(
+	candidate: string,
+	root: string,
+	platform: string = process.platform,
+): boolean {
+	const win = platform === "win32";
+	const pathSep = win ? "\\" : "/";
+	const normalize = (value: string) => {
+		const stripped = win && value.startsWith("\\\\?\\") ? value.slice(4) : value;
+		const slashed = win ? stripped.replaceAll("/", "\\") : stripped;
+		const trimmed = slashed.length > (win ? 3 : 1) ? slashed.replace(win ? /\\+$/ : /\/+$/, "") : slashed;
+		return win ? trimmed.toLowerCase() : trimmed;
+	};
+	const normRoot = normalize(root);
+	const normCandidate = normalize(candidate);
+	const prefix = normRoot.endsWith(pathSep) ? normRoot : normRoot + pathSep;
+	return normCandidate === normRoot || normCandidate.startsWith(prefix);
+}
 /** Absolute excludes file path; an empty value means none. A file inside the workspace is refused. */
 async function checkedExcludesFile(workspace: string, cwd: string, file: string): Promise<string> {
 	// Git treats an empty value as "no excludes file".
@@ -1038,14 +1116,15 @@ async function checkedExcludesFile(workspace: string, cwd: string, file: string)
 	let real = absolute;
 	try {
 		real = await realpath(absolute);
-	} catch (error: any) {
-		if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw new Error("ignore_rules_unresolved");
+	} catch (error: unknown) {
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "ENOTDIR") throw new Error("ignore_rules_unresolved");
 		try {
 			real = join(await realpath(dirname(absolute)), basename(absolute));
 		} catch {}
 	}
 	for (const candidate of [absolute, real])
-		if (candidate === workspace || candidate.startsWith(workspace + sep)) throw new Error("ignore_rules_inside_workspace");
+		if (isPathInsideRoot(candidate, workspace)) throw new Error("ignore_rules_inside_workspace");
 	return absolute;
 }
 /**
@@ -1720,12 +1799,15 @@ async function readRules(file: string): Promise<string> {
 	try {
 		const stats = await stat(file);
 		if (!stats.isFile() || stats.size > RULES_LIMIT) throw new Error("ignore_rules_unresolved");
-		text = (await readFile(file)).toString("utf8");
-	} catch (error: any) {
-		if (error.code === "ENOENT" || error.code === "ENOTDIR") return "";
+		const raw = await readFile(file);
+		if (!isUtf8(raw)) throw new Error("ignore_rules_unresolved");
+		text = raw.toString("utf8");
+	} catch (error: unknown) {
+		const code = errorCode(error);
+		if (code === "ENOENT" || code === "ENOTDIR") return "";
 		throw new Error("ignore_rules_unresolved");
 	}
-	return ruleText(text);
+	return parseRuleText(text);
 }
 /**
  * Operator-owned collection rules of a source root: the node configuration's
@@ -1738,8 +1820,12 @@ export interface CollectionRules {
 	info_exclude: string;
 	excludes_file: string;
 }
-/** Rule text holding no pattern (only blank and comment lines) is no rule. */
-const ruleText = (text: string) => (text.split(/\r?\n/).some((line) => line.trim() && !line.startsWith("#")) ? text : "");
+/** Rule text holding no pattern (only blank and comment lines) is no rule. Strips a leading UTF-8 BOM. */
+export function parseRuleText(text: string): string {
+	const content = text.startsWith("\uFEFF") ? text.slice(1) : text;
+	return content.split(/\r?\n/).some((line) => line.trim() && !line.startsWith("#")) ? content : "";
+}
+const ruleText = parseRuleText;
 const configEntry = (key: string, value: string) => {
 	if (!COLLECTION_CONFIG_KEYS.includes(key) || !/^[A-Za-z0-9._-]{1,64}$/.test(value)) throw new Error("collection_config_unsupported");
 };
@@ -1795,8 +1881,8 @@ async function sourceFacts(repo: string, untrusted: readonly string[], operator?
  */
 async function gitPaths(repo: string, untrusted: readonly string[]): Promise<[string, string, string]> {
 	const questions = [["--show-object-format"], ["--path-format=absolute", "--git-path", "objects"], ["--path-format=absolute", "--git-common-dir"]];
-	if (repo.includes("\n")) return (await allReads(questions.map((question) => git(repo, ["rev-parse", ...question], untrusted)))) as [string, string, string];
-	const lines = (await git(repo, ["rev-parse", ...questions.flat()], untrusted)).split("\n");
+	if (/[\r\n]/.test(repo)) return (await allReads(questions.map((question) => git(repo, ["rev-parse", ...question], untrusted)))) as [string, string, string];
+	const lines = (await git(repo, ["rev-parse", ...questions.flat()], untrusted)).split(/\r?\n/);
 	if (lines.length !== 3) throw new Error("git_failed");
 	return lines as [string, string, string];
 }
@@ -2153,7 +2239,7 @@ export async function checkPreparation(
 			const wanted = "refs/heads/" + input.reviewBranch + " " + input.baseCommit;
 			// Only the named ref (and refs under it) is listed, never every branch, so the output cap is never reached.
 			const refs = await git(repo, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/" + input.reviewBranch], trees);
-			if (!refs.split("\n").includes(wanted)) throw new Error("review_branch_mismatch");
+			if (!refs.split(/\r?\n/).includes(wanted)) throw new Error("review_branch_mismatch");
 		}
 		const filters = await filtersRead;
 		if (filters.exit !== 1 || filters.stdout)
@@ -2201,8 +2287,8 @@ export async function materializeWorkspace(
 	try {
 		await lstat(path);
 		throw new Error("workspace_exists_conflict");
-	} catch (e: any) {
-		if (e.code !== "ENOENT") throw e;
+	} catch (e: unknown) {
+		if (errorCode(e) !== "ENOENT") throw e;
 	}
 	// Git for Windows derives its administrative directory from the first
 	// checkout basename. Keep that identity short, then use Git's supported move
@@ -2362,9 +2448,9 @@ async function perWorktreeRefs(entry: string, dir = "refs"): Promise<string[]> {
 	let entries;
 	try {
 		entries = await readdir(`${entry}/${dir}`, { withFileTypes: true });
-	} catch (e: any) {
+	} catch (e: unknown) {
 		// Only a missing top-level refs/ means "no per-worktree refs"; anything else fails the proof (false).
-		if (dir === "refs" && e?.code === "ENOENT") return [];
+		if (dir === "refs" && errorCode(e) === "ENOENT") return [];
 		throw e;
 	}
 	const refs: string[] = [];
@@ -2382,10 +2468,10 @@ export async function outputHeadCreated(identity: WorkspaceIdentity, head: strin
 		if ((await git(identity.path, ["rev-parse", "HEAD"], trees)) !== head) return false;
 		await git(identity.path, ["merge-base", "--is-ancestor", identity.baseCommit, head], trees);
 		// Both paths from git itself, in one path form: this workspace's admin entry must be <common>/worktrees/<name>.
-		const [ownDir, ownCommon, extra] = (await git(identity.path, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], trees)).split("\n");
+		const [ownDir, ownCommon, extra] = (await git(identity.path, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], trees)).split(/\r?\n/);
 		// The repository root must be the main worktree (its git dir is the common dir): ^HEAD, --single-worktree
 		// --reflog and the admin entries below cover only that layout. A linked-worktree root is false.
-		const [repoDir, common, repoExtra] = (await git(identity.repo, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], trees)).split("\n");
+		const [repoDir, common, repoExtra] = (await git(identity.repo, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], trees)).split(/\r?\n/);
 		if (repoExtra !== undefined || !common || repoDir !== common) return false;
 		const admin = `${common}/worktrees/`;
 		if (extra !== undefined || ownCommon !== common || !ownDir?.startsWith(admin)) return false;
@@ -2848,10 +2934,11 @@ async function collectWorkspace(
 				mode,
 				type: "regular",
 			});
-		} catch (e: any) {
+		} catch (e: unknown) {
 			// A listed file that vanished before it was read is a concurrent change (never a raw host path).
-			if (e.code === "ENOENT" && !deleted.has(path)) throw new Error("result_changed_during_collection");
-			if (e.code !== "ENOENT") throw e;
+			const code = errorCode(e);
+			if (code === "ENOENT" && !deleted.has(path)) throw new Error("result_changed_during_collection");
+			if (code !== "ENOENT") throw e;
 			files.push({
 				path,
 				bytes: 0,
@@ -2993,9 +3080,10 @@ export async function withheldFiles(root: string, manifest: ResultManifest, stor
 			total += bytes.length;
 			if (total > 16 * 1024 * 1024) throw new Error("artifact_total_limit");
 			out.push({ path, bytes: bytes.length, sha256: sha256(bytes), deleted: false, mode, type: "regular" });
-		} catch (e: any) {
-			if (e?.message === "artifact_total_limit") throw e;
-			if (e?.code === "ENOENT" || e?.code === "ENOTDIR") out.push({ path, bytes: 0, sha256: sha256(""), deleted: true, mode: 0, type: "deleted" });
+		} catch (e: unknown) {
+			if (errorMessage(e) === "artifact_total_limit") throw e;
+			const code = errorCode(e);
+			if (code === "ENOENT" || code === "ENOTDIR") out.push({ path, bytes: 0, sha256: sha256(""), deleted: true, mode: 0, type: "deleted" });
 			else out.push({ path, type: "unreadable" });
 		}
 	}

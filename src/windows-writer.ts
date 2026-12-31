@@ -32,32 +32,36 @@ function component(name: string): void {
 	if (
 		typeof name !== "string" ||
 		!name ||
+		!name.isWellFormed() ||
 		name === "." ||
 		name === ".." ||
 		/[\\/\x00-\x1f\x7f:<>"|?*]/.test(name) ||
 		/[. ]$/.test(name) ||
 		/^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(\.|$)/i.test(name) ||
-		name.length > 255 ||
-		Buffer.from(name, "utf16le").toString("utf16le") !== name ||
-		/[\uD800-\uDBFF](?:$|[^\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
-			name,
-		)
+		name.length > 255
 	)
 		throw new Error("unsafe_windows_component");
 }
+const stripTrailingSlashes = (value: string) =>
+	value.length > 3 ? value.replace(/\\+$/, "") : value;
+const joinWinPath = (parent: string, child: string) =>
+	parent.endsWith("\\") ? parent + child : parent + "\\" + child;
 function canonical(path: string): string {
+	if (typeof path !== "string" || !path.isWellFormed())
+		throw new Error("unsafe_windows_root");
 	const value = path.startsWith("\\\\?\\") ? path.slice(4) : path;
 	if (
 		!/^[A-Za-z]:\\/.test(value) ||
 		value.includes("\0") ||
-		win32.normalize(value).replace(/\\+$/, "") !== value.replace(/\\+$/, "")
+		stripTrailingSlashes(win32.normalize(value)) !== stripTrailingSlashes(value)
 	)
 		throw new Error("unsafe_windows_root");
-	return value.replace(/\\+$/, "");
+	return stripTrailingSlashes(value);
 }
 const digest = (bytes: Buffer) =>
 	createHash("sha256").update(bytes).digest("hex");
-const key = (name: string) => name.normalize("NFC").toLowerCase();
+const key = (name: string) =>
+	name.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
 
 // x64 and arm64 Windows use the same LLP64 layouts. Pointer values are supplied
 // separately so these builders can be inspected without loading any Windows DLL.
@@ -255,7 +259,7 @@ export function writeWindowsInput(
 					if (h === null) throw new Error("current_before_mismatch");
 					parent = own(h);
 					parents.push(h);
-					path += "\\" + name;
+					path = joinWinPath(path, name);
 					check(h, path, true);
 				}
 				const name = parts.at(-1)!;
@@ -264,7 +268,7 @@ export function writeWindowsInput(
 				if (!!c.before !== (leaf !== null))
 					throw new Error("current_before_mismatch");
 				if (leaf !== null) {
-					const before = check(leaf, path + "\\" + name, false),
+					const before = check(leaf, joinWinPath(path, name), false),
 						data = api.read(leaf, before.size + 1);
 					if (
 						data.length !== before.size ||
@@ -272,7 +276,7 @@ export function writeWindowsInput(
 						JSON.stringify(api.info(leaf)) !== JSON.stringify(before)
 					)
 						throw new Error("current_before_mismatch");
-					check(leaf, path + "\\" + name, false);
+					check(leaf, joinWinPath(path, name), false);
 				}
 				if (!bytes) {
 					api.remove(leaf!);
@@ -282,10 +286,10 @@ export function writeWindowsInput(
 				const created = api.relative(parent, temporary, "create");
 				if (created === null) throw new Error("windows_temp_create_refused");
 				temp = own(created);
-				check(temp, path + "\\" + temporary, false);
+				check(temp, joinWinPath(path, temporary), false);
 				api.write(temp, bytes);
 				api.flush(temp);
-				check(temp, path + "\\" + temporary, false);
+				check(temp, joinWinPath(path, temporary), false);
 				check(parent, path, true);
 				if (leaf !== null) {
 					close(leaf);
@@ -403,9 +407,12 @@ export function nativeWindowsWriteApi(): WindowsWriteApi {
 			if (!directory) return base.open(path, false, access);
 			// Writer-only root policy. The reader retains its original share mask;
 			// all metadata/path/read/close operations still use the shared base API.
+			const nativePath = path.length >= 248 && /^[A-Za-z]:\\/.test(path)
+				? win32.toNamespacedPath(path)
+				: path;
 			const handle = BigInt(
 				kernel.CreateFileW(
-					Buffer.from(path + "\0", "utf16le"),
+					Buffer.from(nativePath + "\0", "utf16le"),
 					access ?? 0x1000a1,
 					windowsWriterShareAccess(true),
 					null,

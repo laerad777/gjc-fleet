@@ -17,11 +17,14 @@ export interface WindowsFileApi {
 	read(handle: bigint, limit: number): Buffer;
 	close(handle: bigint): void;
 }
-function canonicalPath(path: string): string {
+export function canonicalWindowsPath(path: string): string {
+	if (typeof path !== "string" || !path.isWellFormed())
+		throw new Error("windows_local_drive_required");
 	const value = path.startsWith("\\\\?\\") ? path.slice(4) : path;
 	if (!/^[A-Za-z]:\\/.test(value) || value.includes("\0"))
 		throw new Error("windows_local_drive_required");
-	return win32.normalize(value).replace(/\\+$/, "");
+	const normalized = win32.normalize(value);
+	return normalized.length > 3 ? normalized.replace(/\\+$/, "") : normalized;
 }
 export function readWindowsAnchoredFile(
 	root: string,
@@ -33,11 +36,15 @@ export function readWindowsAnchoredFile(
 		!Number.isSafeInteger(limit) ||
 		limit < 0 ||
 		limit > 16 * 1024 * 1024 ||
+		!Array.isArray(parts) ||
 		!parts.length ||
 		parts.length > 256 ||
 		parts.some(
 			(p) =>
+				typeof p !== "string" ||
 				!p ||
+				!p.isWellFormed() ||
+				p.length > 255 ||
 				p === "." ||
 				p === ".." ||
 				/[\\/\x00-\x1f\x7f:<>"|?*]/.test(p) ||
@@ -46,23 +53,24 @@ export function readWindowsAnchoredFile(
 		)
 	)
 		throw new Error("unsafe_artifact_path");
-	canonicalPath(root);
+	const expectedRoot = canonicalWindowsPath(root);
 	const handles: bigint[] = [];
+	let succeeded = false;
 	try {
 		const rootHandle = api.open(root, true);
 		handles.push(rootHandle);
 		const rootInfo = api.info(rootHandle);
 		if (!(rootInfo.attributes & 0x10) || rootInfo.attributes & 0x400)
 			throw new Error("unsafe_windows_root");
-		const rootPath = canonicalPath(api.path(rootHandle));
-		if (rootPath !== canonicalPath(root))
+		const rootPath = canonicalWindowsPath(api.path(rootHandle));
+		if (rootPath !== expectedRoot)
 			throw new Error("unsafe_windows_root");
 		const fileHandle = api.open(win32.join(root, ...parts), false);
 		handles.push(fileHandle);
 		const before = api.info(fileHandle);
-		const filePath = canonicalPath(api.path(fileHandle));
+		const filePath = canonicalWindowsPath(api.path(fileHandle));
 		if (
-			filePath !== canonicalPath(win32.join(rootPath, ...parts)) ||
+			filePath !== canonicalWindowsPath(win32.join(rootPath, ...parts)) ||
 			before.volume !== rootInfo.volume ||
 			before.attributes & (0x10 | 0x400) ||
 			before.links !== 1 ||
@@ -76,13 +84,22 @@ export function readWindowsAnchoredFile(
 		if (
 			bytes.length !== before.size ||
 			JSON.stringify(before) !== JSON.stringify(after) ||
-			canonicalPath(api.path(fileHandle)) !== filePath ||
-			canonicalPath(api.path(rootHandle)) !== rootPath
+			canonicalWindowsPath(api.path(fileHandle)) !== filePath ||
+			canonicalWindowsPath(api.path(rootHandle)) !== rootPath
 		)
 			throw new Error("windows_artifact_changed");
+		succeeded = true;
 		return { bytes, mode: before.mode };
 	} finally {
-		for (const handle of handles.reverse()) api.close(handle);
+		let closeError: unknown;
+		for (const handle of handles.reverse()) {
+			try {
+				api.close(handle);
+			} catch (error) {
+				closeError ??= error;
+			}
+		}
+		if (succeeded && closeError !== undefined) throw closeError;
 	}
 }
 let implementation: WindowsFileApi | undefined;
@@ -128,8 +145,9 @@ export function kernelApi(): WindowsFileApi {
 	const countBuffer = Buffer.alloc(4);
 	implementation = {
 		open(path, directory, access) {
-			// CreateFileW otherwise relies on the host's long-path opt-in for local drives.
-			const nativePath = path.length >= 260 && /^[A-Za-z]:\\/.test(path)
+			// CreateFileW otherwise relies on the host's long-path opt-in for local drives
+			// (248 for directories / 259+NUL for files under legacy MAX_PATH).
+			const nativePath = path.length >= 248 && /^[A-Za-z]:\\/.test(path)
 				? win32.toNamespacedPath(path)
 				: path;
 			const utf16 = Buffer.from(nativePath + "\0", "utf16le");
@@ -173,7 +191,7 @@ export function kernelApi(): WindowsFileApi {
 				pathBuffer,
 				32768,
 				0,
-			) as number;
+			);
 			if (!count || count >= 32768)
 				throw new Error("windows_final_path_refused");
 			return pathBuffer.subarray(0, count * 2).toString("utf16le");
