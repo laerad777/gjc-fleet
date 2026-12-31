@@ -80,16 +80,19 @@ export abstract class StoreOperations extends StoreResults {
 	daemonLease(): { holder: DaemonLeaseHolder; expires: number; retired?: true } | null {
 		const row = this.daemonLeaseRow();
 		if (!row) return null;
-		let holder: any;
+		let parsed: unknown;
 		try {
-			holder = JSON.parse(row.token);
+			parsed = JSON.parse(row.token);
 		} catch {
-			holder = undefined;
+			parsed = undefined;
 		}
-		const valid = holder && typeof holder === "object" && typeof holder.owner === "string" && Number.isSafeInteger(holder.pid) && typeof holder.host === "string" && typeof holder.startedAt === "string";
+		const holder = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: undefined;
+		const valid = holder !== undefined && typeof holder.owner === "string" && Number.isSafeInteger(holder.pid) && typeof holder.host === "string" && typeof holder.startedAt === "string";
 		if (!valid) return { holder: { owner: row.token, pid: 0, host: "", startedAt: "" }, expires: row.expires };
 		const { retired, ...publicHolder } = holder;
-		return { holder: publicHolder, expires: row.expires, ...(retired === true ? { retired: true as const } : {}) };
+		return { holder: publicHolder as unknown as DaemonLeaseHolder, expires: row.expires, ...(retired === true ? { retired: true as const } : {}) };
 	}
 
 	/** Persist writer-observed expiry without changing the diagnostic expiry timestamp. */
@@ -395,7 +398,12 @@ export abstract class StoreOperations extends StoreResults {
 			.filter((intent) => !this.pendingOperatorRun(task, intent));
 		if (effects.length !== 1 || rows.length > 2 || this.getOperation(taskId, "cancel")) return undefined;
 		const intent = effects[0]!;
-		const refusal = (intent.receipt as any)?.nodeRefusal;
+		const receiptObj = intent.receipt !== null && typeof intent.receipt === "object" && !Array.isArray(intent.receipt)
+			? (intent.receipt as Record<string, unknown>)
+			: undefined;
+		const refusal = receiptObj?.nodeRefusal !== null && typeof receiptObj?.nodeRefusal === "object" && !Array.isArray(receiptObj?.nodeRefusal)
+			? (receiptObj.nodeRefusal as { ok?: unknown; certainty?: unknown; error?: unknown; detail?: unknown; correlationId?: unknown })
+			: undefined;
 		return intent.kind === "prepare" &&
 			intent.taskId === taskId &&
 			intent.attemptId === task.attemptId &&
@@ -447,7 +455,7 @@ export abstract class StoreOperations extends StoreResults {
 				"PREPARATION_NOT_RENEWABLE",
 				"Only a lone, proven before_send preparation refusal can be renewed",
 			);
-			const code = refusalCode((intent!.receipt as any).nodeRefusal);
+			const code = refusalCode((intent!.receipt as { nodeRefusal?: unknown }).nodeRefusal);
 			this.assertDispatchEnabled();
 			const previousAttemptId = task.attemptId!;
 			const previousRun = rows
@@ -605,11 +613,20 @@ export abstract class StoreOperations extends StoreResults {
 		if (!task.result?.executionTerminal || task.result.settlement || !["completed_unverified", "succeeded"].includes(task.result.status)) return "successful_settlement_required";
 		if (task.input.approvalContract) return "approval_contract_requires_operator";
 		if (this.getOperation(taskId, "cancel") || this.getOperation(taskId, "resource-return-override")) return "retirement_owned_elsewhere";
-		const evidence = task.result.evidence as any;
+		const evidence = task.result.evidence as {
+			execution?: {
+				kind?: unknown;
+				status?: unknown;
+				commandId?: unknown;
+				turnId?: unknown;
+				outcome?: { provenance?: unknown; reason?: unknown };
+			};
+			publicTurn?: { turn?: { session_id?: unknown; turn_id?: unknown; delivery?: { runtime_command_id?: unknown; runtime_turn_id?: unknown } } };
+		} | undefined;
 		const receipt = evidence?.execution;
 		const turn = evidence?.publicTurn?.turn;
 		const delivery = turn?.delivery;
-		if (!settledExecution(receipt) || receipt.kind !== "prompt" || receipt.status !== "terminal_ok" || receipt.outcome.provenance !== "agent" || receipt.outcome.reason === "cancelled" || turn?.session_id !== task.sessionId || turn?.turn_id !== task.turnId || typeof delivery?.runtime_command_id !== "string" || !delivery.runtime_command_id.trim() || typeof delivery?.runtime_turn_id !== "string" || !delivery.runtime_turn_id.trim() || receipt.commandId !== delivery.runtime_command_id || receipt.turnId !== delivery.runtime_turn_id) return "exact_success_receipt_required";
+		if (!receipt || !settledExecution(receipt) || receipt.kind !== "prompt" || receipt.status !== "terminal_ok" || receipt.outcome?.provenance !== "agent" || receipt.outcome?.reason === "cancelled" || turn?.session_id !== task.sessionId || turn?.turn_id !== task.turnId || typeof delivery?.runtime_command_id !== "string" || !delivery.runtime_command_id.trim() || typeof delivery?.runtime_turn_id !== "string" || !delivery.runtime_turn_id.trim() || receipt.commandId !== delivery.runtime_command_id || receipt.turnId !== delivery.runtime_turn_id) return "exact_success_receipt_required";
 		try { this.authority(task); } catch { return "original_session_authority_missing"; }
 		return undefined;
 	}
@@ -643,7 +660,7 @@ export abstract class StoreOperations extends StoreResults {
 				);
 				if (
 					kind === "prompt" &&
-					(this.getOperation(taskId, "session-ownership")?.payload as any)
+					(this.getOperation(taskId, "session-ownership")?.payload as { retirementRoute?: unknown } | undefined)
 						?.retirementRoute === "sdk-session-close-v1"
 				)
 					this.authority(task);
@@ -659,11 +676,11 @@ export abstract class StoreOperations extends StoreResults {
 					demand(!refusal, "AUTO_CUSTODY_REFUSED", refusal ?? "Custody refused");
 					demand(canonicalJson(payload) === canonicalJson({ inputDigest: task.inputDigest, paths: task.input.autoCustody!.paths }), "RESULT_CONFLICT", "Exact submission custody binding required");
 				} else if (kind === "result-test") {
-					const manifest = task.resultManifest as any;
+					const manifest = task.resultManifest as { status?: unknown; tests?: unknown } | undefined;
 					demand(claimOnly && task.result?.executionTerminal && (!task.held || this.deferTerminalRelease) && manifest?.status === "not_run" && Array.isArray(manifest.tests) && manifest.tests.length === 0, "NOT_TERMINAL", "Verification upgrade requires settled immutable unverified artifact");
 					demand(!this.getOperation(taskId, "verify-test") && task.testReceipt === undefined, "TEST_UNKNOWN", "Original verifier already exists; never bypass its outcome");
 					object(payload);
-					demand(canonicalJson(payload) === canonicalJson(resultTestBinding(task, (payload as any).argv)), "VERIFICATION_CONFLICT", "Exact artifact and original execution binding required");
+					demand(canonicalJson(payload) === canonicalJson(resultTestBinding(task, (payload as { argv?: unknown }).argv as string[])), "VERIFICATION_CONFLICT", "Exact artifact and original execution binding required");
 				} else if (kind === "verify-test" || kind === "stop") {
 					if (kind === "verify-test" && task.input.autoCustody) demand(task.resultManifest, "CUSTODY_FIRST", "Submission-authorized custody must be saved before any explicit verifier");
 					demand(

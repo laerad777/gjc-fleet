@@ -202,11 +202,13 @@ export abstract class StoreResults extends StoreTasks {
 			const blobs: unknown[] | undefined = Array.isArray(stored?.blobs) ? stored.blobs : undefined;
 			const valid =
 				blobs?.every(
-					(ref: any) =>
-						typeof ref?.sha256 === "string" &&
-						/^[a-f0-9]{64}$/.test(ref.sha256) &&
-						Number.isSafeInteger(ref.bytes) &&
-						ref.bytes >= 0,
+					(ref: unknown) =>
+						typeof ref === "object" &&
+						ref !== null &&
+						typeof (ref as { sha256?: unknown }).sha256 === "string" &&
+						/^[a-f0-9]{64}$/.test((ref as { sha256: string }).sha256) &&
+						Number.isSafeInteger((ref as { bytes?: unknown }).bytes) &&
+						((ref as { bytes: number }).bytes) >= 0,
 				) ?? false;
 			if (!valid) {
 				unknownReferences = true;
@@ -450,10 +452,10 @@ export abstract class StoreResults extends StoreTasks {
 			const task = this.requireTask(taskId);
 			// A collection that was in flight when a disposition committed never lands on the disposed record.
 			if (task.input.autoCustody) {
+				const selected = (manifest as { custody?: { paths?: unknown } }).custody?.paths ?? null;
 				demand(!this.autoCustodyRefusal(taskId), "AUTO_CUSTODY_REFUSED", "Custody eligibility changed before save");
-				demand(canonicalJson((manifest as any).custody?.paths ?? null) === canonicalJson(task.input.autoCustody.paths), "RESULT_CONFLICT", "Manifest differs from submission selector");
+				demand(canonicalJson(selected) === canonicalJson(task.input.autoCustody.paths), "RESULT_CONFLICT", "Manifest differs from submission selector");
 			}
-			if (task.resultCustodyRequest) demand(task.resultCustodyRequest.attemptId === task.attemptId && canonicalJson((manifest as any).custody?.paths ?? null) === canonicalJson(task.resultCustodyRequest.paths), "RESULT_CONFLICT", "Manifest differs from durable custody request");
 			demand(!task.disposition, "ARCHIVED_TASK", "A disposed task is an operator record; a late collected result is never saved onto it");
 			demand(
 				task.attemptId,

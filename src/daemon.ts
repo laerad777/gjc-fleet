@@ -583,8 +583,8 @@ export class FleetDaemon {
 			const signature = digest({
 				phase: task.phase,
 				terminal: task.result?.executionTerminal ?? false,
-				turn: (out.publicTurn as any)?.turn?.status ?? null,
-				questions: (out.questions as any)?.questions?.length ?? null,
+				turn: (out.publicTurn as { turn?: { status?: Json } } | undefined)?.turn?.status ?? null,
+				questions: (out.questions as { questions?: unknown[] } | undefined)?.questions?.length ?? null,
 				late: late?.found ?? null,
 			});
 			const base = kind === "late_receipt" ? this.o.lateReceiptEveryMs : this.o.observeEveryMs;
